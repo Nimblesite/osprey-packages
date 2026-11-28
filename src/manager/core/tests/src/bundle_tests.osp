@@ -1,7 +1,6 @@
 namespace registry_tests;
 import registry::Bundle
 import registry::Bytes
-import registry::Identity
 import registry::Names
 import registry::Release
 import registry::ReleaseFiles
@@ -24,11 +23,6 @@ module BundleTests {
         Release::File { relPath: "src/main.osp", content: "fn main() = 0\n" },
         Release::File { relPath: "osprey.toml", content: "key = ledger\n" }
     ]
-
-    fn missingServed() = Release::Served {
-        id: Identity::ReleaseId { key: Names::Key { scope: "", name: "" }, epoch: 0, ordinal: 0, digest: "" },
-        files: []
-    }
 
     fn codeOf(result) = match result {
         Success => ""
@@ -100,17 +94,19 @@ module BundleTests {
         Error { message } => checkAll("encode emits canonical JSON byte-for-byte", [message == ""])
     }
 
-    fn roundTrips() = {
-        let served = ReleaseFiles::assemble(ledgerRelease, twoFiles()) ?: missingServed()
-        let text = Bundle::encode(served) ?: ""
-        let back = Bundle::decode(text) ?: missingServed()
-        checkAll("decode(encode(x)) round-trips", [
-                back.id.digest == served.id.digest,
-                back.id.epoch == served.id.epoch,
-                back.id.ordinal == served.id.ordinal,
-                Names::display(back.id.key) == Names::display(served.id.key),
-                joined(back.files) == joined(served.files)
+    /// The assembled release and its encode-decode round trip, or the first failing step's code.
+    fn roundTrip() = andThen(ReleaseFiles::assemble(ledgerRelease, twoFiles()), fn(served) =>
+        andThen(andThen(Bundle::encode(served), Bundle::decode), fn(back) => Success { value: { served: served, back: back } }))
+
+    fn roundTrips() = match roundTrip() {
+        Success { value } => checkAll("decode(encode(x)) round-trips", [
+                value.back.id.digest == value.served.id.digest,
+                value.back.id.epoch == value.served.id.epoch,
+                value.back.id.ordinal == value.served.id.ordinal,
+                Names::display(value.back.id.key) == Names::display(value.served.id.key),
+                joined(value.back.files) == joined(value.served.files)
         ])
+        Error { message } => check("decode(encode(x)) round-trips", "", message)
     }
 
     fn verifyAccepts() = match Bundle::verify(goodBundle(), goldenDigest) {
