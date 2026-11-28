@@ -18,12 +18,6 @@ namespace registry;
 /// instance size. Round budgets are sized from the variable and clause
 /// counts alone, so identical input yields an identical verdict.
 module SatSearch {
-    /// `Sat` carries the canonical model, one literal per variable ascending;
-    /// `Unsat` carries the final conflict's root ids — input clause indexes
-    /// ascending, with assumption `i` spelled `-(i+1)` — and the proof trace
-    /// of learned clauses in derivation order.
-    export type Verdict = Sat { model: List<int> } | Unsat { core: List<int>, learned: List<List<int>> }
-
     /// Per-variable assignment bookkeeping; `reason` is the clause index that
     /// propagated the variable, or -1 for a decision.
     type Slot = { value: int, level: int, reason: int }
@@ -38,7 +32,7 @@ module SatSearch {
 
     type Run = Clear { at: State } | Clash { at: State, ci: int }
     type Visit = Hold | Swap { at: State, to: int } | Push { at: State } | Block { at: State, ci: int }
-    type Tick = Ended { verdict: Verdict } | Live { at: State }
+    type Tick = Ended { verdict: Sat::Outcome } | Live { at: State }
 
     let blank = Slot { value: 0, level: 0, reason: -1 }
 
@@ -333,7 +327,7 @@ module SatSearch {
             _ => meetClash(at, ci)
         }
         Clear { at } => match lowestUnassigned(at) {
-            0 => Ended { verdict: Sat { model: model(at) } }
+            0 => Ended { verdict: Sat::Satisfiable { model: model(at) } }
             v => Live { at: assign(openLevel(at), SatClauses::neg(v), currentLevel(at) + 1, -1) }
         }
     }
@@ -382,7 +376,7 @@ module SatSearch {
     fn unsatVerdict(s, ci) = {
         let budget = 4 * length(s.db.clauses) + s.vars + 16
         let pool = fold(range(0, budget), Pool { seen: Map(), ids: [], pending: [ci], vars: [] }, fn(p, i) => coreStep(s, p, i))
-        Unsat { core: SatClauses::canonicalInts(pool.ids), learned: s.db.learned }
+        Sat::Unsatisfiable { core: SatClauses::canonicalInts(pool.ids), learned: s.db.learned }
     }
 
     // ---- entry point ----
@@ -394,7 +388,7 @@ module SatSearch {
 
     fn finish(r) = match r {
         Ended { verdict } => verdict
-        Live { at } => Unsat { core: [], learned: at.db.learned }
+        Live { at } => Sat::Unsatisfiable { core: [], learned: at.db.learned }
     }
 
     /// Solve `clauses` over variables 1..vars with `assumptions` forced true
