@@ -16,10 +16,12 @@ module Journey {
 
     fn arguments(casts) = join(mapList(range(0, length(casts)) |> toList, fn(i) => Database::decoded(i + 1) + (listGet(casts, i) ?: "")), ",")
 
-    fn call(verify, run, token, routine, casts, values) = andThen(verify(token), fn(_session) =>
-        andThen(run(Success { value: Database::sessionRuntimeScript([HostedLogin::sessionDigest(token), issuer, subject, github],
-                        "SELECT registry." + routine + "(" + arguments(casts) + ")", values) }), fn(row) =>
-            if Bytes::canonicalUuid(row) { Success { value: row } } else { Error { message: HostedOwnership::refused } }))
+    fn row(verify, run, token, routine, casts, values) = andThen(verify(token), fn(_session) =>
+        run(Success { value: Database::sessionRuntimeScript([HostedLogin::sessionDigest(token), issuer, subject, github],
+                    "SELECT registry." + routine + "(" + arguments(casts) + ")", values) }))
+
+    fn call(verify, run, token, routine, casts, values) = andThen(row(verify, run, token, routine, casts, values), fn(row) =>
+        if Bytes::canonicalUuid(row) { Success { value: row } } else { Error { message: HostedOwnership::refused } })
 
     /// Review operations stay closed; ownership operations reach PostgreSQL through `verify` and `run`.
     export fn operations(verify, run) = HostedReview::Operations {
@@ -31,6 +33,6 @@ module Journey {
             call(verify, run, token, "bind_repository", ["::uuid", "::bigint", "", ""], [pkg, repository, branch, dir])
         } else { Error { message: HostedOwnership::refused } },
         release: fn(token, pkg, commit, epoch, ordinal) => call(verify, run, token, "request_release", ["::uuid", "", "::bigint", "::bigint"], [pkg, commit, epoch, ordinal]),
-        account: fn(_token) => HostedLogin::unavailable()
+        account: fn(token) => row(verify, run, token, "account_listing", [], [])
     }
 }
