@@ -41,10 +41,7 @@ module Audit {
         check("${label}: ${length(bad)} of ${length(cases)} failed${firstLine(bad)}", 0, length(bad))
     }
 
-    fn firstLine(bad) = match listGet(bad, 0) {
-        Success { value } => "; first: ${value}"
-        Error => ""
-    }
+    fn firstLine(bad) = if isEmpty(bad) { "" } else { "; first: ${listGet(bad, 0) ?: ""}" }
 
     fn treeIsData(walked) = {
         check("fixture tree walk", "", walkProblem(walked))
@@ -56,18 +53,10 @@ module Audit {
 
     fn rawGoldens() = JsonRead::texts(schemaMapField("rawGoldens"))
 
-    fn specProblem(specs, path) = if listContains(rawGoldens(), path) { strictProblem(path) } else { citedProblem(specs, path) }
-
-    fn parseProblem(path, message) = "${path}: ${Json::describe(message)}"
-
-    fn strictProblem(path) = match parsed(path) {
-        Error { message } => parseProblem(path, message)
-        Success => ""
-    }
-
-    fn citedProblem(specs, path) = match parsed(path) {
-        Error { message } => parseProblem(path, message)
-        Success { value } => Citations::problem(specs, JsonRead::text(JsonRead::field(value, "spec")), "${path}: spec")
+    /// Every fixture parses strictly; all but the raw goldens also cite a defined section.
+    fn specProblem(specs, path) = match parsed(path) {
+        Error { message } => "${path}: ${Json::describe(message)}"
+        Success { value } => if listContains(rawGoldens(), path) { "" } else { Citations::problem(specs, JsonRead::textOf(value, "spec"), "${path}: spec") }
     }
 
     fn parsesAndCites(walked, specs) = audit("fixtures parse strictly and cite defined sections", jsonFiles(walked), fn(p) => specProblem(specs, p))
@@ -100,8 +89,21 @@ module Audit {
 
     fn docText(root, docs) = join(mapList(suffixed(docs, ".md"), fn(p) => readFile("${root}/${p}") ?: ""), "\n")
 
+    /// The gate fails closed: a failed walk, an unordered entry and a mistyped value each name their problem.
+    fn rejects(model) = {
+        let failed = Error { message: "walk.denied" }
+        let entry = Json::obj([Json::strMember("files", "bad/"), Json::strMember("each", ""), Json::strMember("type", "PackageKey"), Json::strMember("value", "")])
+        let targets = SchemaMap::expand([entry], ["bad/key.json", "good/key.json"], fn(_) => Json::num(7))
+        let target = listGet(targets, 0) ?: SchemaMap::Target { label: "", typeName: "", json: Json::Null, order: true }
+        checkAll("the fixture gate rejects bad input", [walkProblem(failed) == "walk.denied", isEmpty(regular(failed)), length(targets) == 1,
+                !target.order, startsWith(SchemaMap::problem(model, target), "bad/key.json# (PackageKey): ")])
+    }
+
     fn schemaStage(walked) = match model() {
-        Success { value } => test("fixture-check: typed values", fn() => typedValues(value, walked))
+        Success { value } => {
+            test("fixture-check: typed values", fn() => typedValues(value, walked))
+            test("fixture-check: the gate rejects bad input", fn() => rejects(value))
+        }
         Error { message } => test("fixture-check: schema parses", fn() => check("schema", "", message))
     }
 
