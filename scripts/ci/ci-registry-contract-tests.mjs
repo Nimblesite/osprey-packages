@@ -133,7 +133,10 @@ function withRegistryFixture(body) {
     assert.doesNotMatch(analysis, /needs:/, 'analysis runs beside the build in phase 1')
     assert.doesNotMatch(job('build'), /needs:/, 'the build runs beside analysis in phase 1')
     const lint = makeRecipe('_lint').join('\n')
-    for (const gate of ['--check --warnings-as-errors', 'fmt --check src/manager', 'scripts/deslop.sh']) assert.ok(lint.includes(gate), gate)
+    for (const gate of ['$(LINT_PROJECT)', 'fmt --check src/manager', 'scripts/deslop.sh']) assert.ok(lint.includes(gate), gate)
+    const project = readFileSync(recipes, 'utf8').match(/^LINT_PROJECT = (.*)$/m)?.[1] ?? ''
+    for (const mode of ['--check --analyse', '--check --warnings-as-errors', '[ -z "$$out" ]']) assert.ok(project.includes(mode), `every project fails on any diagnostic: ${mode}`)
+    assert.doesNotMatch(lint + project, /-d "?\$\$1\/src/, 'no project is skipped')
     assert.match(readFileSync('.deslop.toml', 'utf8'), /max_duplication_percent = 3\.0/)
     assert.doesNotMatch(readFileSync('Makefile', 'utf8'), /--no-warnings/, 'no build silences warnings')
   })

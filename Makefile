@@ -66,13 +66,15 @@ _hunt: $(TOOLCHAIN)
 	    --out target/hunt/$$(echo $$p | tr / -); \
 	done
 
-# _lint: The analysis gate, phase 1: every project compiles with --warnings-as-errors, every source is
+# One project's analysis: any diagnostic --analyse prints, or any warning under --warnings-as-errors, fails.
+LINT_PROJECT = out=$$(nice "$$0" "$$1" --check --analyse --quiet 2>&1) && [ -z "$$out" ] || { printf "%s\n%s\n" "$$1" "$$out"; exit 1; }; nice "$$0" "$$1" --check --warnings-as-errors --quiet
+# _lint: The analysis gate, phase 1: every project (none skipped) is free of any diagnostic, every source is
 #        osprey-fmt clean, and duplication stays under .deslop.toml's threshold (scripts/deslop.sh).
 LINT_JOBS ?= $(shell getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)
 LINT_PROJECTS = $(sort $(dir $(shell find src/manager -name osprey.toml -not -path '*/fixtures/*' -not -path '*/sample-registry/*' -not -path '*/e2e/consumer*')))
 .PHONY: _lint
 _lint: $(TOOLCHAIN)
-	printf '%s\n' $(LINT_PROJECTS) | xargs -P $(LINT_JOBS) -n 1 sh -c '[ ! -d "$$1/src" ] || nice "$$0" "$$1" --check --warnings-as-errors --quiet' $(OSPREY)
+	printf '%s\n' $(LINT_PROJECTS) | xargs -P $(LINT_JOBS) -n 1 sh -c '$(LINT_PROJECT)' $(OSPREY)
 	$(OSPREY) fmt --check src/manager
 	nice scripts/deslop.sh
 
