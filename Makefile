@@ -72,7 +72,7 @@ LINT_JOBS ?= $(shell getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)
 LINT_PROJECTS = $(sort $(dir $(shell find src/manager -name osprey.toml -not -path '*/fixtures/*' -not -path '*/sample-registry/*' -not -path '*/e2e/consumer*')))
 .PHONY: _lint
 _lint: $(TOOLCHAIN)
-	printf '%s\n' $(LINT_PROJECTS) | xargs -P $(LINT_JOBS) -I{} sh -c '[ ! -d {}/src ] || nice $(OSPREY) {} --check --warnings-as-errors --quiet'
+	printf '%s\n' $(LINT_PROJECTS) | xargs -P $(LINT_JOBS) -n 1 sh -c '[ ! -d "$$1/src" ] || nice "$$0" "$$1" --check --warnings-as-errors --quiet' $(OSPREY)
 	$(OSPREY) fmt --check src/manager
 	nice scripts/deslop.sh
 
