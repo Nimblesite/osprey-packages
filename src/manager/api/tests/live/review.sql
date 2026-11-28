@@ -45,6 +45,27 @@ INSERT INTO package_permissions VALUES (md5('grant')::uuid,md5('org')::uuid,md5(
 SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
 SELECT pg_temp.require_denied('SELECT registry.submit_frozen_version(md5(''1'')::uuid,md5(''pkg'')::uuid,2,1,''sha256:''||repeat(''1'',64),md5(''alice'')::uuid)');
 SELECT registry.submit_frozen_version(md5(n::text)::uuid,md5('pkg')::uuid,1,n,'sha256:'||repeat(n::text,64),md5('alice')::uuid) FROM generate_series(1,3) n;
+-- Dispatch is a delivery receipt only. A lost response may repeat the same acknowledgement.
+SAVEPOINT dispatch_receipt;
+DO $$ DECLARE first_id uuid; BEGIN
+  first_id := registry.pending_scan_dispatch();
+  IF first_id IS NULL THEN RAISE EXCEPTION 'missing frozen dispatch'; END IF;
+  PERFORM registry.acknowledge_scan_dispatch(first_id),registry.acknowledge_scan_dispatch(first_id);
+  IF (SELECT count(*) FROM registry.scan_dispatches) <> 1 OR registry.pending_scan_dispatch() IS NOT DISTINCT FROM first_id
+    THEN RAISE EXCEPTION 'incorrect acknowledgement replay'; END IF;
+END $$;
+RESET SESSION AUTHORIZATION;
+UPDATE package_permissions SET state='revoked' WHERE id=md5('grant')::uuid;
+SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
+SELECT pg_temp.require_denied('INSERT INTO registry.scan_dispatches VALUES (md5(''2'')::uuid) ON CONFLICT DO NOTHING');
+RESET SESSION AUTHORIZATION;
+GRANT SELECT,INSERT,UPDATE,DELETE ON registry.scan_dispatches TO registry_session_runtime,registry_scan_worker;
+SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
+SELECT pg_temp.require_denied('INSERT INTO registry.scan_dispatches VALUES (md5(''3'')::uuid)');
+SET LOCAL SESSION AUTHORIZATION registry_scan_worker;
+SELECT pg_temp.require_denied('INSERT INTO registry.scan_dispatches VALUES (md5(''3'')::uuid)');
+ROLLBACK TO dispatch_receipt;
+RELEASE SAVEPOINT dispatch_receipt;
 -- Retrying the exact frozen job after a lost response must enqueue it once.
 SELECT registry.submit_frozen_version(md5('1')::uuid,md5('pkg')::uuid,1,1,'sha256:'||repeat('1',64),md5('alice')::uuid);
 DO $$ BEGIN

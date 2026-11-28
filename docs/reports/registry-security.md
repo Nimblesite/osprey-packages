@@ -1,5 +1,9 @@
 # Registry security findings
 
+## Frozen versions could wait indefinitely for the scanner
+
+**Availability · [PACKAGE-SECURITY-SCAN-VERDICT].** The native collector returned success after freezing the submission without requesting a scanner execution. It now starts the configured Cloud Run job and records the accepted dispatch under forced RLS. A failed call leaves the submission pending. The local publication journey retried with GitHub unavailable and reached the same version without refetching source. The Cloud Run transport was tested with fixtures; the production collector and authenticated provider handoff remain unverified.
+
 ## Valid scanner configurations could leave every version pending
 
 **Availability · [PACKAGE-SECURITY-SCAN-VERDICT].** NAP defaults model temperature to 0.7. The scanner hashed the correct configuration bytes but then parsed the response as integer-only release JSON. The ARC regression failed before a verdict could be recorded. The configuration reader now validates JSON fractions and exponents, preserves numeric spelling, and verifies the original response bytes on both revision checks. Release documents and the verdict still use the strict registry parser. Disposable PostgreSQL exercised accepted, rejected and retryable scans with fractional model settings.
