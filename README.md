@@ -1,9 +1,9 @@
 <p align="center">
-  <a href="https://nimblesite.github.io/osprey-packages/"><img src="docs/assets/readme-hero.svg" alt="Osprey Packages: the package manager and registry for the Osprey language" width="100%"></a>
+  <a href="https://packages.ospreylang.dev/"><img src="docs/assets/readme-hero.svg" alt="Osprey Packages: the package manager and registry for the Osprey language" width="100%"></a>
 </p>
 
 <p align="center">
-  <a href="https://nimblesite.github.io/osprey-packages/"><b>Browse packages</b></a> ·
+  <a href="https://packages.ospreylang.dev/"><b>Browse packages</b></a> ·
   <a href="docs/specs/ecosystem/PackageManagement.md">Spec</a> ·
   <a href="docs/plans/package-manager.md">Plan</a> ·
   <a href="https://www.ospreylang.dev/docs/package-manager/">Guide</a> ·

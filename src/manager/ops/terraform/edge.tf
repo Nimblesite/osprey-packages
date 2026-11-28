@@ -40,41 +40,14 @@ resource "cloudflare_workers_route" "edge" {
   depends_on = [cloudflare_dns_record.edge]
 }
 
-# Prebuilt WASM website, Direct Upload only; CI deploys the archived artifact.
-resource "cloudflare_pages_project" "website" {
-  account_id        = var.cloudflare_account_id
-  name              = local.name
-  production_branch = "main"
-}
-
-# CI's Pages Direct Upload credential: minted here, scoped to Pages on this account only.
-data "cloudflare_account_api_token_permission_groups_list" "pages_write" {
-  account_id = var.cloudflare_account_id
-  name       = "Pages Write"
-}
-
-resource "cloudflare_account_token" "pages" {
-  account_id = var.cloudflare_account_id
-  name       = "${local.name}-pages"
-  policies = [{
-    effect            = "allow"
-    permission_groups = [{ id = one(data.cloudflare_account_api_token_permission_groups_list.pages_write.result).id }]
-    resources         = jsonencode({ "com.cloudflare.api.account.${var.cloudflare_account_id}" = "*" })
-  }]
-}
-
+# The website is GitHub Pages ([PACKAGE-HOSTED-TOPOLOGY]); its hostname stays proxied, so visitors
+# reach it through Cloudflare like every other public hostname. SSL mode Full: GitHub cannot issue
+# its own certificate for a proxied name.
 resource "cloudflare_dns_record" "website" {
   zone_id = var.cloudflare_zone_id
   name    = var.website_hostname
   type    = "CNAME"
-  content = cloudflare_pages_project.website.subdomain
+  content = "${lower(split("/", var.github_repository)[0])}.github.io"
   proxied = true
   ttl     = 1
-}
-
-resource "cloudflare_pages_domain" "website" {
-  account_id   = var.cloudflare_account_id
-  project_name = cloudflare_pages_project.website.name
-  name         = var.website_hostname
-  depends_on   = [cloudflare_dns_record.website]
 }

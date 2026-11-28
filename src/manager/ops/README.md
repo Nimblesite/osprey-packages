@@ -4,7 +4,7 @@ Deploy from a clean `main` only: `make deploy STEP=release` applies the infrastr
 
 ```mermaid
 flowchart LR
-    Browser --> Pages["Cloudflare Pages<br/>packages.DOMAIN"]
+    Browser --> Pages["GitHub Pages<br/>packages.DOMAIN (proxied CNAME)"]
     Browser --> Edge
     CLI["osprey-pkg"] --> Edge["Cloudflare edge"]
     Edge --> Worker["edge.js Worker<br/>TLS ≥ 1.2, per-IP rate limit<br/>X-Edge-Secret + X-Edge-Host"]
@@ -49,7 +49,7 @@ The only operator-held credentials are the Cloudflare tokens, the Supabase acces
 
 ## Releases [PACKAGE-HOSTED-RELEASE]
 
-`.github/workflows/deploy.yml` (dispatched by `make deploy`, or by hand from the Actions tab) reruns CI at the exact SHA. It then builds the image from that commit, pushes `api:<sha>` and rolls Cloud Run to the digest in the BuildKit export receipt. Operator releases take the digest from the successful Cloud Build result for that same image name. The website is built as a content-addressed archive (`make _registry-website-archive`) and uploaded with Pages Direct Upload. Terraform creates the service from the first CI-built digest and then ignores image changes. Rolling back means redeploying an older digest: `gcloud run services update osprey-registry-<env> --image=<repo>/api@sha256:…`.
+`.github/workflows/deploy.yml` (dispatched by `make deploy`, or by hand from the Actions tab) reruns CI at the exact SHA. It then builds the image from that commit, pushes `api:<sha>` and rolls Cloud Run to the digest in the BuildKit export receipt. Operator releases take the digest from the successful Cloud Build result for that same image name. The website ships separately: `.github/workflows/pages.yml` builds it (`make _registry-website-release`) for every `main` commit whose CI passed, deploys it to GitHub Pages and checks the live bytes against the artifact. Terraform creates the service from the first CI-built digest and then ignores image changes. Rolling back means redeploying an older digest: `gcloud run services update osprey-registry-<env> --image=<repo>/api@sha256:…`.
 
 Migrations are explicit: `make deploy STEP=database`, never at build or startup.
 

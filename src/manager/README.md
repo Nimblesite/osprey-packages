@@ -116,7 +116,7 @@ The homepage is the catalog. Search by name or description, browse packages by p
 
 To browse local packages, start `make registry-serve`, then run `make _registry-website-preview` with Wasmtime, jq and yq installed. Run `make _registry-website-serve` and open `http://127.0.0.1:4187/`. The release page loads package choices from the running registry and lets you review a commit. The preview identifies its source as a local, audit-unverified folder registry.
 
-`make _registry-website` builds the separate Cloudflare Pages directory at `target/registry-site/`. Its catalog shows an unavailable state until the verified hosted projection is connected. Set `REGISTRY_API_ORIGIN` to the deployed HTTPS API origin when building to connect release preparation and GitHub sign-in. Publication requires the hosted signature and publication-intent routes.
+`make _registry-website` builds the separate GitHub Pages directory at `target/registry-site/`. Its catalog shows an unavailable state until the verified hosted projection is connected. Set `REGISTRY_API_ORIGIN` to the deployed HTTPS API origin when building to connect release preparation and GitHub sign-in. Publication requires the hosted signature and publication-intent routes.
 
 ## Hosted ownership model
 

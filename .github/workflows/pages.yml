@@ -1,17 +1,16 @@
 name: Pages
 
-# The registry website (src/manager/web/site, compiled to WASM and rendered to static
-# pages) on GitHub Pages, built with the released Osprey toolchain. `registry-pages` prefixes every
-# root-relative URL with the Pages base path.
+# [PACKAGE-HOSTED-RELEASE] The registry website (src/manager/web/site, compiled to WASM and rendered
+# to static pages) on GitHub Pages at its custom domain, built with the released Osprey toolchain.
+# It ships only a main commit whose CI passed, then checks the live bytes against the artifact.
 on:
-  push:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
     branches: [main]
-  workflow_dispatch:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: pages
@@ -20,29 +19,63 @@ concurrency:
 jobs:
   build:
     name: Build the website
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    environment: registry-production
+    env:
+      REGISTRY_API_ORIGIN: ${{ vars.REGISTRY_API_ORIGIN }}
+      REGISTRY_CONTENT_ORIGIN: ${{ vars.REGISTRY_CONTENT_ORIGIN }}
     steps:
-      - name: Refuse any ref but main
-        run: test "$GITHUB_REF" = refs/heads/main
+      - name: Refuse any branch but main
+        env:
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: test "$HEAD_BRANCH" = main
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+      - name: The pinned Osprey toolchain
+        run: make _toolchain
       - uses: ./.github/actions/setup-wasm
-      - id: pages
-        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6
-      - name: Build
-        run: make _registry-pages PAGES_BASE="${{ steps.pages.outputs.base_path }}/"
+      - name: Build the production website
+        run: make _registry-website-release
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5
         with:
-          path: target/registry-pages
+          path: target/registry-site
 
   deploy:
     name: Deploy
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5
+
+  verify:
+    name: Verify the public website bytes
+    needs: deploy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: registry-production
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: github-pages
+          path: target/pages-artifact
+      - name: The redirect and every shipped page and asset match the artifact
+        env:
+          WEBSITE_ORIGIN: ${{ vars.REGISTRY_WEBSITE_ORIGIN }}
+        run: |
+          mkdir -p target/pages-site
+          tar -xf target/pages-artifact/artifact.tar -C target/pages-site
+          scripts/packages/check-website-release.sh "$WEBSITE_ORIGIN" target/pages-site
