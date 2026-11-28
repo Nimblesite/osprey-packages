@@ -45,6 +45,7 @@
 - 🗺️ Data models in [typeDiagram](https://typediagram.dev/docs/language-reference.html); mermaid, ❌ ASCII art
 
 ## 🤝 Workflow
+- 1 branchl; 1 worktree; merge all work into 1 branch; commit + push regularly
 - ❌ subagents, linked worktrees, git hooks. One checkout
 - ⏱️ Heavy CPU runs: `nice` + strict timeouts
 - 🤖 Legwork → pi: ONLY `zai/glm-5.4` or `kimi-coding/k3.1-pro`

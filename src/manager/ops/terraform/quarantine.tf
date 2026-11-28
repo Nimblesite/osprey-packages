@@ -208,3 +208,8 @@ resource "google_service_account_iam_member" "deploy_scanner" {
 output "scan_agent_version" {
   value = var.scan_agent_secret_version == "" ? "disabled" : var.scan_agent_secret_version
 }
+
+# Supply this job resource as REGISTRY_SCAN_RESOURCE on the collector.
+output "scan_dispatch_resource" {
+  value = one(google_cloud_run_v2_job.scan[*].id)
+}

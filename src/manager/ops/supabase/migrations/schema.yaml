@@ -632,6 +632,28 @@ tables:
         - { name: reviewer_candidate, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND EXISTS (SELECT 1 FROM registry.release_reviewers)" }
         - { name: scanner_queue, permissive: true, operations: [Select], roles: [registry_scan_worker], using: "current_setting('session_authorization') = 'registry_scan_worker'" }
 
+  # Cloud Run accepted a wakeup. Only review_scans records what the agent decided.
+  - name: scan_dispatches
+    schema: registry
+    columns:
+      - { name: submission_id, type: Uuid, isNullable: false }
+    primaryKey: { columns: [submission_id] }
+    foreignKeys:
+      - { columns: [submission_id], referencedSchema: registry, referencedTable: review_submissions, referencedColumns: [id], onDelete: Cascade }
+    rowLevelSecurity:
+      enabled: true
+      forced: true
+      policies:
+        - { name: collector_sees_dispatch, permissive: true, operations: [Select], roles: [registry_publication_collector], using: "current_setting('session_authorization') = 'registry_publication_collector'" }
+        - name: collector_records_dispatch
+          permissive: true
+          operations: [Insert]
+          roles: [registry_publication_collector]
+          withCheck: >-
+            current_setting('session_authorization') = 'registry_publication_collector'
+            AND EXISTS (SELECT 1 FROM registry.release_intents i WHERE i.id=scan_dispatches.submission_id
+            AND registry.intent_is_frozen(i.id,i.publisher_id))
+
   - name: release_reviewers
     schema: registry
     columns:
@@ -839,6 +861,7 @@ grants:
   - { schema: registry, target: Table, objectName: review_submissions, privileges: [SELECT, INSERT], roles: [registry_publication_collector] }
   - { schema: registry, target: Table, objectName: review_submissions, privileges: [SELECT], roles: [registry_scan_worker, registry_session_runtime] }
   - { schema: registry, target: Table, objectName: scan_configuration, privileges: [SELECT], roles: [registry_scan_worker] }
+  - { schema: registry, target: Table, objectName: scan_dispatches, privileges: [SELECT, INSERT], roles: [registry_publication_collector] }
   - { schema: registry, target: Table, objectName: scan_claims, privileges: [SELECT, INSERT, UPDATE], roles: [registry_scan_worker] }
   - { schema: registry, target: Table, objectName: review_scans, privileges: [INSERT, SELECT], roles: [registry_scan_worker] }
   - { schema: registry, target: Table, objectName: review_scans, privileges: [SELECT], roles: [registry_session_runtime] }
@@ -1244,6 +1267,24 @@ functions:
         PERFORM set_config('registry.frozen_job',coalesce(previous_job,''),true),set_config('registry.frozen_publisher',coalesce(previous_publisher,''),true);
         RETURN frozen;
       END
+
+  - schema: registry
+    name: pending_scan_dispatch
+    returns: uuid
+    volatility: volatile
+    executeRoles: [registry_publication_collector]
+    body: >-
+      SELECT i.id FROM registry.release_intents i WHERE NOT EXISTS
+      (SELECT FROM registry.scan_dispatches d WHERE d.submission_id=i.id)
+      AND registry.intent_is_frozen(i.id,i.publisher_id) ORDER BY i.requested_at,i.id LIMIT 1
+
+  - schema: registry
+    name: acknowledge_scan_dispatch
+    arguments: [{ name: job_id, type: uuid }]
+    returns: void
+    volatility: volatile
+    executeRoles: [registry_publication_collector]
+    body: INSERT INTO registry.scan_dispatches(submission_id) VALUES(job_id) ON CONFLICT DO NOTHING
 
   # The oldest release intent not yet frozen whose publisher still holds the grant, with its bound repository and release directory, or NULL.
   - schema: registry

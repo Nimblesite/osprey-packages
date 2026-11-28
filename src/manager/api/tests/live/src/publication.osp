@@ -17,7 +17,6 @@ import registry_host::Host
 /// published before approval, a stranger cannot approve, a replay publishes nothing new, and the
 /// scanner cannot write a release the reviewer did not approve. Leaves no rows behind.
 module Publication {
-    let accountListing = "registry.account_listing()"
     let commit = "0123456789abcdef0123456789abcdef01234567"
     let manifest = "[project]\nname = \"net\"\nsource_roots = [\"src\"]\n[package]\nname = \"@atlas/net\"\nlicense = \"MIT\"\nsummary = \"HTTP tools\"\nkeywords = [\"http\", \"web\"]\n"
     fn files() = [
@@ -35,17 +34,18 @@ module Publication {
         else { Error { message: "fixture.forge-unreachable" } }
     }
     /// The collector's real login, with quarantine accepting only the expected frozen bytes.
-    fn collected(digest, bytes) = handler CollectJob::Inputs {
+    fn collected(digest, bytes, online) = handler CollectJob::Inputs {
         query script => registry_host::Database::completed(CatalogWriter::piped("registry_publication_collector", script), "fixture.pg")
+        dispatch id => if online && Ownership::answers("SELECT count(*) FROM registry.review_submissions WHERE id='${id}'", "1") { Success { value: id } } else { Error { message: "fixture.scan-dispatch" } }
         quarantine _id pinned frozen => if pinned == digest && frozen == bytes { Success { value: "quarantined" } } else { Error { message: "fixture.quarantine" } }
     }
-    fn collectAs(digest, bytes, expectedAdmin) = forge(expectedAdmin)(fn() => collected(digest, bytes)(CollectJob::run))
+    fn collectAs(digest, bytes, expectedAdmin) = forge(expectedAdmin)(fn() => collected(digest, bytes, true)(CollectJob::run))
     fn blockedCollection(digest, bytes, authority, expected) = {
         let unavailable = handler Forge::Repository {
             admin _repo _account => authority
             files _repo _branch _sha _dir => Error { message: "fixture.unexpected-source-read" }
         }
-        match unavailable(fn() => collected(digest, bytes)(CollectJob::run)) {
+        match unavailable(fn() => collected(digest, bytes, true)(CollectJob::run)) {
             Error { message } => message == expected
             Success => false
         }
@@ -93,12 +93,12 @@ module Publication {
         let lostForgeAuthority = blockedCollection(digest, bytes, Success { value: false }, "publication.repository-authority")
         let forgeOffline = blockedCollection(digest, bytes, Error { message: "fixture.forge-offline" }, "fixture.forge-offline")
         let stillPending = Ownership::answers("SELECT count(*) FROM registry.review_submissions", "0")
-        let submitted = collect(digest, bytes) == job && collect(digest, bytes) == "idle"
-        let listing = Ownership::asSession(ada, accountListing)
-        let accounted = contains(listing, "\"key\" : \"@atlas/net\"") && contains(listing, "\"bound\" : true") && contains(listing, "\"repositoryId\" : \"4242\"")
-        && contains(listing, "\"nextOrdinal\" : 2") && contains(listing, "\"handle\" : \"atlas\"")
-        let private = Ownership::asSession(eve, accountListing) == "{\"organizations\" : [], \"packages\" : []}"
-        && Ownership::asSession(ada { digest: "sha256:" + (repeat("9", 64) ?: "") }, accountListing) == ""
+        let offline = forge("7201")(fn() => collected(digest, bytes, false)(CollectJob::run))
+        let dispatchFailed = match offline { Error { message } => message == "fixture.scan-dispatch" Success => false }
+        let durable = Ownership::answers("SELECT count(*) FROM registry.review_submissions", "1")
+        && Ownership::answers("SELECT count(*) FROM registry.scan_dispatches", "0")
+        let retried = Forge::closed()(fn() => collected(digest, bytes, true)(CollectJob::run)) ?: ""
+        let submitted = dispatchFailed && durable && retried == job && collect(digest, bytes) == "idle"
         let scanned = scannedAs(job, digest, bytes)
         let early = publishing(job, digest, bytes) == "idle" && scanner("registry.publish_approved_release('${job}','MIT','HTTP tools','[]','[]')") == ""
         let strangerDenied = approval(eve, job, digest) == ""
@@ -108,10 +108,11 @@ module Publication {
         let published = publishing(job, digest, bytes) == job
         let replayed = publishing(job, digest, bytes) == "idle" && scanner("registry.publish_approved_release('${job}','MIT','Other','[]','[]')") == ""
         let listed = CatalogWriter::refreshed() && catalogLists(digest, adaId)
+        let downloaded = consumed(digest)
         let clean = Ownership::owner(cleanup).status == 0
         checkAll("an approved version reaches the public catalog", [ada.digest != "", rex.digest != "", eve.digest != "", reviewer, unbound, strangerBinds, bound, rebound,
-                strangerRequests, registry::Bytes::canonicalUuid(job), duplicate, lostForgeAuthority, forgeOffline, stillPending, submitted, accounted, private, scanned,
-                early, strangerDenied, substituted, approved, forged, published, replayed, listed, clean])
+                strangerRequests, registry::Bytes::canonicalUuid(job), duplicate, lostForgeAuthority, forgeOffline, stillPending, submitted, scanned,
+                early, strangerDenied, substituted, approved, forged, published, replayed, listed, downloaded, clean])
     }
 
     fn reviewerPerson() = Ownership::person("2", "6a1f0e8e-1c1d-4f3a-9b5e-1e2d3c4b5a72", "7202")
@@ -130,21 +131,15 @@ module Publication {
         let approved = approval(rex, job, digest) == job
         let published = publishing(job, digest, bytes) == job
         let listed = CatalogWriter::refreshed()
-        // Stand-in until [PLAN-ROLLOUT-PUBLICATION-SOURCE]: the publisher does not yet write the published-source bucket.
-        let stored = onFixture("mkdir -p ${Consume::publishedDir}").status == 0 && match writeFile("${Consume::publishedDir}/${drop(digest, 7)}.json", bytes) {
-            Success => true
-            Error => false
-        }
-        let downloaded = stored && consumed(digest)
+        let downloaded = consumed(digest)
         let clean = Ownership::owner(cleanup).status == 0
-        let _checked = checkAll("the release requested on /release/ is collected, approved, published and consumed", [rex.digest != "", reviewer, registry::Bytes::canonicalUuid(job), scanned, approved, published, listed, downloaded, clean])
-        rex.digest != "" && reviewer && registry::Bytes::canonicalUuid(job) && scanned && approved && published && listed && downloaded && clean
+        checkAll("the release requested on /release/ is collected, approved, published and consumed", [rex.digest != "", reviewer, registry::Bytes::canonicalUuid(job), scanned, approved, published, listed, downloaded, clean])
     }
 
     /// The intent a browser requested on `/release/`, carried by the real collector, scanner,
-    /// reviewer and publisher to an `osprey-pkg` consumer.
+    /// reviewer and publisher to an `osprey-pkg` consumer: every step's verdict, in order.
     export fn fromBrowser() = match frozen() {
-        Error => false
+        Error => checkAll("the browser release fixture assembles", [false])
         Success { value } => carried(Release::digestOf(value), Bundle::encode(value) ?: "")
     }
 

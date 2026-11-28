@@ -21,7 +21,12 @@ module PublicationScan {
 
     fn refused() = Error { message: unavailable }
 
-    fn parsed(text) = JsonRead::parsed(text, unavailable)
+    fn field(doc, name) = JsonRead::text(JsonRead::field(doc, name))
+
+    fn parsed(text) = match Json::parse(text) {
+        Success { value } => Success { value: value }
+        Error => refused()
+    }
 
     fn verdict(text) = if text == "accepted" { Success { value: text } }
     else if byteLength(text) > 65536 { refused() }
@@ -35,10 +40,10 @@ module PublicationScan {
         let updates = JsonRead::items(JsonRead::field(doc, "updates"))
         let update = listGet(updates, 0) ?: Json::Null
         let content = JsonRead::field(update, "content")
-        if JsonRead::textOf(doc, "stopReason") == "end_turn" && length(updates) == 1
+        if field(doc, "stopReason") == "end_turn" && length(updates) == 1
         && JsonRead::text(JsonRead::at(doc, "_meta/nap/sessionId")) == session
-        && JsonRead::textOf(update, "sessionUpdate") == "agent_message_chunk" && JsonRead::textOf(content, "type") == "text" {
-            Success { value: JsonRead::textOf(content, "text") }
+        && field(update, "sessionUpdate") == "agent_message_chunk" && field(content, "type") == "text" {
+            Success { value: field(content, "text") }
         } else { refused() }
     }
 
@@ -47,17 +52,17 @@ module PublicationScan {
         fn(reply) => if reply.status == 200 { parsed(reply.body) } else { refused() })
 
     fn prompt(session, source) = {
-        let content = Json::obj([Json::member("type", Json::str("text")), Json::member("text", Json::str(source))])
+        let content = Json::obj([Json::strMember("type", "text"), Json::strMember("text", source)])
         // NAP compares the pinned empty tool manifest before executing the turn [PACKAGE-SECURITY-SCAN-VERDICT].
         let contract = Json::obj([Json::member("toolManifestSha256", Json::str("4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"))])
         let meta = Json::obj([Json::member("nap", contract)])
-        Canonical::serialize(Json::obj([Json::member("sessionId", Json::str(session)), Json::member("prompt", Json::arr([content])), Json::member("_meta", meta)]))
+        Canonical::serialize(Json::obj([Json::strMember("sessionId", session), Json::member("prompt", Json::arr([content])), Json::member("_meta", meta)]))
     }
 
     fn submit(configId, apiKey, session, source) = if !Bytes::canonicalUuid(session) { refused() }
     else { andThen(prompt(session, source), fn(payload) => andThen(post(configId, apiKey, "prompt", payload), fn(doc) => response(doc, session))) }
 
-    fn toolFree(doc, configId) = JsonRead::textOf(doc, "id") == configId && JsonRead::textOf(doc, "agent_type") == "disembodied"
+    fn toolFree(doc, configId) = field(doc, "id") == configId && field(doc, "agent_type") == "disembodied"
     && match JsonRead::field(doc, "tools_config") {
         Json::Arr { items } => isEmpty(items)
         _ => false
@@ -73,7 +78,7 @@ module PublicationScan {
         } else { refused() })
 
     fn turn(configId, apiKey, source) = andThen(post(configId, apiKey, "new", "{\"cwd\":\"/\",\"mcpServers\":[]}"),
-        fn(doc) => submit(configId, apiKey, JsonRead::textOf(doc, "sessionId"), source))
+        fn(doc) => submit(configId, apiKey, field(doc, "sessionId"), source))
 
     export fn nap(configId, revision, apiKey, source) = if !Bytes::canonicalUuid(configId) || byteLength(apiKey) < 1 || byteLength(apiKey) > 512
     || !Bytes::everyByte(apiKey, fn(b) => b > 32 && b < 127) { refused() }
