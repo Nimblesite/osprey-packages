@@ -14,17 +14,13 @@
 - 🎯 `make help` first. Specs + plans in `docs/`; cite IDs (`// Implements [GROUP-TOPIC]`)
 
 ## 🔒 Safety
-- ✅ Formally verify where possible
 - 🔐 Supply-chain integrity always: hashes, locks, trust never fail open; ❌ backdooring packages, ❌ loosening ownership model. Memory safety + security first; attack first
 
 ## 📐 Scoped rules
-- Path-scoped rules live in `.agents/rules/` (Osprey code, database, tests, CI, models); `.claude/rules` is a git symlink to it. Read the matching file before editing those paths
-- 🪟 Windows: clone with `git clone -c core.symlinks=true` (Developer Mode on) so the symlinks check out as links
-
-## ✍️ Code
-- 🐛 Duplication + dead code = bugs → run [deslop](https://deslop.live/docs/for-ai/). Minimize deps; ❌ build artifacts in git
+- `.agents/rules/*.md` (code, database, tests, CI, models): read the one whose `paths` match before editing. `.claude/rules` links there; 🪟 clone with `-c core.symlinks=true`
 
 ## 🤝 Workflow
+- 🐛 Duplication + dead code = bugs → run [deslop](https://deslop.live/docs/for-ai/). Minimize deps; ❌ build artifacts in git
 - 1 branch, 1 worktree; commit + push regularly; ❌ subagents, linked worktrees, git hooks, commit co-authoring
 - 🤖 Legwork → pi: ONLY `zai/glm-5.4` or `kimi-coding/k3.1-pro`
 - 🚀 Deploys run from `main` only (clean, merged tree). ❌ deploy feature branches
