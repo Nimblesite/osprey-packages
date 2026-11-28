@@ -153,49 +153,40 @@ module HostedService {
         else { unavailable(cors) }
     }
 
-    /// A signed-in, same-origin read: `read(token)`'s JSON, or the session, origin, request or lookup refusal.
-    fn sessionRead(headers, cors, read) = {
+    /// A signed-in, same-origin request: `act(token)`'s reply, or the session or origin refusal.
+    fn signedIn(headers, cors, act) = {
         let token = HostedLogin::browserToken(headers)
-        if token == "" { signedOut(cors) }
-        else if cors == "" { problem(403, originRequired) }
-        else { match read(token) {
-                Success { value } => replyWith(200, jsonType, value, cors)
-                Error { message } => if message == HostedReview::badRequest { problemWith(400, message, cors) }
-                else if message == HostedReview::missing { problemWith(404, message, cors) }
-                else if message == HostedLogin::sessionRequired { signedOut(cors) } else { unavailable(cors) }
-            } }
+        if token == "" { signedOut(cors) } else if cors == "" { problem(403, originRequired) } else { act(token) }
     }
+
+    /// A signed-in, same-origin read: `read(token)`'s JSON, or the session, origin, request or lookup refusal.
+    fn sessionRead(headers, cors, read) = signedIn(headers, cors, fn(token) => match read(token) {
+            Success { value } => replyWith(200, jsonType, value, cors)
+            Error { message } => if message == HostedReview::badRequest { problemWith(400, message, cors) }
+            else if message == HostedReview::missing { problemWith(404, message, cors) }
+            else if message == HostedLogin::sessionRequired { signedOut(cors) } else { unavailable(cors) }
+    })
 
     fn receiptRequest(headers, path, cors, receipt) = {
         let id = drop(path, byteLength(HostedReview::receipts))
         sessionRead(headers, cors, fn(token) => if Bytes::canonicalUuid(id) { receipt(token, id) } else { Error { message: HostedReview::badRequest } })
     }
 
-    fn reviewRequest(headers, path, cors, approve) = {
-        let token = HostedLogin::browserToken(headers)
-        if token == "" { signedOut(cors) }
-        else if cors == "" { problem(403, originRequired) }
-        else { match HostedReview::route(path, token, approve) {
-                Success => replyWith(204, "text/plain", "", cors)
-                Error { message } => if message == HostedReview::badRequest { problemWith(400, message, cors) }
-                else if message == HostedLogin::sessionRequired { signedOut(cors) }
-                else if message == HostedReview::denied { problemWith(403, message, cors) }
-                else { unavailable(cors) }
-            } }
-    }
+    fn reviewRequest(headers, path, cors, approve) = signedIn(headers, cors, fn(token) => match HostedReview::route(path, token, approve) {
+            Success => replyWith(204, "text/plain", "", cors)
+            Error { message } => if message == HostedReview::badRequest { problemWith(400, message, cors) }
+            else if message == HostedLogin::sessionRequired { signedOut(cors) }
+            else if message == HostedReview::denied { problemWith(403, message, cors) }
+            else { unavailable(cors) }
+    })
 
-    fn ownershipRequest(headers, path, body, cors, reviews) = {
-        let token = HostedLogin::browserToken(headers)
-        if token == "" { signedOut(cors) }
-        else if cors == "" { problem(403, originRequired) }
-        else { match HostedOwnership::route(path, token, body, reviews) {
-                Success { value } => replyWith(201, jsonType, "{\"id\":\"${value}\"}", cors)
-                Error { message } => if message == HostedOwnership::badRequest { problemWith(400, message, cors) }
-                else if message == HostedLogin::sessionRequired { signedOut(cors) }
-                else if message == HostedOwnership::refused { problemWith(409, message, cors) }
-                else { unavailable(cors) }
-            } }
-    }
+    fn ownershipRequest(headers, path, body, cors, reviews) = signedIn(headers, cors, fn(token) => match HostedOwnership::route(path, token, body, reviews) {
+            Success { value } => replyWith(201, jsonType, "{\"id\":\"${value}\"}", cors)
+            Error { message } => if message == HostedOwnership::badRequest { problemWith(400, message, cors) }
+            else if message == HostedLogin::sessionRequired { signedOut(cors) }
+            else if message == HostedOwnership::refused { problemWith(409, message, cors) }
+            else { unavailable(cors) }
+    })
 
     fn sessionRequest(headers, session, cors) = {
         let token = HostedLogin::browserToken(headers)
