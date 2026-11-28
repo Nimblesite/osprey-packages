@@ -45,7 +45,6 @@ canary: $(TOOLCHAIN)
 ci: build _lint
 	rm -rf target/coverage
 	$(MAKE) _test_registry REGISTRY_COVERAGE=target/coverage
-	$(MAKE) _package-hashing
 	$(MAKE) _registry-website-check
 	$(MAKE) _hunt _release-proofs
 	node scripts/coverage.mjs . target/coverage/*.json
@@ -69,10 +68,11 @@ _hunt: $(TOOLCHAIN)
 
 # _lint: The analysis gate, phase 1: every project compiles with --warnings-as-errors, every source is
 #        osprey-fmt clean, and duplication stays under .deslop.toml's threshold (scripts/deslop.sh).
+LINT_JOBS ?= $(shell getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)
 LINT_PROJECTS = $(sort $(dir $(shell find src/manager -name osprey.toml -not -path '*/fixtures/*' -not -path '*/sample-registry/*' -not -path '*/e2e/consumer*')))
 .PHONY: _lint
 _lint: $(TOOLCHAIN)
-	set -e; for p in $(LINT_PROJECTS); do [ -d $$p/src ] || continue; nice $(OSPREY) $$p --check --warnings-as-errors --quiet; done
+	printf '%s\n' $(LINT_PROJECTS) | xargs -P $(LINT_JOBS) -I{} sh -c '[ ! -d {}/src ] || nice $(OSPREY) {} --check --warnings-as-errors --quiet'
 	$(OSPREY) fmt --check src/manager
 	nice scripts/deslop.sh
 
@@ -82,7 +82,9 @@ _lint: $(TOOLCHAIN)
 _package-hashing: $(TOOLCHAIN)
 	OSPREY_COMPILER=$(OSPREY) python3 scripts/packages/test-package-sha256.py
 
-# Osprey package system (src/manager/): one process runs every suite from the
+# Osprey package system (src/manager/), in three groups CI runs in parallel: _test_cli (the client,
+# core and e2e suites, the native regressions and allocation-free hashing), _test_api and _test_web.
+# _test_registry runs all three in order. One process runs every suite from the
 # src/manager/core/tests project with core, host and CLI sources assembled together,
 # because `osprey test` compiles suites in isolation and cannot import them.
 # src/manager/core/fixture-check runs first and fails fast: every fixture is data,
@@ -110,10 +112,11 @@ WASM_MEMORY = arc
 # scripts/coverage.mjs gates against scripts/coverage-thresholds.json.
 REGISTRY_COVERAGE ?=
 registry_coverage = $(if $(REGISTRY_COVERAGE),--coverage-json $(REGISTRY_COVERAGE)/$(1).json)
-.PHONY: _test_registry
-_test_registry: export OSPREY_E2E_COMPILER = $(OSPREY)
-_test_registry: export OSPREY_E2E_MEMORY = $(CLI_MEMORY)
-_test_registry:
+.PHONY: _test_registry _test_cli _test_api _test_web
+_test_registry: _test_cli _test_api _test_web
+_test_cli _test_api _test_web: export OSPREY_E2E_COMPILER = $(OSPREY)
+_test_cli _test_api _test_web: export OSPREY_E2E_MEMORY = $(CLI_MEMORY)
+_test_cli:
 	$(if $(REGISTRY_COVERAGE),mkdir -p $(REGISTRY_COVERAGE))
 	@echo "==> Registry fixture and schema validation (fail-fast)..."
 	$(OSPREY) test src/manager/core/fixture-check --memory=$(CLI_MEMORY) $(call registry_coverage,core-fixture-check)
@@ -123,12 +126,17 @@ _test_registry:
 	$(OSPREY) test src/manager/core/tests --memory=$(CLI_MEMORY) $(call registry_coverage,core-tests)
 	@echo "==> Registry end-to-end: server, fetch and consumer build..."
 	$(OSPREY) test src/manager/cli/e2e --memory=$(CLI_MEMORY) $(call registry_coverage,cli-e2e)
-	$(OSPREY) test src/manager/api/tests --memory=$(API_MEMORY) $(call registry_coverage,api-tests)
-	$(OSPREY) test src/manager/web --memory=$(WASM_MEMORY) $(call registry_coverage,web)
-	$(OSPREY) test src/manager/web/editor/tests --memory=$(WASM_MEMORY) $(call registry_coverage,web-editor-tests)
 	@echo "==> Native publication and installed-source integrity regressions..."
 	OSPREY_PACKAGE_CLIENT="$${OSPREY_PACKAGE_CLIENT:-$(CURDIR)/target/osprey-pkg}" python3 scripts/packages/test-package-publication.py
 	OSPREY_PACKAGE_CLIENT="$${OSPREY_PACKAGE_CLIENT:-$(CURDIR)/target/osprey-pkg}" python3 scripts/packages/test-package-interruption.py
+	$(MAKE) _package-hashing
+_test_api:
+	$(if $(REGISTRY_COVERAGE),mkdir -p $(REGISTRY_COVERAGE))
+	$(OSPREY) test src/manager/api/tests --memory=$(API_MEMORY) $(call registry_coverage,api-tests)
+_test_web:
+	$(if $(REGISTRY_COVERAGE),mkdir -p $(REGISTRY_COVERAGE))
+	$(OSPREY) test src/manager/web --memory=$(WASM_MEMORY) $(call registry_coverage,web)
+	$(OSPREY) test src/manager/web/editor/tests --memory=$(WASM_MEMORY) $(call registry_coverage,web-editor-tests)
 
 .PHONY: _registry-test registry-serve _registry-serve-sample _registry-blockers
 # _registry-test: Run the Osprey package-system suites.

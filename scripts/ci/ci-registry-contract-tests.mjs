@@ -32,7 +32,7 @@ function assertRealUv(registry) {
     /version: "0\.11\.3"/, /python-version: "3\.12"/, /uv python install 3\.12/, /run: chmod \+x target\/osprey\/osprey target\/osprey-pkg/]) assert.match(registry, requirement)
   const available = registry.indexOf('uv --version')
   assert.ok(available >= 0, 'real uv must be available')
-  assert.ok(available < registry.indexOf('make _test_registry'), 'uv must be installed before package tests')
+  assert.ok(available < registry.indexOf('make _test_${{ matrix.group }}'), 'uv must be installed before package tests')
   assert.ok(makeRecipe('ci').includes('$(MAKE) _test_registry REGISTRY_COVERAGE=target/coverage'))
 }
 
@@ -67,7 +67,7 @@ function nativePythonFixture(root) {
 
 const fs = require('node:fs');
 
-const scripts = ['scripts/packages/test-package-publication.py', 'scripts/packages/test-package-interruption.py'];
+const scripts = ['scripts/packages/test-package-publication.py', 'scripts/packages/test-package-interruption.py', 'scripts/packages/test-package-sha256.py'];
 if (process.argv.length !== 3 || !scripts.includes(process.argv[2])) process.exitCode = 1;
 else fs.appendFileSync(process.env.REGISTRY_TEST_RECEIPT + '.native', JSON.stringify({
   script: process.argv[2], compiler: process.env.OSPREY_E2E_COMPILER,
@@ -90,14 +90,18 @@ function runRegistryMake(fixture, overrides) {
   return { result, invocations: registryCalls(fixture.receipt), native: registryCalls(fixture.receipt + '.native') }
 }
 
+// The three suite groups phase 2 runs in parallel; _test_registry runs them in this order.
+const suiteGroups = ['_test_cli', '_test_api', '_test_web']
+const suiteCommands = () => suiteGroups.flatMap(makeRecipe)
+
 function registryCalls(path) {
   const recorded = existsSync(path) ? readFileSync(path, 'utf8') : ''
   return recorded.split('\n').filter(Boolean).map(line => JSON.parse(line))
 }
 
 function assertNativeRegistryCalls(native, fixture) {
-  assert.deepEqual(native.map(call => call.script), ['scripts/packages/test-package-publication.py', 'scripts/packages/test-package-interruption.py'])
-  for (const call of native) {
+  assert.deepEqual(native.map(call => call.script), ['scripts/packages/test-package-publication.py', 'scripts/packages/test-package-interruption.py', 'scripts/packages/test-package-sha256.py'])
+  for (const call of native.slice(0, 2)) {
     assert.equal(call.compiler, fixture.compiler)
     assert.equal(call.memory, 'gc')
     assert.equal(call.client, process.env.OSPREY_PACKAGE_CLIENT || resolve('target/osprey-pkg'))
@@ -115,26 +119,28 @@ function withRegistryFixture(body) {
     const hosted = job('test-hosted')
     assert.match(build, /_registry-website-fixture _registry-migration-tool/)
     assert.match(build, /target\/registry-site-build\/hosted-fixture\//)
-    assert.match(hosted, /needs: build/)
+    assert.match(hosted, /needs: \[analysis, build\]/)
     const restoreBinaries = hosted.indexOf('chmod u+x target/osprey-pkg target/registry-tools/*/bin/DataProviderMigrate')
     assert.ok(restoreBinaries >= 0 && restoreBinaries < hosted.indexOf('make _registry-integration-verify'))
     assert.doesNotMatch(hosted, /registry-website-fixture|_registry-migration-tool/)
-    assert.match(job('ci'), /needs: \[build, test, hunt, test-hosted, coverage\]/)
+    assert.match(job('ci'), /needs: \[analysis, build, test, hunt, test-hosted, coverage\]/)
     assert.match(job('ci'), /if: always\(\)/)
   })
 
   test('phase 1 gates analysis: warnings are errors, sources are formatted, duplication stays under 3%', () => {
-    const build = job('build')
-    assert.ok(build.indexOf('make _lint') >= 0 && build.indexOf('make _lint') < build.indexOf('make build'), 'analysis runs before the build')
+    const analysis = job('analysis')
+    assert.ok(analysis.includes('run: make _lint'), 'phase 1 analysis gates lint')
+    assert.doesNotMatch(analysis, /needs:/, 'analysis runs beside the build in phase 1')
+    assert.doesNotMatch(job('build'), /needs:/, 'the build runs beside analysis in phase 1')
     const lint = makeRecipe('_lint').join('\n')
     for (const gate of ['--check --warnings-as-errors', 'fmt --check src/manager', 'scripts/deslop.sh']) assert.ok(lint.includes(gate), gate)
     assert.match(readFileSync('.deslop.toml', 'utf8'), /max_duplication_percent = 3\.0/)
     assert.doesNotMatch(readFileSync('Makefile', 'utf8'), /--no-warnings/, 'no build silences warnings')
   })
 
-  test('osprey hunt runs once from every program entry under its app\'s strategy in phase 2', () => {
+  test('osprey hunt runs once from every program entry under its app\'s strategy in phase 1', () => {
     const hunt = job('hunt')
-    assert.match(hunt, /needs: build/)
+    assert.doesNotMatch(hunt, /needs:/)
     assert.doesNotMatch(hunt, /matrix/)
     assert.ok(hunt.includes('run: make _hunt\n'))
     assert.match(job('ci'), /needs\.hunt\.result/)
@@ -159,15 +165,21 @@ function withRegistryFixture(body) {
   test('every suite\'s coverage reaches the gate, and the gate reads reports only', () => {
     const registry = job('test')
     assert.ok(registry.includes('REGISTRY_COVERAGE=target/coverage'))
-    assert.match(registry, /name: coverage-registry/)
+    assert.match(registry, /name: coverage-\$\{\{ matrix\.group \}\}/)
+    assert.match(registry, /group: \[cli, api, web\]/)
+    assert.deepEqual(makeRecipe('_test_registry'), [], '_test_registry only orders the groups')
+    assert.match(readFileSync(recipes, 'utf8'), /^_test_registry: _test_cli _test_api _test_web$/m)
     const coverage = job('coverage')
     assert.match(coverage, /needs: \[test, test-hosted\]/)
     assert.match(coverage, /node scripts\/coverage\.mjs \. target\/coverage\/\*\.json/)
     assert.doesNotMatch(coverage, /osprey test|make /, 'phase 3 runs no test')
-    const commands = makeRecipe('_test_registry')
-    const first = commands.findIndex((line) => line.includes('$(call registry_coverage,'))
-    const made = commands.indexOf('$(if $(REGISTRY_COVERAGE),mkdir -p $(REGISTRY_COVERAGE))')
-    assert.ok(made >= 0 && made < first, 'a fresh runner has no coverage directory: it is made before the first suite writes to it')
+    for (const group of suiteGroups) {
+      const commands = makeRecipe(group)
+      const first = commands.findIndex((line) => line.includes('$(call registry_coverage,'))
+      const made = commands.indexOf('$(if $(REGISTRY_COVERAGE),mkdir -p $(REGISTRY_COVERAGE))')
+      assert.ok(made === 0 && made < first, `${group}: a fresh runner has no coverage directory: it is made before the first suite writes to it`)
+    }
+    const commands = suiteCommands()
     for (const suite of registrySuites) assert.ok(commands.some((line) => line.endsWith(`$(call registry_coverage,${suite.replaceAll('/', '-')})`)), suite)
   })
 
@@ -186,11 +198,12 @@ function withRegistryFixture(body) {
 
   test('package manager security suites gate CI and local tests, each under its app\'s strategy', () => {
     const registry = job('test')
-    assert.match(registry, /needs: build/)
-    assert.ok(registry.includes('name: "Tests: package manager"'))
-    assert.ok(registry.includes('make _test_registry REGISTRY_COVERAGE=target/coverage'))
+    assert.match(registry, /needs: \[analysis, build\]/)
+    assert.ok(registry.includes('name: "Tests: ${{ matrix.group }}"'))
+    assert.ok(registry.includes('make _test_${{ matrix.group }} REGISTRY_COVERAGE=target/coverage'))
     assertRealUv(registry)
-    const commands = makeRecipe('_test_registry')
+    const commands = suiteCommands()
+    assert.ok(makeRecipe('_test_cli').includes('$(MAKE) _package-hashing'), 'allocation-free hashing runs with the client group')
     for (const script of ['publication', 'interruption']) assert.match(commands.join('\n'), new RegExp(`OSPREY_PACKAGE_CLIENT=.*target/osprey-pkg.*python3 scripts/packages/test-package-${script}\\.py`))
     for (const suite of registrySuites) {
       assert.ok(commands.includes(`$(OSPREY) test src/manager/${suite} --memory=$(${variableOf(suite)}) $(call registry_coverage,${suite.replaceAll('/', '-')})`), suite)
