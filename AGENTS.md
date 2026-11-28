@@ -15,7 +15,7 @@
 - 🎯 `make help` first. Specs + plans in `docs/`; cite IDs (`// Implements [GROUP-TOPIC]`)
 
 ## 🔒 Safety
-- 🔐 Integrity never fails open (hashes, locks, trust). Memory safety + security first; attack first
+- 🔐 Supply-chain integrity always: hashes, locks, trust never fail open; ❌ backdooring packages, ❌ loosening ownership model. Memory safety + security first; attack first
 - 🛑 Never panic, abort or exit: use `Result` or handled effects. ❌ fake zero/empty values
 - ✅ Every tracked program compiles; formally verify where possible; `make _hunt` runs [`osprey hunt`](https://www.ospreylang.dev/docs/hunt/) on all entries
 
