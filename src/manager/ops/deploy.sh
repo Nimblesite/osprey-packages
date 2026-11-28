@@ -89,7 +89,15 @@ secret_put() { # NAME (value on stdin)
   fi
 }
 
-owner_password() { gcloud secrets versions access latest --secret="$NAME-db-owner" --project="$GCP_PROJECT_ID"; }
+owner_version() {
+  local name version
+  name="$(gcloud secrets versions describe latest --secret="$NAME-db-owner" --project="$GCP_PROJECT_ID" --format='value(name)')" || return 1
+  version="${name##*/}"
+  [[ "$name" == projects/*"/secrets/${NAME}-db-owner/versions/${version}" && "$version" =~ ^[1-9][0-9]*$ ]] || die "invalid database owner secret version"
+  printf '%s' "$version"
+}
+
+owner_password() { gcloud secrets versions access "$1" --secret="$NAME-db-owner" --project="$GCP_PROJECT_ID"; }
 
 REGION=us-central1 # the cheapest US GCP region (Tier 1 pricing for Cloud Run, Storage, KMS, Artifact Registry)
 # --- Cost guard [PACKAGE-HOSTED-SPEND-CAP]: alerts plus a hard stop, before anything can spend --
@@ -234,7 +242,9 @@ bootstrap_image() {
   log "no Cloud Run service yet: creating the image repository and building the first image"
   tfvars "$(image_repo)/api@sha256:$(printf '0%.0s' $(seq 1 64))"
   tf apply -input=false -auto-approve -var-file="$WORK/terraform.tfvars.json" \
-    -target=google_artifact_registry_repository.registry -target=cloudflare_pages_project.website >&2
+    -target=google_artifact_registry_repository_iam_member.image_build \
+    -target='google_storage_bucket_iam_member.build_source["image"]' -target='google_project_iam_member.build_logs["image"]' \
+    -target=cloudflare_pages_project.website >&2
   build_image
 }
 
@@ -246,15 +256,18 @@ build_image() (
   trap 'rm -rf -- "$scratch"' EXIT
   context="$scratch/context.tar.gz"
   ref="$(image_repo)/api:$sha"
-  gcloud services enable cloudbuild.googleapis.com --project="$GCP_PROJECT_ID" >/dev/null
-  gcloud artifacts repositories add-iam-policy-binding "$NAME" --location="$REGION" --project="$GCP_PROJECT_ID" >/dev/null \
-    --member="serviceAccount:$(gcloud projects describe "$GCP_PROJECT_ID" --format='value(projectNumber)')-compute@developer.gserviceaccount.com" \
-    --role=roles/artifactregistry.writer
+  local config account bucket
+  config="$(tf output -json image_build)" || die "image build identity unavailable"
+  account="$(jq -er '.account | strings' <<< "$config")"
+  bucket="$(jq -er '.bucket | strings' <<< "$config")"
+  [[ "$account" == "projects/$GCP_PROJECT_ID/serviceAccounts/registry-$ENV_NAME-image@$GCP_PROJECT_ID.iam.gserviceaccount.com" &&
+     "$bucket" == "$GCP_PROJECT_ID-registry-image-source" ]] || die "unexpected image build identity or staging bucket"
   read -ra paths <<<"$(make -s -C "$ROOT" _registry-hosted-context)"
   git -C "$ROOT" archive --format=tar.gz --output="$context" "$sha" "${paths[@]}" src/manager/ops/cloudbuild.yaml
   git -C "$ROOT" show "$sha:src/manager/ops/cloudbuild.yaml" > "$scratch/cloudbuild.yaml"
   log "building $ref in Cloud Build"
   receipt=$(gcloud builds submit "$context" --project="$GCP_PROJECT_ID" --region="$REGION" \
+    --service-account="$account" --gcs-source-staging-dir="gs://$bucket/source" \
     --config="$scratch/cloudbuild.yaml" --substitutions="_IMAGE=$ref,_SHA=$sha" --suppress-logs --format=json) || die "Cloud Build submission failed"
   digest=$(jq -er --arg ref "$ref" 'select(.status == "SUCCESS") | .results.images |
     select(length == 1) | .[0] | select(.name == $ref) | .digest | strings |
@@ -326,13 +339,16 @@ revoke_legacy_owner_access() {
 
 migrate_build() {
   local config account bucket
+  [[ "$4" =~ ^[1-9][0-9]*$ ]] || die "invalid database owner secret version"
   config="$(tf output -json migration_build)"
   account="$(jq -er '.account | strings | select(length>0)' <<< "$config")"
   bucket="$(jq -er '.bucket | strings | select(length>0)' <<< "$config")"
+  [[ "$account" == "projects/$GCP_PROJECT_ID/serviceAccounts/registry-$ENV_NAME-migrate@$GCP_PROJECT_ID.iam.gserviceaccount.com" &&
+     "$bucket" == "$GCP_PROJECT_ID-registry-migrations" ]] || die "unexpected migration identity or staging bucket"
   revoke_legacy_owner_access
-  gcloud builds submit "$1" --project="$GCP_PROJECT_ID" --region="$REGION" --config="$OPS/cloudbuild-migrate.yaml" \
+  gcloud builds submit "$1" --project="$GCP_PROJECT_ID" --region="$REGION" --config="$(dirname "$1")/cloudbuild-migrate.yaml" \
     --service-account="$account" --gcs-source-staging-dir="gs://$bucket/source" \
-    --substitutions="_HOST=$2,_USER=postgres.$3,_SECRET=$NAME-db-owner" >&2
+    --substitutions="_HOST=$2,_USER=postgres.$3,_SECRET=$NAME-db-owner,_OWNER_VERSION=$4" >&2
 }
 
 owner_connection() { export PGHOST="$1" PGPORT=5432 PGUSER="postgres.$2" PGDATABASE=postgres PGSSLMODE=verify-full PGSSLROOTCERT="$CA" PGCONNECT_TIMEOUT=10; }
@@ -343,7 +359,10 @@ step_reviewer() (
   [[ "${REVIEWER_GITHUB_ID:-}" =~ ^[1-9][0-9]*$ ]] || die "set REVIEWER_GITHUB_ID to the reviewer's numeric GitHub account ID (gh api users/<login> --jq .id)"
   local ref appointed; ref="$(jq -r .ref "$WORK/supabase.json")"
   owner_connection "$(jq -r .pooler_host "$WORK/supabase.json")" "$ref"
-  appointed="$(PGPASSWORD="$(owner_password)" psql -XAtq -v ON_ERROR_STOP=1 -v issuer="https://$ref.supabase.co/auth/v1" -v github="$REVIEWER_GITHUB_ID" <<'PSQL'
+  local version password
+  version="$(owner_version)"
+  password="$(owner_password "$version")"
+  appointed="$(PGPASSWORD="$password" psql -XAtq -v ON_ERROR_STOP=1 -v issuer="https://$ref.supabase.co/auth/v1" -v github="$REVIEWER_GITHUB_ID" <<'PSQL'
 SELECT registry.appoint_release_reviewer(registry.release_reviewer_candidate(:'issuer', :'github'), :'issuer', :'github');
 PSQL
 )"
@@ -354,15 +373,20 @@ PSQL
 step_database() (
   local ref pooler; ref="$(jq -r .ref "$WORK/supabase.json")"; pooler="$(jq -r .pooler_host "$WORK/supabase.json")"
   log "applying src/manager/ops/supabase/migrations/schema.yaml in Cloud Build"
-  local context="$WORK/migrate.tar.gz"
+  local scratch context version
+  scratch=$(mktemp -d "$WORK/migration-build.XXXXXX")
+  trap 'rm -rf -- "$scratch"' EXIT
+  context="$scratch/migrate.tar.gz"
+  version="$(owner_version)"
   git -C "$ROOT" archive --format=tar.gz --output="$context" HEAD Makefile src/manager/ops/supabase/migrations/schema.yaml \
     src/manager/ops/supabase/supabase-root-2021.crt src/manager/ops/cloudbuild-migrate.yaml
-  migrate_build "$context" "$pooler" "$ref"
+  tar -xOf "$context" src/manager/ops/cloudbuild-migrate.yaml > "$scratch/cloudbuild-migrate.yaml"
+  migrate_build "$context" "$pooler" "$ref" "$version"
   # The migration owns every role and grant; a password is the one thing schema.yaml cannot declare.
   # Each travels through the environment and \getenv, never argv.
   local role secret logins password
   logins="$(tf output -json database_logins | jq -er 'select(type == "object" and length > 0) | to_entries[] | "\(.key) \(.value)"')"
-  password="$(owner_password)"
+  password="$(owner_password "$version")"
   owner_connection "$pooler" "$ref"
   PGPASSWORD="$password" psql -XAt -v ON_ERROR_STOP=1 -f "$ROOT/scripts/packages/registry-table-inventory.sql" | \
     ruby "$ROOT/scripts/packages/check-registry-tables.rb"

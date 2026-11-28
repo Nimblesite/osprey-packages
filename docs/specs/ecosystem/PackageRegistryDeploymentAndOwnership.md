@@ -286,7 +286,7 @@ Both operator and workflow Pages uploads must verify the singular hostname prese
 
 Standalone production smoke checks use read-only requests and existing service metadata. They must fail when the public catalog returns an error. They must never provision resources, change IAM, link billing or run migrations.
 
-Run the database migration under a dedicated Cloud Build service account with read access to the private migration source bucket and the owner secret. Remove the legacy direct owner-secret grant from the default Compute account before submitting a migration. Failure to inspect or remove that grant stops the deployment.
+Dispatch application image builds and migrations under separate explicit Cloud Build identities with separate private source buckets. Grant image write access on the release repository only. Reject a missing or unexpected account or bucket before submitting either build. Resolve one numeric owner-secret version per database operation and use it for both migration and login provisioning. Submit the migration configuration from the same committed archive as its source. Run the database migration under a dedicated Cloud Build service account with read access to the private migration source bucket and the owner secret. Remove the legacy direct owner-secret grant from the default Compute account before submitting a migration. Failure to inspect or remove that grant stops the deployment.
 
 Inject the migration owner password only into the schema application process and the operator’s restricted-login provisioning connections. Compile the migration tool before injecting the password. Treat an absent or unreadable credential map as a deployment failure.
 

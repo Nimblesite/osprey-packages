@@ -101,7 +101,8 @@ appoint() (
   source "$root/src/manager/ops/deploy.sh" production reviewer
   WORK="$work/repo/target/deploy/production"
   printf '{"ref":"fixture","pooler_host":"pooler.example.test"}\n' > "$WORK/supabase.json"
-  owner_password() { echo private-fixture-password; }
+  owner_version() { echo 7; }
+  owner_password() { [[ "$1" == 7 ]] && echo private-fixture-password; }
   log() { :; }
   psql() {
     [[ "$*" != *private-fixture* && "$PGPASSWORD" == private-fixture-password && "$PGUSER" == postgres.fixture && "$PGSSLMODE" == verify-full ]] || exit 95

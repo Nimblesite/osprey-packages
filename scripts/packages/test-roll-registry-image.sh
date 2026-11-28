@@ -60,15 +60,19 @@ done
 # Use the current build's typed result even when a SHA tag already exists.
 (
   source "$root/src/manager/ops/deploy.sh" production release
-  WORK="$scratch" REGION=region GCP_PROJECT_ID=project
+  export WORK="$scratch" REGION=region GCP_PROJECT_ID=project
   ref="$(image_repo)/api:$(git rev-parse HEAD)"
   pin="sha256:$(printf '%064d' 7)"
+  image_account=projects/project/serviceAccounts/registry-production-image@project.iam.gserviceaccount.com
+  tf() {
+    [[ "$*" == "output -json image_build" ]] || return 1
+    jq -nc --arg account "$fixture_account" '{account:$account,bucket:"project-registry-image-source"}'
+  }
+  fixture_account=$image_account
   gcloud() {
     case "$1 $2" in
-      'services enable') ;;
-      'artifacts repositories') [[ "$3 $4" == "add-iam-policy-binding $NAME" ]] ;;
-      'projects describe') echo 123 ;;
       'builds submit')
+        [[ "$*" == *"--service-account=$image_account"* && "$*" == *"--gcs-source-staging-dir=gs://project-registry-image-source/source"* ]] || return 1
         [[ -s "$3" ]] && cmp "$(dirname "$3")/cloudbuild.yaml" <(git show HEAD:src/manager/ops/cloudbuild.yaml) || return 1
         printf '%s' "$result"
         return "$build_status" ;;
@@ -87,6 +91,9 @@ done
     if (build_image >/dev/null); then echo "Accepted invalid Cloud Build receipt" >&2; exit 1; fi
   done
   result=$(receipt "$ref" "$pin" SUCCESS)
+  fixture_account=projects/project/serviceAccounts/registry-production-migrate@project.iam.gserviceaccount.com
+  if (build_image >/dev/null); then echo "Accepted privileged migration identity for the image build" >&2; exit 1; fi
+  fixture_account=$image_account
   build_status=1
   if (build_image >/dev/null); then echo "Accepted failed Cloud Build submission" >&2; exit 1; fi
 )
