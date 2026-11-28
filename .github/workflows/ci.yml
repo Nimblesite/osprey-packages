@@ -36,6 +36,13 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Registry CI and make contracts
         run: node --test scripts/ci/ci-registry-contract-tests.mjs
+      # Every cache below restores downloads that are re-verified before use: the toolchain tree hash,
+      # the WASI and Wasmtime archive digests, Homebrew and elan bottle checks.
+      - &toolchain-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/osprey
+          key: osprey-${{ runner.os }}-${{ hashFiles('scripts/osprey-toolchain.sh') }}
       - &toolchain
         name: The pinned Osprey toolchain
         run: make _toolchain
@@ -57,11 +64,17 @@ jobs:
     timeout-minutes: 15
     steps:
       - *checkout
+      - *toolchain-cache
       - *toolchain
       - uses: ./.github/actions/setup-wasm
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
         with:
           dotnet-version: '10.0.x'
+      - name: Cache the compiled migration tool (keyed on its pinned revision in Makefile)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/registry-tools
+          key: registry-tools-${{ runner.os }}-${{ hashFiles('Makefile') }}
       - name: Build the package client, the hosted fixture site and the pinned migration tool
         run: make build _registry-website-fixture _registry-migration-tool
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -86,6 +99,7 @@ jobs:
         group: [cli, api, web]
     steps:
       - *checkout
+      - *toolchain-cache
       - *toolchain
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -116,7 +130,15 @@ jobs:
     timeout-minutes: 20
     steps:
       - *checkout
+      - *toolchain-cache
       - *toolchain
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/Homebrew
+            ~/.elan
+          key: hunt-${{ runner.os }}-${{ hashFiles('scripts/osprey-toolchain.sh') }}
+          restore-keys: hunt-${{ runner.os }}-
       - name: KLEE
         run: |
           /home/linuxbrew/.linuxbrew/bin/brew install klee
@@ -142,6 +164,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - *checkout
+      - *toolchain-cache
       - *toolchain
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -155,6 +178,10 @@ jobs:
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
         with:
           dotnet-version: '10.0.x'
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('scripts/package-lock.json') }}
       - name: Install the locked browser harness
         run: |
           npm ci --prefix scripts
