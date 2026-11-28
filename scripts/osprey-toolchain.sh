@@ -25,10 +25,15 @@ name="osprey-${tag#v}-$platform"
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/osprey-toolchain.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 curl -fsSL --retry 3 -o "$scratch/$name.tar.gz" "https://github.com/Nimblesite/osprey/releases/download/$tag/$name.tar.gz"
-echo "$sha  $scratch/$name.tar.gz" | shasum -a 256 -c - >/dev/null
+# Git Bash on Windows has sha256sum but no shasum; macOS has shasum. Both read `<sha>  <file>`.
+sums() { if command -v sha256sum >/dev/null; then sha256sum -c -; else shasum -a 256 -c -; fi; }
+echo "$sha  $scratch/$name.tar.gz" | sums >/dev/null
 tar -xzf "$scratch/$name.tar.gz" -C "$scratch"
 mkdir -p "$scratch/$name/packages" "$scratch/$name/native-host"
+# The Windows release carries no registry, so packages/ stays empty there: the Windows canary runs
+# only the package frontend, which builds on no @osprey package.
 for package in "$scratch/$name"/registry/@osprey/*/; do
+    [ -d "$package" ] || continue
     newest=$(ls "$package" | sort -t. -k1,1n -k2,2n | tail -1)
     cp -R "$package$newest" "$scratch/$name/packages/$(basename "$package")"
 done
