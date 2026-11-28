@@ -110,6 +110,8 @@ The canonical typeDiagram and DataProvider migration define organization/members
 
 ### Public package catalog `[PACKAGE-HOSTED-ROUTES-CATALOG]`
 
+The catalog memo may serve a renewed projection only if its expiry is later than the API clock used for that read. A failed renewal may retain the previous projection only while its evidence is still valid.
+
 Osprey Packages is the public website for finding, evaluating and downloading Osprey packages. A visitor can complete this journey without an account, editor or CLI.
 
 The registry owns its navigation, search results, package descriptions, release pages, publisher profiles and package-management help on its own website. The download button may deliver bytes from the dedicated content origin. A link to the Osprey Language website is appropriate for optional language reference material; every registry journey must work when that website is unavailable.
