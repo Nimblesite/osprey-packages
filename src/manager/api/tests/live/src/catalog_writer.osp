@@ -11,17 +11,12 @@ import registry_api::CatalogMemo
 /// aggregates, and RLS keeps it to row 1. A refresh of an empty registry yields a live, one-hour row
 /// the reader sees and the API decodes. Leaves no catalog row behind.
 module CatalogWriter {
-    let owner = "psql -XqAt --no-password -p 18873 -U registry_check -d postgres -v ON_ERROR_STOP=1 "
     let writer = "registry_catalog_writer"
     let reader = "registry_catalog_reader"
-    fn onFixture(command) = perform Host::Process.run("case \"$PGHOST\" in /tmp/osprey-registry.*) " + command + ";; *) exit 1;; esac")
-    export fn piped(role, script) = onFixture("printf '%s' " + Host::shellWord(script) + " | psql -XqAt --no-password -p 18873 -U ${role} -d postgres -v ON_ERROR_STOP=1")
-    fn asRole(role, statement) = onFixture("psql -XqAt --no-password -p 18873 -U ${role} -d postgres -v ON_ERROR_STOP=1 -c " + Host::shellWord(statement))
-    export fn sql(statement) = onFixture(owner + "-c " + Host::shellWord(statement))
-    export fn answers(statement, expected) = {
-        let run = sql(statement)
-        run.status == 0 && trim(run.stdout) == expected
-    }
+    export fn piped(role, script) = Ownership::run("printf '%s' " + Host::shellWord(script) + " | " + Ownership::psql(role))
+    fn asRole(role, statement) = Ownership::run(Ownership::psql(role) + " -c " + Host::shellWord(statement))
+    export fn sql(statement) = Ownership::owner(statement)
+    export fn answers(statement, expected) = Ownership::answers(statement, expected)
     /// The writer's one call, exactly as the API makes it.
     export fn refreshed() = piped(writer, Database::refreshCatalogScript()).status == 0
     /// The live catalog body as the API reads it, or "" when there is none or the read fails.
