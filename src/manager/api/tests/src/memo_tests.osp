@@ -53,10 +53,13 @@ module MemoTests {
         }))
     }
     let refreshFailed = "error:database.refresh-failed"
+    fn successfulRenewal() = Success { value: "" }
+    fn fixedRow(expiry) = fn(_read) => Success { value: row(expiry) }
+    fn firstThen(first, following) = fn(read) => if read == 1 { first } else { following }
     fn failedRenewal() = Error { message: "database.refresh-failed" }
     fn withMemo(rows, run) = withRenewal(rows, failedRenewal, fn(at, fetches, blind, _renewals) => run(at, fetches, blind))
 
-    fn missingRow() = withRenewal(fn(n) => Success { value: if n == 1 { "" } else { row(5000) } }, fn() => Success { value: "" },
+    fn missingRow() = withRenewal(firstThen(Success { value: "" }, Success { value: row(5000) }), successfulRenewal,
         fn(at, fetches, _blind, renewals) => checkAll("a missing row is refreshed, then read", [
                 at(1000) == body, fetches() == 2, renewals() == 1, at(1001) == body, fetches() == 2, renewals() == 1
     ]))
@@ -65,23 +68,23 @@ module MemoTests {
                 at(1000) == refreshFailed, at(1000) == refreshFailed, fetches() == 2, renewals() == 2
     ]))
 
-    fn renewal() = withRenewal(fn(n) => Success { value: if n == 1 { row(1300) } else { row(4600) } }, fn() => Success { value: "" },
+    fn renewal() = withRenewal(firstThen(Success { value: row(1300) }, Success { value: row(4600) }), successfulRenewal,
         fn(at, fetches, _blind, renewals) => checkAll("a row within ten minutes of expiry is renewed", [
                 at(1000) == body, fetches() == 2, renewals() == 1,
                 at(1059) == body, at(1060) == body, fetches() == 3, renewals() == 1
     ]))
 
-    fn renewalFailureKeepsRow() = withRenewal(fn(_n) => Success { value: row(1300) }, failedRenewal, fn(at, fetches, _blind, renewals) => checkAll("a failed renewal still serves the live row", [
+    fn renewalFailureKeepsRow() = withRenewal(fixedRow(1300), failedRenewal, fn(at, fetches, _blind, renewals) => checkAll("a failed renewal still serves the live row", [
                 at(1000) == body, fetches() == 1, renewals() == 1, at(1030) == body, fetches() == 1, at(1300) == refreshFailed
     ]))
 
     fn expiredRenewal() = withRenewal(fn(n) => Success { value: if n <= 2 { row(1000) } else { row(5000) } },
-        fn() => Success { value: "" }, fn(at, fetches, _blind, renewals) => checkAll("a renewal cannot revive an already expired catalog", [
+        successfulRenewal, fn(at, fetches, _blind, renewals) => checkAll("a renewal cannot revive an already expired catalog", [
                 at(1000) == "error:catalog.expired", fetches() == 2, renewals() == 1,
                 at(1001) == body, fetches() == 3, at(1002) == body, fetches() == 3
     ]))
 
-    fn refreshInterval() = withMemo(fn(_n) => Success { value: row(5000) }, fn(at, fetches, _blind) => checkAll("one read per refresh interval", [
+    fn refreshInterval() = withMemo(fixedRow(5000), fn(at, fetches, _blind) => checkAll("one read per refresh interval", [
                 at(1000) == body, fetches() == 1,
                 at(1000) == body, at(1030) == body, at(1059) == body, fetches() == 1,
                 at(1060) == body, fetches() == 2,
@@ -89,25 +92,25 @@ module MemoTests {
                 at(999) == body, fetches() == 3
     ]))
 
-    fn expiry() = withMemo(fn(n) => if n == 1 { Success { value: row(1010) } } else { Error { message: dbFailure } },
+    fn expiry() = withMemo(firstThen(Success { value: row(1010) }, Error { message: dbFailure }),
         fn(at, fetches, _blind) => checkAll("never served past expires_at", [
                 at(1000) == body, at(1009) == body, fetches() == 1,
                 at(1010) == dbFailed, fetches() == 2,
                 at(1011) == dbFailed, fetches() == 3
     ]))
 
-    fn clockFailure() = withMemo(fn(_n) => Success { value: row(5000) }, fn(at, fetches, blind) => checkAll("a failed clock reads the database directly", [
+    fn clockFailure() = withMemo(fixedRow(5000), fn(at, fetches, blind) => checkAll("a failed clock reads the database directly", [
                 blind() == body, blind() == body, fetches() == 2,
                 at(1000) == body, fetches() == 3, at(1001) == body, fetches() == 3,
                 blind() == body, fetches() == 4
     ]))
 
-    fn clockOutage() = withMemo(fn(n) => if n == 1 { Error { message: dbFailure } } else { Success { value: "bad-row" } },
+    fn clockOutage() = withMemo(firstThen(Error { message: dbFailure }, Success { value: "bad-row" }),
         fn(_at, fetches, blind) => checkAll("a clock outage cannot mask a failed read or malformed projection", [
                 blind() == dbFailed, blind() == invalidProjection, fetches() == 2
     ]))
 
-    fn failureNotCached() = withMemo(fn(n) => if n == 1 { Error { message: dbFailure } } else { Success { value: row(5000) } },
+    fn failureNotCached() = withMemo(firstThen(Error { message: dbFailure }, Success { value: row(5000) }),
         fn(at, fetches, _blind) => checkAll("a failed read is not cached", [
                 at(1000) == dbFailed, at(1000) == body, at(1001) == body, fetches() == 2
     ]))
