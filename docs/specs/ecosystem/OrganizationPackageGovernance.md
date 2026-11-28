@@ -1,6 +1,6 @@
 # Organization Package Governance
 
-**Status:** normative model and DataProvider structural migration; hosted permission endpoints and mutation policies remain delivery work. This refines [names and ownership](PackageManagement.md#names-and-ownership-package-names), [deployment security](PackageRegistryDeploymentAndOwnership.md) and [rollout](../../plans/package-manager.md). The canonical typeDiagram is [package-registry.td](https://nimblesite.github.io/osprey-packages/); the database source is [DataProvider schema.yaml](https://nimblesite.github.io/osprey-packages/). Neither a diagram nor an applied structural migration proves working authenticated publication.
+**Status:** normative model and DataProvider structural migration; hosted permission endpoints and mutation policies remain delivery work. This refines [names and ownership](PackageManagement.md#names-and-ownership-package-names), [deployment security](PackageRegistryDeploymentAndOwnership.md) and [rollout](../../plans/package-manager.md). The canonical typeDiagram is [package-registry.td](../../../src/manager/core/schemas/package-registry.td); the database source is [DataProvider schema.yaml](../../../src/manager/ops/supabase/migrations/schema.yaml). Neither a diagram nor an applied structural migration proves working authenticated publication.
 
 ## Prevent name sitting `[PACKAGE-NAMES-NO-SITTING]`
 

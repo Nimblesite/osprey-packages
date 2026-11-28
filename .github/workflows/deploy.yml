@@ -3,8 +3,8 @@ name: Deploy
 # [PACKAGE-HOSTED-RELEASE] One reviewed commit → one image digest + one website archive.
 # Every deploy reruns the full CI at its exact SHA first; nothing reuses another run's
 # result. GitHub OIDC federates into the environment's deploy service account (no keys).
-# Variables and the Pages token live on the `registry-<environment>` GitHub environment;
-# src/manager/ops/deploy.sh writes them from Terraform outputs.
+# Production is the only environment: its public identifiers live below. The one secret,
+# CLOUDFLARE_PAGES_TOKEN, lives on the `registry-production` GitHub environment.
 on:
   workflow_dispatch:
     inputs:
@@ -12,17 +12,23 @@ on:
         description: Reviewed main commit for this release
         type: string
         required: true
-      environment:
-        description: Target environment
-        type: choice
-        options: [production]
-        default: production
 
 permissions:
   contents: read
 
+env:
+  GCP_PROJECT_ID: osprey-registry
+  GCP_REGION: us-central1
+  GCP_WORKLOAD_IDENTITY: projects/810984476220/locations/global/workloadIdentityPools/registry-production/providers/github
+  GCP_DEPLOY_SA: registry-production-deploy@osprey-registry.iam.gserviceaccount.com
+  REGISTRY_SERVICE: osprey-registry-production
+  REGISTRY_API_ORIGIN: https://packages-api.ospreylang.dev
+  REGISTRY_CONTENT_ORIGIN: https://packages-content.ospreylang.dev
+  REGISTRY_WEBSITE_ORIGIN: https://packages.ospreylang.dev
+  CLOUDFLARE_ACCOUNT_ID: 09746385a8c18415143bf5c7bd6b63f4
+
 concurrency:
-  group: deploy-${{ inputs.environment }}
+  group: deploy-production
   cancel-in-progress: false
 
 jobs:
@@ -49,26 +55,24 @@ jobs:
     needs: ci
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    environment: registry-${{ inputs.environment }}
+    environment: registry-production
     permissions:
       contents: read
       id-token: write
     env:
-      IMAGE: ${{ vars.REGISTRY_IMAGE_REPO }}/api:${{ github.sha }}
+      IMAGE: us-central1-docker.pkg.dev/osprey-registry/osprey-registry-production/api:${{ github.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
         with:
-          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY }}
-          service_account: ${{ vars.GCP_DEPLOY_SA }}
+          workload_identity_provider: ${{ env.GCP_WORKLOAD_IDENTITY }}
+          service_account: ${{ env.GCP_DEPLOY_SA }}
       - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       - name: Build and push the exact commit and read its exporter receipt
         id: push
-        env:
-          REGION: ${{ vars.GCP_REGION }}
         run: |
-          gcloud auth configure-docker "$REGION-docker.pkg.dev" --quiet
+          gcloud auth configure-docker "$GCP_REGION-docker.pkg.dev" --quiet
           metadata=$(mktemp)
           trap 'rm -f "$metadata"' EXIT
           make _registry-hosted-image-push REGISTRY_HOSTED_IMAGE="$IMAGE" REGISTRY_HOSTED_METADATA="$metadata"
@@ -76,22 +80,15 @@ jobs:
           echo "image=${IMAGE%:*}@${digest}" >> "$GITHUB_OUTPUT"
       - name: Roll the scanner and API to the reviewed digest
         env:
-          SERVICE: ${{ vars.REGISTRY_SERVICE }}
-          SCANNER: ${{ vars.REGISTRY_SCAN_JOB }}
-          REGION: ${{ vars.GCP_REGION }}
-          PROJECT: ${{ vars.GCP_PROJECT_ID }}
           REVIEWED_IMAGE: ${{ steps.push.outputs.image }}
-        run: scripts/packages/roll-registry-image.sh "$SERVICE" "$REGION" "$PROJECT" "$SCANNER" "$REVIEWED_IMAGE"
+        run: scripts/packages/roll-registry-image.sh "$REGISTRY_SERVICE" "$GCP_REGION" "$GCP_PROJECT_ID" "$REVIEWED_IMAGE"
 
   website:
     name: Website archive → Cloudflare Pages
     needs: ci
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    environment: registry-${{ inputs.environment }}
-    env:
-      REGISTRY_API_ORIGIN: ${{ vars.REGISTRY_API_ORIGIN }}
-      REGISTRY_CONTENT_ORIGIN: ${{ vars.REGISTRY_CONTENT_ORIGIN }}
+    environment: registry-production
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: The pinned Osprey toolchain
@@ -107,14 +104,11 @@ jobs:
       - name: Upload the archived bytes as a Direct Upload deployment
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_PAGES_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           archive=$(ls target/registry-artifacts/*.zip)
           test "$(echo "$archive" | wc -l)" -eq 1
           mkdir -p target/pages-upload && unzip -q "$archive" -d target/pages-upload
           src/manager/ops/cloudflare/node_modules/.bin/wrangler pages deploy target/pages-upload \
-            --project-name="${{ vars.PAGES_PROJECT }}" --branch=main --commit-hash="${{ github.sha }}"
+            --project-name="$REGISTRY_SERVICE" --branch=main --commit-hash="${{ github.sha }}"
       - name: Verify public website redirect and deployed archive bytes
-        env:
-          WEBSITE_ORIGIN: ${{ vars.REGISTRY_WEBSITE_ORIGIN }}
-        run: scripts/packages/check-website-release.sh "$WEBSITE_ORIGIN" target/pages-upload
+        run: scripts/packages/check-website-release.sh "$REGISTRY_WEBSITE_ORIGIN" target/pages-upload

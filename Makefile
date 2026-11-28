@@ -341,17 +341,6 @@ _registry-website _registry-website-fixture _registry-website-archive: $(TOOLCHA
 # _registry-website-archive: Build and archive the configured Pages site by SHA-256 for deployment.
 _registry-website-archive:
 
-.PHONY: _registry-pages
-# _registry-pages: The registry website as a GitHub Pages project site in target/registry-pages: every
-#                 root-relative URL gains PAGES_BASE, so the home, guide and publishing pages work there.
-PAGES_BASE ?= /osprey-packages/
-_registry-pages: _registry-website
-	rm -rf target/registry-pages
-	cp -R target/registry-site target/registry-pages
-	find target/registry-pages -name '*.html' -exec sed -i.orig -E 's#(href|src|action)="/#\1="$(PAGES_BASE)#g' {} +
-	find target/registry-pages -name '*.orig' -delete
-	! grep -R -E '(href|src|action)="/[^/]' target/registry-pages --include='*.html' | grep -v -F '="$(PAGES_BASE)'
-
 .PHONY: _registry-website-serve _registry-website-preview
 # _registry-website-serve: Serve the built preview and live folder catalog together on localhost:4187.
 _registry-website-serve:
