@@ -174,6 +174,25 @@ Visitors browse and search packages at `/`, open a result to view or download a 
 - [x] Load release-preparation choices from the running folder API and review the selected package and full commit in the browser. Hosted signing and publication remain tracked below [PACKAGE-HOSTED-AUTH].
 - [x] The standalone catalog shell holds at 390 px and 1440 px in the folder-registry preview (browse, search, no matches, package details, source download and the upload availability state): rebuild with `make _registry-website-preview` while `registry-serve` runs [PACKAGE-IMPLEMENTATION-LANGUAGE].
 
+### Registry website bug fixes `[PLAN-DISCOVERY-SITE-FIXES]`
+
+From the production UX audits of 2026-11-29 (desktop 1440×900, tablet 768×1024, phone 390×844). The audit ran against the earlier `/upload/` page; each fix applies to `/release/`. Each fix ships with a Chromium assertion in the hosted website suites [PACKAGE-HOSTED-ROUTES-CATALOG].
+
+- [ ] Stop `/publishers/`, `/tags/`, package, publisher, tag and API-doc deep links from 308-redirecting to `/package` and rendering “The registry could not load this page.” Keep the requested path, serve the right page, and give unknown names a named 404 with search and guide links. Make `/publishers` and `/tags` (no trailing slash) redirect to their slash URLs.
+- [ ] Give every page its own title (“Publishers”, “Tags”, the package name), meta description and canonical URL, Open Graph data, and `noindex` on the 404 page.
+- [ ] Search: trim the query, and block empty or whitespace-only searches. Show a results heading that echoes the query and the result count, a distinct “No packages match” state with a clear-search action, and keep the input in sync with the URL on Back/Forward.
+- [ ] Error and empty states: catalog-unavailable shows a retry control and disables dead browse links. An empty catalog points first-time publishers to `/release/` and the publishing guide. With JavaScript or WASM unavailable, a `<noscript>` explanation replaces the permanent “Loading packages…”.
+- [ ] Link `/guide/` and `/publishing/` from the header, menu and footer. Rewrite both for hosted-registry visitors: install the client, consume a package, and release from GitHub through `/release/`. Drop the checkout, `make registry-serve` and `127.0.0.1` steps, the inconsistent repository names and the “Hosted publishing is in development” copy, which contradicts the live release flow. Define `$registry` and `$project` and the manifest publication fields, and explain *audit unverified*.
+- [ ] Code blocks wrap or show a scroll cue and have a copy control. No horizontal page scroll at 390 px or at 200% zoom: the fixed-height 296 px hero must not clip its copy, and the publication receipt and UUID must fit their fields.
+- [ ] Menu: Escape and an outside click close it and return focus to the toggle. The current page gets `aria-current="page"` and a visual treatment.
+- [ ] Touch targets ≥ 44×44 CSS px for the brand link, browse chips, GitHub sign-in, Review release, receipt and approval controls. The focus ring reaches ≥ 3:1 against the dark hero. Leave a gap between the status line and the button above it.
+- [ ] Dark mode: honour `prefers-color-scheme: dark` within the CSS budget.
+- [ ] Release a CSP that permits or drops the injected Cloudflare Insights beacon so normal visits log no console errors or failed requests.
+- [ ] Sign-in and account: the header shows the signed-in identity (GitHub login) and a Sign out control on every page, including after passkey sign-in. Signed-out navigation promotes Sign in, not Release. Explain account creation and passkey recovery, or drop the `/signin/`, `/register/` and recovery routes that return 404. Keep GitHub sign-in available while the session check is slow, when it fails, and when passkey options return 503 `registry.not-ready`. Put the sign-in action above the release form on phones.
+- [ ] Release form: disabled controls look disabled and say why at the point of need. The fieldset gets a legend naming the form. Show the commit format (40 hex characters) before validation and associate its errors with `aria-describedby`.
+- [ ] Publication receipts: deep-link and refresh by `?submission=<id>`, explain where the Submission ID comes from, show pending state and block duplicate lookups, give distinct failure messages, name the package and version on the approval UI, and keep keyboard focus and a retry control after approval succeeds or fails and after sign-out fails.
+- [ ] Production `/release/` returns 404 and `package.ospreylang.dev` has no DNS record. Deploy the release page from `main` and add the singular-host redirect [PACKAGE-HOSTED-PUBLISH-FLOW].
+
 ## Operational launch `[PLAN-LAUNCH]`
 
 ### Hardening and general availability `[PLAN-LAUNCH-HARDENING]`
@@ -248,6 +267,16 @@ Governed by the Organization Package Governance spec and `src/manager/ops/supaba
 - [ ] Complete parent-plan Phases 5 and 7–10 (independent reproducible builders, scanning and evidence, signing custody, TUF and status, the witnessed log and fresh-client verification) and the external operator and custody commitments: embed the reviewed initial TUF root in the CLI, publish its version and five fingerprints through the governance repository and DNSSEC, and verify the fresh-client bootstrap and sequential root rotation independently [PACKAGE-TRUST].
 - [x] Require generation-zero Cloud Storage writes for quarantine and published source. Transport fixtures cover first creation, exact retry, conflict and provider refusal [PACKAGE-HOSTED-PUBLISH-FLOW].
 - [ ] Prove storage overwrite, upsert, list and signed-upload refusal and quarantine isolation; run malicious source and prose, archive and path, SSRF and build-sandbox tests [PACKAGE-HOSTED-PUBLISH].
+
+### Security findings still open `[PLAN-ROLLOUT-PUBLICATION-FINDINGS]`
+
+From the registry security review of 2026-11-29. The fixed findings are now spec rules in [PACKAGE-HOSTED-PUBLISH-FLOW], [PACKAGE-HOSTED-PUBLISH], [PACKAGE-HOSTED-RELEASE], [PACKAGE-SECURITY-SCAN-APPROVAL] and [PACKAGE-SECURITY-SCAN-VERDICT].
+
+- [ ] Require an independently issued GitHub verification record for the same repository ID and account when the repository binding row is first inserted. Today the insert policy trusts the API's `HostedLogin.bound` check. Add a disposable-database regression that inserts without the record and is refused [PACKAGE-HOSTED-PUBLISH-FLOW].
+- [ ] Verify the publisher's WebAuthn signature over the exact intent in the database-backed publication journey before enabling public writes. Today the request path carries no independent signature evidence [PACKAGE-HOSTED-PUBLISH-FLOW] [PACKAGE-PUBLISH].
+- [ ] Prove concurrent revocation and finalization, and authority changes between grant removal and reissue, against the shared current-grant predicate [PACKAGE-HOSTED-PUBLISH-FLOW].
+- [ ] Give the collector readback of existing published-source objects (or a recovery path). An object-create-only collector cannot verify a lost-response retry and fails closed. Then run provider-backed generation-zero concurrency in Cloud Storage [PACKAGE-HOSTED-PUBLISH].
+- [ ] Verify in production: the operator's Artifact Registry writer grant is scoped to the repository and no project-wide IAM remains; the deployed collector dispatches the scanner Cloud Run job with its authenticated identity; and an authenticated publication succeeds end to end [PACKAGE-HOSTED-RELEASE] [PACKAGE-SECURITY-SCAN-VERDICT].
 
 ## Hosted rollout: Cloudflare edge and read-only production `[PLAN-ROLLOUT-EDGE]`
 

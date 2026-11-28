@@ -451,7 +451,7 @@ agent leaves the job pending. Before contacting the agent, validate the canonica
 After the frozen submission commits, the collector starts the configured scanner with its deployment identity and default execution settings. An immutable, forced-RLS delivery receipt records Cloud Run acceptance. A failed or unacknowledged dispatch remains available on the next collector run without refetching source. Duplicate executions must contend for the database claim. Delivery alone confers no acceptance or approval.
 
 After an accepted scan, an active human with the registry-wide release-review
-permission must approve that exact version. Only the database operator may appoint a reviewer. Enrollment matches the existing active human principal to an active binding for the expected issuer and numeric GitHub account ID. Removing the appointment takes effect for subsequent approvals, including existing browser sessions. Package ownership, publication rights
+permission must approve that exact version. Only the database operator may appoint a reviewer. Reviewer lookup and appointment share one eligibility check (an active human principal with an active GitHub binding) and lock both rows for the transaction; a suspended principal is neither listed as a candidate nor appointed. Enrollment matches the existing active human principal to an active binding for the expected issuer and numeric GitHub account ID. Removing the appointment takes effect for subsequent approvals, including existing browser sessions. Package ownership, publication rights
 and approval of an earlier version confer no review permission. Approval is
 append-only. Independent signing and eligibility gates still apply before public
 listing, metadata, licenses or source downloads become available.

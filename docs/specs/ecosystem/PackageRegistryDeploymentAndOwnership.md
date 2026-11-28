@@ -207,6 +207,8 @@ RLS protects a trusted API's verified identity context, not a fully compromised 
 
 Accept repository IDs only as canonical decimal strings from 1 through 9223372036854775807, the range of the database column.
 
+Organization, package, repository and release requests carry exactly their declared fields: an extra, missing or mistyped field rejects the request before any lookup or forge call. The repository binding's subdirectory is a string; the empty string selects the repository root, and no other value defaults to it.
+
 Verify each supported release-path function against its compiled IR with Osprey IR-to-Lean. A proof gate must reject translation failures and exercise a deliberate mutation that contradicts its theorem. Record unsupported operations and cover their observable behavior at the request boundary until the translator can model them.
 
 A publisher releases from GitHub: they submit a signed intent for a commit in the package's bound repository. Package-file upload is not implemented, so the API and storage refuse tar, multipart and arbitrary-byte publication. Cloud Storage object creation for quarantined and published source must use the generation-zero precondition. A conflicting insert may acknowledge a retry only after exact byte verification. Publication retries must match the stored eligible release’s license, summary, keywords and notices before returning its ID. The registry fetches the exact revision using its scoped GitHub App, validates source and declared data, and freezes the canonical source digest before any build. Keep all source limits, forbidden payloads, credential thresholds and final-authorization rules from `[PACKAGE-PUBLISH]` unchanged.
@@ -224,6 +226,10 @@ This is the only way a package version enters the public registry: the website, 
 7. **Scan.** The frozen source goes to the security-scan agent. A rejection ends the job and records the findings `[PACKAGE-SECURITY-SCAN]`.
 8. **Approve.** A release reviewer approves that exact version and digest `[PACKAGE-SECURITY-SCAN-APPROVAL]`.
 9. **Publish.** Only the eligibility writer projects the proved release into the public catalog. Installers verify the same digest.
+
+The repository table admits a binding only with an independently issued GitHub verification record for the same repository ID and numeric GitHub account as the enrolling administrator's session. An API assertion of GitHub administration alone never satisfies the insert policy.
+
+A submission row is admitted only when it matches its release intent's ID, publisher, package, epoch and ordinal exactly and the publisher's `publish-release` grant is still current. Intent admission, submission admission, release insertion and publication queue selection share that one current-grant predicate, so a grant revoked at any point before the release row commits stops the version, including after approval.
 
 The collector obtains the binding administrator’s numeric GitHub account from the database and checks its current administration of the bound repository before reading the commit. An absent account, refusal or unavailable forge leaves the intent pending. The original administrator can confirm an older binding through the same binding operation for the exact repository, branch and subdirectory.
 
