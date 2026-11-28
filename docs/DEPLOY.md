@@ -2,7 +2,7 @@
 
 How to set up the organization and the person that release the core `@osprey` packages on <https://packages.ospreylang.dev>.
 
-**One way in.** A package version is released by a signed intent for a commit in the package's bound GitHub repository; the registry fetches that commit itself ([`[PACKAGE-HOSTED-PUBLISH-FLOW]`](specs/ecosystem/PackageRegistryDeploymentAndOwnership.md#releasing-from-a-github-repository-package-hosted-publish-flow)). Nothing is uploaded and no operator seeds a package.
+**One way in.** A package version is released by a signed intent for a commit in the package's bound GitHub repository; the registry fetches that commit itself ([`[PACKAGE-HOSTED-PUBLISH-FLOW]`](specs/ecosystem/PackageRegistryDeploymentAndOwnership.md#releasing-from-a-github-repository-package-hosted-publish-flow)). No operator seeds a package.
 
 ✅ = built and tested on the branch, live after the next release from `main`. 🚧 = not built yet; the step cannot be done until it is.
 
