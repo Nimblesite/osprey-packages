@@ -48,12 +48,44 @@ module ManifestRefusalTests {
         refusal("[[a]]\n[a]\n" + header, "toml.not-a-table at 2:1")
     ]
 
+    /// Manifests the reader accepts: `lock` gets past them and asks the registry.
+    fn accepted() = mapList([header + "# é\n", header + "flavor = \"ml\"\n", header + "flavor = \"default\"\n"], fn(text) =>
+        refusal(text, "http.transport: no route http://127.0.0.1:8787/v1/packages"))
+
+    fn quoted() = [
+        refusal(header + "entry = \"abc", "toml.unterminated-string at 4:9"),
+        refusal(header + "entry = \"a\\u12zz\"\n", "toml.bad-escape at 4:15"),
+        refusal(header + "entry = \"a\\uD800\"\n", "toml.bad-escape at 4:9"),
+        refusal(header + "entry = \"a\\", "toml.unterminated-string at 4:9"),
+        refusal("é = 1\n" + header, "toml.non-ascii at 1:1"),
+        refusal("$ = 1\n" + header, "toml.bad-key at 1:1"),
+        refusal("\"\" = 1\n" + header, "toml.empty-key at 1:1"),
+        refusal("\"abc = 1\n" + header, "toml.unterminated-string at 1:1"),
+        refusal("x = té\n" + header, "toml.non-ascii at 1:6"),
+        refusal("x = tru\n" + header, "toml.unexpected-token at 1:5"),
+        refusal("x = [1 2]\n" + header, "toml.unexpected-token at 1:8"),
+        refusal("x = { a = 1 b = 2 }\n" + header, "toml.unexpected-token at 1:13"),
+        refusal("x = { a = 1, a = 2 }\n" + header, "toml.duplicate-key at 1:14"),
+        refusal(header + "x = { a = 1", "toml.unterminated-inline-table at 4:5"),
+        refusal("x = { a = 1\n}\n" + header, "toml.inline-table-newline at 1:12"),
+        refusal("]\n" + header, "toml.empty-key at 1:1"),
+        refusal("a = [1]\n[a.b]\n" + header, "toml.not-a-table at 2:1"),
+        refusal("a = {}\n[a]\n" + header, "toml.duplicate-key at 2:1"),
+        refusal("[a]\n[[a.b]]\n[a.b.c]\n" + header, "manifest.unknown-table at 1:1"),
+        refusal("[[a]]\na = 1\n" + header, "manifest.unknown-table at 1:1"),
+        refusal("a.b = 1\n[a]\n" + header, "toml.duplicate-key at 2:1"),
+        refusal("a = 1\n[[a.b]]\n" + header, "toml.not-a-table at 2:1"),
+        refusal(header + "flavor = \"rust\"\n", "manifest.project.flavor at 4:1")
+    ]
+
     fn refusedAll(label, cases) = check(label, "", shown(misanswered(cases)))
 
     /// Every malformed-manifest case.
     export fn run() = testCases([
             { name: "manifest: lexical refusals", work: fn() => refusedAll("lexically malformed manifests misanswered", lexical()) },
             { name: "manifest: value refusals", work: fn() => refusedAll("malformed keys and values misanswered", values()) },
-            { name: "manifest: table refusals", work: fn() => refusedAll("conflicting tables misanswered", tables()) }
+            { name: "manifest: table refusals", work: fn() => refusedAll("conflicting tables misanswered", tables()) },
+            { name: "manifest: quoting, inline table and flavor refusals", work: fn() => refusedAll("quoting, inline table and flavor cases misanswered", quoted()) },
+            { name: "manifest: accepted comments and flavors reach the registry", work: fn() => check("accepted manifests that stopped early", "", shown(filterList(accepted(), fn(c: Refusal) => RegistryFixture::lineOf(locked(c.text), 0) != c.line))) }
     ])
 }
