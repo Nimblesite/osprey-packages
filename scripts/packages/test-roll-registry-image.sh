@@ -74,6 +74,10 @@ done
       'builds submit')
         [[ "$*" == *"--service-account=$image_account"* && "$*" == *"--gcs-source-staging-dir=gs://project-registry-image-source/source"* ]] || return 1
         [[ -s "$3" ]] && cmp "$(dirname "$3")/cloudbuild.yaml" <(git show HEAD:src/manager/ops/cloudbuild.yaml) || return 1
+        if [[ "$*" == *"/migrator:"* ]]; then
+          [[ "$*" == *"_DOCKERFILE=src/manager/ops/Dockerfile.migrator"* ]] || return 1
+          tar -xzOf "$3" src/manager/ops/Dockerfile.migrator | cmp - <(git show HEAD:src/manager/ops/Dockerfile.migrator) || return 1
+        fi
         printf '%s' "$result"
         return "$build_status" ;;
       *) echo "Unexpected cloud call: $1 $2" >&2; return 1 ;;
@@ -83,6 +87,9 @@ done
   build_status=0
   result=$(receipt "$ref" "$pin" SUCCESS)
   [[ "$(build_image)" == "$(image_repo)/api@$pin" ]]
+  result=$(receipt "${ref/\/api:/\/migrator:}" "$pin" SUCCESS)
+  [[ "$(build_image migrator)" == "$(image_repo)/migrator@$pin" ]]
+  if (build_image >/dev/null); then echo "Accepted cross-component receipt" >&2; exit 1; fi
   rejected=(
     '{}' "$(receipt "$ref" '' SUCCESS)" "$(receipt wrong "$pin" SUCCESS)"
     "$(receipt "$ref" "$pin" FAILURE)" "$(receipt "$ref" "$pin" SUCCESS | jq '.results.images += .results.images')"

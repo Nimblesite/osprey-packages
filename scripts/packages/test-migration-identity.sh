@@ -6,6 +6,14 @@ source "$root/src/manager/ops/deploy.sh" production database
 work=$(mktemp -d)
 trap 'rm -r "$work"' EXIT
 export GCP_PROJECT_ID=registry-fixture
+REGION=us-central1
+pin=sha256:$(printf '%064d' 3)
+migrator="$(image_repo)/migrator@$pin"
+ruby -ryaml -e '
+  steps = YAML.load_file(ARGV.fetch(0)).fetch("steps")
+  abort "privileged migration job must only execute the verified image" unless steps.size == 1 &&
+    steps.first.values_at("name", "entrypoint", "secretEnv") == ["${_MIGRATOR_IMAGE}", "/usr/local/bin/registry-migrate", ["PGPASSWORD"]]
+' "$root/src/manager/ops/cloudbuild-migrate.yaml"
 default_account=serviceAccount:123-compute@developer.gserviceaccount.com
 migration_account=projects/registry-fixture/serviceAccounts/registry-production-migrate@registry-fixture.iam.gserviceaccount.com
 tf() {
@@ -26,7 +34,7 @@ gcloud() {
       echo revoke >> "$work/actions" ;;
     'builds submit context')
       [[ "$*" == *"--service-account=$migration_account"* && "$*" == *'--gcs-source-staging-dir=gs://registry-fixture-registry-migrations/source'* ]] || return 1
-      [[ "$*" == *"--config=./cloudbuild-migrate.yaml"* && "$*" == *"_OWNER_VERSION=7"* ]] || return 1
+      [[ "$*" == *"--config=./cloudbuild-migrate.yaml"* && "$*" == *"_OWNER_VERSION=7"* && "$*" == *"_MIGRATOR_IMAGE=$migrator"* ]] || return 1
       echo build >> "$work/actions" ;;
     *) return 1 ;;
   esac
@@ -34,7 +42,7 @@ gcloud() {
 for scenario in present absent failed revoke-failed; do
   : > "$work/actions"
   set +e
-  ( set -e; LEGACY="$scenario" migrate_build context pooler ref 7 )
+  ( set -e; LEGACY="$scenario" migrate_build context pooler ref 7 "$migrator" )
   outcome=$?
   set -e
   case "$scenario" in
@@ -45,15 +53,17 @@ for scenario in present absent failed revoke-failed; do
 done
 
 # Reject crossed identities and mutable versions before inspecting or changing IAM.
-for scenario in identity version; do
+for scenario in identity version foreign-image mutable-image; do
   : > "$work/actions"
   if (
     LEGACY=present
     version=7
     if [[ $scenario == identity ]]; then
       migration_account=${migration_account/-migrate@/-image@}
+    elif [[ $scenario == foreign-image ]]; then migrator="$(image_repo)/api@$pin"
+    elif [[ $scenario == mutable-image ]]; then migrator="$(image_repo)/migrator:latest"
     else version=latest; fi
-    migrate_build context pooler ref "$version"
+    migrate_build context pooler ref "$version" "$migrator"
   ); then exit 1; fi
   [[ ! -s "$work/actions" ]]
 done

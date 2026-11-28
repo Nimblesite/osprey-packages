@@ -251,28 +251,35 @@ bootstrap_image() {
 # Cloud Build from a `git archive` of HEAD: the exact committed tree, never uncommitted edits.
 build_image() (
   local sha context ref receipt digest paths scratch
-  sha="$(git -C "$ROOT" rev-parse HEAD)"
-  scratch=$(mktemp -d "$WORK/image-build.XXXXXX")
+  sha="$(git -C "$ROOT" rev-parse --verify "${2:-HEAD}^{commit}")" || die "missing source revision"
+  scratch=$(mktemp -d "$WORK/image-build.XXXXXX") || die "image build directory unavailable"
   trap 'rm -rf -- "$scratch"' EXIT
   context="$scratch/context.tar.gz"
-  ref="$(image_repo)/api:$sha"
+  local component=${1:-api} dockerfile=src/manager/ops/Dockerfile
+  case "$component" in
+    api) local files
+      files=$(make -s -C "$ROOT" _registry-hosted-context) && [[ -n "$files" ]] || die "missing API build context"
+      read -ra paths <<<"$files" ;;
+    migrator) dockerfile+=.migrator; paths=(Makefile "$dockerfile") ;;
+    *) die "unknown release image component" ;;
+  esac
+  ref="$(image_repo)/$component:$sha"
   local config account bucket
   config="$(tf output -json image_build)" || die "image build identity unavailable"
   account="$(jq -er '.account | strings' <<< "$config")"
   bucket="$(jq -er '.bucket | strings' <<< "$config")"
   [[ "$account" == "projects/$GCP_PROJECT_ID/serviceAccounts/registry-$ENV_NAME-image@$GCP_PROJECT_ID.iam.gserviceaccount.com" &&
      "$bucket" == "$GCP_PROJECT_ID-registry-image-source" ]] || die "unexpected image build identity or staging bucket"
-  read -ra paths <<<"$(make -s -C "$ROOT" _registry-hosted-context)"
-  git -C "$ROOT" archive --format=tar.gz --output="$context" "$sha" "${paths[@]}" src/manager/ops/cloudbuild.yaml
-  git -C "$ROOT" show "$sha:src/manager/ops/cloudbuild.yaml" > "$scratch/cloudbuild.yaml"
+  git -C "$ROOT" archive --format=tar.gz --output="$context" "$sha" "${paths[@]}" src/manager/ops/cloudbuild.yaml || die "cannot archive image source"
+  git -C "$ROOT" show "$sha:src/manager/ops/cloudbuild.yaml" > "$scratch/cloudbuild.yaml" || die "missing build configuration"
   log "building $ref in Cloud Build"
   receipt=$(gcloud builds submit "$context" --project="$GCP_PROJECT_ID" --region="$REGION" \
     --service-account="$account" --gcs-source-staging-dir="gs://$bucket/source" \
-    --config="$scratch/cloudbuild.yaml" --substitutions="_IMAGE=$ref,_SHA=$sha" --suppress-logs --format=json) || die "Cloud Build submission failed"
+    --config="$scratch/cloudbuild.yaml" --substitutions="_IMAGE=$ref,_SHA=$sha,_DOCKERFILE=$dockerfile" --suppress-logs --format=json) || die "Cloud Build submission failed"
   digest=$(jq -er --arg ref "$ref" 'select(.status == "SUCCESS") | .results.images |
     select(length == 1) | .[0] | select(.name == $ref) | .digest | strings |
     select(test("^sha256:[a-f0-9]{64}$"))' <<< "$receipt") || die "Cloud Build did not return the expected image receipt"
-  printf '%s/api@%s' "$(image_repo)" "$digest"
+  printf '%s@%s' "${ref%:*}" "$digest"
 )
 
 step_infra() {
@@ -340,6 +347,9 @@ revoke_legacy_owner_access() {
 migrate_build() {
   local config account bucket
   [[ "$4" =~ ^[1-9][0-9]*$ ]] || die "invalid database owner secret version"
+  local prefix
+  prefix="$(image_repo)/migrator@sha256:"
+  [[ "$5" == "$prefix"* && "${5#"$prefix"}" =~ ^[a-f0-9]{64}$ ]] || die "invalid migration executable image"
   config="$(tf output -json migration_build)"
   account="$(jq -er '.account | strings | select(length>0)' <<< "$config")"
   bucket="$(jq -er '.bucket | strings | select(length>0)' <<< "$config")"
@@ -348,7 +358,7 @@ migrate_build() {
   revoke_legacy_owner_access
   gcloud builds submit "$1" --project="$GCP_PROJECT_ID" --region="$REGION" --config="$(dirname "$1")/cloudbuild-migrate.yaml" \
     --service-account="$account" --gcs-source-staging-dir="gs://$bucket/source" \
-    --substitutions="_HOST=$2,_USER=postgres.$3,_SECRET=$NAME-db-owner,_OWNER_VERSION=$4" >&2
+    --substitutions="_HOST=$2,_USER=postgres.$3,_SECRET=$NAME-db-owner,_OWNER_VERSION=$4,_MIGRATOR_IMAGE=$5" >&2
 }
 
 owner_connection() { export PGHOST="$1" PGPORT=5432 PGUSER="postgres.$2" PGDATABASE=postgres PGSSLMODE=verify-full PGSSLROOTCERT="$CA" PGCONNECT_TIMEOUT=10; }
@@ -373,15 +383,17 @@ PSQL
 step_database() (
   local ref pooler; ref="$(jq -r .ref "$WORK/supabase.json")"; pooler="$(jq -r .pooler_host "$WORK/supabase.json")"
   log "applying src/manager/ops/supabase/migrations/schema.yaml in Cloud Build"
-  local scratch context version
+  local scratch context version migrator sha
   scratch=$(mktemp -d "$WORK/migration-build.XXXXXX")
   trap 'rm -rf -- "$scratch"' EXIT
   context="$scratch/migrate.tar.gz"
+  sha="$(git -C "$ROOT" rev-parse HEAD)"
+  migrator="$(build_image migrator "$sha")" || die "migration executable build failed"
   version="$(owner_version)"
-  git -C "$ROOT" archive --format=tar.gz --output="$context" HEAD Makefile src/manager/ops/supabase/migrations/schema.yaml \
+  git -C "$ROOT" archive --format=tar.gz --output="$context" "$sha" src/manager/ops/supabase/migrations/schema.yaml \
     src/manager/ops/supabase/supabase-root-2021.crt src/manager/ops/cloudbuild-migrate.yaml
   tar -xOf "$context" src/manager/ops/cloudbuild-migrate.yaml > "$scratch/cloudbuild-migrate.yaml"
-  migrate_build "$context" "$pooler" "$ref" "$version"
+  migrate_build "$context" "$pooler" "$ref" "$version" "$migrator"
   # The migration owns every role and grant; a password is the one thing schema.yaml cannot declare.
   # Each travels through the environment and \getenv, never argv.
   local role secret logins password

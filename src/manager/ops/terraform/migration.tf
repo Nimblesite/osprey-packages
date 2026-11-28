@@ -61,6 +61,13 @@ resource "google_artifact_registry_repository_iam_member" "image_build" {
   member     = "serviceAccount:${google_service_account.build["image"].email}"
 }
 
+resource "google_artifact_registry_repository_iam_member" "migration_reader" {
+  location   = var.region
+  repository = google_artifact_registry_repository.registry.name
+  role       = "roles/artifactregistry.reader"
+  member     = "serviceAccount:${google_service_account.build["migrate"].email}"
+}
+
 output "image_build" {
   value = { account = google_service_account.build["image"].name, bucket = google_storage_bucket.build_source["image"].name }
 }
