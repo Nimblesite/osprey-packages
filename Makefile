@@ -304,19 +304,19 @@ _registry-hosted-image-check: _registry-hosted-image
 _registry-website-fixture: export REGISTRY_API_ORIGIN = https://api.example.test
 _registry-website-fixture: export REGISTRY_CONTENT_ORIGIN = https://content.example.test
 
-# _registry-website: Compile the registry website to WASM and render its Cloudflare Pages directory.
-_registry-website _registry-website-fixture _registry-website-archive: $(TOOLCHAIN)
+# _registry-website: Compile the registry website to WASM and render its GitHub Pages directory. GitHub Pages
+#                   serves no headers or rewrites: every page carries its CSP as a <meta> tag, and 404.html is
+#                   the package page, which renders /packages/, /publishers/ and /tags/ paths client-side.
+_registry-website _registry-website-fixture: $(TOOLCHAIN)
 	@mkdir -p target/registry-site-build
 	$(OSPREY) build $(REGISTRY_WEB)/site --target=wasm32 --memory=$(WASM_MEMORY) --quiet --warnings-as-errors -o target/registry-site-build/site.wasm
 	@set -eu; out=$$(mktemp -d target/registry-site-build/pages.XXXXXX); \
 	  trap 'rm -rf "$$out"' EXIT; \
 	  render() { printf '%s\n' "$$1" | wasmtime target/registry-site-build/site.wasm; }; \
-	  render missing > "$$out/404.html"; \
 	  for page in guide publishing; do \
 	    mkdir "$$out/$$page"; render "$$page" > "$$out/$$page/index.html"; \
 	  done; \
 	  mkdir "$$out/release"; origin="$${REGISTRY_API_ORIGIN:-}"; content="$${REGISTRY_CONTENT_ORIGIN:-}"; \
-	  if [ "$@" = _registry-website-archive ] && { [ -z "$$origin" ] || [ -z "$$content" ]; }; then echo "Set REGISTRY_API_ORIGIN and REGISTRY_CONTENT_ORIGIN." >&2; exit 1; fi; \
 	  node -e 'const [api, content] = process.argv.slice(1); if (content && (!api || api === content)) process.exit(1); for (const origin of [api, content].filter(Boolean)) { const u = new URL(origin); if (u.protocol !== "https:" || u.origin !== origin || !/^[a-z0-9.-]+$$/.test(u.hostname)) process.exit(1); }' "$$origin" "$$content"; \
 	  script=src/manager/web/assets/registry-form.mjs; adapter="form.$$(shasum -a 256 "$$script" | cut -c1-12).mjs"; \
 	  cp "$$script" "$$out/$$adapter"; \
@@ -324,7 +324,7 @@ _registry-website _registry-website-fixture _registry-website-archive: $(TOOLCHA
 	  catalog=$$(asset src/manager/web/assets/registry-catalog.mjs catalog mjs); host=$$(asset target/osprey/wasi-shim.mjs wasi mjs); guest=$$(asset target/registry-site-build/site.wasm site wasm); \
 	  printf "%s\n" home "$$origin" "$$catalog" "$$host" "$$guest" "$$content" | wasmtime target/registry-site-build/site.wasm > "$$out/index.html"; \
 	  printf "%s\n" hosted-package "$$origin" "$$catalog" "$$host" "$$guest" "$$content" | wasmtime target/registry-site-build/site.wasm > "$$out/package.html"; \
-	  printf '/packages/* /package 200\n/publishers/* /package 200\n/tags/* /package 200\n' > "$$out/_redirects"; \
+	  cp "$$out/package.html" "$$out/404.html"; \
 	  printf "%s\n" release "$$origin" "$$adapter" "$$host" "$$guest" | wasmtime target/registry-site-build/site.wasm > "$$out/release/index.html"; \
 	  for page in signin register recover; do mkdir "$$out/$$page"; printf "%s\n" "$$page" "$$origin" "$$adapter" | wasmtime target/registry-site-build/site.wasm > "$$out/$$page/index.html"; done; \
 	  nav="nav.$$(shasum -a 256 $(REGISTRY_WEB)/assets/registry-nav.mjs | cut -c1-12).mjs"; grep -Fq "src=\"/$$nav\"" "$$out/index.html"; cp $(REGISTRY_WEB)/assets/registry-nav.mjs "$$out/$$nav"; \
@@ -333,13 +333,11 @@ _registry-website _registry-website-fixture _registry-website-archive: $(TOOLCHA
 	  asset="registry.$$digest.css"; grep -Fq "href=\"/$$asset\"" "$$out/index.html"; \
 	  cp $(REGISTRY_WEB)/assets/registry.css "$$out/$$asset"; \
 	  cp $(REGISTRY_WEB)/assets/registry-mark.svg $(REGISTRY_WEB)/assets/osprey-mark.svg $(REGISTRY_WEB)/assets/favicon.ico "$$out/"; \
-	  sed "s@form-action@script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' $$origin; form-action@;s@form-action 'none'@form-action 'self'@" $(REGISTRY_WEB)/assets/_headers > "$$out/_headers"; \
-	  if [ "$@" = _registry-website-archive ]; then python3 scripts/packages/archive-registry-site.py "$$out" target/registry-artifacts; \
-	  else rsync -a --delete "$$out/" $(if $(filter _registry-website-fixture,$@),target/registry-site-build/hosted-fixture,target/registry-site)/; fi
-
-.PHONY: _registry-website-archive
-# _registry-website-archive: Build and archive the configured Pages site by SHA-256 for deployment.
-_registry-website-archive:
+	  csp="default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' $$origin; form-action 'self'"; \
+	  find "$$out" -name '*.html' -exec sed -i.orig "s@<meta charset=\"utf-8\">@&<meta http-equiv=\"Content-Security-Policy\" content=\"$$csp\"><meta name=\"referrer\" content=\"no-referrer\">@" {} +; \
+	  find "$$out" -name '*.orig' -delete; \
+	  if grep -rL --include='*.html' 'http-equiv="Content-Security-Policy"' "$$out" | grep .; then echo "These pages carry no CSP." >&2; exit 1; fi; \
+	  rsync -a --delete "$$out/" $(if $(filter _registry-website-fixture,$@),target/registry-site-build/hosted-fixture,target/registry-site)/
 
 .PHONY: _registry-website-serve _registry-website-preview
 # _registry-website-serve: Serve the built preview and live folder catalog together on localhost:4187.
