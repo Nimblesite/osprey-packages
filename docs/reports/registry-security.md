@@ -1,5 +1,9 @@
 # Registry security findings
 
+## Scanner and API rollout trusted an image tag after the build
+
+**Supply-chain integrity · [PACKAGE-HOSTED-RELEASE].** The operator accepted any existing image tagged with the commit SHA. The workflow resolved that mutable tag after the push. The rollout also accepted a digest on an unrelated repository in the offline regression. Both release paths now take the digest directly from the current build receipt and require the environment’s exact API image path. Terraform enforces the same path. The operator’s new Artifact Registry writer grant is scoped to the repository. Previously granted project-wide IAM permissions and live production rollout remain unverified.
+
 ## Frozen versions could wait indefinitely for the scanner
 
 **Availability · [PACKAGE-SECURITY-SCAN-VERDICT].** The native collector returned success after freezing the submission without requesting a scanner execution. It now starts the configured Cloud Run job and records the accepted dispatch under forced RLS. A failed call leaves the submission pending. The local publication journey retried with GitHub unavailable and reached the same version without refetching source. The Cloud Run transport was tested with fixtures; the production collector and authenticated provider handoff remain unverified.

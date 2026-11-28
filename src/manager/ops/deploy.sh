@@ -239,10 +239,12 @@ bootstrap_image() {
 }
 
 # Cloud Build from a `git archive` of HEAD: the exact committed tree, never uncommitted edits.
-build_image() {
-  local sha context ref receipt digest paths
+build_image() (
+  local sha context ref receipt digest paths scratch
   sha="$(git -C "$ROOT" rev-parse HEAD)"
-  context="$WORK/context.tar.gz"
+  scratch=$(mktemp -d "$WORK/image-build.XXXXXX")
+  trap 'rm -rf -- "$scratch"' EXIT
+  context="$scratch/context.tar.gz"
   ref="$(image_repo)/api:$sha"
   gcloud services enable cloudbuild.googleapis.com --project="$GCP_PROJECT_ID" >/dev/null
   gcloud artifacts repositories add-iam-policy-binding "$NAME" --location="$REGION" --project="$GCP_PROJECT_ID" >/dev/null \
@@ -250,15 +252,15 @@ build_image() {
     --role=roles/artifactregistry.writer
   read -ra paths <<<"$(make -s -C "$ROOT" _registry-hosted-context)"
   git -C "$ROOT" archive --format=tar.gz --output="$context" "$sha" "${paths[@]}" src/manager/ops/cloudbuild.yaml
-  git -C "$ROOT" show "$sha:src/manager/ops/cloudbuild.yaml" > "$WORK/cloudbuild.yaml"
+  git -C "$ROOT" show "$sha:src/manager/ops/cloudbuild.yaml" > "$scratch/cloudbuild.yaml"
   log "building $ref in Cloud Build"
   receipt=$(gcloud builds submit "$context" --project="$GCP_PROJECT_ID" --region="$REGION" \
-    --config="$WORK/cloudbuild.yaml" --substitutions="_IMAGE=$ref,_SHA=$sha" --suppress-logs --format=json)
+    --config="$scratch/cloudbuild.yaml" --substitutions="_IMAGE=$ref,_SHA=$sha" --suppress-logs --format=json) || die "Cloud Build submission failed"
   digest=$(jq -er --arg ref "$ref" 'select(.status == "SUCCESS") | .results.images |
     select(length == 1) | .[0] | select(.name == $ref) | .digest | strings |
     select(test("^sha256:[a-f0-9]{64}$"))' <<< "$receipt") || die "Cloud Build did not return the expected image receipt"
   printf '%s/api@%s' "$(image_repo)" "$digest"
-}
+)
 
 step_infra() {
   [[ -f "$WORK/supabase.json" ]] || step_supabase

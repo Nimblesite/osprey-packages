@@ -282,9 +282,9 @@ _registry-hosted-context:
 	@echo $(REGISTRY_HOSTED_CONTEXT)
 
 # _registry-hosted-image: Build the Cloud Run linux/amd64 image from the checked-out commit.
-_registry-hosted-image: private registry_image_export = --load
+_registry-hosted-image: registry_image_export = --load
 # _registry-hosted-image-push: Push the exact build and record its BuildKit exporter digest.
-_registry-hosted-image-push: private registry_image_export = --push --metadata-file "$(REGISTRY_HOSTED_METADATA)"
+_registry-hosted-image-push: registry_image_export = --push --metadata-file "$(REGISTRY_HOSTED_METADATA)"
 _registry-hosted-image _registry-hosted-image-push:
 	@set -eu; mkdir -p target; context=$$(mktemp target/registry-hosted-context.XXXXXX); \
 	  trap 'rm -f -- "$$context"' EXIT; revision=$$(git rev-parse HEAD); \

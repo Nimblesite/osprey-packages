@@ -270,7 +270,7 @@ Pin external actions referenced in repository workflows and composite actions to
 
 Build a native Osprey API container and static WASM artifact from one reviewed commit, with immutable image/artifact digests and a manifest binding compiler, policy, schema, frontend, API and tests. Deploy the identical artifacts to production, the only environment, with pinned secret versions; a test environment, if one is ever needed, is an exact paused copy of production. Runtime secrets are in Secret Manager and Supabase's provider configuration; deployment uses short-lived federated CI identity with separate deploy/migration/runtime permissions. No secrets enter an image, build argument, log or frontend.
 
-Both operator and workflow image rollouts must update a provisioned scanner job to the same immutable image digest before updating the API. A missing scanner configuration or failed job update stops the rollout.
+Both operator and workflow image rollouts must update a provisioned scanner job to the same immutable image digest before updating the API. A missing scanner configuration or failed job update stops the rollout. Bind the digest to the build that pushed the reviewed commit. The workflow reads BuildKit’s exporter metadata; the operator reads the successful Cloud Build result for the exact requested image. Both paths and Terraform require the environment’s exact Artifact Registry API image path. A commit-looking tag cannot authorize reuse. Pin the Cloud Build builder image by digest.
 
 The release dispatch must bind the workflow to the same main commit used for migration. Watch only the run returned by that dispatch and fail if its identity is unavailable.
 
