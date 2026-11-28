@@ -28,7 +28,7 @@
 - 🐛 Duplication + dead code = bugs → run [deslop](https://deslop.live/docs/for-ai/). Minimize deps; ❌ build artifacts in git
 - 📏 Files < 500 LOC, functions < 20 LOC; pure, immutable, expressions > statements; drop inferable Osprey types
 - 🧾 JSON = `registry::Json` / `JsonRead` / `Canonical` (`src/manager/core/src`) ONLY (❌ builtin `json*`, ❌ `@osprey/json`)
-- 🗺️ Models in [typeDiagram](https://typediagram.dev/docs/language-reference.html); Mermaid, ❌ ASCII art
+- 🗺️ Models = declare in [typeDiagram](https://typediagram.dev/docs/language-reference.html) and **code-generate** from them (❌ hand-written models); Mermaid, ❌ ASCII art
 
 ## 🤝 Workflow
 - 1 branch, 1 worktree; commit + push regularly; ❌ subagents, linked worktrees, git hooks, commit co-authoring
