@@ -19,6 +19,8 @@ module Json {
     export fn member(key, value) = Member { key: key, value: value }
     /// A string value.
     export fn str(text) = Str { text: text }
+    /// A `key` member holding the string `text`.
+    export fn strMember(key, text) = member(key, str(text))
     /// An integer value.
     export fn num(value) = Num { value: value }
     /// An object value from its members.
@@ -30,9 +32,9 @@ module Json {
     /// The first member of `members`, or `blankMember()` when there is none.
     export fn firstMember(members) = listGet(members, 0) ?: blankMember()
 
+    type Context = { level: int, provider: bool }
     type Step = { value: Value, next: int }
     type Seen = { member: Member, keyAt: int }
-    type Context = { level: int, provider: bool }
 
     let depthMax = 64
     let quote = 34
@@ -91,8 +93,6 @@ module Json {
         }
     }
 
-    /// Leading zeros and `-0` are non-integers; so is any fraction or exponent.
-    fn badShape(first, count, neg) = (first == digitZero && count > 1) || (neg && first == digitZero)
     fn digitRun(text, from) = {
         let end = digitsEnd(text, from)
         if end == from { err(unexpectedToken, from) } else { Success { value: end } }
@@ -111,6 +111,8 @@ module Json {
                 andThen(substring(text, start, end), fn(spelling) => Success { value: Step { value: ProviderNumber { spelling: spelling }, next: end } })))
     }
 
+    /// Leading zeros and `-0` are non-integers; so is any fraction or exponent.
+    fn badShape(first, count, neg) = (first == digitZero && count > 1) || (neg && first == digitZero)
 
     fn scanNumber(text, i, provider) = {
         let neg = (byteAt(text, i) ?: 0) == minusByte
@@ -122,10 +124,10 @@ module Json {
             endErr(text)
         } else if !Bytes::isDigit(first) {
             err(unexpectedToken, j)
-        } else if badShape(first, k - j, neg) {
-            err(nonInteger, i)
         } else if provider && !(first == digitZero && k - j > 1) {
             externalNumber(text, i, k)
+        } else if badShape(first, k - j, neg) {
+            err(nonInteger, i)
         } else if tail == dotByte || exponentMarker(tail) {
             err(nonInteger, i)
         } else {
@@ -302,26 +304,27 @@ module Json {
         _ => Error { message: notObject }
     }
 
-    let wrongType = "json.wrong-type"
+    /// The failure of every kind reader: a value of another kind.
+    fn wrongType() = Error { message: "json.wrong-type" }
 
     fn textOf(value) = match value {
         Str { text } => Success { value: text }
-        _ => Error { message: wrongType }
+        _ => wrongType()
     }
 
     fn intOf(value) = match value {
         Num { value } => Success { value: value }
-        _ => Error { message: wrongType }
+        _ => wrongType()
     }
 
     fn itemsOf(value) = match value {
         Arr { items } => Success { value: items }
-        _ => Error { message: wrongType }
+        _ => wrongType()
     }
 
     fn objectOf(value) = match value {
         Obj { members } => Success { value: Obj { members: members } }
-        _ => Error { message: wrongType }
+        _ => wrongType()
     }
 
     fn at(object, key, read) = andThen(get(object, key), read)
