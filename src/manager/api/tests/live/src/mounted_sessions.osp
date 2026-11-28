@@ -1,0 +1,92 @@
+namespace registry_live_tests;
+import registry::Bytes
+import registry::Digests
+import registry::Sha256
+import registry_host::BrowserSessions
+import registry_host::Database
+import registry_host::Host
+import registry_host::Native
+
+/// Use production libpq commands and real restricted logins against the disposable socket [PACKAGE-OWNERSHIP-RLS].
+module MountedSessions {
+    let issuer = "https://supabase.example.test/auth/v1"
+    let subject = "71c7b0fe-bbd3-455b-a807-9ed3bc1fdf28"
+    let github = "8301"
+    let cookie = "sha256:7777777777777777777777777777777777777777777777777777777777777777"
+    let envelope = "sealed-mount-session"
+    let object = "11111111-1111-4111-8111-111111111111"
+    let service = " | PGSERVICEFILE='/run/catalog-service/pg_service.conf' "
+    let socketService = " | PGSERVICEFILE=\"$PGHOST/mounted-services.conf\" "
+
+    fn section(alias, role) = "[${alias}]\nuser=registry_${role}\ndbname=postgres\n"
+    fn configure() = Ownership::run("printf '%s' " + Host::shellWord(join([
+                    section("session-issuer", "session_issuer"), section("session-runtime", "session_runtime"),
+                    section("session-revoker", "session_revoker"), section("catalog", "catalog_reader"), section("catalog-writer", "catalog_writer")
+                ], "")) + " > \"$PGHOST/mounted-services.conf\"")
+
+    fn atSocket(command) = if contains(command, service) {
+        Native::process()(fn() => Ownership::run(replace(command, service, socketService) ?: "exit 1"))
+    } else { Host::Run { status: 1, stdout: "", stderr: "unexpected fixture service mount" } }
+
+    fn mounted() = handler Host::Process { run command => atSocket(command) }
+
+    fn code(result) = match result {
+        Success => ""
+        Error { message } => message
+    }
+
+    fn ownership() = {
+        let org = BrowserSessions::createOrganization(cookie, issuer, subject, github, "socket-test", "Socket Test") ?: ""
+        let pkg = BrowserSessions::createPackage(cookie, issuer, subject, github, org, "mounted") ?: ""
+        let account = BrowserSessions::account(cookie, issuer, subject, github) ?: ""
+        checkAll("session runtime writes receive only their own organization, package and account", [
+                Bytes::canonicalUuid(org), Bytes::canonicalUuid(pkg), contains(account, org), contains(account, pkg),
+                code(BrowserSessions::createPackage(cookie, issuer, subject, github, org, "mounted")) == "ownership.refused",
+                code(BrowserSessions::approve(cookie, issuer, subject, github, object, cookie)) == "publication.review-denied",
+                code(BrowserSessions::receipt(cookie, issuer, subject, github, object)) == "publication.unknown-submission"
+        ])
+    }
+
+    fn rotate(id) = {
+        let previous = Digests::format(Sha256::digest(Bytes::ofString(envelope)))
+        let claim = BrowserSessions::claimRefresh(cookie, issuer, subject, github, previous) ?: ""
+        let replacement = "rotated-mount-session"
+        checkAll("only the holder of a live refresh claim can install the next envelope", [
+                Bytes::canonicalUuid(claim), (BrowserSessions::claimRefresh(cookie, issuer, subject, github, previous) ?: "error") == "",
+                (BrowserSessions::finishRefresh(cookie, issuer, subject, github, previous, claim, replacement) ?: "error") == id,
+                (BrowserSessions::read(cookie) ?: "") == replacement,
+                (BrowserSessions::finishRefresh(cookie, issuer, subject, github, previous, claim, envelope) ?: "error") == ""
+        ])
+    }
+
+    fn journey() = {
+        let id = BrowserSessions::save(cookie, issuer, subject, github, envelope) ?: ""
+        checkAll("the issuer, runtime and catalog connections use their provisioned roles", [
+                Bytes::canonicalUuid(id), (BrowserSessions::read(cookie) ?: "") == envelope,
+                startsWith(BrowserSessions::revalidate(cookie, issuer, subject, github) ?: "", id),
+                code(Database::refreshPublicCatalog()) == "", contains(Database::timedPublicCatalog() ?: "", "packages")
+        ])
+        rotate(id)
+        ownership()
+        checkAll("revocation stops reads and revalidation for the same cookie", [
+                code(BrowserSessions::logout(cookie)) == "", (BrowserSessions::read(cookie) ?: "unexpected") == "",
+                (BrowserSessions::revalidate(cookie, issuer, subject, github) ?: "unexpected") == ""
+        ])
+    }
+
+    fn cleanup() = {
+        let org = "(SELECT id FROM registry.organizations WHERE handle='socket-test')"
+        let principal = Ownership::principalOf(github)
+        let sql = join(["DELETE FROM registry.package_permissions WHERE package_id IN (SELECT id FROM registry.packages WHERE organization_id=" + org + ")",
+                "DELETE FROM registry.packages WHERE organization_id=" + org, "DELETE FROM registry.memberships WHERE organization_id=" + org,
+                "DELETE FROM registry.organizations WHERE id=" + org, "DELETE FROM registry.browser_sessions WHERE principal_id=" + principal,
+                "WITH removed AS (DELETE FROM registry.auth_bindings WHERE provider_subject='8301' RETURNING principal_id) DELETE FROM registry.principals WHERE id IN (SELECT principal_id FROM removed)"], ";")
+        Ownership::owner(sql)
+    }
+
+    export fn exercise() = {
+        check("fixture service file written", 0, configure().status)
+        mounted()(journey)
+        check("temporary session journey cleaned up", 0, cleanup().status)
+    }
+}
