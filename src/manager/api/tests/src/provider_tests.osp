@@ -1,5 +1,7 @@
 namespace registry_api_tests;
 import registry_api::Supabase
+import registry_api::HostedLogin
+import registry_api::ForgeGithub
 import registry_api::Jwt
 import registry::Bytes
 import registry::Dsse
@@ -191,10 +193,35 @@ module ProviderTests {
             ])
     })
 
+    fn checkedSession(oauth, access, github, keys) = {
+        let cfg = HostedLogin::Settings { oauth: oauth, key: "", sessionKey: "", forge: ForgeGithub::App { id: "", installation: "", key: "" } }
+        let stored = Supabase::Session { accessToken: access, refreshToken: "fixture-refresh", expiresIn: 600, identity: Supabase::Identity { authSubject: subject, githubId: github } }
+        handle Supabase::Provider {
+            request method base path headers payload => if base != oauth.supabaseOrigin || payload != "" || method != "GET" { Error { message: unexpected } }
+            else if path == "/auth/v1/.well-known/jwks.json" && headers == "" { Success { value: Supabase::Reply { status: 200, body: keys } } }
+            else if userLookup(method, path, headers, es256Token) { Success { value: Supabase::Reply { status: 200, body: githubAccount() } } }
+            else { Error { message: unexpected } }
+        }
+        Fixture::clock(fixtureTime)(fn() => HostedLogin::validCredentials(cfg, "digest", "envelope", stored))
+    }
+
+    fn revalidation(oauth) = {
+        let keys = "{\"keys\":[${es256Key}]}"
+        let ok = checkedSession(oauth, es256Token, "123456", keys)
+        checkAll("stored browser credentials require the current provider identity and signing key", [
+                match ok { Success { value } => value.githubId == "123456" && value.authSubject == subject
+                    Error => false },
+                code(checkedSession(oauth, es256Token, "other", keys)) == HostedLogin::sessionRequired,
+                code(checkedSession(oauth, "malformed", "123456", keys)) == HostedLogin::sessionRequired,
+                code(checkedSession(oauth, es256Token, "123456", "{}")) == HostedLogin::sessionUnavailable
+        ])
+    }
+
     /// The provider identity checks over fixture `Supabase::Provider` handlers:
     /// the immutable identity a success yields, every rejection code, and
     /// outages and header injection that never authenticate.
     export fn run(config) = {
+        test("auth: revalidate sealed browser credentials", fn() => revalidation(config))
         test("auth: provider refresh rotation", fn() => refreshed(config))
         test("auth: verify both Supabase signing algorithms", fn() => validJwt(config))
         test("auth: JWT signature, audience, issuer and timing failures", fn() => deniedJwt(config))

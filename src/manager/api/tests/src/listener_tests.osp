@@ -135,10 +135,22 @@ module ListenerTests {
         Success { value: 0 }
     }
 
+    fn opened(policy, address, publicPort, probePort, active) = HostedService::withListeners(
+        policy { allowedHost: "127.0.0.1" }, "content.example.test", address, publicPort, probePort, fn() => Success { value: projection }, fn(_digest) => Error { message: "missing" }, HostedLogin::unavailable, fn(_path, _headers) => HostedLogin::unavailable(), fn(_method, _token) => HostedLogin::unavailable(), PasskeyTests::passkeys(), ReviewHttpTests::operations(), active)
+
+    fn failedStartup(policy) = {
+        let port = 20000 + random() % 15000
+        let ready = fn() => Success { value: "serving" }
+        checkAll("failed startup releases the public listener and permits retry", [
+                Fixture::code(opened(policy, "192.0.2.1", port, port + 1, ready)) == "hosted.public-listener",
+                Fixture::code(opened(policy, "127.0.0.1", port, port, ready)) == "hosted.management-listener",
+                (opened(policy, "127.0.0.1", port, port + 1, ready) ?: "refused") == "serving"
+        ])
+    }
+
     fn live(source, exercise) = {
         let port = 20000 + random() % 15000
-        let outcome = andThen(HostedService::config(source), fn(policy) => HostedService::withListeners(
-                policy { allowedHost: "127.0.0.1" }, "content.example.test", "127.0.0.1", port, port + 1, fn() => Success { value: projection }, fn(_digest) => Error { message: "missing" }, HostedLogin::unavailable, fn(_path, _headers) => HostedLogin::unavailable(), fn(_method, _token) => HostedLogin::unavailable(), PasskeyTests::passkeys(), ReviewHttpTests::operations(), fn() => exercise(port)))
+        let outcome = andThen(HostedService::config(source), fn(policy) => opened(policy, "127.0.0.1", port, port + 1, fn() => exercise(port)))
         match outcome {
             Error { message } => check("two listeners start", "ready", message)
             Success { value } => check("listeners finish the request sequence", 0, value)
@@ -200,6 +212,7 @@ module ListenerTests {
         test("native folder catalog lifecycle", TransportTests::serveFolder)
         test("folder registry configuration", TransportTests::settings)
         test("hosted browser preflight and upstream outages", fn() => EdgeResponseTests::exercise(valid))
+        test("hosted listeners release resources after a partial bind", fn() => constructed(HostedService::config(valid), "hosted config", failedStartup))
         test("hosted configuration", invalidConfig)
         test("read-only registry refuses all native identity operations", fn() => DisabledLoginTests::exercise(valid))
         test("hosted API live listeners", fn() => live(valid, requests))
