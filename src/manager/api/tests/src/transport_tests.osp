@@ -1,4 +1,5 @@
 namespace registry_api_tests;
+import registry::Bundle
 import registry_host::Native
 import registry_api::Server
 import registry_api::Config
@@ -42,8 +43,23 @@ module TransportTests {
         Success { value } => value.status == status && contains(value.body, expected)
     }
 
+    fn released(base) = {
+        let pin = "sha256:bf13a8a2336b7b252090c9316922c54a0dbdcadf7139b2fa0ca68c56e8d0205d"
+        let release = "/v1/releases/" + pin
+        let unknown = "/v1/releases/sha256:" + (repeat("0", 64) ?: "")
+        let bundle = andThen(request("GET", base, release + "/source"), fn(reply) => Bundle::verify(reply.body, pin))
+        checkAll("folder metadata and downloaded bytes identify the pinned release", [
+                containsReply(base, "GET", "/v1/packages/@demo/maths", 200, pin),
+                containsReply(base, "GET", release, 200, pin), Fixture::code(bundle) == "",
+                containsReply(base, "GET", unknown, 404, "catalog.unknown-release"),
+                containsReply(base, "GET", unknown + "/source", 404, "catalog.unknown-release"),
+                containsReply(base, "GET", release + "/other", 404, "api.not-found")
+        ])
+    }
+
     fn readCatalog(port) = {
         let base = "http://127.0.0.1:${port}"
+        released(base)
         checkAll("folder registry serves verified packages and stable refusals through its native listener", [
                 containsReply(base, "GET", catalogPath, 200, "@demo/maths"),
                 containsReply(base, "GET", "/v1/packages/@demo/absent", 404, "catalog.unknown-package"),
