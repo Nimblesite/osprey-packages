@@ -1,0 +1,27 @@
+namespace registry;
+
+/// Catalog fields committed by the collector and independently derived by the scanner.
+module FrozenListing {
+    fn refused() = Error { message: "publication.scan-unavailable" }
+
+    fn publicationOf(release: Release::Served) = match listGet(filterList(release.files, fn(file) => file.relPath == "osprey.toml"), 0) {
+        Error => refused()
+        Success { value } => match Manifest::parse(value.content) {
+            Manifest::Accepted { manifest } => Maybe::fold(manifest.publication, refused(),
+                fn(publication) => if Names::same(publication.package, release.id.key) { Success { value: publication } } else { refused() })
+            _ => refused()
+        }
+    }
+
+    /// What the public catalog lists for a release, as its frozen manifest and notice files declare it [PACKAGE-HOSTED-PUBLISH-FLOW].
+    export type Listing = { license: string, summary: string, keywords: string, notices: string }
+
+    fn listing(release: Release::Served, publication: ManifestModel::Publication) = {
+        let notices = filterList(release.files, fn(file) => startsWith(file.relPath, "NOTICE"))
+        andThen(Canonical::serialize(Json::arr(mapList(publication.discovery.keywords, Json::str))), fn(keywords) =>
+            andThen(Canonical::serialize(Json::arr(mapList(notices, Bundle::fileValue))), fn(attributions) => Success { value: Listing {
+                        license: publication.licenseExpression, summary: publication.discovery.summary, keywords: keywords, notices: attributions } }))
+    }
+
+    export fn ofRelease(release) = andThen(publicationOf(release), fn(publication) => listing(release, publication))
+}

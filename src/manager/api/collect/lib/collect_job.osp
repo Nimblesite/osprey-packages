@@ -4,6 +4,7 @@ import registry::Bytes
 import registry::JsonRead
 import registry::Release
 import registry::ReleaseFiles
+import registry::FrozenListing
 import registry_api::Forge
 import registry_host::Database
 
@@ -20,12 +21,14 @@ module CollectJob {
     fn query(statement, values) = perform Inputs.query(Database::collectorScript(statement, values))
     fn refused() = Error { message: "publication.collect-intent" }
 
-    fn submitted(id, doc, digest) = andThen(query(Database::routine("submit_frozen_version", ["uuid", "uuid", "bigint", "bigint", "", "uuid"]),
-            [id, JsonRead::textOf(doc, "packageId"), JsonRead::textOf(doc, "epoch"), JsonRead::textOf(doc, "ordinal"), digest, JsonRead::textOf(doc, "publisherId")]), fn(_) => Success { value: id })
+    fn submitted(id, doc, digest, listing: FrozenListing::Listing) = andThen(query(Database::routine("submit_frozen_version", ["uuid", "uuid", "bigint", "bigint", "", "uuid", "", "", "", ""]),
+            [id, JsonRead::textOf(doc, "packageId"), JsonRead::textOf(doc, "epoch"), JsonRead::textOf(doc, "ordinal"), digest, JsonRead::textOf(doc, "publisherId"),
+                listing.license, listing.summary, listing.keywords, listing.notices]), fn(_) => Success { value: id })
 
     fn frozen(id, doc, release) = {
         let digest = Release::digestOf(release)
-        andThen(Bundle::encode(release), fn(bytes) => andThen(perform Inputs.quarantine(id, digest, bytes), fn(_) => submitted(id, doc, digest)))
+        andThen(FrozenListing::ofRelease(release), fn(listing) => andThen(Bundle::encode(release), fn(bytes) =>
+                andThen(perform Inputs.quarantine(id, digest, bytes), fn(_) => submitted(id, doc, digest, listing))))
     }
 
     fn authorizedFiles(repository, doc, commit) = {

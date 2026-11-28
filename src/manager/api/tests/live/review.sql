@@ -38,13 +38,13 @@ DO $$ BEGIN
 END $$;
 INSERT INTO release_intents SELECT md5(n::text)::uuid,md5('pkg')::uuid,md5('alice')::uuid,42,repeat('a',40),1,n,now() FROM generate_series(1,3) n;
 SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
-SELECT pg_temp.require_denied('SELECT registry.submit_frozen_version(md5(''1'')::uuid,md5(''pkg'')::uuid,1,1,''sha256:''||repeat(''1'',64),md5(''alice'')::uuid)');
+SELECT pg_temp.require_denied('SELECT registry.submit_frozen_version(md5(''1'')::uuid,md5(''pkg'')::uuid,1,1,''sha256:''||repeat(''1'',64),md5(''alice'')::uuid,''MIT'',''Test package'',''[]'',''[]'')');
 RESET SESSION AUTHORIZATION;
 INSERT INTO package_permissions VALUES (md5('grant')::uuid,md5('org')::uuid,md5('pkg')::uuid,md5('member')::uuid,
 'publish-release','active',md5('member')::uuid,1,1,now(),NULL);
 SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
-SELECT pg_temp.require_denied('SELECT registry.submit_frozen_version(md5(''1'')::uuid,md5(''pkg'')::uuid,2,1,''sha256:''||repeat(''1'',64),md5(''alice'')::uuid)');
-SELECT registry.submit_frozen_version(md5(n::text)::uuid,md5('pkg')::uuid,1,n,'sha256:'||repeat(n::text,64),md5('alice')::uuid) FROM generate_series(1,3) n;
+SELECT pg_temp.require_denied('SELECT registry.submit_frozen_version(md5(''1'')::uuid,md5(''pkg'')::uuid,2,1,''sha256:''||repeat(''1'',64),md5(''alice'')::uuid,''MIT'',''Test package'',''[]'',''[]'')');
+SELECT registry.submit_frozen_version(md5(n::text)::uuid,md5('pkg')::uuid,1,n,'sha256:'||repeat(n::text,64),md5('alice')::uuid,'MIT','Test package','[]','[]') FROM generate_series(1,3) n;
 -- Dispatch is a delivery receipt only. A lost response may repeat the same acknowledgement.
 SAVEPOINT dispatch_receipt;
 DO $$ DECLARE first_id uuid; BEGIN
@@ -67,14 +67,18 @@ SELECT pg_temp.require_denied('INSERT INTO registry.scan_dispatches VALUES (md5(
 ROLLBACK TO dispatch_receipt;
 RELEASE SAVEPOINT dispatch_receipt;
 -- Retrying the exact frozen job after a lost response must enqueue it once.
-SELECT registry.submit_frozen_version(md5('1')::uuid,md5('pkg')::uuid,1,1,'sha256:'||repeat('1',64),md5('alice')::uuid);
+SELECT registry.submit_frozen_version(md5('1')::uuid,md5('pkg')::uuid,1,1,'sha256:'||repeat('1',64),md5('alice')::uuid,'MIT','Test package','[]','[]');
 DO $$ BEGIN
   BEGIN
-    PERFORM registry.submit_frozen_version(md5('1')::uuid,md5('pkg')::uuid,1,1,'sha256:'||repeat('9',64),md5('alice')::uuid);
+    PERFORM registry.submit_frozen_version(md5('1')::uuid,md5('pkg')::uuid,1,1,'sha256:'||repeat('1',64),md5('alice')::uuid,'MIT','Changed','[]','[]');
+    RAISE EXCEPTION 'frozen job acknowledged different discovery metadata';
+  EXCEPTION WHEN unique_violation THEN NULL; END;
+  BEGIN
+    PERFORM registry.submit_frozen_version(md5('1')::uuid,md5('pkg')::uuid,1,1,'sha256:'||repeat('9',64),md5('alice')::uuid,'MIT','Test package','[]','[]');
     RAISE EXCEPTION 'retry silently changed the frozen source';
   EXCEPTION WHEN unique_violation THEN NULL; END;
   BEGIN
-    PERFORM registry.submit_frozen_version(md5('4')::uuid,md5('pkg')::uuid,1,1,'sha256:'||repeat('1',64),md5('alice')::uuid);
+    PERFORM registry.submit_frozen_version(md5('4')::uuid,md5('pkg')::uuid,1,1,'sha256:'||repeat('1',64),md5('alice')::uuid,'MIT','Test package','[]','[]');
     RAISE EXCEPTION 'unrequested job acquired an immutable version';
   EXCEPTION WHEN insufficient_privilege THEN NULL; END;
 END $$;
@@ -85,7 +89,7 @@ END $$;
 RESET SESSION AUTHORIZATION;
 UPDATE package_permissions SET state='revoked' WHERE id=md5('grant')::uuid;
 SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
-SELECT pg_temp.require_denied('SELECT registry.submit_frozen_version(md5(''1'')::uuid,md5(''pkg'')::uuid,1,1,''sha256:''||repeat(''1'',64),md5(''alice'')::uuid)');
+SELECT pg_temp.require_denied('SELECT registry.submit_frozen_version(md5(''1'')::uuid,md5(''pkg'')::uuid,1,1,''sha256:''||repeat(''1'',64),md5(''alice'')::uuid,''MIT'',''Test package'',''[]'',''[]'')');
 RESET SESSION AUTHORIZATION;
 UPDATE package_permissions SET state='active' WHERE id=md5('grant')::uuid;
 SET LOCAL SESSION AUTHORIZATION registry_scan_worker;
@@ -347,6 +351,36 @@ DO $$ BEGIN
 END $$;
 ROLLBACK TO final_publish_authority;
 RELEASE SAVEPOINT final_publish_authority;
+CREATE FUNCTION pg_temp.listing(license text, about text, tags text, flags text, attributions text) RETURNS void LANGUAGE sql AS $$
+  INSERT INTO registry.releases(id,organization_id,package_id,epoch,ordinal,digest,publisher_principal_id,publisher_name,
+    license_expression,summary,keywords,warnings,notices,state,published_at)
+  VALUES(md5('1')::uuid,md5('org')::uuid,md5('pkg')::uuid,1,1,'sha256:'||repeat('1',64),md5('alice')::uuid,'Team',
+    license,about,tags,flags,attributions,'eligible',statement_timestamp())
+$$;
+SET LOCAL SESSION AUTHORIZATION registry_scan_worker;
+SELECT pg_temp.require_denied(format('SELECT pg_temp.listing(%L,%L,%L,%L,%L)',
+  license,about,tags,flags,notices)) FROM (VALUES
+  ('ISC','Test package','[]','[]','[]'),('MIT','Changed','[]','[]','[]'),
+  ('MIT','Test package','["changed"]','[]','[]'),('MIT','Test package','[]','["changed"]','[]'),
+  ('MIT','Test package','[]','[]','["changed"]')
+) altered(license,about,tags,flags,notices);
+SAVEPOINT exact_listing;
+SELECT pg_temp.listing('MIT','Test package','[]','[]','[]');
+ROLLBACK TO exact_listing;
+RELEASE SAVEPOINT exact_listing;
+RESET SESSION AUTHORIZATION;
+SAVEPOINT legacy_listing;
+UPDATE registry.review_submissions SET listing_hash=NULL WHERE id=md5('1')::uuid;
+SET LOCAL SESSION AUTHORIZATION registry_scan_worker;
+DO $$ BEGIN
+  IF registry.approved_release_job() IS NOT NULL OR
+     registry.publish_approved_release(md5('1')::uuid,'MIT','Test package','[]','[]') IS NOT NULL THEN
+    RAISE EXCEPTION 'legacy submission without a commitment was publishable';
+  END IF;
+END $$;
+SELECT pg_temp.require_denied($cmd$SELECT pg_temp.listing('MIT','Test package','[]','[]','[]')$cmd$);
+ROLLBACK TO legacy_listing;
+RELEASE SAVEPOINT legacy_listing;
 CREATE FUNCTION pg_temp.publish(n int, content text) RETURNS void LANGUAGE sql AS $$
   INSERT INTO registry.releases(id,organization_id,package_id,epoch,ordinal,digest,publisher_principal_id,publisher_name,
     license_expression,summary,keywords,warnings,notices,state,published_at)

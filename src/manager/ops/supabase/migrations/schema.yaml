@@ -596,9 +596,10 @@ tables:
       - { name: ordinal, type: BigInt, isNullable: false, checkConstraint: "ordinal > 0" }
       - { name: digest, type: Text, isNullable: false, checkConstraint: "digest ~ '^sha256:[0-9a-f]{64}$'" }
       - { name: publisher_id, type: Uuid, isNullable: false }
+      - { name: listing_hash, type: Text, isNullable: true }
     primaryKey: { columns: [id] }
     uniqueConstraints:
-      - { name: uq_exact_frozen_job, columns: [id, package_id, epoch, ordinal, digest, publisher_id] }
+      - { name: uq_exact_frozen_listing, columns: [id, package_id, epoch, ordinal, digest, publisher_id, listing_hash] }
       - { name: uq_review_candidate, columns: [package_id, epoch, ordinal, digest] }
       - { name: uq_review_publisher, columns: [id, publisher_id] }
       - { name: uq_review_binding, columns: [id, package_id, epoch, ordinal, digest] }
@@ -625,7 +626,7 @@ tables:
           roles: [registry_publication_collector]
           withCheck: >-
             current_setting('session_authorization') = 'registry_publication_collector'
-            AND registry.can_submit_version(publisher_id,package_id)
+            AND listing_hash ~ '^[0-9a-f]{64}$' AND registry.can_submit_version(publisher_id,package_id)
             AND EXISTS (SELECT 1 FROM registry.release_intents i WHERE
             (i.id,i.package_id,i.publisher_id,i.epoch,i.ordinal) =
             (review_submissions.id,review_submissions.package_id,review_submissions.publisher_id,review_submissions.epoch,review_submissions.ordinal))
@@ -816,6 +817,8 @@ tables:
           roles: [registry_scan_worker]
           withCheck: >-
             current_setting('session_authorization') = 'registry_scan_worker' AND state = 'eligible' AND published_at = statement_timestamp()
+            AND warnings = '[]' AND EXISTS (SELECT 1 FROM registry.review_submissions j WHERE j.id = releases.id
+            AND j.listing_hash = registry.listing_hash(releases.license_expression,releases.summary,releases.keywords,releases.notices))
             AND registry.can_submit_version(publisher_principal_id,package_id)
             AND EXISTS (SELECT 1 FROM registry.release_approvals a WHERE a.submission_id = releases.id AND a.package_id = releases.package_id
             AND a.epoch = releases.epoch AND a.ordinal = releases.ordinal AND a.digest = releases.digest)
@@ -1087,17 +1090,24 @@ functions:
       AND p.state IN ('active','draft') AND o.state='active')
 
   - schema: registry
+    name: listing_hash
+    arguments: [{ name: license, type: text }, { name: about, type: text }, { name: tags, type: text }, { name: attributions, type: text }]
+    returns: text
+    executeRoles: [registry_publication_collector, registry_scan_worker]
+    body: SELECT encode(sha256(convert_to(jsonb_build_array(license,about,tags,attributions)::text,'UTF8')),'hex')
+
+  - schema: registry
     name: submit_frozen_version
-    arguments: [{ name: job_id, type: uuid }, { name: pkg, type: uuid }, { name: release_epoch, type: bigint }, { name: release_ordinal, type: bigint }, { name: source_digest, type: text }, { name: publisher, type: uuid }]
+    arguments: [{ name: job_id, type: uuid }, { name: pkg, type: uuid }, { name: release_epoch, type: bigint }, { name: release_ordinal, type: bigint }, { name: source_digest, type: text }, { name: publisher, type: uuid }, { name: license, type: text }, { name: about, type: text }, { name: tags, type: text }, { name: attributions, type: text }]
     returns: void
     volatility: volatile
     executeRoles: [registry_publication_collector]
     body: >-
       WITH scope AS MATERIALIZED (
         SELECT set_config('registry.frozen_job',job_id::text,true),set_config('registry.frozen_publisher',publisher::text,true))
-      INSERT INTO registry.review_submissions(id,package_id,epoch,ordinal,digest,publisher_id)
-      SELECT job_id,pkg,release_epoch,release_ordinal,source_digest,publisher FROM scope
-      ON CONFLICT ON CONSTRAINT uq_exact_frozen_job DO NOTHING
+      INSERT INTO registry.review_submissions(id,package_id,epoch,ordinal,digest,publisher_id,listing_hash)
+      SELECT job_id,pkg,release_epoch,release_ordinal,source_digest,publisher,registry.listing_hash(license,about,tags,attributions) FROM scope
+      ON CONFLICT ON CONSTRAINT uq_exact_frozen_listing DO NOTHING
 
   - schema: registry
     name: frozen_scan_job
@@ -1187,7 +1197,7 @@ functions:
       SELECT json_build_object('id',a.submission_id,'dir','@'||o.handle||'/'||p.name||'/'||a.epoch||'.'||a.ordinal,'digest',a.digest)::text
       FROM registry.release_approvals a JOIN registry.review_submissions j ON j.id=a.submission_id
       JOIN registry.packages p ON p.id=a.package_id JOIN registry.organizations o ON o.id=p.organization_id
-      WHERE registry.can_submit_version(j.publisher_id,a.package_id) AND p.state='active' AND o.state='active' AND NOT EXISTS (SELECT FROM registry.releases r WHERE r.id=a.submission_id)
+      WHERE j.listing_hash IS NOT NULL AND registry.can_submit_version(j.publisher_id,a.package_id) AND p.state='active' AND o.state='active' AND NOT EXISTS (SELECT FROM registry.releases r WHERE r.id=a.submission_id)
       ORDER BY a.approved_at,a.submission_id LIMIT 1
 
   # Publish the approved version with the discovery text its frozen manifest declares; a replay answers the same id.
@@ -1205,7 +1215,8 @@ functions:
       license,about,tags,'[]',attributions,'eligible',statement_timestamp()
       FROM registry.release_approvals a JOIN registry.review_submissions j ON j.id=a.submission_id
       JOIN registry.packages p ON p.id=a.package_id JOIN registry.organizations o ON o.id=p.organization_id
-      WHERE a.submission_id=job_id ON CONFLICT DO NOTHING RETURNING id)
+      WHERE a.submission_id=job_id AND j.listing_hash=registry.listing_hash(license,about,tags,attributions)
+      ON CONFLICT DO NOTHING RETURNING id)
       SELECT id FROM published UNION ALL SELECT r.id FROM registry.releases r WHERE r.id=job_id
       AND r.state='eligible' AND (r.license_expression,r.summary,r.keywords,r.notices)=(license,about,tags,attributions) LIMIT 1
 
