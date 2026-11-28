@@ -76,40 +76,40 @@ module BrowserSessions {
 
     export fn revalidate(cookie, issuer, subject, github) = runtime(touchScript(cookie, issuer, subject, github))
 
+    /// The live session's answer to `statement` on `values`, handed to `accept`.
+    fn asSession(cookie, issuer, subject, github, statement, values, accept) = andThen(runtime(identifiedScript(cookie, issuer, subject, github, fn(scope) =>
+                Success { value: Database::sessionRuntimeScript(scope, statement, values) })), accept)
+
     /// Return the frozen submission ID only when this transaction inserted its approval.
-    fn approvalStatement() = "SELECT registry.approve_submission(" + Database::decoded(1) + "::uuid," + Database::decoded(2) + ")"
+    fn approvalStatement() = Database::routine("approve_submission", ["uuid", ""])
 
     export fn approve(cookie, issuer, subject, github, id, digest) =
-    andThen(runtime(identifiedScript(cookie, issuer, subject, github, fn(scope) =>
-                Success { value: Database::sessionRuntimeScript(scope, approvalStatement(), [id, digest]) })), fn(row) =>
+    asSession(cookie, issuer, subject, github, approvalStatement(), [id, digest], fn(row) =>
         if row == id { Success { value: row } } else { Error { message: "publication.review-denied" } })
 
     /// `statement` on `values` as the live session; the id it creates, or the ownership refusal [PACKAGE-OWNERSHIP-RLS].
-    fn created(cookie, issuer, subject, github, statement, values) = andThen(runtime(identifiedScript(cookie, issuer, subject, github, fn(scope) =>
-                Success { value: Database::sessionRuntimeScript(scope, statement, values) })), fn(row) =>
+    fn created(cookie, issuer, subject, github, statement, values) = asSession(cookie, issuer, subject, github, statement, values, fn(row) =>
         if Bytes::canonicalUuid(row) { Success { value: row } } else { Error { message: "ownership.refused" } })
 
     export fn createOrganization(cookie, issuer, subject, github, slug, name) = created(cookie, issuer, subject, github,
-        "SELECT registry.create_organization(" + Database::decoded(1) + "," + Database::decoded(2) + ")", [slug, name])
+        Database::routine("create_organization", ["", ""]), [slug, name])
 
     export fn createPackage(cookie, issuer, subject, github, org, name) = created(cookie, issuer, subject, github,
-        "SELECT registry.create_package(" + Database::decoded(1) + "::uuid," + Database::decoded(2) + ")", [org, name])
+        Database::routine("create_package", ["uuid", ""]), [org, name])
 
     /// The live session's organizations and packages [PACKAGE-OWNERSHIP-RLS], or the session refusal.
-    export fn account(cookie, issuer, subject, github) = andThen(runtime(identifiedScript(cookie, issuer, subject, github, fn(scope) =>
-                Success { value: Database::sessionRuntimeScript(scope, "SELECT registry.account_listing()", []) })), fn(body) =>
+    export fn account(cookie, issuer, subject, github) = asSession(cookie, issuer, subject, github, Database::routine("account_listing", []), [], fn(body) =>
         if body == "" { Error { message: "auth.session-required" } } else { Success { value: body } })
 
     export fn bindRepository(cookie, issuer, subject, github, pkg, repository, branch, dir) = created(cookie, issuer, subject, github,
-        "SELECT registry.bind_repository(" + Database::decoded(1) + "::uuid," + Database::decoded(2) + "::bigint," + Database::decoded(3) + "," + Database::decoded(4) + ")",
+        Database::routine("bind_repository", ["uuid", "bigint", "", ""]),
         [pkg, repository, branch, dir])
 
     export fn requestRelease(cookie, issuer, subject, github, pkg, commit, epoch, ordinal) = created(cookie, issuer, subject, github,
-        "SELECT registry.request_release(" + Database::decoded(1) + "::uuid," + Database::decoded(2) + "," + Database::decoded(3) + "::bigint," + Database::decoded(4) + "::bigint)",
+        Database::routine("request_release", ["uuid", "", "bigint", "bigint"]),
         [pkg, commit, epoch, ordinal])
 
-    export fn receipt(cookie, issuer, subject, github, id) = andThen(runtime(identifiedScript(cookie, issuer, subject, github, fn(scope) =>
-                Success { value: Database::sessionRuntimeScript(scope, "SELECT registry.publication_receipt(" + Database::decoded(1) + "::uuid)", [id]) })), fn(body) =>
+    export fn receipt(cookie, issuer, subject, github, id) = asSession(cookie, issuer, subject, github, Database::routine("publication_receipt", ["uuid"]), [id], fn(body) =>
         if body == "" { Error { message: "publication.unknown-submission" } } else { Success { value: body } })
 
     fn refreshPredicate() = decodedIdentity(fn(cookie, issuer, subject, github) => claims(cookie)
