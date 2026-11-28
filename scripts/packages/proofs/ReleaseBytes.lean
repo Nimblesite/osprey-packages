@@ -82,4 +82,16 @@ theorem providerExponentMarker : ∀ b : Fin 256,
     result ReleaseIR.«__osp_8x7265676973747279_4x4a736f6e_14x6578706f6e656e744d61726b6572(i64)» b =
       bit (b.val == 69 || b.val == 101) := by decide +kernel
 
+theorem canonicalLiteral : ∀ b : Fin 256,
+    result ReleaseIR.«__osp_8x7265676973747279_9x43616e6f6e6963616c_11x6c69746572616c42797465(i64)» b =
+      bit (32 ≤ b.val && b.val != 34 && b.val != 92) := by decide +kernel
+
+theorem plainJsonAscii : ∀ b : Fin 256,
+    result ReleaseIR.«__osp_8x7265676973747279_8x4a736f6e5363616e_9x706c61696e42797465(i64)» b =
+      bit (32 ≤ b.val && b.val < 128 && b.val != 34 && b.val != 92) := by decide +kernel
+
+theorem packageNameByte : ∀ b : Fin 256,
+    result ReleaseIR.«__osp_8x7265676973747279_5x4e616d6573_6x627974654f6b(i64)» b =
+      bit (lower b || decimal b || b.val == 45) := by decide +kernel
+
 end ReleaseBytes

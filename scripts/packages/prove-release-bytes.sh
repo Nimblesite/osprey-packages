@@ -33,6 +33,9 @@ ownership=__osp_12x72656769737472795f617069_15x486f737465644f776e657273686970
   --func="__osp_12x72656769737472795f617069_13x486f73746564436f6f6b696573_7x76697369626c65" \
   --func="__osp_12x72656769737472795f617069_8x4c6f67696e4b6d73_7x67726170686963" \
   --func="__osp_8x7265676973747279_4x4a736f6e_14x6578706f6e656e744d61726b6572" \
+  --func="__osp_8x7265676973747279_9x43616e6f6e6963616c_11x6c69746572616c42797465" \
+  --func="__osp_8x7265676973747279_8x4a736f6e5363616e_9x706c61696e42797465" \
+  --func="__osp_8x7265676973747279_5x4e616d6573_6x627974654f6b" \
   -S "$out/api.ll" -o "$out/release.ll"
 cd "$out/$model"
 export LEAN_PATH="$PWD"
@@ -57,4 +60,4 @@ if lean -DwarningAsError=true ReleaseBytes.lean > "$out/rejection" 2>&1; then
 fi
 grep -Fq 'commitHex' "$out/rejection" || grep -Fq '6c6f7765724865784469676974' "$out/rejection"
 grep -Fq 'uriByte' "$out/rejection" || grep -Fq '75726942797465' "$out/rejection"
-echo 'Lean verified fifteen release, authentication and JSON byte predicates over all 256 bytes and rejected both the hex and URI mutations.'
+echo 'Lean verified eighteen release, authentication and JSON byte predicates over all 256 bytes and rejected both the hex and URI mutations.'
