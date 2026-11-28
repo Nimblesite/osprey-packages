@@ -10,7 +10,7 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
 GIT_LFS_SKIP_SMUDGE=1 git clone -q --no-hardlinks "$root" "$work/repo"
-cp "$root/src/manager/ops/deploy.sh" "$work/repo/src/manager/ops/deploy.sh"
+cp "$root/src/manager/ops/"deploy{,-supabase}.sh "$work/repo/src/manager/ops/"
 cp "$root/scripts/packages/check-website-release.sh" "$work/repo/scripts/packages/"
 git -C "$work/repo" checkout -q -b not-main
 for step in all local supabase infra github database reviewer release ship website; do
@@ -101,12 +101,20 @@ appoint() (
   source "$root/src/manager/ops/deploy.sh" production reviewer
   WORK="$work/repo/target/deploy/production"
   printf '{"ref":"fixture","pooler_host":"pooler.example.test"}\n' > "$WORK/supabase.json"
+  SUPABASE_ORG_ID=fixture-org
+  supabase_api() {
+    case "$2" in
+      /projects) printf '%s' '[{"id":"bbbbbbbbbbbbbbbbbbbb","name":"osprey-registry-production","organization_id":"other"},{"id":"aaaaaaaaaaaaaaaaaaaa","name":"osprey-registry-production","organization_slug":"fixture-org"}]' ;;
+      /projects/aaaaaaaaaaaaaaaaaaaa/config/database/pooler) printf '%s' '[{"db_host":"aws-1-us-east-2.pooler.supabase.com"}]' ;;
+      *) return 1 ;;
+    esac
+  }
   owner_version() { echo 7; }
   owner_password() { [[ "$1" == 7 ]] && echo private-fixture-password; }
   log() { :; }
   psql() {
-    [[ "$*" != *private-fixture* && "$PGPASSWORD" == private-fixture-password && "$PGUSER" == postgres.fixture && "$PGSSLMODE" == verify-full ]] || exit 95
-    [[ "$*" == *"issuer=https://fixture.supabase.co/auth/v1"* && "$*" == *"github=$REVIEWER_GITHUB_ID"* ]] || exit 96
+    [[ "$*" != *private-fixture* && "$PGPASSWORD" == private-fixture-password && "$PGHOST" == aws-1-us-east-2.pooler.supabase.com && "$PGUSER" == postgres.aaaaaaaaaaaaaaaaaaaa && "$PGSSLMODE" == verify-full ]] || exit 95
+    [[ "$*" == *"issuer=https://aaaaaaaaaaaaaaaaaaaa.supabase.co/auth/v1"* && "$*" == *"github=$REVIEWER_GITHUB_ID"* ]] || exit 96
     grep -Fxq "SELECT registry.appoint_release_reviewer(registry.release_reviewer_candidate(:'issuer', :'github'), :'issuer', :'github');" || exit 97
     echo "$APPOINTED"
   }
@@ -117,12 +125,42 @@ for refused in "421|" "|x" "octocat|x" "042|x"; do
   if (REVIEWER_GITHUB_ID="${refused%%|*}" APPOINTED="${refused#*|}" appoint) 2>/dev/null; then echo "reviewer step accepted: $refused" >&2; exit 1; fi
 done
 
+# No provider ambiguity or stale local destination can proceed to credential access.
+(
+  source "$root/src/manager/ops/deploy.sh" production reviewer
+  SUPABASE_ORG_ID=fixture
+  export REVIEWER_GITHUB_ID=421
+  owner_version() { touch "$work/credential-read"; return 1; }
+  project='{"name":"osprey-registry-production","id":"aaaaaaaaaaaaaaaaaaaa","organization_id":"fixture"}'
+  supabase_api() {
+    case "$2" in
+      /projects) printf '%s' "$projects" ;;
+      /projects/aaaaaaaaaaaaaaaaaaaa/config/database/pooler) printf '%s' "$poolers" ;;
+      *) return 1 ;;
+    esac
+  }
+  for reason in duplicate wrong-org missing wrong-domain multiline-host missing-pooler; do
+    projects="[$project]"
+    poolers='[{"db_host":"aws-1-us-east-2.pooler.supabase.com"}]'
+    case "$reason" in
+      duplicate) projects="[$project,$project]" ;;
+      wrong-org) projects=${projects/fixture/other} ;;
+      missing) projects='[]' ;;
+      wrong-domain) poolers='[{"db_host":"supabase.example.test"}]' ;;
+      multiline-host) poolers='[{"db_host":"aws-1-us-east-2.pooler.supabase.com\ninvalid"}]' ;;
+      missing-pooler) poolers='[]' ;;
+    esac
+    if (step_reviewer); then exit 1; fi
+    [[ ! -e "$work/credential-read" ]]
+  done
+)
+
 # Assert provider requests carry credentials to the destination without placing them in argv.
 (
   source "$root/src/manager/ops/deploy.sh" production release
   export SUPABASE_ACCESS_TOKEN=private-fixture-token CLOUDFLARE_API_TOKEN=private-fixture-cloud
   export GITHUB_OAUTH_CLIENT_ID_PRODUCTION=test-client GITHUB_OAUTH_CLIENT_SECRET_PRODUCTION=private-fixture-oauth
-  DOMAIN=example.test SUPABASE_ORG_ID=fixture SUPABASE_REGION=fixture
+  export DOMAIN=example.test SUPABASE_ORG_ID=fixture SUPABASE_REGION=fixture
   jq() {
     [[ "$*" != *private-fixture* ]] || exit 93
     command jq "$@"
