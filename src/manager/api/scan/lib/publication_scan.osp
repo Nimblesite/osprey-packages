@@ -1,0 +1,89 @@
+namespace registry_scan;
+import registry::FrozenListing
+import registry_api::Supabase
+import registry::Bundle
+import registry::Bytes
+import registry::Canonical
+import registry::Digests
+import registry::Sha256
+import registry::Json
+import registry::JsonRead
+import registry::ReleasePath
+
+/// Mandatory scan of the immutable job [PACKAGE-SECURITY-SCAN-VERDICT].
+/// The worker alone records decisions. Provider errors leave the job pending.
+module PublicationScan {
+    let unavailable = "publication.scan-unavailable"
+
+    fn refused() = Error { message: unavailable }
+
+    fn parsed(text) = JsonRead::parsed(text, unavailable)
+
+    fn verdict(text) = if text == "accepted" { Success { value: text } }
+    else if byteLength(text) > 65536 { refused() }
+    else { andThen(parsed(text), fn(doc) => match doc {
+                Json::Arr { items } => if !isEmpty(items) && foldList(items, true,
+                    fn(ok, item) => ok && trim(JsonRead::text(item)) != "") { Canonical::serialize(doc) } else { refused() }
+                _ => refused()
+        }) }
+
+    fn response(doc, session) = {
+        let updates = JsonRead::items(JsonRead::field(doc, "updates"))
+        let update = listGet(updates, 0) ?: Json::Null
+        let content = JsonRead::field(update, "content")
+        if JsonRead::textOf(doc, "stopReason") == "end_turn" && length(updates) == 1
+        && JsonRead::text(JsonRead::at(doc, "_meta/nap/sessionId")) == session
+        && JsonRead::textOf(update, "sessionUpdate") == "agent_message_chunk" && JsonRead::textOf(content, "type") == "text" {
+            Success { value: JsonRead::textOf(content, "text") }
+        } else { refused() }
+    }
+
+    fn post(configId, apiKey, action, payload) = andThen(perform Supabase::Provider.request("POST", "https://api.nimblesite.ai",
+            "/api/v1/acp/" + configId + "/session/" + action, "Content-Type: application/json\r\nX-API-Key: " + apiKey, payload),
+        fn(reply) => if reply.status == 200 { parsed(reply.body) } else { refused() })
+
+    fn prompt(session, source) = {
+        let content = Json::obj([Json::strMember("type", "text"), Json::strMember("text", source)])
+        // NAP compares the pinned empty tool manifest before executing the turn [PACKAGE-SECURITY-SCAN-VERDICT].
+        let contract = Json::obj([Json::member("toolManifestSha256", Json::str("4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"))])
+        let meta = Json::obj([Json::member("nap", contract)])
+        Canonical::serialize(Json::obj([Json::strMember("sessionId", session), Json::member("prompt", Json::arr([content])), Json::member("_meta", meta)]))
+    }
+
+    fn submit(configId, apiKey, session, source) = if !Bytes::canonicalUuid(session) { refused() }
+    else { andThen(prompt(session, source), fn(payload) => andThen(post(configId, apiKey, "prompt", payload), fn(doc) => response(doc, session))) }
+
+    fn toolFree(doc, configId) = JsonRead::textOf(doc, "id") == configId && JsonRead::textOf(doc, "agent_type") == "disembodied"
+    && match JsonRead::field(doc, "tools_config") {
+        Json::Arr { items } => isEmpty(items)
+        _ => false
+    }
+
+    fn checkRevision(configId, apiKey, revision) = andThen(perform Supabase::Provider.request("GET", "https://api.nimblesite.ai",
+            "/api/v1/configs/" + configId, "X-API-Key: " + apiKey, ""), fn(reply) =>
+        if reply.status == 200 && Digests::format(Sha256::digest(Bytes::ofString(reply.body))) == revision {
+            match Json::parseProvider(reply.body) {
+                Success { value } => if toolFree(value, configId) { Success { value: true } } else { refused() }
+                Error => refused()
+            }
+        } else { refused() })
+
+    fn turn(configId, apiKey, source) = andThen(post(configId, apiKey, "new", "{\"cwd\":\"/\",\"mcpServers\":[]}"),
+        fn(doc) => submit(configId, apiKey, JsonRead::textOf(doc, "sessionId"), source))
+
+    export fn nap(configId, revision, apiKey, source) = if !Bytes::canonicalUuid(configId) || byteLength(apiKey) < 1 || byteLength(apiKey) > 512
+    || !Bytes::everyByte(apiKey, fn(b) => b > 32 && b < 127) { refused() }
+    else { andThen(Digests::parse(revision), fn(pin) => andThen(checkRevision(configId, apiKey, pin), fn(_) =>
+                andThen(turn(configId, apiKey, source), fn(result) => andThen(checkRevision(configId, apiKey, pin), fn(_) => Success { value: result })))) }
+
+    /// The frozen bundle's declared publication, once its bytes, digest, directory and package key all agree.
+    fn frozen(dir, digest, bytes) = andThen(Bundle::verify(bytes, digest), fn(release) =>
+        if ReleasePath::format(release.id) != dir { refused() }
+        else { andThen(Bundle::encode(release), fn(source) => if source != bytes { refused() }
+                else { FrozenListing::ofRelease(release) }) })
+
+    export fn run(dir, digest, bytes, scan, record) = andThen(frozen(dir, digest, bytes), fn(_) =>
+        andThen(scan(bytes), fn(result) => andThen(verdict(result), record)))
+
+    export fn listed(dir, digest, bytes) = frozen(dir, digest, bytes)
+}

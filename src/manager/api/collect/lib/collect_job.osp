@@ -1,0 +1,64 @@
+namespace registry_collect;
+import registry::Bundle
+import registry::Bytes
+import registry::JsonRead
+import registry::Release
+import registry::ReleaseFiles
+import registry::FrozenListing
+import registry_api::Forge
+import registry_host::Database
+
+/// The collector [PACKAGE-HOSTED-PUBLISH-FLOW] steps 5 and 6: take the oldest unfrozen release intent,
+/// read exactly its commit from the bound repository, assemble and freeze the canonical bundle into
+/// quarantine, then submit the frozen version under the intent's id. Nothing comes from the publisher.
+module CollectJob {
+    export effect Inputs {
+        query: fn(string) -> Result<string, string>
+        dispatch: fn(string) -> Result<string, string>
+        quarantine: fn(string, string, string) -> Result<string, string>
+    }
+
+    fn query(statement, values) = perform Inputs.query(Database::collectorScript(statement, values))
+    fn refused() = Error { message: "publication.collect-intent" }
+
+    fn submitted(id, doc, digest, listing: FrozenListing::Listing) = andThen(query(Database::routine("submit_frozen_version", ["uuid", "uuid", "bigint", "bigint", "", "uuid", "", "", "", ""]),
+            [id, JsonRead::textOf(doc, "packageId"), JsonRead::textOf(doc, "epoch"), JsonRead::textOf(doc, "ordinal"), digest, JsonRead::textOf(doc, "publisherId"),
+                listing.license, listing.summary, listing.keywords, listing.notices]), fn(_) => Success { value: id })
+
+    fn frozen(id, doc, release) = {
+        let digest = Release::digestOf(release)
+        andThen(FrozenListing::ofRelease(release), fn(listing) => andThen(Bundle::encode(release), fn(bytes) =>
+                andThen(perform Inputs.quarantine(id, digest, bytes), fn(_) => submitted(id, doc, digest, listing))))
+    }
+
+    fn authorizedFiles(repository, doc, commit) = {
+        let account = JsonRead::textOf(doc, "bindingAccount")
+        if !Forge::repositoryOk(account) { refused() }
+        else { andThen(perform Forge::Repository.admin(repository, account), fn(admin) =>
+                if admin { perform Forge::Repository.files(repository, JsonRead::textOf(doc, "branch"), commit, JsonRead::textOf(doc, "subdirectory")) }
+                else { Error { message: "publication.repository-authority" } }) }
+    }
+
+    fn collect(doc) = {
+        let id = JsonRead::textOf(doc, "id")
+        let commit = JsonRead::textOf(doc, "commit")
+        let repository = JsonRead::textOf(doc, "repositoryId")
+        if !Bytes::canonicalUuid(id) || !Forge::commitOk(commit) || !Forge::repositoryOk(repository) { refused() }
+        else { andThen(authorizedFiles(repository, doc, commit), fn(files) =>
+                andThen(ReleaseFiles::assemble(JsonRead::textOf(doc, "dir"), files), fn(release) => frozen(id, doc, release))) }
+    }
+
+    fn document(raw) = JsonRead::parsed(raw, "publication.collect-intent")
+
+    fn takeIntent() = andThen(query("SELECT registry.pending_release_intent()", []),
+        fn(raw) => if raw == "" { Success { value: "idle" } } else { andThen(document(raw), collect) })
+
+    fn notify(id) = if !Bytes::canonicalUuid(id) { refused() }
+    else { andThen(perform Inputs.dispatch(id), fn(_) =>
+            andThen(query(Database::routine("acknowledge_scan_dispatch", ["uuid"]), [id]), fn(_) => Success { value: id })) }
+
+    /// Redeliver an unacknowledged wakeup first, or freeze and dispatch one new version.
+    export fn run() = andThen(query("SELECT registry.pending_scan_dispatch()", []), fn(pending) =>
+        if pending != "" { notify(pending) }
+        else { andThen(takeIntent(), fn(id) => if id == "idle" { Success { value: id } } else { notify(id) }) })
+}

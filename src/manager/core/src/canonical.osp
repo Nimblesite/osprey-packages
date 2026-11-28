@@ -73,14 +73,12 @@ module Canonical {
         true => out
         false => {
             let cp = codePointAt(s, i) ?: 63
-            let w = codePointWidth(cp) ?: 1
-            if cp < planeBase {
-                utf16Units(s, i + w, listAppend(out, cp))
-            } else {
-                utf16Units(s, i + w, appendAstral(out, cp))
-            }
+            utf16Units(s, i + (codePointWidth(cp) ?: 1), widen(out, cp))
         }
     }
+
+    /// `out` with one code point's unit, or its surrogate pair, appended.
+    fn widen(out, cp) = if cp < planeBase { listAppend(out, cp) } else { appendAstral(out, cp) }
 
     fn units(s) = utf16Units(s, 0, [])
 
@@ -90,24 +88,23 @@ module Canonical {
     /// RFC 8785 member order, and a strict prefix sorts first.
     fn memberKey(m) = join(mapList(units(m.key), unitHex), "")
 
-    fn missingMember() = Json::Member { key: "", value: Json::Null }
-
-    fn sortMembers(members) = mapList(Order::sortedIndexes(mapList(members, memberKey)), fn(i) => listGet(members, i) ?: missingMember())
+    fn sortMembers(members) = Order::sortedBy(members, memberKey, Json::blankMember)
 
     fn noDuplicateKeys(members) = Order::strictlyAscending(listSort(mapList(members, fn(m) => m.key)))
 
-    /// A tree is serializable when no object repeats a key, at any depth.
-    fn wellFormed(value) = match value {
-        Json::Obj { members } => noDuplicateKeys(members) && foldList(members, true, fn(ok, m) => ok && wellFormed(m.value))
-        Json::Arr { items } => foldList(items, true, fn(ok, v) => ok && wellFormed(v))
-        _ => true
+    fn childrenProblem(values) = foldList(values, "", fn(code, child) => if code == "" { problem(child) } else { code })
+
+    fn problem(value) = match value {
+        Json::ProviderNumber { _ } => "canonical.provider-number"
+        Json::Obj { members } => if noDuplicateKeys(members) { childrenProblem(mapList(members, fn(m) => m.value)) } else { duplicateKey }
+        Json::Arr { items } => childrenProblem(items)
+        _ => ""
     }
 
-    /// The RFC 8785 canonical form of `value`, or `"canonical.duplicate-key"`.
-    /// Implements [PACKAGE-TYPE-INVARIANTS].
-    export fn serialize(value) = match wellFormed(value) {
-        true => Success { value: render(value) }
-        false => Error { message: duplicateKey }
+    /// The RFC 8785 canonical form of a registry value.
+    export fn serialize(value) = {
+        let code = problem(value)
+        if code == "" { Success { value: render(value) } } else { Error { message: code } }
     }
 
     /// Parse strict JSON, then serialize canonically; a parse problem maps to

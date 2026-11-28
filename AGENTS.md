@@ -1,45 +1,26 @@
 # AGENTS.md 📦
 
-**Osprey package manager:** `osprey-pkg` client, registry API (local folder registry + hosted Cloud Run on Supabase), registry website, VS Code package workspace. 🌐 <https://nimblesite.github.io/osprey-packages/>
-
-- 🗄️ Backend = Osprey + Supabase, ❌ Rust. Prefer SQL triggers/functions; APIs beside Supabase go on GCP
-- 🔐 Package integrity is the product: hashes, locks and trust checks never fail open
-- 🧪 `make ci` = every suite under GC **and** ARC, then the website check
+**Osprey package manager:** `osprey-pkg` CLI, registry API (folder + hosted Cloud Run on Supabase), registry website, VS Code workspace. 🌐 <https://nimblesite.github.io/osprey-packages/>
 
 ## 🐦 Osprey
-- 🛠️ Compiler: use what's installed. 1️⃣ the VS Code extension's bundled one (`~/.vscode/extensions/nimblesite.osprey-<version>-<platform>/bin/<platform>/osprey`), 2️⃣ `brew install nimblesite/tap/osprey` (macOS/Linux) or `scoop install osprey` (Windows, [bucket](https://github.com/Nimblesite/scoop-bucket)). ❌ build ospreylang just to run a program. [Install](https://www.ospreylang.dev/docs/installation/)
-- 📖 Learn it: [docs](https://www.ospreylang.dev/docs/) · [first app](https://www.ospreylang.dev/docs/my-first-app/) · [types](https://www.ospreylang.dev/docs/types/) · [functions](https://www.ospreylang.dev/docs/functions/) · [operators](https://www.ospreylang.dev/docs/operators/) · [keywords](https://www.ospreylang.dev/docs/keywords/) · [stdlib](https://www.ospreylang.dev/docs/stdlib/)
-- ⚡ Effects = how Osprey does I/O and testing: [effects](https://www.ospreylang.dev/docs/effects/)
-- ✅ Proofs + bug hunting: [formal verification](https://www.ospreylang.dev/docs/proofs/formal-verification/) · [hunt](https://www.ospreylang.dev/docs/hunt/)
-- 🤖 For agents: [Python flavor for AI](https://www.ospreylang.dev/docs/python/for-ai/) · 📜 [language spec](https://www.ospreylang.dev/spec/) · 🏷️ [releases](https://www.ospreylang.dev/docs/releases/)
-- 📦 Here: [package manager](https://www.ospreylang.dev/docs/package-manager/) · [`@osprey/json`](https://www.ospreylang.dev/docs/packages/json/)
+- 📖 [docs](https://www.ospreylang.dev/docs/) · [types](https://www.ospreylang.dev/docs/types/) · [functions](https://www.ospreylang.dev/docs/functions/) · [operators](https://www.ospreylang.dev/docs/operators/) · [keywords](https://www.ospreylang.dev/docs/keywords/) · [stdlib](https://www.ospreylang.dev/docs/stdlib/) · [effects](https://www.ospreylang.dev/docs/effects/) · [spec](https://www.ospreylang.dev/spec/) · [releases](https://www.ospreylang.dev/docs/releases/)
+- 🤖 [Python flavor for AI](https://www.ospreylang.dev/docs/python/for-ai/) · [formal verification](https://www.ospreylang.dev/docs/proofs/formal-verification/) · [hunt](https://www.ospreylang.dev/docs/hunt/) · [package manager](https://www.ospreylang.dev/docs/package-manager/) · [install](https://www.ospreylang.dev/docs/installation/)
 
-## 🏗️ Toolchain
-- 📦 `make _toolchain` lays the released Osprey at the tag pinned in `scripts/osprey-toolchain.sh` into `target/osprey` (compiler, runtime archives, published `@osprey` packages), SHA-256 pinned there. ❌ ospreylang checkouts in this repo
-- 🎯 `make help` first. Entry points = commented make targets in `Makefile`
-- 📌 Need a newer compiler → bump the tag in `scripts/osprey-toolchain.sh` to a released one and pin its digests. ❌ Edit ospreylang files from here
-- 🧾 Specs + plans live in `docs/`; cite their IDs (`// Implements [GROUP-TOPIC]`). Language specs stay in ospreylang
+## 🏗️ Architecture & Toolchain
+- 🗄️ Backend = Osprey + Supabase + GCP (❌ Rust)
+- 🚢 Releases = signed intent for a commit in the bound GitHub repo; registry fetches it (`[PACKAGE-HOSTED-PUBLISH-FLOW]`)
+- 🧠 Memory (never a matrix, see `Makefile`): CLI = GC, API = ARC, WASM = ARC
+- 📦 `make _toolchain` installs SHA-256 pinned Osprey (`scripts/osprey-toolchain.sh`) into `target/osprey`; bump tag there for newer releases. ❌ ospreylang checkouts/edits here
+- 🎯 `make help` first. Specs + plans in `docs/`; cite IDs (`// Implements [GROUP-TOPIC]`)
 
 ## 🔒 Safety
-- 1️⃣ Memory safety + security first. 0️⃣ tolerance. Attack first
-- 🛑 Osprey never panics, aborts or exits: every failure is `Result` or a handled effect. ❌ fake zero/empty values
-- 🟥 Red = fail: every tracked program compiles
+- 🔐 Supply-chain integrity always: hashes, locks, trust never fail open; ❌ backdooring packages, ❌ loosening ownership model. Memory safety + security first; attack first
 
-## 🧪 Tests
-- ✅ E2E use-case tests: many inputs, many interactions, many assertions. Unit tests only when isolation is needed
-- 🧪 Test before fix. ❌ weaken, skip or delete a red test
-- 💯 coverage aim; `scripts/coverage-thresholds.json` only goes ⬆️
-- 🚦 CI = 3 phases, each once: build + check → tests with coverage → coverage gate. ❌ weaken gates, `if:` or timeouts
-
-## ✍️ Code
-- 🐛 Duplication + dead code = bugs. Run [deslop](https://deslop.live/docs/for-ai/)
-- 📏 Files < 500 LOC, functions < 20 LOC. Pure functions, immutable types, expressions over statements
-- 🧹 Osprey: drop every inferable type annotation (Hindley-Milner)
-- 📦 Minimize deps. 🚫📦 No build output in git: generate, gitignore, ship as CI artifacts
-- 🗺️ Data models in [typeDiagram](https://typediagram.dev/docs/language-reference.html); mermaid, ❌ ASCII art
+## 📐 Scoped rules
+- `.agents/rules/*.md` (code, database, tests, CI, models): read the one whose `paths` match before editing. `.claude/rules` links there; 🪟 clone with `-c core.symlinks=true`
 
 ## 🤝 Workflow
-- ❌ subagents, linked worktrees, git hooks. One checkout
-- ⏱️ Heavy CPU runs: `nice` + strict timeouts
+- 🐛 Duplication + dead code = bugs → run [deslop](https://deslop.live/docs/for-ai/). Minimize deps; ❌ build artifacts in git
+- 1 branch, 1 worktree; commit + push regularly; ❌ subagents, linked worktrees, git hooks, commit co-authoring
 - 🤖 Legwork → pi: ONLY `zai/glm-5.4` or `kimi-coding/k3.1-pro`
-- 🙅 Never commit as co-author. Never merge PRs
+- 🚀 Deploys run from `main` only (clean, merged tree). ❌ deploy feature branches

@@ -13,11 +13,7 @@ module HostedCookies {
     /// One strict cookie pair.
     type Pair = { name: string, value: string }
 
-    /// The parsed pairs of a Cookie header value, or a typed rejection.
-    type Pairs = PairsOk { pairs: List<Pair> } | PairsBad { status: int, code: string }
-
-    /// A selection outcome: found, absent, or a typed rejection.
-    export type Selection = Found { value: string } | Missing | Reject { status: int, code: string }
+    fn bad() = HostedHeaders::Reject { status: rejectStatus, code: malformed }
 
     fn visible(b) = b >= 33 && b < 127
     fn nameByte(b) = Bytes::isAlnumIn(b, [Bytes::underscore, Bytes::hyphen])
@@ -25,14 +21,14 @@ module HostedCookies {
     /// One segment after the separator: exactly one optional leading space,
     /// then `name=value`; the value may itself contain `=` (base64).
     fn parsePair(segment) = match indexOf(segment, "=") {
-        Error => PairsBad { status: rejectStatus, code: malformed }
+        Error => bad()
         Success { value } => {
             let colon = value
             let name = take(segment, colon)
             let text = drop(segment, colon + 1)
-            if byteLength(name) == 0 || byteLength(text) == 0 { PairsBad { status: rejectStatus, code: malformed } }
-            else if !Bytes::everyByte(name, nameByte) || !Bytes::everyByte(text, visible) { PairsBad { status: rejectStatus, code: malformed } }
-            else { PairsOk { pairs: [Pair { name: name, value: text }] } }
+            if byteLength(name) == 0 || byteLength(text) == 0 { bad() }
+            else if !Bytes::everyByte(name, nameByte) || !Bytes::everyByte(text, visible) { bad() }
+            else { HostedHeaders::Ok { value: [Pair { name: name, value: text }] } }
         }
     }
 
@@ -40,57 +36,32 @@ module HostedCookies {
     /// space is part of the name and therefore malformed.
     fn segmentBody(segment) = if startsWith(segment, " ") { drop(segment, 1) } else { segment }
 
-    fn segmentOk(segment) = match parsePair(segment) {
-        PairsOk => true
-        PairsBad => false
-    }
+    fn segmentOk(segment) = HostedHeaders::isOk(parsePair(segment))
 
-    fn segmentPairs(segment) = match parsePair(segment) {
-        PairsOk { pairs } => pairs
-        PairsBad => [Pair { name: "", value: "" }]
-    }
+    fn segmentPairs(segment) = HostedHeaders::valueOr(parsePair(segment), [Pair { name: "", value: "" }])
 
     /// The strict pairs of a Cookie header value, or the first rejection.
     export fn pairs(cookie) = {
         let segments = mapList(split(cookie, ";") ?: [], segmentBody)
         if length(segments) == 0 || foldList(segments, false, fn(bad, segment) => bad || !segmentOk(segment)) {
-            PairsBad { status: rejectStatus, code: malformed }
+            bad()
         } else {
-            PairsOk { pairs: foldList(mapList(segments, segmentPairs), [], fn(acc, one) => listConcat(acc, one)) }
+            HostedHeaders::Ok { value: foldList(mapList(segments, segmentPairs), [], fn(acc, one) => listConcat(acc, one)) }
         }
     }
 
     fn matches(found, wanted) = foldList(found, 0, fn(count, pair) => if pair.name == wanted { count + 1 } else { count })
     fn firstOf(found, wanted) = foldList(found, "", fn(acc, pair) => if pair.name == wanted { pair.value } else { acc })
 
-    /// The single cookie named exactly `name`; duplicates reject, absence is
-    /// `Missing`, and any malformed segment rejects the whole header.
+    /// The single cookie named exactly `name`: its value, "" when absent (a present value is never
+    /// empty), a duplicate rejects, and any malformed segment rejects the whole header.
     export fn select(cookie, wanted) = match pairs(cookie) {
-        PairsBad { status, code } => Reject { status: status, code: code }
-        PairsOk { pairs } => if matches(pairs, wanted) > 1 {
-            Reject { status: rejectStatus, code: "req.duplicate-cookie" }
-        } else if matches(pairs, wanted) == 0 {
-            Missing
-        } else {
-            Found { value: firstOf(pairs, wanted) }
-        }
+        HostedHeaders::Reject { status, code } => HostedHeaders::Reject { status: status, code: code }
+        HostedHeaders::Ok { value } => if matches(value, wanted) > 1 {
+            HostedHeaders::Reject { status: rejectStatus, code: "req.duplicate-cookie" }
+        } else { HostedHeaders::Ok { value: firstOf(value, wanted) } }
     }
 
     /// The selected value, or "" for absence or rejection.
-    export fn foundValue(selection) = match selection {
-        Found { value } => value
-        _ => ""
-    }
-
-    /// The rejection status, or 0 when nothing was rejected.
-    export fn statusOf(selection) = match selection {
-        Reject { status, _ } => status
-        _ => 0
-    }
-
-    /// The rejection code, or "" when nothing was rejected.
-    export fn codeOf(selection) = match selection {
-        Reject { _, code } => code
-        _ => ""
-    }
+    export fn foundValue(selection) = HostedHeaders::valueOr(selection, "")
 }

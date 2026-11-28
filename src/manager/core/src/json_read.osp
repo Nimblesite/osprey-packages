@@ -15,6 +15,15 @@ module JsonRead {
         _ => ""
     }
 
+    /// The text at `key` of an object, or "".
+    export fn textOf(value, key) = text(field(value, key))
+
+    /// `raw` parsed as JSON, or the refusal `code` when it is not JSON.
+    export fn parsed(raw, code) = match Json::parse(raw) {
+        Success { value } => Success { value: value }
+        Error => Error { message: code }
+    }
+
     /// The integer of a number value, or -1.
     export fn number(value) = match value {
         Json::Num { value } => value
@@ -30,39 +39,27 @@ module JsonRead {
     /// The texts of an array of strings.
     export fn texts(value) = mapList(items(value), text)
 
+    fn required(result, code) = Checked::mapError(result, fn(_reason) => code)
+
     /// The text of member `key`, or `code` when it is missing or another kind.
-    export fn requiredText(object, key, code) = match field(object, key) {
-        Json::Str { text } => Success { value: text }
-        _ => Error { message: code }
-    }
+    export fn requiredText(object, key, code) = required(Json::textAt(object, key), code)
 
     /// The integer of member `key`, or `code` when it is missing or another kind.
-    export fn requiredInt(object, key, code) = match field(object, key) {
-        Json::Num { value } => Success { value: value }
-        _ => Error { message: code }
-    }
+    export fn requiredInt(object, key, code) = required(Json::intAt(object, key), code)
 
     /// The object of member `key`, or `code` when it is missing or another kind.
-    export fn requiredObject(object, key, code) = match field(object, key) {
-        Json::Obj { members } => Success { value: Json::Obj { members: members } }
-        _ => Error { message: code }
-    }
+    export fn requiredObject(object, key, code) = required(Json::objectAt(object, key), code)
 
     /// The items of member `key`, or `code` when it is missing or another kind.
-    export fn requiredItems(object, key, code) = match field(object, key) {
-        Json::Arr { items } => Success { value: items }
-        _ => Error { message: code }
-    }
+    export fn requiredItems(object, key, code) = required(Json::itemsAt(object, key), code)
 
     /// The non-empty `/`-separated tokens of a path.
     export fn tokens(path) = filterList(split(path, "/") ?: [path], fn(t) => t != "")
 
-    fn soleMember(value) = match value {
-        Json::Obj { members } => match listGet(members, 0) {
-            Success { value } => value.value
-            Error => Json::Null
-        }
-        _ => Json::Null
+    /// The first member of an object value, or `Json::blankMember()` when there is none.
+    export fn firstMemberOf(value) = match value {
+        Json::Obj { members } => Json::firstMember(members)
+        _ => Json::blankMember()
     }
 
     fn element(items, token) = listGet(items, parseInt(token) ?: -1) ?: Json::Null
@@ -71,7 +68,7 @@ module JsonRead {
     /// payload, or an object member; anything missing reads as `Json::Null`.
     export fn step(value, token) = match value {
         Json::Arr { items } => element(items, token)
-        _ => if token == "*" { soleMember(value) } else { field(value, token) }
+        _ => if token == "*" { firstMemberOf(value).value } else { field(value, token) }
     }
 
     /// The value at a `/`-separated path, `""` being the value itself.

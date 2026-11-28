@@ -1,0 +1,68 @@
+namespace registry_scan;
+import registry::FrozenListing
+import registry::Bytes
+import registry::Digests
+import registry::JsonRead
+import registry_host::Database
+
+/// Process one frozen scan job by UUID. A retry reads the same immutable job.
+module ScanJob {
+    export effect Inputs {
+        query: fn(string) -> Result<string, string>
+        bundle: fn(string, string) -> Result<string, string>
+        settings: fn() -> Result<string, string>
+        store: fn(string, string) -> Result<string, string>
+    }
+
+    fn query(statement, values) = perform Inputs.query(Database::scanScript(statement, values))
+    fn byId(routine, id) = query(Database::routine(routine, ["uuid"]), [id])
+    fn receipt(id, ticket, revision, result) = andThen(query(Database::routine("record_scan", ["uuid", "uuid", "", ""]),
+            [id, ticket, revision, result]), fn(row) => if row == id { Success { value: id } } else { Error { message: "publication.scan-lease" } })
+
+    fn review(id, ticket, doc, config) = {
+        let revision = JsonRead::textOf(config, "agentRevision")
+        let configId = JsonRead::textOf(config, "configId")
+        let selected = configId + "@" + revision
+        if !Bytes::canonicalUuid(configId) || JsonRead::textOf(doc, "agentRevision") != selected { Error { message: "publication.scan-config" } }
+        else { andThen(Digests::parse(JsonRead::textOf(doc, "digest")), fn(digest) =>
+                andThen(perform Inputs.bundle(id, digest), fn(bytes) => PublicationScan::run(JsonRead::textOf(doc, "dir"), digest, bytes,
+                        fn(source) => PublicationScan::nap(configId, revision, JsonRead::textOf(config, "apiKey"), source),
+                        fn(result) => receipt(id, ticket, selected, result)))) }
+    }
+
+    fn document(raw) = JsonRead::parsed(raw, "publication.scan-input")
+
+    fn process(id, ticket) = andThen(byId("frozen_scan_job", id), fn(raw) =>
+        andThen(document(raw), fn(doc) => andThen(perform Inputs.settings(), fn(settings) =>
+                andThen(document(settings), fn(config) => review(id, ticket, doc, config)))))
+
+    fn claimed(raw) = andThen(document(raw), fn(claim) => {
+            let id = JsonRead::textOf(claim, "id")
+            let ticket = JsonRead::textOf(claim, "ticket")
+            if !Bytes::canonicalUuid(id) || !Bytes::canonicalUuid(ticket) { Error { message: "publication.scan-lease" } }
+            else { process(id, ticket) }
+    })
+
+    /// With empty input, take one waiting job. A keyed retry of a committed receipt does no remote work.
+    export fn run(id) = if id != "" && !Bytes::canonicalUuid(id) { Error { message: "publication.scan-job" } }
+    else { andThen(query("SELECT registry.claim_pending_scan(NULLIF(" + Database::decoded(1) + ",'')::uuid)", [id]),
+            fn(raw) => if raw != "" { claimed(raw) } else if id == "" { Success { value: "idle" } }
+            else { andThen(byId("completed_scan", id), fn(done) => if done == id { Success { value: done } }
+                    else { Error { message: "publication.scan-pending" } }) }) }
+
+    fn listedArgs(id, found: FrozenListing::Listing) = [id, found.license, found.summary, found.keywords, found.notices]
+    fn published(id, found) = andThen(query(Database::routine("publish_approved_release", ["uuid", "", "", "", ""]), listedArgs(id, found)),
+        fn(row) => if row == id { Success { value: id } } else { Error { message: "publication.release-refused" } })
+
+    fn release(doc) = {
+        let id = JsonRead::textOf(doc, "id")
+        if !Bytes::canonicalUuid(id) { Error { message: "publication.release-job" } }
+        else { andThen(Digests::parse(JsonRead::textOf(doc, "digest")), fn(digest) => andThen(perform Inputs.bundle(id, digest), fn(bytes) =>
+                    andThen(PublicationScan::listed(JsonRead::textOf(doc, "dir"), digest, bytes), fn(found) =>
+                        andThen(perform Inputs.store(digest, bytes), fn(_stored) => published(id, found))))) }
+    }
+
+    /// Publish one approved version from its frozen bundle, or "idle" when none waits [PACKAGE-HOSTED-PUBLISH-FLOW].
+    export fn publish() = andThen(query("SELECT registry.approved_release_job()", []),
+        fn(raw) => if raw == "" { Success { value: "idle" } } else { andThen(document(raw), release) })
+}

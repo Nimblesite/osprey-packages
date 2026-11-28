@@ -1,0 +1,38 @@
+namespace registry_api_tests;
+import registry_host::Host
+import registry_api::ScanDispatch
+import registry_api::Supabase
+
+module DispatchTests {
+    let job = "projects/registry-production/locations/us-central1/jobs/registry-scan"
+    let op = "projects/123456789/locations/us-central1/operations/operation-123"
+    fn reply(status, body) = Success { value: Supabase::Reply { status: status, body: body } }
+
+    fn dispatch(target, status, body) = {
+        handle Supabase::Provider {
+            request method base path headers payload =>
+            if method == "GET" && base == "http://metadata.google.internal" && headers == "Metadata-Flavor: Google"
+            && path == "/computeMetadata/v1/instance/service-accounts/default/token" && payload == "" {
+                reply(200, "{\"token_type\":\"Bearer\",\"access_token\":\"fixture\"}")
+            } else if method == "POST" && base == "https://run.googleapis.com" && path == "/v2/" + job + ":run"
+            && headers == "Authorization: Bearer fixture\r\nContent-Type: application/json" && payload == "{}" { reply(status, body) }
+            else { Error { message: "unexpected-request" } }
+        }
+        handle Host::Process {
+            run command => Host::Run { status: if command == "printenv REGISTRY_SCAN_RESOURCE" && target != "" { 0 } else { 1 }, stdout: target, stderr: "" }
+        }
+        ScanDispatch::mounted() ?: "refused"
+    }
+
+    export fn run() = test("collector wakes the configured scanner [PACKAGE-SECURITY-SCAN-VERDICT]", fn() => {
+            let accepted = "{\"name\":\"" + op + "\"}"
+            checkAll("Cloud Run accepts a fixed job with no caller overrides", [
+                    dispatch(job, 200, accepted) == op,
+                    dispatch(job, 403, accepted) == "refused", dispatch(job, 503, accepted) == "refused",
+                    dispatch(job, 200, "{}") == "refused", dispatch(job, 200, "invalid") == "refused",
+                    dispatch(job, 200, "{\"name\":\"" + op + "\",\"error\":{}}") == "refused",
+                    dispatch(job, 200, "{\"name\":\"" + job + "\"}") == "refused",
+                    dispatch(job + "?x", 200, accepted) == "refused", dispatch("", 200, accepted) == "refused"
+            ])
+    })
+}

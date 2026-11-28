@@ -1,0 +1,159 @@
+namespace registry_editor
+import ui::Doc
+
+// The registry the wire journeys talk to and the package they add.
+registryHome = "http://localhost:8787"
+projectUri = "file:///work/project"
+
+reportStatus result = match result
+    Success report => report.reportStatus
+    Error _ => -1
+
+reportFailed result = match result
+    Success _ => false
+    Error _ => true
+
+wire1 () =
+    output = "{\"lines\":[\"added @demo/report\"],\"status\":0}\nstatus: 0\n"
+    expect (reportStatus (Reports::process output), 0)
+
+wire2 () =
+    success = "{\"lines\":[],\"status\":0}"
+    expect (reportFailed (Reports::process ""), true)
+    expect (reportFailed (Reports::process (success + "\n" + success)), true)
+
+wire3 () =
+    expect (Packages::isLoopback "http://localhost.attacker.test", false)
+    expect (Packages::isLoopback "http://127.0.0.1.attacker.test", false)
+    expect (Packages::isLoopback registryHome, true)
+
+catalogHasEvidence catalog = match Packages::validCatalog catalog
+    Success items => match listGet items 0
+        Success item => item.catalogEvidence
+        Error _ => true
+    Error _ => true
+
+wire4 () =
+    catalog = Doc::parse "{\"packages\":[{\"key\":\"@demo/report\",\"releases\":[{\"epoch\":1,\"ordinal\":1}],\"findings\":[]}]}"
+    expect (exactArithmetic (\() => catalogHasEvidence catalog), false)
+
+unitContext () = ui::Context(now = 1, offset = 0, platform = "vscode", home = "/work", arguments = [], hostDark = false)
+
+stepFor (current, action) = Update::apply (unitContext (), current, ui::Act(act = action))
+
+// The step asked the host for nothing.
+noRequests (step) = expect (isEmpty step.requests, true)
+
+catalogState (registry, findings) =
+    entry = CatalogEntry(catalogKey = reportKey, catalogVersions = ["e1.r1"], catalogFindings = findings, catalogEvidence = false)
+    current = Store::withCatalog (Store::create (projectUri, registry), [entry], 0)
+    Store::edit (current, "", reportKey, "browse")
+
+wire5 () =
+    step = stepFor (catalogState (registryHome, ["source.extern"]), Add)
+    noRequests (step)
+    expect (step.stepStore.packageConfirming, "")
+    expect (step.stepStore.packageFault, true)
+
+transitiveState registry =
+    identity = EntryIdentity(entryKey = "@demo/base", entryVersion = "e1.r1", entryDigest = "sha256:fixture")
+    entry = PackageEntry(entryIdentity = identity, entryDirect = false, entryPresent = true, entryDependencies = [], entryDependents = [reportKey], entryFindings = [])
+    graph = Workspace(workspaceProject = "fixture", workspacePackages = [entry], workspaceDirect = [], workspaceFindings = [], workspaceMissing = false, workspaceReason = "")
+    current = Store::withGraph (Store::create (projectUri, registry), graph, 0)
+    Store::edit (current, "", "@demo/base", "installed")
+
+wire6 () =
+    hosted = stepFor (transitiveState "https://registry.example.test", Add)
+    local = stepFor (transitiveState registryHome, Add)
+    noRequests (hosted)
+    expect (hosted.stepStore.packageFault, true)
+    noRequests (local)
+    expect (local.stepStore.packageConfirming, "add")
+
+wire7 () =
+    current = Store::confirm (catalogState (registryHome, []), "add", reportKey)
+    changed = Store::edit (current, "", "@demo/other", "browse")
+    expect (changed.packageConfirming, "")
+    expect (changed.packageConfirmKey, "")
+
+wire8 () =
+    graph = Graph(graphProject = "new-project", graphPackages = [], graphDirect = [reportKey], graphFindings = ["tree.no-lock"])
+    workspace = Store::workspaceOf graph
+    expect (workspace.workspaceMissing, true)
+    expect (structuralEquals (workspace.workspaceDirect, [reportKey]), true)
+
+problemOf result = match result
+    Success _ => ""
+    Error problem => problem
+
+// What `read` makes of each input, in order, as one text to compare.
+readAll (read, inputs) = join (mapList (inputs, read)) " | "
+
+reportProblem text = problemOf (andThen (Reports::process text, Reports::succeeded))
+
+report (lines, status) = "{\"lines\":${lines},\"status\":${status}}"
+
+// Every malformed or failed CLI report names what is wrong with it.
+wire9 () =
+    malformed = [report ("[1]", 0), report ("[2,\"a\"]", 0), report ("\"x\"", 0), "{\"status\":0}", "{not json"]
+    expect (readAll (reportProblem, malformed), "Package report lines must be strings | Package report lines must be strings | Package report lines must be a list | Package report is missing lines | Package command did not return a JSON report")
+    expect (readAll (reportProblem, [report ("[]", 3), report ("[\"a\",\"b\"]", 1), report ("[\"ok\"]", 0)]), "Package command failed with semantic status 3 | a\nb | ")
+
+graphKind text = match Reports::graph text
+    Success (MissingLock reason) => "missing: ${reason}"
+    Success (ResolvedGraph _) => "resolved"
+    Error problem => problem
+
+emptyGraph = "[\"{\\\"project\\\":\\\"p\\\",\\\"direct\\\":[],\\\"packages\\\":[],\\\"findings\\\":[]}\"]"
+
+// A graph completion resolves, reports a missing lock, or names its fault.
+wire10 () =
+    completions = [report ("[\"tree.no-lock app\"]", 1), report ("[\"tree.cycle\"]", 1), report ("[\"{}\",\"{}\"]", 0), report ("[\"nope\"]", 0), report (emptyGraph, 0)]
+    expect (readAll (graphKind, completions), "missing: tree.no-lock app | tree.cycle | Graph report must contain exactly one JSON line | Graph report line is not JSON | resolved")
+
+entryText (key, deps, findings) = "[{\"key\":\"${key}\",\"version\":\"e1.r0\",\"digest\":\"sha256:x\",\"direct\":true,\"present\":true,\"dependencies\":${deps},\"dependents\":[],\"findings\":${findings}}]"
+
+graphProblem packages = problemOf (Packages::validGraph (Doc::parse "{\"project\":\"p\",\"direct\":[],\"packages\":${packages},\"findings\":[]}"))
+
+catalogProblem text = problemOf (Packages::validCatalog (Doc::parse "{${text}}"))
+
+twice entries = replace entries "}]" "},${drop entries 1}" ?: entries
+
+// Graph and catalog documents are validated member by member.
+wire11 () =
+    graphs = [entryText ("not a key", "[]", "[]"), entryText ("@demo/a", "[1]", "[]"), entryText ("@demo/a", "[1,2]", "[]"), entryText ("@demo/a", "[]", "[7]"), twice (entryText ("@demo/a", "[]", "[]")), "{}"]
+    expect (readAll (graphProblem, graphs), "not a key is not a canonical package key | Package keys must be strings | Package keys must be strings | Package data has a non-string entry | Package graph repeats a package key | Package graph has a non-list packages")
+    catalogs = ["", "\"packages\":[{\"key\":\"@demo/a\",\"releases\":[]}]", "\"packages\":[{\"key\":\"@demo/a\",\"releases\":[{\"epoch\":1,\"ordinal\":2}]}]"]
+    expect (readAll (catalogProblem, catalogs), "Registry catalog is missing packages | Catalog package has no releases | ")
+    expect (Packages::newest (CatalogEntry(catalogKey = reportKey, catalogVersions = [], catalogFindings = [], catalogEvidence = false)), "No release")
+    expect (readAll (\registry => "${Packages::isLoopback registry}", ["http://localhost:port", "https://[::1]:8443"]), "false | true")
+
+tapped (current, action) = (stepFor (current, action)).stepStore
+
+typedIn (current, action, value) = (Update::apply (unitContext (), current, ui::Entered(entry = action, entered = value))).stepStore
+
+landed (current, ticket, body) = (Update::apply (unitContext (), current, ui::Completed(ticket = ticket, outcome = Success(value = body)))).stepStore
+
+// One store as the text of the slices a step may move: search, tab, confirmation, notice, pending, fault and missing graph.
+told s = "${s.packageSearch}|${s.packageTab}|${s.packageConfirming}|${s.packageNotice}|${s.packagePending}|${s.packageFault}|${s.packageGraph.workspaceMissing}"
+
+blank () = Store::create (projectUri, registryHome)
+
+// Typed values, taps and completions each move the store exactly once.
+wire12 () =
+    start = told (blank ())
+    expect (told (typedIn (blank (), Search, "rep")), "rep" + start)
+    expect (told (typedIn (blank (), TabSwitch, "browse")), replace start "installed" "browse" ?: "")
+    unmoved = listAppend (mapList ([Add, Remove, Resize, DismissAlert, Confirm], \action => tapped (blank (), action)), landed (blank (), "package/remove:9", report ("[]", 1)))
+    forEachList (listAppend (listAppend (unmoved, typedIn (blank (), TabSwitch, "bogus")), typedIn (blank (), Add, "x")), \store => expect (told store, start))
+    missing = landed (blank (), "package/graph:0", report ("[\"tree.no-lock app\"]", 1))
+    expect ("${missing.packageGraph.workspaceMissing}|${missing.packageFault}", "true|false")
+    removed = landed (blank (), "package/remove:0", report ("[]", 0))
+    expect (removed.packageFault, false)
+
+// Selections that match nothing, or a transitive entry, never start a change.
+wire13 () =
+    lost = typedIn (typedIn (Store::withCatalog (blank (), [], 0), Selected, "@demo/gone"), TabSwitch, "browse")
+    transitive = transitiveState registryHome
+    stores = [tapped (lost, Add), tapped (lost, Remove), tapped (transitive, Remove), tapped (Store::confirm (transitive, "add", ""), Confirm)]
+    expect (readAll (\store => "${store.packageFault}/${store.packageConfirming}/${store.packageNotice}", stores), "true//Select a package before adding it. | true//Select an installed package before removing it. | false//Only direct dependencies can be removed. | false//${transitive.packageNotice}")

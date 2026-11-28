@@ -1,0 +1,81 @@
+namespace registry_api_tests;
+import registry::Bundle
+import registry_host::Native
+import registry_api::Server
+import registry_api::Config
+import registry_api::ProviderNative
+import registry_api::Supabase
+
+/// Exercise the native provider client and the folder server configuration [PACKAGE-FOLDER-REGISTRY] [PACKAGE-HOSTED-AUTH].
+module TransportTests {
+    let catalogPath = "/v1/packages"
+    fn config(port) = "{\"root\":\"packages\",\"address\":\"127.0.0.1\",\"port\":" + port + "}"
+
+    fn accepted(port) = match Config::parse(config(toString(port))) {
+        Error => false
+        Success { value } => value.root == "packages" && value.address == "127.0.0.1" && value.port == port
+    }
+
+    export fn settings() = checkAll("folder registry requires a root, address and bounded integer port", [
+            accepted(1), accepted(65535), Config::path() == "registry-server.json",
+            Fixture::code(Config::parse("{}")) == "config.root",
+            Fixture::code(Config::parse("{\"root\":\"packages\"}")) == "config.address",
+            foldList(["0", "-1", "65536", "null", "\"80\""], true, fn(ok, p) => ok && Fixture::code(Config::parse(config(p))) == "config.port")
+    ])
+
+    fn request(method, base, path) = perform Supabase::Provider.request(method, base, path, "", "")
+
+    fn reply(method, base, path, status) = match request(method, base, path) {
+        Error => false
+        Success { value } => value.status == status && value.body == ""
+    }
+
+    fn exchange(base) = checkAll("native provider returns the peer response and refuses unsupported methods", [
+            reply("GET", base, "/v1/ready", 200), reply("GET", base, catalogPath, 404),
+            reply("POST", base, "/v1/ready", 404),
+            Fixture::code(request("DELETE", base, "/v1/ready")) == "auth.provider-transport"
+    ])
+
+    export fn probe(port) = ProviderNative::transport()(fn() => exchange("http://127.0.0.1:${port}"))
+
+    fn containsReply(base, method, path, status, expected) = match request(method, base, path) {
+        Error => false
+        Success { value } => value.status == status && contains(value.body, expected)
+    }
+
+    fn released(base) = {
+        let pin = "sha256:bf13a8a2336b7b252090c9316922c54a0dbdcadf7139b2fa0ca68c56e8d0205d"
+        let release = "/v1/releases/" + pin
+        let unknown = "/v1/releases/sha256:" + (repeat("0", 64) ?: "")
+        let bundle = andThen(request("GET", base, release + "/source"), fn(reply) => Bundle::verify(reply.body, pin))
+        checkAll("folder metadata and downloaded bytes identify the pinned release", [
+                containsReply(base, "GET", "/v1/packages/@demo/maths", 200, pin),
+                containsReply(base, "GET", release, 200, pin), Fixture::code(bundle) == "",
+                containsReply(base, "GET", unknown, 404, "catalog.unknown-release"),
+                containsReply(base, "GET", unknown + "/source", 404, "catalog.unknown-release"),
+                containsReply(base, "GET", release + "/other", 404, "api.not-found")
+        ])
+    }
+
+    fn readCatalog(port) = {
+        let base = "http://127.0.0.1:${port}"
+        released(base)
+        checkAll("folder registry serves verified packages and stable refusals through its native listener", [
+                containsReply(base, "GET", catalogPath, 200, "@demo/maths"),
+                containsReply(base, "GET", "/v1/packages/@demo/absent", 404, "catalog.unknown-package"),
+                containsReply(base, "POST", catalogPath, 405, "api.method-not-allowed")
+        ])
+        73
+    }
+
+    fn folder() = {
+        let settings = Config::Settings { root: "src/manager/cli/e2e/sample-registry", address: "127.0.0.1", port: 35000 + random() % 10000 }
+        check("folder listener returns callback status", 73, Server::withListener(settings, fn() => readCatalog(settings.port)))
+        check("closed listener rejects new provider requests", "auth.provider-transport", Fixture::code(request("GET", "http://127.0.0.1:${settings.port}", catalogPath)))
+        check("folder listener rejects an unavailable bind address", 1, Server::withListener(settings { address: "192.0.2.1" }, fn() => 19))
+        check("closed folder listener can bind again", 19, Server::withListener(settings, fn() => 19))
+        check("missing folder prevents startup", 1, Server::withListener(settings { root: settings.root + "/missing" }, fn() => 19))
+    }
+
+    export fn serveFolder() = Native::session(fn() => ProviderNative::transport()(folder))
+}

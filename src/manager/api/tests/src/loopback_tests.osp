@@ -1,0 +1,34 @@
+namespace registry_api_tests;
+import registry_host::Host
+import registry_host::Native
+
+/// The CLI's browser handoff accepts its own redirect on loopback [PACKAGE-HOSTED-CLI-LOGIN].
+module LoopbackTests {
+    let path = "/callback?code=fixture-code&state=fixture-state"
+
+    fn quiet(_pid, _kind, text) = { let _ignored = text }
+
+    fn browser(port, redirect) = {
+        let base = "http://127.0.0.1:${port}"
+        let curl = "curl --silent --noproxy '*' --max-time 4 -o /dev/null -w '%{http_code}' "
+        spawnProcess("test \"$(" + curl + "--retry 5 --retry-connrefused --retry-max-time 8 " + base + "/favicon.ico)\" = 404 && test \"$(" + curl + Host::shellWord(base + redirect) + ")\" = 200", quiet)
+    }
+
+    fn observed(port, redirect) = andThen(browser(port, redirect), fn(pid) => {
+            let received = perform Host::Auth.callback(port)
+            let status = awaitProcess(pid)
+            let _released = cleanupProcess(pid)
+            if status == 0 { received } else { Error { message: "browser redirect failed" } }
+    })
+
+    fn roundTrips() = {
+        let port = 35000 + random() % 10000
+        let second = path + "-second"
+        let firstAttempt = spawn observed(port, path)
+        let secondAttempt = spawn observed(port + 1, second)
+        check("first login receives only its own redirect", path, await(firstAttempt) ?: "refused")
+        check("second login receives only its own redirect", second, await(secondAttempt) ?: "refused")
+    }
+
+    export fn exercise() = Native::auth()(roundTrips)
+}

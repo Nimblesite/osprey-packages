@@ -1,0 +1,64 @@
+namespace registry_tests;
+import registry::Json
+import registry::JsonRead
+import registry::PublicCatalog
+
+/// The anonymous catalog projection decodes whole or not at all [PACKAGE-HOSTED-ROUTES-CATALOG]:
+/// one well-formed projection decodes, and each hostile rewrite of one of its parts is refused.
+module PublicCatalogTests {
+    let notice = "{\"path\":\"NOTICE.md\",\"text\":\"Atlas attribution.\"}"
+    fn release(notices) = "{\"digest\":\"sha256:${repeat("a", 64) ?: ""}\",\"epoch\":1,\"ordinal\":1,\"publisherId\":\"6a1f0e8e-1c1d-4f3a-9b5e-1e2d3c4b5a71\",\"publisherName\":\"Atlas\",\"licenseExpression\":\"MIT\",\"notices\":${notices}}"
+    fn entry() = "{\"key\":\"@atlas/net\",\"summary\":\"HTTP tools\",\"keywords\":[\"http\",\"web\"],\"releases\":[${release("[${notice}]")}],\"warnings\":[]}"
+    fn projection(packages) = "{\"packages\":[${packages}]}"
+    fn rewritten(part, hostile) = projection(replace(entry(), part, hostile) ?: "")
+    fn releasesAs(hostile) = rewritten("[${release("[${notice}]")}]", hostile)
+
+    /// Each hostile projection: the one part it rewrites, and the bytes that replace it.
+    fn hostile() = [
+        ["packages not a list", "{\"packages\":{}}"],
+        ["extra top-level member", "{\"packages\":[${entry()}],\"next\":1}"],
+        ["oversized body", "{\"packages\":[],\"pad\":\"${repeat("x", 262144) ?: ""}\"}", "catalog.size"],
+        ["unparseable body", "{\"packages\":[", "json.unexpected-end@13"],
+        ["entry not an object", projection("[]")],
+        ["unscoped key", rewritten("@atlas/net", "net")],
+        ["blank summary", rewritten("HTTP tools", " ")],
+        ["keywords not a list", rewritten("[\"http\",\"web\"]", "\"http\"")],
+        ["keywords out of order", rewritten("[\"http\",\"web\"]", "[\"web\",\"http\"]")],
+        ["warnings not a list", rewritten("\"warnings\":[]", "\"warnings\":\"none\"")],
+        ["blank warning", rewritten("\"warnings\":[]", "\"warnings\":[\" \"]")],
+        ["releases not a list", releasesAs("{}")],
+        ["no releases", releasesAs("[]")],
+        ["notices not a list", rewritten("[${notice}]", "{}")],
+        ["notice not an object", rewritten("[${notice}]", "[\"NOTICE.md\"]")],
+        ["notice text not a string", rewritten("\"Atlas attribution.\"", "7")],
+        ["notice outside the legal documents", rewritten("NOTICE.md", "src/main.osp")],
+        ["dangling license operator", rewritten("\"MIT\"", "\"MIT AND\"")],
+        ["zero epoch", rewritten("\"epoch\":1", "\"epoch\":0")],
+        ["malformed digest", rewritten("sha256:", "md5:")]
+    ]
+
+    fn refusal(case) = match PublicCatalog::decode(listGet(case, 1) ?: "") {
+        Error { message } => message
+        Success => "decoded"
+    }
+
+    fn decoded() = match PublicCatalog::decode(projection(entry())) {
+        Success { value } => if length(value) == 1 { listGet(value, 0) ?: Json::Null } else { Json::Null }
+        Error => Json::Null
+    }
+
+    /// Every field of the one decoded entry and its release, read back through the accessors.
+    fn readBack() = {
+        let item = decoded()
+        let release = listGet(JsonRead::items(PublicCatalog::field(item, "releases")), 0) ?: Json::Null
+        let words = PublicCatalog::keywords(item)
+        checkAll("a well-formed projection decodes", [PublicCatalog::text(item, "key") == "@atlas/net", PublicCatalog::text(item, "summary") == "HTTP tools",
+                length(words) == 2, (listGet(words, 1) ?: "") == "web", isEmpty(PublicCatalog::keywords(PublicCatalog::field(item, "summary"))),
+                isEmpty(PublicCatalog::notices(item)), length(PublicCatalog::notices(release)) == 1, PublicCatalog::number(release, "ordinal") == 1])
+    }
+
+    export fn run() = {
+        test("public catalog: a well-formed projection decodes", readBack)
+        test("public catalog: every hostile projection is refused", fn() => forEachList(hostile(), fn(case) => check("refused: ${listGet(case, 0) ?: ""}", listGet(case, 2) ?: "catalog.invalid-projection", refusal(case))))
+    }
+}
