@@ -1,0 +1,59 @@
+namespace registry_tests;
+
+/// `lock` over a hostile root `osprey.toml`: every malformed byte sequence
+/// the TOML reader and the manifest model refuse ends the command with status
+/// 1, writes nothing, and reports the refusal's exact code and position.
+/// Implements the closed manifest grammar of [PACKAGE-MANIFEST].
+module ManifestRefusalTests {
+    let header = "[project]\nname = \"app\"\nsource_roots = [\"src\"]\n"
+
+    /// A hostile manifest and the first report line `lock` must answer it with.
+    type Refusal = { text: string, line: string }
+
+    fn refusal(text, line) = Refusal { text: text, line: line }
+
+    fn locked(text) = RegistryFixture::run([RegistryFixture::rootRead(text)], [], ["lock", "--project", RegistryFixture::project])
+
+    /// The hostile manifests whose answer differs from the one expected.
+    fn misanswered(cases) = filterList(cases, fn(c: Refusal) => {
+            let a = locked(c.text)
+            !(RegistryFixture::statusOf(a) == 1 && RegistryFixture::lineOf(a, 0) == c.line && RegistryFixture::writeLogOf(a) == "")
+    })
+
+    fn shown(cases) = join(mapList(cases, fn(c: Refusal) => "[${c.text}] => [${RegistryFixture::lineOf(locked(c.text), 0)}]"), "\n")
+
+    fn lexical() = [
+        refusal(header + "entry = \"src/main.osp\n", "toml.unterminated-string at 4:9"),
+        refusal(header + "entry = \"a\\qb\"\n", "toml.bad-escape at 4:12"),
+        refusal(header + "entry = \"a\\u12\"\n", "toml.bad-escape at 4:15"),
+        refusal(header + "entry = \"a\\U0000\"\n", "toml.bad-escape at 4:17")
+    ]
+
+    fn values() = [
+        refusal("café = 1\n" + header, "toml.non-ascii at 1:4"),
+        refusal("a$ = 1\n" + header, "toml.bad-key at 1:2"),
+        refusal("= 1\n" + header, "toml.empty-key at 1:1"),
+        refusal("x = 1_\n" + header, "toml.bad-integer at 1:5"),
+        refusal("x = 01\n" + header, "toml.bad-integer at 1:5"),
+        refusal("x = +\n" + header, "toml.unexpected-token at 1:5"),
+        refusal("x = @\n" + header, "toml.unexpected-token at 1:5"),
+        refusal(header + "name = \"again\"\n", "toml.duplicate-key at 4:1")
+    ]
+
+    fn tables() = [
+        refusal("a = 1\n[a.b]\n" + header, "toml.not-a-table at 2:1"),
+        refusal("a = 1\n[[a]]\n" + header, "toml.not-a-table at 2:1"),
+        refusal("a = 1\na.b = 2\n" + header, "toml.not-a-table at 2:1"),
+        refusal("[a]\nb = 1\n[a.b.c]\n" + header, "toml.not-a-table at 3:1"),
+        refusal("[[a]]\n[a]\n" + header, "toml.not-a-table at 2:1")
+    ]
+
+    fn refusedAll(label, cases) = check(label, "", shown(misanswered(cases)))
+
+    /// Every malformed-manifest case.
+    export fn run() = testCases([
+            { name: "manifest: lexical refusals", work: fn() => refusedAll("lexically malformed manifests misanswered", lexical()) },
+            { name: "manifest: value refusals", work: fn() => refusedAll("malformed keys and values misanswered", values()) },
+            { name: "manifest: table refusals", work: fn() => refusedAll("conflicting tables misanswered", tables()) }
+    ])
+}
