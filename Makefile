@@ -46,7 +46,7 @@ ci: build _lint
 	rm -rf target/coverage
 	$(MAKE) _test_registry REGISTRY_COVERAGE=target/coverage
 	$(MAKE) _registry-website-check
-	$(MAKE) _hunt _release-proofs
+	$(MAKE) _release-proofs
 	node scripts/coverage.mjs . target/coverage/*.json
 
 # _release-proofs: Check release byte predicates from emitted LLVM IR with Osprey IR-to-Lean.

@@ -2,7 +2,7 @@ name: CI
 
 # The package manager builds with the released Osprey toolchain at the tag pinned in scripts/osprey-toolchain.sh
 # (make _toolchain lays it into target/osprey) [REPO-SPLIT]. Three phases, each once:
-#   1. checks + build, in parallel: analysis (format, lint, deslop, infra), hunt and proofs, and the
+#   1. checks + build, in parallel: analysis (format, lint, deslop, infra), proofs, and the
 #      build that caches the package client and hosted fixtures as an artifact;
 #   2. tests with coverage, in parallel groups on those artifacts;
 #   3. the coverage gate, which reads reports only.
@@ -26,7 +26,7 @@ env:
   NODE_VERSION: "24"
 
 jobs:
-  # Phase 1: analysis, hunt and build run side by side.
+  # Phase 1: analysis, proofs and build run side by side.
   analysis:
     name: Analysis
     runs-on: ubuntu-24.04
@@ -124,8 +124,8 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  hunt:
-    name: "Hunt: symbolic execution"
+  proofs:
+    name: "Proofs: release predicates"
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -135,27 +135,14 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.cache/Homebrew
             ~/.elan
-          key: hunt-${{ runner.os }}-${{ hashFiles('scripts/osprey-toolchain.sh') }}
-          restore-keys: hunt-${{ runner.os }}-
-      - name: KLEE
-        run: |
-          /home/linuxbrew/.linuxbrew/bin/brew install klee
-          echo /home/linuxbrew/.linuxbrew/bin >> "$GITHUB_PATH"
+          key: proofs-${{ runner.os }}-${{ hashFiles('scripts/osprey-toolchain.sh') }}
+          restore-keys: proofs-${{ runner.os }}-
       - name: Check the hosted release predicates with Osprey IR-to-Lean
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends elan llvm-18-tools llvm-18 mlir-18-tools
           LLVM_BIN=/usr/lib/llvm-18/bin make _release-proofs
-      - name: osprey hunt from every program entry
-        run: make _hunt
-      - if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: hunt
-          path: target/hunt/
-          retention-days: 7
 
   test-hosted:
     name: "Tests: hosted registry (PostgreSQL and Chromium)"
@@ -219,7 +206,7 @@ jobs:
   ci:
     name: CI
     if: always()
-    needs: [analysis, build, test, hunt, test-hosted, coverage]
+    needs: [analysis, build, test, proofs, test-hosted, coverage]
     runs-on: ubuntu-latest
     steps:
       - name: Require every job
@@ -227,6 +214,6 @@ jobs:
           test "${{ needs.analysis.result }}" = success
           test "${{ needs.build.result }}" = success
           test "${{ needs.test.result }}" = success
-          test "${{ needs.hunt.result }}" = success
+          test "${{ needs.proofs.result }}" = success
           test "${{ needs.test-hosted.result }}" = success
           test "${{ needs.coverage.result }}" = success

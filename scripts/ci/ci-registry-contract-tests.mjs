@@ -123,7 +123,7 @@ function withRegistryFixture(body) {
     const restoreBinaries = hosted.indexOf('chmod u+x target/osprey-pkg target/registry-tools/*/bin/DataProviderMigrate')
     assert.ok(restoreBinaries >= 0 && restoreBinaries < hosted.indexOf('make _registry-integration-verify'))
     assert.doesNotMatch(hosted, /registry-website-fixture|_registry-migration-tool/)
-    assert.match(job('ci'), /needs: \[analysis, build, test, hunt, test-hosted, coverage\]/)
+    assert.match(job('ci'), /needs: \[analysis, build, test, proofs, test-hosted, coverage\]/)
     assert.match(job('ci'), /if: always\(\)/)
   })
 
@@ -141,12 +141,12 @@ function withRegistryFixture(body) {
     assert.doesNotMatch(readFileSync('Makefile', 'utf8'), /--no-warnings/, 'no build silences warnings')
   })
 
-  test('osprey hunt runs once from every program entry under its app\'s strategy in phase 1', () => {
-    const hunt = job('hunt')
-    assert.doesNotMatch(hunt, /needs:/)
-    assert.doesNotMatch(hunt, /matrix/)
-    assert.ok(hunt.includes('run: make _hunt\n'))
-    assert.match(job('ci'), /needs\.hunt\.result/)
+  test('release proofs gate phase 1; osprey hunt stays a local target until the toolchain ships its KLEE runtime', () => {
+    const proofs = job('proofs')
+    assert.doesNotMatch(proofs, /needs:/)
+    assert.ok(proofs.includes('make _release-proofs'))
+    assert.match(job('ci'), /needs\.proofs\.result/)
+    assert.doesNotMatch(readFileSync(workflow, 'utf8'), /make _hunt|klee/i, 'CI runs no hunt')
     assert.match(readFileSync(recipes, 'utf8'), /^HUNT_PROGRAMS = cli:\$\(CLI_MEMORY\) api:\$\(API_MEMORY\) api\/hosted:\$\(API_MEMORY\) api\/scan:\$\(API_MEMORY\) api\/collect:\$\(API_MEMORY\)$/m)
     assert.ok(makeRecipe('_hunt').some((line) => line.includes('$(OSPREY) hunt src/manager/$$p --memory=$$memory')))
   })
