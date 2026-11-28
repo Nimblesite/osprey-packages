@@ -276,6 +276,7 @@ Governed by the Organization Package Governance spec and `src/manager/ops/supaba
 
 From the registry security review of 2026-11-29. The fixed findings are now spec rules in [PACKAGE-HOSTED-PUBLISH-FLOW], [PACKAGE-HOSTED-PUBLISH], [PACKAGE-HOSTED-RELEASE], [PACKAGE-SECURITY-SCAN-APPROVAL] and [PACKAGE-SECURITY-SCAN-VERDICT].
 
+- [x] Isolate each CLI login callback in a private per-attempt directory and keep waiting after unrelated requests. The former shared callback file allowed concurrent attempts to overwrite one another, and a browser favicon request could consume the wait [PACKAGE-HOSTED-CLI-LOGIN].
 - [x] Recheck the renewed catalog row against the API clock. A stale refresh reply previously passed parsing and could be served once after expiry despite the database reader independently enforcing its own clock. The memo regression covers an expiry equal to the request time and recovery on the next fresh read [PACKAGE-HOSTED-ROUTES-CATALOG].
 - [ ] Require an independently issued GitHub verification record for the same repository ID and account when the repository binding row is first inserted. Today the insert policy trusts the API's `HostedLogin.bound` check. Add a disposable-database regression that inserts without the record and is refused [PACKAGE-HOSTED-PUBLISH-FLOW].
 - [ ] Verify the publisher's WebAuthn signature over the exact intent in the database-backed publication journey before enabling public writes. Today the request path carries no independent signature evidence [PACKAGE-HOSTED-PUBLISH-FLOW] [PACKAGE-PUBLISH].

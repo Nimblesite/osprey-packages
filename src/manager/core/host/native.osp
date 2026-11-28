@@ -130,58 +130,71 @@ module Native {
         get base path => fetched(base, path)
     }
 
-    let callbackFile = ".osprey/login-callback"
     let callbackPolls = 480
     let pollMs = 250
 
-    /// The loopback page of the CLI login: it records the request path for
-    /// `awaited` and tells the person to return to the terminal. The listener
-    /// calls a named function, so the path reaches the waiting command
-    /// through a private file rather than a closure.
-    export fn callbackReply(_method, path, _headers, _body) = {
-        let _recorded = writeFile(callbackFile, path)
-        HttpResponse {
-            status: 200,
-            headers: "Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\n",
-            contentType: "text/plain; charset=utf-8",
-            streamFd: -1,
-            isComplete: true,
-            partialBody: "Signed in. Return to the terminal.\n"
+    fn browserReply(status, body) = HttpResponse {
+        status: status,
+        headers: "Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\n",
+        contentType: "text/plain; charset=utf-8",
+        streamFd: -1,
+        isComplete: true,
+        partialBody: body
+    }
+
+    fn shellStatus(command) = status(spawnProcess(command, quiet))
+
+    fn saveCallback(dir, path) = {
+        let stage = dir + "/pending"
+        match writeFile(stage, path) {
+            Error => browserReply(503, "")
+            Success => if shellStatus("mv -- " + Host::shellWord(stage) + " " + Host::shellWord(dir + "/redirect")) == 0 {
+                browserReply(200, "Return to the terminal to finish signing in.\n")
+            } else { browserReply(503, "") }
         }
     }
 
-    fn polled(i) = match readFile(callbackFile) {
-        Success { value } => Success { value: value }
-        Error => if i >= callbackPolls { Error { message: "auth.cli-timeout" } } else { pollAfterSleep(i) }
-    }
+    fn claimCallback(dir, path) = if shellStatus("mkdir -- " + Host::shellWord(dir + "/claim")) == 0 {
+        saveCallback(dir, path)
+    } else { browserReply(409, "") }
 
-    fn pollAfterSleep(i) = {
+    fn acceptCallback(dir, method, path) = if method == "GET" && startsWith(path, Host::loginCallbackPath + "?") {
+        claimCallback(dir, path)
+    } else { browserReply(404, "") }
+
+    fn pollAfterSleep(file, remaining) = {
         sleep(pollMs)
-        polled(i + 1)
+        polled(file, remaining - 1)
     }
 
-    fn forgotten() = pathOk("rm -f --", callbackFile, "host.remove")
-
-    fn awaited(server) = {
-        let path = polled(0)
-        let _stopped = httpStopServer(server) ?: -1
-        let _removed = forgotten()
-        path
+    fn polled(file, remaining) -> Result<string, string> = match readFile(file) {
+        Success { value } => Success { value: value }
+        Error => if remaining == 0 { Error { message: "auth.cli-timeout" } } else { pollAfterSleep(file, remaining) }
     }
 
-    fn listened(server) = match httpListen(server, callbackReply) {
-        Success => awaited(server)
+    fn listenForCallback(port, dir) = match httpCreateServer(port, "127.0.0.1") {
         Error { message } => Error { message: "auth.cli-port: ${message}" }
+        Success { value } => {
+            let server = value
+            let answer = match httpListen(server, fn(method, path, _headers, _body) => acceptCallback(dir, method, path)) {
+                Success => polled(dir + "/redirect", callbackPolls)
+                Error { message } => Error { message: "auth.cli-port: ${message}" }
+            }
+            let _closed = httpStopServer(server)
+            answer
+        }
     }
 
-    /// Wait up to two minutes for one browser redirect to `127.0.0.1:port`.
+    fn inPrivateDirectory(port, dir) = {
+        let answer = listenForCallback(port, dir)
+        if shellStatus("rm -rf -- " + Host::shellWord(dir)) == 0 { answer } else { Error { message: "auth.cli-cleanup" } }
+    }
+
+    /// Atomic exclusive creation prevents a collision from sharing another callback's directory.
     fn awaitCallback(port) = {
-        let _ready = pathOk("mkdir -p", ".osprey", "host.mkdir")
-        let _stale = forgotten()
-        match httpCreateServer(port, "127.0.0.1") {
-            Success { value } => listened(value)
-            Error { message } => Error { message: "auth.cli-port: ${message}" }
-        }
+        let dir = "/tmp/osprey-login-${random()}-${random()}"
+        if shellStatus("mkdir -m 700 -- " + Host::shellWord(dir)) == 0 { inPrivateDirectory(port, dir) }
+        else { Error { message: "auth.cli-storage" } }
     }
 
     /// Auth answered by the runtime HTTP client and a one-shot loopback listener.
