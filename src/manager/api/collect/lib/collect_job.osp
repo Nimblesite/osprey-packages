@@ -29,12 +29,20 @@ module CollectJob {
         andThen(Bundle::encode(release), fn(bytes) => andThen(perform Inputs.quarantine(id, digest, bytes), fn(_) => submitted(id, doc, digest)))
     }
 
+    fn authorizedFiles(repository, doc, commit) = {
+        let account = field(doc, "bindingAccount")
+        if !Forge::repositoryOk(account) { refused() }
+        else { andThen(perform Forge::Repository.admin(repository, account), fn(admin) =>
+                if admin { perform Forge::Repository.files(repository, field(doc, "branch"), commit, field(doc, "subdirectory")) }
+                else { Error { message: "publication.repository-authority" } }) }
+    }
+
     fn collect(doc) = {
         let id = field(doc, "id")
         let commit = field(doc, "commit")
         let repository = field(doc, "repositoryId")
         if !Bytes::canonicalUuid(id) || !Forge::commitOk(commit) || !Forge::repositoryOk(repository) { refused() }
-        else { andThen(perform Forge::Repository.files(repository, field(doc, "branch"), commit, field(doc, "subdirectory")), fn(files) =>
+        else { andThen(authorizedFiles(repository, doc, commit), fn(files) =>
                 andThen(ReleaseFiles::assemble(field(doc, "dir"), files), fn(release) => frozen(id, doc, release))) }
     }
 

@@ -199,6 +199,32 @@ DO $$ BEGIN
     RAISE EXCEPTION 'valid publisher could not reserve the version after denied attempts';
   END IF;
 END $$;
+-- Existing bindings have no account until their original administrator confirms the exact tuple.
+RESET SESSION AUTHORIZATION;
+DELETE FROM registry.repository_binding_accounts WHERE package_id=md5('pkg')::uuid;
+SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
+DO $$ BEGIN
+  IF registry.pending_release_intent() IS NOT NULL THEN RAISE EXCEPTION 'unconfirmed binding reached collector'; END IF;
+END $$;
+SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
+SELECT pg_temp.require_denied($q$INSERT INTO registry.repository_binding_accounts VALUES (md5('pkg')::uuid,'999')$q$);
+DO $$ BEGIN
+  IF registry.account_listing()::jsonb->'packages'->0->>'bound' IS DISTINCT FROM 'false' THEN
+    RAISE EXCEPTION 'original binder cannot see that account confirmation is needed'; END IF;
+  IF registry.bind_repository(md5('pkg')::uuid,43,'main','') IS NOT NULL
+     OR registry.bind_repository(md5('pkg')::uuid,42,'other','') IS NOT NULL
+     OR registry.bind_repository(md5('pkg')::uuid,42,'main','other') IS NOT NULL
+     OR registry.bind_repository(md5('pkg')::uuid,42,'main','') IS DISTINCT FROM md5('pkg')::uuid
+     OR registry.bind_repository(md5('pkg')::uuid,42,'main','') IS NOT NULL
+    THEN RAISE EXCEPTION 'incorrect legacy binding confirmation'; END IF;
+  IF registry.account_listing()::jsonb->'packages'->0->>'bound' IS DISTINCT FROM 'true' THEN
+    RAISE EXCEPTION 'exact binding confirmation missing from account listing'; END IF;
+END $$;
+SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
+DO $$ BEGIN
+  IF registry.pending_release_intent()::jsonb->>'bindingAccount' IS DISTINCT FROM '123' THEN
+    RAISE EXCEPTION 'collector did not receive original administrator account'; END IF;
+END $$;
 ROLLBACK TO intent_authority;
 RELEASE SAVEPOINT intent_authority;
 \ir review_isolation.sql

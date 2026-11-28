@@ -224,6 +224,8 @@ This is the only way a package version enters the public registry: the website, 
 8. **Approve.** A release reviewer approves that exact version and digest `[PACKAGE-SECURITY-SCAN-APPROVAL]`.
 9. **Publish.** Only the eligibility writer projects the proved release into the public catalog. Installers verify the same digest.
 
+The collector obtains the binding administrator’s numeric GitHub account from the database and checks its current administration of the bound repository before reading the commit. An absent account, refusal or unavailable forge leaves the intent pending. The original administrator can confirm an older binding through the same binding operation for the exact repository, branch and subdirectory.
+
 The registry rechecks the App installation, the repository's stable owner and ID, branch reachability and the publisher's grant before the fetch and again before publishing. Uninstalling the App, transferring or deleting the repository, or revoking the grant stops the release.
 
 ```mermaid

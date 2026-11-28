@@ -222,6 +222,41 @@ tables:
         - { name: member_sees_repository, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = package_repositories.package_id)" }
         - { name: collector_repositories, permissive: true, operations: [Select], roles: [registry_publication_collector], using: "current_setting('session_authorization') = 'registry_publication_collector'" }
 
+  # The exact GitHub account from the binding administrator's verified session.
+  # The collector independently checks this account against GitHub before reading source.
+  - name: repository_binding_accounts
+    schema: registry
+    columns:
+      - { name: package_id, type: Uuid, isNullable: false }
+      - { name: github_account, type: Text, isNullable: false, checkConstraint: "github_account ~ '^[1-9][0-9]{0,18}$'" }
+    primaryKey: { columns: [package_id] }
+    foreignKeys:
+      - { columns: [package_id], referencedSchema: registry, referencedTable: package_repositories, referencedColumns: [package_id], onDelete: Cascade }
+    rowLevelSecurity:
+      enabled: true
+      forced: true
+      policies:
+        - name: binder_records_account
+          permissive: true
+          operations: [Insert]
+          roles: [registry_session_runtime]
+          withCheck: >-
+            current_setting('session_authorization')='registry_session_runtime'
+            AND github_account=current_setting('registry.session_provider')
+            AND EXISTS (SELECT 1 FROM registry.package_repositories r WHERE r.package_id = repository_binding_accounts.package_id
+            AND r.bound_by = registry.review_session_principal()
+            AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = r.package_id AND p.state = 'active'
+            AND EXISTS (SELECT 1 FROM registry.memberships m WHERE m.id = p.admin_membership_id AND m.state = 'active' AND m.principal_id = r.bound_by)))
+        - name: binder_reads_own_account
+          permissive: true
+          operations: [Select]
+          roles: [registry_session_runtime]
+          using: >-
+            current_setting('session_authorization')='registry_session_runtime'
+            AND EXISTS (SELECT 1 FROM registry.package_repositories r WHERE r.package_id = repository_binding_accounts.package_id
+            AND r.bound_by = registry.review_session_principal())
+        - { name: collector_binding_accounts, permissive: true, operations: [Select], roles: [registry_publication_collector], using: "current_setting('session_authorization')='registry_publication_collector'" }
+
   # [PACKAGE-HOSTED-PUBLISH-FLOW] step 3: a publisher names one commit of the bound repository for one version.
   # The collector fetches it; the frozen submission reuses the intent's id.
   - name: release_intents
@@ -790,6 +825,8 @@ grants:
   - { schema: registry, target: Table, objectName: memberships, privileges: [INSERT], roles: [registry_session_runtime] }
   - { schema: registry, target: Table, objectName: packages, privileges: [INSERT], roles: [registry_session_runtime] }
   - { schema: registry, target: Table, objectName: package_permissions, privileges: [SELECT, INSERT], roles: [registry_session_runtime] }
+  - { schema: registry, target: Table, objectName: repository_binding_accounts, privileges: [SELECT, INSERT], roles: [registry_session_runtime] }
+  - { schema: registry, target: Table, objectName: repository_binding_accounts, privileges: [SELECT], roles: [registry_publication_collector] }
   - { schema: registry, target: Table, objectName: package_repositories, privileges: [SELECT, INSERT], roles: [registry_session_runtime] }
   - { schema: registry, target: Table, objectName: release_intents, privileges: [SELECT, INSERT], roles: [registry_session_runtime] }
   - { schema: registry, target: Table, objectName: package_repositories, privileges: [SELECT], roles: [registry_publication_collector] }
@@ -1163,7 +1200,10 @@ functions:
         IF me IS NULL OR NOT EXISTS (SELECT FROM registry.packages p JOIN registry.memberships m ON m.id=p.admin_membership_id
         WHERE p.id=pkg AND p.state='active' AND m.state='active' AND m.principal_id=me) THEN RETURN NULL; END IF;
         INSERT INTO registry.package_repositories(package_id,repository_id,branch,subdirectory,bound_by,bound_at)
-        VALUES (pkg,repo,repo_branch,repo_subdirectory,me,statement_timestamp());
+        VALUES (pkg,repo,repo_branch,repo_subdirectory,me,statement_timestamp()) ON CONFLICT (package_id) DO NOTHING;
+        IF NOT FOUND AND NOT EXISTS (SELECT FROM registry.package_repositories r WHERE r.package_id=pkg
+        AND r.repository_id=repo AND r.branch=repo_branch AND r.subdirectory=repo_subdirectory AND r.bound_by=me) THEN RETURN NULL; END IF;
+        INSERT INTO registry.repository_binding_accounts(package_id,github_account) VALUES (pkg,current_setting('registry.session_provider'));
         RETURN pkg;
       EXCEPTION WHEN unique_violation THEN RETURN NULL;
       END
@@ -1213,9 +1253,10 @@ functions:
     executeRoles: [registry_publication_collector]
     body: >-
       SELECT json_build_object('id',i.id,'packageId',i.package_id,'publisherId',i.publisher_id,'repositoryId',i.repository_id::text,
-      'branch',r.branch,'subdirectory',r.subdirectory,'commit',i.commit_sha,'epoch',i.epoch::text,'ordinal',i.ordinal::text,
+      'bindingAccount',b.github_account,'branch',r.branch,'subdirectory',r.subdirectory,'commit',i.commit_sha,'epoch',i.epoch::text,'ordinal',i.ordinal::text,
       'dir','@'||o.handle||'/'||p.name||'/'||i.epoch||'.'||i.ordinal)::text
       FROM registry.release_intents i JOIN registry.package_repositories r ON r.package_id=i.package_id AND r.repository_id=i.repository_id
+      JOIN registry.repository_binding_accounts b ON b.package_id=r.package_id
       JOIN registry.packages p ON p.id=i.package_id JOIN registry.organizations o ON o.id=p.organization_id
       WHERE registry.can_submit_version(i.publisher_id,i.package_id) AND NOT registry.intent_is_frozen(i.id,i.publisher_id)
       ORDER BY i.requested_at,i.id LIMIT 1
@@ -1232,7 +1273,7 @@ functions:
       FROM registry.organizations o WHERE o.state='active'),'[]'::json),
       'packages',COALESCE((SELECT json_agg(json_build_object('id',p.id,'key','@'||o.handle||'/'||p.name,'organizationId',o.id,
       'epoch',v.epoch,'nextOrdinal',COALESCE((SELECT max(i.ordinal) FROM registry.release_intents i WHERE i.package_id=p.id AND i.epoch=v.epoch),0)+1,
-      'bound',r.package_id IS NOT NULL,'repositoryId',r.repository_id::text,'branch',r.branch,'subdirectory',r.subdirectory) ORDER BY o.handle,p.name)
+      'bound',r.package_id IS NOT NULL AND (r.bound_by<>registry.review_session_principal() OR EXISTS (SELECT FROM registry.repository_binding_accounts b WHERE b.package_id=r.package_id)),'repositoryId',r.repository_id::text,'branch',r.branch,'subdirectory',r.subdirectory) ORDER BY o.handle,p.name)
       FROM registry.packages p JOIN registry.organizations o ON o.id=p.organization_id
       LEFT JOIN registry.package_repositories r ON r.package_id=p.id
       CROSS JOIN LATERAL (SELECT COALESCE(max(i.epoch),1) AS epoch FROM registry.release_intents i WHERE i.package_id=p.id) v
