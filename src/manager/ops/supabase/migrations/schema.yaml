@@ -1134,17 +1134,21 @@ functions:
     volatility: volatile
     executeRoles: [registry_scan_worker]
     body: >-
-      WITH candidate AS (
-      SELECT j.id FROM registry.review_submissions j LEFT JOIN registry.scan_claims prior ON prior.submission_id=j.id
+      WITH candidate AS MATERIALIZED (
+      SELECT j.id,prior.ticket FROM registry.review_submissions j LEFT JOIN registry.scan_claims prior ON prior.submission_id=j.id
       WHERE (requested IS NULL OR j.id=requested)
       AND NOT EXISTS (SELECT FROM registry.review_scans s WHERE s.submission_id=j.id)
       AND (prior.expires_at IS NULL OR prior.expires_at<=statement_timestamp())
       ORDER BY prior.expires_at NULLS FIRST,j.epoch,j.ordinal,j.id LIMIT 1),
-      claimed AS (
-      INSERT INTO registry.scan_claims AS c (submission_id,ticket,expires_at)
-      SELECT id,gen_random_uuid(),statement_timestamp()+interval '5 minutes' FROM candidate
-      ON CONFLICT (submission_id) DO UPDATE SET ticket=excluded.ticket,expires_at=excluded.expires_at
-      WHERE c.expires_at<=statement_timestamp() RETURNING submission_id,ticket)
+      created AS (
+      INSERT INTO registry.scan_claims(submission_id,ticket,expires_at)
+      SELECT id,gen_random_uuid(),statement_timestamp()+interval '5 minutes' FROM candidate WHERE ticket IS NULL
+      ON CONFLICT (submission_id) DO NOTHING RETURNING submission_id,ticket),
+      renewed AS (
+      UPDATE registry.scan_claims c SET ticket=gen_random_uuid(),expires_at=statement_timestamp()+interval '5 minutes'
+      FROM candidate WHERE c.submission_id=candidate.id AND c.ticket=candidate.ticket AND c.expires_at<=statement_timestamp()
+      RETURNING c.submission_id,c.ticket),
+      claimed AS (SELECT * FROM created UNION ALL SELECT * FROM renewed)
       SELECT json_build_object('id',submission_id,'ticket',ticket)::text FROM claimed
 
   - schema: registry
