@@ -193,9 +193,10 @@ function withRegistryFixture(body) {
     const at = (pattern) => lines.findIndex((line) => pattern.test(line))
     const cleared = at(/rm -rf target\/coverage\b/)
     const suites = at(/_test_registry REGISTRY_COVERAGE=target\/coverage/)
+    const hosted = at(/_registry-integration-check REGISTRY_COVERAGE=target\/coverage/)
     const gate = at(/node scripts\/coverage\.mjs \. target\/coverage\/\*\.json/)
-    for (const [name, index] of Object.entries({ cleared, suites, gate })) assert.ok(index >= 0, `make ci must run: ${name}`)
-    assert.ok(cleared < suites && suites < gate, 'stale reports are cleared, the suites report, then the gate reads them')
+    for (const [name, index] of Object.entries({ cleared, suites, hosted, gate })) assert.ok(index >= 0, `make ci must run: ${name}`)
+    assert.ok(cleared < suites && suites < gate && hosted < gate, 'stale reports are cleared, the native and hosted suites report, then the gate reads them')
     assert.equal(gate, Math.max(...lines.map((line, i) => (/node |\$\(MAKE\)|make /.test(line) ? i : -1))), 'the coverage gate is the last step of make ci')
   })
 

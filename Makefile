@@ -45,7 +45,7 @@ canary: $(TOOLCHAIN)
 ci: build _lint
 	rm -rf target/coverage
 	$(MAKE) _test_registry REGISTRY_COVERAGE=target/coverage
-	$(MAKE) _registry-website-check
+	$(MAKE) _registry-integration-check REGISTRY_COVERAGE=target/coverage
 	$(MAKE) _release-proofs
 	node scripts/coverage.mjs . target/coverage/*.json
 
@@ -299,10 +299,7 @@ _registry-hosted-image _registry-hosted-image-push:
 _registry-hosted-image-check: _registry-hosted-image
 	node scripts/packages/check-registry-hosted-image.mjs "$(REGISTRY_HOSTED_IMAGE)"
 
-.PHONY: _registry-website _registry-website-fixture _registry-website-check
-# _registry-website-check: Build an isolated Pages artifact and exercise its publisher flow in Chromium.
-_registry-website-check: _registry-website-fixture
-	node scripts/packages/test-registry-preview.cjs --built-hosted-account
+.PHONY: _registry-website _registry-website-fixture
 
 _registry-website-fixture: export REGISTRY_API_ORIGIN = https://api.example.test
 _registry-website-fixture: export REGISTRY_CONTENT_ORIGIN = https://content.example.test
