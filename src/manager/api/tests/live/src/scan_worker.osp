@@ -77,22 +77,25 @@ module ScanWorkerTests {
     }
 
     fn competingClaims(id) = {
-        let take = "BEGIN; SELECT registry.claim_pending_scan('${id}')::jsonb->>'ticket'; SELECT pg_sleep(0.2); COMMIT;"
-        let client = Ownership::psql("registry_scan_worker") + " -c " + Host::shellWord(take)
-        let race = Ownership::run("{ " + client + " & first=$!; " + client + " & second=$!; wait \"$first\" && wait \"$second\"; }")
+        let race = Ownership::run("scripts/packages/test-concurrent-scan-claims.sh " + Host::shellWord(id))
         let ticket = trim(race.stdout)
         race.status == 0 && Bytes::canonicalUuid(ticket) && CatalogWriter::answers("SELECT ticket FROM registry.scan_claims WHERE submission_id='${id}'", ticket)
     }
 
     export fn run(seed) = {
         let setup = CatalogWriter::sql("SET search_path=registry,pg_catalog;" + seed).status == 0
-        checkAll("frozen collector jobs reach the real scanner and preserve publisher standing", [
-                setup, scenario(1, "accepted", job(1)), scenario(2, "[\"blocked capability\"]", job(2)),
-                scenario(3, "invalid", "pending"), scenario(4, "unavailable", "pending"), scenario(5, "accepted", "pending"),
-                refusesInactiveAgent(6, "UPDATE registry.scan_configuration SET agent_revision=replace(agent_revision,'11111111-','22222222-')"),
-                refusesInactiveAgent(7, "DELETE FROM registry.scan_configuration"),
-                submit(8, "sha256:" + (repeat("8", 64) ?: "")) && competingClaims(job(8)),
-                (scanned(job(1), "", "", "unavailable") ?: "") == job(1),
+        checkAll("collector fixture is installed", [setup])
+        checkAll("accepted source records a scan receipt", [scenario(1, "accepted", job(1))])
+        checkAll("rejected source records its reasons", [scenario(2, "[\"blocked capability\"]", job(2))])
+        checkAll("malformed verdict stays pending", [scenario(3, "invalid", "pending")])
+        checkAll("unavailable agent leaves the source pending", [scenario(4, "unavailable", "pending")])
+        checkAll("noncanonical bundle stays pending", [scenario(5, "accepted", "pending")])
+        checkAll("rotated scan policy refuses the old agent", [refusesInactiveAgent(6, "UPDATE registry.scan_configuration SET agent_revision=replace(agent_revision,'11111111-','22222222-')")])
+        checkAll("absent scan policy refuses a decision", [refusesInactiveAgent(7, "DELETE FROM registry.scan_configuration")])
+        checkAll("concurrent scanner connections acquire exactly one matching ticket", [
+                submit(8, "sha256:" + (repeat("8", 64) ?: "")) && competingClaims(job(8))])
+        checkAll("completed scan retry reuses its receipt", [(scanned(job(1), "", "", "unavailable") ?: "") == job(1)])
+        checkAll("scan outcomes preserve release and publisher standing", [
                 CatalogWriter::answers("SELECT count(*)=2 AND count(*) FILTER(WHERE verdict='accepted')=1 AND count(*) FILTER(WHERE verdict='[\"blocked capability\"]')=1 FROM registry.review_scans", "t"),
                 CatalogWriter::answers("SELECT (SELECT count(*) FROM registry.releases)=0 AND (SELECT count(*) FROM registry.release_approvals)=0 AND (SELECT count(*) FROM registry.package_permissions WHERE state='active')=2 AND (SELECT count(*) FROM registry.principals WHERE state='active')=3", "t")
         ])
