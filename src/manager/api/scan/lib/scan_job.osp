@@ -1,7 +1,6 @@
 namespace registry_scan;
 import registry::Bytes
 import registry::Digests
-import registry::Json
 import registry::JsonRead
 import registry_host::Database
 
@@ -15,34 +14,30 @@ module ScanJob {
     }
 
     fn query(statement, values) = perform Inputs.query(Database::scanScript(statement, values))
-    fn field(doc, name) = JsonRead::text(JsonRead::field(doc, name))
     fn byId(routine, id) = query(Database::routine(routine, ["uuid"]), [id])
     fn receipt(id, ticket, revision, result) = andThen(query(Database::routine("record_scan", ["uuid", "uuid", "", ""]),
             [id, ticket, revision, result]), fn(row) => if row == id { Success { value: id } } else { Error { message: "publication.scan-lease" } })
 
     fn review(id, ticket, doc, config) = {
-        let revision = field(config, "agentRevision")
-        let configId = field(config, "configId")
+        let revision = JsonRead::textOf(config, "agentRevision")
+        let configId = JsonRead::textOf(config, "configId")
         let selected = configId + "@" + revision
-        if !Bytes::canonicalUuid(configId) || field(doc, "agentRevision") != selected { Error { message: "publication.scan-config" } }
-        else { andThen(Digests::parse(field(doc, "digest")), fn(digest) =>
-                andThen(perform Inputs.bundle(id, digest), fn(bytes) => PublicationScan::run(field(doc, "dir"), digest, bytes,
-                        fn(source) => PublicationScan::nap(configId, revision, field(config, "apiKey"), source),
+        if !Bytes::canonicalUuid(configId) || JsonRead::textOf(doc, "agentRevision") != selected { Error { message: "publication.scan-config" } }
+        else { andThen(Digests::parse(JsonRead::textOf(doc, "digest")), fn(digest) =>
+                andThen(perform Inputs.bundle(id, digest), fn(bytes) => PublicationScan::run(JsonRead::textOf(doc, "dir"), digest, bytes,
+                        fn(source) => PublicationScan::nap(configId, revision, JsonRead::textOf(config, "apiKey"), source),
                         fn(result) => receipt(id, ticket, selected, result)))) }
     }
 
-    fn document(raw) = match Json::parse(raw) {
-        Success { value } => Success { value: value }
-        Error => Error { message: "publication.scan-input" }
-    }
+    fn document(raw) = JsonRead::parsed(raw, "publication.scan-input")
 
     fn process(id, ticket) = andThen(byId("frozen_scan_job", id), fn(raw) =>
         andThen(document(raw), fn(doc) => andThen(perform Inputs.settings(), fn(settings) =>
                 andThen(document(settings), fn(config) => review(id, ticket, doc, config)))))
 
     fn claimed(raw) = andThen(document(raw), fn(claim) => {
-            let id = field(claim, "id")
-            let ticket = field(claim, "ticket")
+            let id = JsonRead::textOf(claim, "id")
+            let ticket = JsonRead::textOf(claim, "ticket")
             if !Bytes::canonicalUuid(id) || !Bytes::canonicalUuid(ticket) { Error { message: "publication.scan-lease" } }
             else { process(id, ticket) }
     })
@@ -59,10 +54,10 @@ module ScanJob {
         fn(row) => if row == id { Success { value: id } } else { Error { message: "publication.release-refused" } })
 
     fn release(doc) = {
-        let id = field(doc, "id")
+        let id = JsonRead::textOf(doc, "id")
         if !Bytes::canonicalUuid(id) { Error { message: "publication.release-job" } }
-        else { andThen(Digests::parse(field(doc, "digest")), fn(digest) => andThen(perform Inputs.bundle(id, digest), fn(bytes) =>
-                    andThen(PublicationScan::listed(field(doc, "dir"), digest, bytes), fn(found) =>
+        else { andThen(Digests::parse(JsonRead::textOf(doc, "digest")), fn(digest) => andThen(perform Inputs.bundle(id, digest), fn(bytes) =>
+                    andThen(PublicationScan::listed(JsonRead::textOf(doc, "dir"), digest, bytes), fn(found) =>
                         andThen(perform Inputs.store(digest, bytes), fn(_stored) => published(id, found))))) }
     }
 
