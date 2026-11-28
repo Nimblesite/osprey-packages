@@ -1,7 +1,6 @@
 namespace registry_collect;
 import registry::Bundle
 import registry::Bytes
-import registry::Json
 import registry::JsonRead
 import registry::Release
 import registry::ReleaseFiles
@@ -18,11 +17,10 @@ module CollectJob {
     }
 
     fn query(statement, values) = perform Inputs.query(Database::collectorScript(statement, values))
-    fn field(doc, name) = JsonRead::text(JsonRead::field(doc, name))
     fn refused() = Error { message: "publication.collect-intent" }
 
     fn submitted(id, doc, digest) = andThen(query(Database::routine("submit_frozen_version", ["uuid", "uuid", "bigint", "bigint", "", "uuid"]),
-            [id, field(doc, "packageId"), field(doc, "epoch"), field(doc, "ordinal"), digest, field(doc, "publisherId")]), fn(_) => Success { value: id })
+            [id, JsonRead::textOf(doc, "packageId"), JsonRead::textOf(doc, "epoch"), JsonRead::textOf(doc, "ordinal"), digest, JsonRead::textOf(doc, "publisherId")]), fn(_) => Success { value: id })
 
     fn frozen(id, doc, release) = {
         let digest = Release::digestOf(release)
@@ -30,26 +28,23 @@ module CollectJob {
     }
 
     fn authorizedFiles(repository, doc, commit) = {
-        let account = field(doc, "bindingAccount")
+        let account = JsonRead::textOf(doc, "bindingAccount")
         if !Forge::repositoryOk(account) { refused() }
         else { andThen(perform Forge::Repository.admin(repository, account), fn(admin) =>
-                if admin { perform Forge::Repository.files(repository, field(doc, "branch"), commit, field(doc, "subdirectory")) }
+                if admin { perform Forge::Repository.files(repository, JsonRead::textOf(doc, "branch"), commit, JsonRead::textOf(doc, "subdirectory")) }
                 else { Error { message: "publication.repository-authority" } }) }
     }
 
     fn collect(doc) = {
-        let id = field(doc, "id")
-        let commit = field(doc, "commit")
-        let repository = field(doc, "repositoryId")
+        let id = JsonRead::textOf(doc, "id")
+        let commit = JsonRead::textOf(doc, "commit")
+        let repository = JsonRead::textOf(doc, "repositoryId")
         if !Bytes::canonicalUuid(id) || !Forge::commitOk(commit) || !Forge::repositoryOk(repository) { refused() }
         else { andThen(authorizedFiles(repository, doc, commit), fn(files) =>
-                andThen(ReleaseFiles::assemble(field(doc, "dir"), files), fn(release) => frozen(id, doc, release))) }
+                andThen(ReleaseFiles::assemble(JsonRead::textOf(doc, "dir"), files), fn(release) => frozen(id, doc, release))) }
     }
 
-    fn document(raw) = match Json::parse(raw) {
-        Success { value } => Success { value: value }
-        Error => refused()
-    }
+    fn document(raw) = JsonRead::parsed(raw, "publication.collect-intent")
 
     /// Freeze one waiting release intent: its id, or "idle" when none waits.
     export fn run() = andThen(query("SELECT registry.pending_release_intent()", []),
