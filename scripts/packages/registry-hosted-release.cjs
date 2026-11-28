@@ -16,15 +16,20 @@ async function fill(step, values) {
   for (const [label, value] of Object.entries(values)) await step.getByLabel(label, {exact: true}).fill(value);
 }
 
-// Submit one step with `reply` waiting at the API; answer the status text and the requests it made.
-async function submit(page, current, step, button, reply, expected) {
-  current.reply = reply;
-  current.requested = [];
+// Click `button` in `step`; answer the status text it then shows.
+async function press(step, button) {
   const status = step.getByRole('status');
   await status.evaluate(node => { node.textContent = ''; });
   await step.getByRole('button', {name: button}).click();
-  await page.waitForFunction(node => node.textContent !== '', await status.elementHandle());
-  assert.equal((await status.textContent()).trim(), expected);
+  await status.filter({hasText: /\S/}).waitFor();
+  return (await status.textContent()).trim();
+}
+
+// Submit one step with `reply` waiting at the API; answer the requests it made.
+async function submit(page, current, step, button, reply, expected) {
+  current.reply = reply;
+  current.requested = [];
+  assert.equal(await press(step, button), expected);
   return current.requested;
 }
 
@@ -151,4 +156,4 @@ const checkHostedRelease = browser => withHostedPage(browser, async ({page, webs
   await returning(page, current, account, website, steps);
 });
 
-module.exports = { checkHostedRelease };
+module.exports = { checkHostedRelease, stepOf, fill, press };
