@@ -66,8 +66,9 @@ _hunt: $(TOOLCHAIN)
 	    --out target/hunt/$$(echo $$p | tr / -); \
 	done
 
-# One project's analysis: any diagnostic --analyse prints, or any warning under --warnings-as-errors, fails.
-LINT_PROJECT = out=$$(nice "$$0" "$$1" --check --analyse --quiet 2>&1) && [ -z "$$out" ] || { printf "%s\n%s\n" "$$1" "$$out"; exit 1; }; nice "$$0" "$$1" --check --warnings-as-errors --quiet
+# One project's analysis, run once: --warnings-as-errors runs the redundant-annotation analyser too, so
+# any diagnostic it prints, or any warning it fails on, fails.
+LINT_PROJECT = out=$$(nice "$$0" "$$1" --check --warnings-as-errors --quiet 2>&1) && [ -z "$$out" ] || { printf "%s\n%s\n" "$$1" "$$out"; exit 1; }
 # _lint: The analysis gate, phase 1: every project (none skipped) is free of any diagnostic, every source is
 #        osprey-fmt clean, and duplication stays under .deslop.toml's threshold (scripts/deslop.sh).
 LINT_JOBS ?= $(shell getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)
