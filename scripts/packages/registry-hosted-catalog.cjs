@@ -24,6 +24,9 @@ const cases = [
   ['/packages/@demo/one/', '/v1/packages', 'abort', pageFailed],
   ['/publishers/11111111-1111-4111-8111-111111111111/', '/v1/publishers/11111111-1111-4111-8111-111111111111/releases', {status:404}, 'Page not found.'],
   ['/publishers/11111111-1111-4111-8111-111111111111/', '/v1/publishers/11111111-1111-4111-8111-111111111111/releases', {status:503}, `${busy} Please retry in a moment.`],
+  // GitHub Pages answers every unknown path with 404.html, the catalog page: only catalog routes render.
+  ['/no-such-page/', '/v1/packages', {status:200, body:'{"packages":[]}'}, 'Page not found.'],
+  ['/packagesx/@demo/one/', '/v1/packages', {status:200, body:'{"packages":[]}'}, 'Page not found.'],
 ];
 
 // One API route serves every case; `current` holds the reply the case under test wants.
