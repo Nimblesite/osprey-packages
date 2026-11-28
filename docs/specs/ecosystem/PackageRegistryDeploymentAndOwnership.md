@@ -1,6 +1,6 @@
 # Package Registry Deployment and Ownership
 
-> **ONE WAY TO RELEASE.** A package version reaches the public registry one way only: a publisher signs an intent for a commit in the package's bound GitHub repository, and the registry fetches, freezes, scans and publishes that commit itself ([`[PACKAGE-HOSTED-PUBLISH-FLOW]`](#releasing-from-a-github-repository-package-hosted-publish-flow)). There is no operator shortcut and no test-only bypass. Anything else that puts a version in the catalog is a defect.
+> **ONE WAY TO RELEASE.** A package version reaches the public registry one way only: a publisher signs an intent for a commit in the package's bound GitHub repository, and the registry fetches, freezes, scans and publishes that commit itself ([`[PACKAGE-HOSTED-PUBLISH-FLOW]`](#releasing-from-a-github-repository-package-hosted-publish-flow)).
 
 **Status.** The hosted API implements public catalog reads and browser sign-in, session verification, refresh and logout. [The package-manager plan](../../plans/package-manager.md) tracks ownership enforcement, publication and production rollout evidence. The [publication and trust requirements](PackageRegistryTrustAndDiscovery.md) apply to every accepted release.
 
