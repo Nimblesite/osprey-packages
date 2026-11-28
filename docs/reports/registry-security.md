@@ -1,5 +1,9 @@
 # Registry security findings
 
+## Production release page is unavailable
+
+**Open · [PACKAGE-HOSTED-PUBLISH-FLOW].** On 2026-11-29 (Melbourne), HTTPS GET returned 200 at `https://packages.ospreylang.dev/` and 404 at `/release/`. The singular hostname `package.ospreylang.dev` failed DNS resolution from the same machine. The release journey passed against disposable PostgreSQL with fixture GitHub identities. Authenticated production publication remains unverified.
+
 ## Repository binding relies on the API for GitHub authority
 
 **Open · [PACKAGE-HOSTED-PUBLISH-FLOW].** `HostedLogin.bound` checks GitHub repository administration. The table insert policy verifies an active registry package administrator and session but lacks an independently issued GitHub verification record for the same repository and principal. The disposable database accepted the valid branch controls without contacting GitHub. A collector regression confirmed it fetched source after GitHub administration had been withdrawn. The collector now checks the exact binding account and repository with GitHub before reading source. RLS ties the stored account to the binding administrator’s authenticated session. A missing account, denial or provider outage leaves the version uncollected. Independently issued evidence at initial table insertion remains open. Production exposure remains unverified.
