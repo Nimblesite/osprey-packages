@@ -27,6 +27,11 @@ ownership=__osp_12x72656769737472795f617069_15x486f737465644f776e657273686970
 "$llvm_bin/llvm-extract" --recursive --func="${base}_7x69734469676974" --func="${base}_13x6c6f7765724865784469676974" \
   --func="${base}_7x6973416c6e756d" --func="${base}_12x69734c6f7765724469676974" \
   --func="${ownership}_10x6272616e636842797465" --func="${ownership}_13x6469726563746f727942797465" \
+  --func="__osp_12x72656769737472795f617069_13x486f7374656448656164657273_9x737061636542797465" \
+  --func="__osp_12x72656769737472795f617069_13x486f7374656448656164657273_7x76697369626c65" \
+  --func="__osp_12x72656769737472795f617069_13x486f7374656452657175657374_7x75726942797465" \
+  --func="__osp_12x72656769737472795f617069_13x486f73746564436f6f6b696573_7x76697369626c65" \
+  --func="__osp_12x72656769737472795f617069_8x4c6f67696e4b6d73_7x67726170686963" \
   -S "$out/api.ll" -o "$out/release.ll"
 cd "$out/$model"
 export LEAN_PATH="$PWD"
@@ -42,12 +47,13 @@ translate() {
 }
 translate "$out/release.ll"
 lean -DwarningAsError=true ReleaseBytes.lean
-# The inclusive upper endpoint of lowercase hex must reject 'g'.
-sed 's/i64 102)/i64 103)/g' "$out/release.ll" > "$out/mutant.ll"
+# Widen hexadecimal to include 'g' and allow a backslash in the request target.
+sed -e 's/i64 102)/i64 103)/g' -e '/icmp ne i64/s/, 92$/, 0/' "$out/release.ll" > "$out/mutant.ll"
 if cmp -s "$out/release.ll" "$out/mutant.ll"; then echo "Missing hex bound for mutation" >&2; exit 1; fi
 translate "$out/mutant.ll"
 if lean -DwarningAsError=true ReleaseBytes.lean > "$out/rejection" 2>&1; then
-  echo "Lean accepted the widened hex alphabet" >&2; exit 1
+  echo "Lean accepted the changed release or URI policy" >&2; exit 1
 fi
 grep -Fq 'commitHex' "$out/rejection" || grep -Fq '6c6f7765724865784469676974' "$out/rejection"
-echo 'Lean verified nine release byte predicates over all 256 bytes and rejected the widened hex range.'
+grep -Fq 'uriByte' "$out/rejection" || grep -Fq '75726942797465' "$out/rejection"
+echo 'Lean verified fourteen release and authentication byte predicates over all 256 bytes and rejected both the hex and URI mutations.'

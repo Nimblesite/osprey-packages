@@ -55,4 +55,26 @@ theorem directoryByte : ∀ b : Fin 256,
     result ReleaseIR.«__osp_12x72656769737472795f617069_15x486f737465644f776e657273686970_13x6469726563746f727942797465(i64)» b =
       bit (lower b || decimal b || punctuation b) := by decide +kernel
 
+/- [PACKAGE-HOSTED-EDGE] [PACKAGE-HOSTED-AUTH] Character policies at the hosted trust boundary. -/
+
+theorem headerWhitespace : ∀ b : Fin 256,
+    result ReleaseIR.«__osp_12x72656769737472795f617069_13x486f7374656448656164657273_9x737061636542797465(i64)» b =
+      bit (b.val == 9 || b.val == 32) := by decide +kernel
+
+theorem headerValue : ∀ b : Fin 256,
+    result ReleaseIR.«__osp_12x72656769737472795f617069_13x486f7374656448656164657273_7x76697369626c65(i64)» b =
+      bit (32 ≤ b.val && b.val ≤ 126) := by decide +kernel
+
+theorem uriByte : ∀ b : Fin 256,
+    result ReleaseIR.«__osp_12x72656769737472795f617069_13x486f7374656452657175657374_7x75726942797465(i64)» b =
+      bit (33 ≤ b.val && b.val ≤ 126 && b.val != 92) := by decide +kernel
+
+theorem cookieValue : ∀ b : Fin 256,
+    result ReleaseIR.«__osp_12x72656769737472795f617069_13x486f73746564436f6f6b696573_7x76697369626c65(i64)» b =
+      bit (33 ≤ b.val && b.val ≤ 126) := by decide +kernel
+
+theorem kmsToken : ∀ b : Fin 256,
+    result ReleaseIR.«__osp_12x72656769737472795f617069_8x4c6f67696e4b6d73_7x67726170686963(i64)» b =
+      bit (33 ≤ b.val && b.val ≤ 126) := by decide +kernel
+
 end ReleaseBytes
