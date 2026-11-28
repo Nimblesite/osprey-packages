@@ -1,0 +1,62 @@
+namespace registry_api_tests;
+import registry_host::Native
+import registry_api::Server
+import registry_api::Config
+import registry_api::ProviderNative
+import registry_api::Supabase
+
+/// Exercise the native provider client and the folder server configuration [PACKAGE-FOLDER-REGISTRY] [PACKAGE-HOSTED-AUTH].
+module TransportTests {
+    fn config(port) = "{\"root\":\"packages\",\"address\":\"127.0.0.1\",\"port\":" + port + "}"
+
+    fn accepted(port) = match Config::parse(config(toString(port))) {
+        Error => false
+        Success { value } => value.root == "packages" && value.address == "127.0.0.1" && value.port == port
+    }
+
+    export fn settings() = checkAll("folder registry requires a root, address and bounded integer port", [
+            accepted(1), accepted(65535), Config::path() == "registry-server.json",
+            Fixture::code(Config::parse("{}")) == "config.root",
+            Fixture::code(Config::parse("{\"root\":\"packages\"}")) == "config.address",
+            foldList(["0", "-1", "65536", "null", "\"80\""], true, fn(ok, p) => ok && Fixture::code(Config::parse(config(p))) == "config.port")
+    ])
+
+    fn request(method, base, path) = perform Supabase::Provider.request(method, base, path, "", "")
+
+    fn reply(method, base, path, status) = match request(method, base, path) {
+        Error => false
+        Success { value } => value.status == status && value.body == ""
+    }
+
+    fn exchange(base) = checkAll("native provider returns the peer response and refuses unsupported methods", [
+            reply("GET", base, "/v1/ready", 200), reply("GET", base, "/v1/packages", 404),
+            reply("POST", base, "/v1/ready", 404),
+            Fixture::code(request("DELETE", base, "/v1/ready")) == "auth.provider-transport"
+    ])
+
+    export fn probe(port) = ProviderNative::transport()(fn() => exchange("http://127.0.0.1:${port}"))
+
+    fn containsReply(base, method, path, status, expected) = match request(method, base, path) {
+        Error => false
+        Success { value } => value.status == status && contains(value.body, expected)
+    }
+
+    fn readCatalog(port) = {
+        let base = "http://127.0.0.1:${port}"
+        checkAll("folder registry serves verified packages and stable refusals through its native listener", [
+                containsReply(base, "GET", "/v1/packages", 200, "@demo/maths"),
+                containsReply(base, "GET", "/v1/packages/@demo/absent", 404, "catalog.unknown-package"),
+                containsReply(base, "POST", "/v1/packages", 405, "api.method-not-allowed")
+        ])
+        73
+    }
+
+    fn folder() = {
+        let settings = Config::Settings { root: "src/manager/cli/e2e/sample-registry", address: "127.0.0.1", port: 35000 + random() % 10000 }
+        check("folder listener returns callback status", 73, Server::withListener(settings, fn() => readCatalog(settings.port)))
+        check("closed folder listener can bind again", 19, Server::withListener(settings, fn() => 19))
+        check("missing folder prevents startup", 1, Server::withListener(settings { root: settings.root + "/missing" }, fn() => 19))
+    }
+
+    export fn serveFolder() = Native::session(fn() => ProviderNative::transport()(folder))
+}

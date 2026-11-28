@@ -4,15 +4,9 @@ import registry::Release
 import registry_host::Host
 
 /// The folder-registry HTTP server: load the catalog once, then answer every
-/// request through `Router::respond`. The listener calls a named function, so
-/// the catalog reaches it through the `Registry` effect rather than a closure.
+/// request through `Router::respond`.
 /// Implements [PACKAGE-FOLDER-REGISTRY].
 module Server {
-    /// The catalog this server answers from.
-    export effect Registry {
-        catalog: fn() -> Release::Catalog
-    }
-
     let hour = 3600000
 
     fn crlfLines(lines) = join(mapList(lines, fn(l) => l + "\r\n"), "")
@@ -30,9 +24,6 @@ module Server {
         partialBody: response.body
     }
 
-    /// The listener callback: one request in, one response out.
-    export fn route(method, path, _headers, _body) = toHttp(Router::respond(perform Registry.catalog(), method, path))
-
     fn forever() -> int = {
         sleep(hour)
         forever()
@@ -45,33 +36,30 @@ module Server {
         forEachList(catalog.refused, fn(r) => line("refused ${r.dir}: ${r.code}"))
     }
 
-    fn started(settings: Config::Settings, listening) = match listening {
-        Success => {
-            line("listening on http://${settings.address}:${settings.port}/v1/packages")
-            forever()
-        }
-        Error { message } => {
-            line("error: cannot listen on ${settings.address}:${settings.port} (${message})")
-            1
-        }
-    }
-
-    fn listen(settings, loaded) = {
+    fn listen(settings: Config::Settings, loaded, active) = {
         announce(loaded)
-        handle Registry { catalog => loaded }
-        let listening = match httpCreateServer(settings.port, settings.address) {
-            Success { value } => httpListen(value, route)
-            Error { message } => Error { message: message }
+        match Listener::start(settings.address, settings.port, fn(method, path, _headers, _body) => toHttp(Router::respond(loaded, method, path))) {
+            Success { value } => {
+                line("listening on http://${settings.address}:${settings.port}/v1/packages")
+                let status = active()
+                let _closed = httpStopServer(value)
+                status
+            }
+            Error { message } => {
+                line("error: cannot listen on ${settings.address}:${settings.port} (${message})")
+                1
+            }
         }
-        started(settings, listening)
     }
 
-    /// Serve `settings.root` until the process is stopped; the exit status otherwise.
-    export fn serve(settings: Config::Settings) = match Loader::load(settings.root) {
-        Success { value } => listen(settings, value)
+    /// Serve the loaded catalog for the lifetime of the supplied operation.
+    export fn withListener(settings: Config::Settings, active) = match Loader::load(settings.root) {
+        Success { value } => listen(settings, value, active)
         Error { message } => {
             line("error: ${message}")
             1
         }
     }
+
+    export fn serve(settings) = withListener(settings, forever)
 }
