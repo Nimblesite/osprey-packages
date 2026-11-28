@@ -1,4 +1,5 @@
 namespace registry_api_tests;
+import registry_host::Host
 import registry_api::CloudObjects
 import registry_api::Supabase
 
@@ -21,7 +22,33 @@ module ObjectTests {
     fn store(id, name, status, same) = transport(name, status)(fn() => CloudObjects::create("test-registry", id, pin, "frozen",
             fn() => if same { Success { value: "matched" } } else { Error { message: "conflict" } })) ?: "refused"
 
-    export fn run() = test("object creation pins generation zero for both storage namespaces", fn() => checkAll("create, exact retry and refusal", [
+    fn environment(name, output, status) = handler Host::Process {
+        run command => Host::Run { stdout: output, stderr: "", status: if command == "printenv " + name { status } else { 1 } }
+    }
+
+    fn retry(root, status) = environment("REGISTRY_OBJECT_BUCKET", "test-registry", status)(fn() =>
+        transport(hexName(), 412)(fn() => CloudObjects::mounted(root, "", pin, "frozen"))) ?: "refused"
+
+    fn compareExisting(root) = {
+        let path = root + "/" + hexName()
+        check("missing object cannot acknowledge a retry", "refused", retry(root, 0))
+        checkAll("an existing immutable object acknowledges only identical bytes", [
+                Fixture::code(writeFile(path, "short")) == "", retry(root, 0) == "refused",
+                Fixture::code(writeFile(path, "forged")) == "", retry(root, 0) == "refused",
+                Fixture::code(writeFile(path, "frozen")) == "", retry(root, 0) == path, retry(root, 1) == "refused"
+        ])
+        let removed = perform Host::Process.run("rm -f " + Host::shellWord(path) + " && rmdir " + Host::shellWord(root))
+        check("private fixture directory removed", 0, removed.status)
+    }
+
+    fn existing() = {
+        let temp = perform Host::Process.run("mktemp -d")
+        if temp.status == 0 { compareExisting(trim(temp.stdout)) } else { check("private fixture directory created", 0, temp.status) }
+    }
+
+    export fn run() = {
+        test("mounted object retries check exact bytes", existing)
+        test("object creation pins generation zero for both storage namespaces", fn() => checkAll("create, exact retry and refusal", [
                 store("", hexName(), 200, false) == hexName(),
                 store(job, job + "%2F" + hexName(), 200, false) == job + "%2F" + hexName(),
                 store("", hexName(), 412, true) == "matched",
@@ -29,4 +56,5 @@ module ObjectTests {
                 store("", hexName(), 403, true) == "refused",
                 store("", hexName(), 503, true) == "refused"
     ]))
+    }
 }
