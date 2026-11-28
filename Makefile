@@ -276,17 +276,20 @@ REGISTRY_HOSTED_IMAGE ?= osprey-registry-hosted:local
 REGISTRY_HOSTED_DOCKERFILE = src/manager/ops/Dockerfile
 REGISTRY_HOSTED_CONTEXT = Makefile scripts/osprey-toolchain.sh scripts/packages/registry-scan-once.sh src/manager/api src/manager/core $(REGISTRY_HOSTED_DOCKERFILE)
 
-.PHONY: _registry-hosted-image _registry-hosted-image-check _registry-hosted-context
+.PHONY: _registry-hosted-image _registry-hosted-image-push _registry-hosted-image-check _registry-hosted-context
 # _registry-hosted-context: Print the paths the API image is built from (deploy.sh's Cloud Build archive).
 _registry-hosted-context:
 	@echo $(REGISTRY_HOSTED_CONTEXT)
 
 # _registry-hosted-image: Build the Cloud Run linux/amd64 image from the checked-out commit.
-_registry-hosted-image:
+_registry-hosted-image: private registry_image_export = --load
+# _registry-hosted-image-push: Push the exact build and record its BuildKit exporter digest.
+_registry-hosted-image-push: private registry_image_export = --push --metadata-file "$(REGISTRY_HOSTED_METADATA)"
+_registry-hosted-image _registry-hosted-image-push:
 	@set -eu; mkdir -p target; context=$$(mktemp target/registry-hosted-context.XXXXXX); \
 	  trap 'rm -f -- "$$context"' EXIT; revision=$$(git rev-parse HEAD); \
 	  git archive --format=tar --output="$$context" "$$revision" $(REGISTRY_HOSTED_CONTEXT); \
-	  docker buildx build --platform linux/amd64 --load --file $(REGISTRY_HOSTED_DOCKERFILE) \
+	  docker buildx build --platform linux/amd64 $(registry_image_export) --file $(REGISTRY_HOSTED_DOCKERFILE) \
 	    --label "org.opencontainers.image.revision=$$revision" --tag "$(REGISTRY_HOSTED_IMAGE)" - < "$$context"
 
 # _registry-hosted-image-check: Smoke-test the Linux image with mounted config and both listener ports.

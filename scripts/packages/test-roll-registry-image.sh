@@ -11,7 +11,7 @@ echo "$*" >> "$ROLLOUT_LOG"
 MOCK
 chmod +x "$scratch/gcloud"
 export ROLLOUT_LOG="$scratch/calls" PATH="$scratch:$PATH"
-image="registry.example/repo/api@sha256:$(printf '%064d' 1)"
+image="region-docker.pkg.dev/project/registry/api@sha256:$(printf '%064d' 1)"
 roll() { : > "$ROLLOUT_LOG"; SCANNER_STATUS="$2" bash "$root/scripts/packages/roll-registry-image.sh" registry region project "$1" "$3"; }
 roll registry-scan ok "$image"
 printf '%s\n' "run jobs update registry-scan --region=region --project=project --image=$image --quiet" "run services update registry --region=region --project=project --image=$image --quiet" | diff - "$ROLLOUT_LOG"
@@ -25,6 +25,13 @@ for scanner in '' other-job; do
 done
 if roll registry-scan ok registry.example/repo/api:latest; then exit 1; fi
 [[ ! -s "$ROLLOUT_LOG" ]]
+
+for wrong in "foreign.example/project/registry/api" "region-docker.pkg.dev/other/registry/api"   "other-docker.pkg.dev/project/registry/api" "region-docker.pkg.dev/project/other/api"   "region-docker.pkg.dev/project/registry/nested/api" "region-docker.pkg.dev/project/registry/api:tag"; do
+  if roll registry-scan ok "$wrong@${image##*@}"; then
+    echo "Rollout accepted an image outside the configured API image path" >&2; exit 1
+  fi
+  [[ ! -s "$ROLLOUT_LOG" ]]
+done
 
 # The database and scanner mount must consume the same numeric secret version.
 (

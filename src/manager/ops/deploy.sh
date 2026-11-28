@@ -240,20 +240,24 @@ bootstrap_image() {
 
 # Cloud Build from a `git archive` of HEAD: the exact committed tree, never uncommitted edits.
 build_image() {
-  local sha context ref; sha="$(git -C "$ROOT" rev-parse HEAD)"; context="$WORK/context.tar.gz"
+  local sha context ref receipt digest paths
+  sha="$(git -C "$ROOT" rev-parse HEAD)"
+  context="$WORK/context.tar.gz"
   ref="$(image_repo)/api:$sha"
-  if ! gcloud artifacts docker images describe "$ref" --project="$GCP_PROJECT_ID" >/dev/null 2>&1; then
-    gcloud services enable cloudbuild.googleapis.com --project="$GCP_PROJECT_ID" >/dev/null
-    gcloud projects add-iam-policy-binding "$GCP_PROJECT_ID" --condition=None >/dev/null \
-      --member="serviceAccount:$(gcloud projects describe "$GCP_PROJECT_ID" --format='value(projectNumber)')-compute@developer.gserviceaccount.com" \
-      --role=roles/artifactregistry.writer
-    local paths; read -ra paths <<<"$(make -s -C "$ROOT" _registry-hosted-context)"
-    git -C "$ROOT" archive --format=tar.gz --output="$context" "$sha" "${paths[@]}" src/manager/ops/cloudbuild.yaml
-    log "building $ref in Cloud Build"
-    gcloud builds submit "$context" --project="$GCP_PROJECT_ID" --region="$REGION" \
-      --config="$OPS/cloudbuild.yaml" --substitutions="_IMAGE=$ref,_SHA=$sha" >&2
-  fi
-  printf '%s/api@%s' "$(image_repo)" "$(gcloud artifacts docker images describe "$ref" --project="$GCP_PROJECT_ID" --format='value(image_summary.digest)')"
+  gcloud services enable cloudbuild.googleapis.com --project="$GCP_PROJECT_ID" >/dev/null
+  gcloud artifacts repositories add-iam-policy-binding "$NAME" --location="$REGION" --project="$GCP_PROJECT_ID" >/dev/null \
+    --member="serviceAccount:$(gcloud projects describe "$GCP_PROJECT_ID" --format='value(projectNumber)')-compute@developer.gserviceaccount.com" \
+    --role=roles/artifactregistry.writer
+  read -ra paths <<<"$(make -s -C "$ROOT" _registry-hosted-context)"
+  git -C "$ROOT" archive --format=tar.gz --output="$context" "$sha" "${paths[@]}" src/manager/ops/cloudbuild.yaml
+  git -C "$ROOT" show "$sha:src/manager/ops/cloudbuild.yaml" > "$WORK/cloudbuild.yaml"
+  log "building $ref in Cloud Build"
+  receipt=$(gcloud builds submit "$context" --project="$GCP_PROJECT_ID" --region="$REGION" \
+    --config="$WORK/cloudbuild.yaml" --substitutions="_IMAGE=$ref,_SHA=$sha" --suppress-logs --format=json)
+  digest=$(jq -er --arg ref "$ref" 'select(.status == "SUCCESS") | .results.images |
+    select(length == 1) | .[0] | select(.name == $ref) | .digest | strings |
+    select(test("^sha256:[a-f0-9]{64}$"))' <<< "$receipt") || die "Cloud Build did not return the expected image receipt"
+  printf '%s/api@%s' "$(image_repo)" "$digest"
 }
 
 step_infra() {

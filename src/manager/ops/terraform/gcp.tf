@@ -102,7 +102,7 @@ resource "google_cloud_run_v2_service" "api" {
       error_message = "Supply distinct valid hostnames for the API, website, website alias and cookieless content origin."
     }
     precondition {
-      condition     = startswith(var.image, "${var.region}-docker.pkg.dev/${var.project_id}/${local.name}/")
+      condition     = split("@", var.image)[0] == "${var.region}-docker.pkg.dev/${var.project_id}/${local.name}/api"
       error_message = "Select an immutable image from this environment's Artifact Registry repository."
     }
   }

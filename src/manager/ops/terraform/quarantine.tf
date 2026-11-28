@@ -166,7 +166,7 @@ resource "google_cloud_run_v2_job" "scan" {
   }
   lifecycle {
     precondition {
-      condition     = startswith(var.image, "${var.region}-docker.pkg.dev/${var.project_id}/${local.name}/")
+      condition     = split("@", var.image)[0] == "${var.region}-docker.pkg.dev/${var.project_id}/${local.name}/api"
       error_message = "Select the registry image built for this environment."
     }
   }
