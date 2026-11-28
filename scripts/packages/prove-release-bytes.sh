@@ -32,13 +32,14 @@ ownership=__osp_12x72656769737472795f617069_15x486f737465644f776e657273686970
   --func="__osp_12x72656769737472795f617069_13x486f7374656452657175657374_7x75726942797465" \
   --func="__osp_12x72656769737472795f617069_13x486f73746564436f6f6b696573_7x76697369626c65" \
   --func="__osp_12x72656769737472795f617069_8x4c6f67696e4b6d73_7x67726170686963" \
+  --func="__osp_8x7265676973747279_4x4a736f6e_14x6578706f6e656e744d61726b6572" \
   -S "$out/api.ll" -o "$out/release.ll"
 cd "$out/$model"
 export LEAN_PATH="$PWD"
 for unit in OwnershipLedger LlvmSubset/{Syntax,Memory,Force,Exec,Ledger,Tactic} LlvmSubset; do
   lean -DwarningAsError=true -o "$unit.olean" "$unit.lean"
 done
-cp "$root/src/manager/api/tests/proofs/ReleaseBytes.lean" .
+cp "$root/scripts/packages/proofs/ReleaseBytes.lean" .
 translate() {
   "$llvm_bin/mlir-translate" --import-llvm "$1" | "$llvm_bin/mlir-opt" --mlir-print-op-generic > "$out/release.mlir"
   "$out/ir_lean" "$out/release.mlir" ReleaseIR > ReleaseIR.lean
@@ -56,4 +57,4 @@ if lean -DwarningAsError=true ReleaseBytes.lean > "$out/rejection" 2>&1; then
 fi
 grep -Fq 'commitHex' "$out/rejection" || grep -Fq '6c6f7765724865784469676974' "$out/rejection"
 grep -Fq 'uriByte' "$out/rejection" || grep -Fq '75726942797465' "$out/rejection"
-echo 'Lean verified fourteen release and authentication byte predicates over all 256 bytes and rejected both the hex and URI mutations.'
+echo 'Lean verified fifteen release, authentication and JSON byte predicates over all 256 bytes and rejected both the hex and URI mutations.'

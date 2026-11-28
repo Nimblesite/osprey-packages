@@ -4,10 +4,10 @@
 // Every API request goes to the live listener; only Supabase's authorize redirect is a fixture.
 const assert = require('node:assert/strict');
 const { withHostedPage } = require('./registry-browser-fixture.cjs');
+const { stepOf, fill, press } = require('./registry-hosted-release.cjs');
 
 const commit = '0123456789abcdef0123456789abcdef01234567';
 const edge = {'x-edge-host': '127.0.0.1', 'x-edge-secret': 'fixture-edge-secret-at-least-32-bytes'};
-const stepOf = (page, title) => page.locator('[data-release-step]').filter({has: page.getByRole('heading', {name: title})});
 
 function proxyApi(page, api, port, seen) {
   return page.route(url => url.origin === api, async route => {
@@ -36,17 +36,9 @@ function proxyApi(page, api, port, seen) {
 }
 
 async function submit(step, button, expected) {
-  const status = step.getByRole('status');
-  await status.evaluate(node => { node.textContent = ''; });
-  await step.getByRole('button', {name: button}).click();
-  await status.filter({hasText: /\S/}).waitFor();
-  const text = (await status.textContent()).trim();
+  const text = await press(step, button);
   assert.match(text, expected);
   return text;
-}
-
-async function fill(step, values) {
-  for (const [label, value] of Object.entries(values)) await step.getByLabel(label, {exact: true}).fill(value);
 }
 
 const checkLiveRelease = (browser, port) => withHostedPage(browser, async ({page, website, api}) => {

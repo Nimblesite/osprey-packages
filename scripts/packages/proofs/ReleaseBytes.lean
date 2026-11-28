@@ -77,4 +77,9 @@ theorem kmsToken : ∀ b : Fin 256,
     result ReleaseIR.«__osp_12x72656769737472795f617069_8x4c6f67696e4b6d73_7x67726170686963(i64)» b =
       bit (33 ≤ b.val && b.val ≤ 126) := by decide +kernel
 
+/- [PACKAGE-SECURITY-SCAN-VERDICT] A provider exponent starts with ASCII E or e. -/
+theorem providerExponentMarker : ∀ b : Fin 256,
+    result ReleaseIR.«__osp_8x7265676973747279_4x4a736f6e_14x6578706f6e656e744d61726b6572(i64)» b =
+      bit (b.val == 69 || b.val == 101) := by decide +kernel
+
 end ReleaseBytes

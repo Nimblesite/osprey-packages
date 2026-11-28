@@ -1,5 +1,9 @@
 # Registry security findings
 
+## Valid scanner configurations could leave every version pending
+
+**Availability · [PACKAGE-SECURITY-SCAN-VERDICT].** NAP defaults model temperature to 0.7. The scanner hashed the correct configuration bytes but then parsed the response as integer-only release JSON. The ARC regression failed before a verdict could be recorded. The configuration reader now validates JSON fractions and exponents, preserves numeric spelling, and verifies the original response bytes on both revision checks. Release documents and the verdict still use the strict registry parser. Disposable PostgreSQL exercised accepted, rejected and retryable scans with fractional model settings.
+
 ## Production release page is unavailable
 
 **Open · [PACKAGE-HOSTED-PUBLISH-FLOW].** On 2026-11-29 (Melbourne), HTTPS GET returned 200 at `https://packages.ospreylang.dev/` and 404 at `/release/`. The singular hostname `package.ospreylang.dev` failed DNS resolution from the same machine. The release journey passed against disposable PostgreSQL with fixture GitHub identities. Authenticated production publication remains unverified.

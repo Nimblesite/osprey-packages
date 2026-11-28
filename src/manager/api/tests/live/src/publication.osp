@@ -77,12 +77,12 @@ module Publication {
 
     fn chain(digest, bytes) = {
         let ada = Ownership::person("1", "6a1f0e8e-1c1d-4f3a-9b5e-1e2d3c4b5a71", "7201")
-        let rex = Ownership::person("2", "6a1f0e8e-1c1d-4f3a-9b5e-1e2d3c4b5a72", "7202")
+        let rex = reviewerPerson()
         let eve = Ownership::person("3", "6a1f0e8e-1c1d-4f3a-9b5e-1e2d3c4b5a73", "7203")
         let org = Ownership::asSession(ada, "registry.create_organization('atlas', 'Atlas Engineering')")
         let pkg = Ownership::asSession(ada, "registry.create_package('${org}', 'net')")
         let adaId = trim(Ownership::owner("SELECT ${Ownership::principalOf("7201")}").stdout)
-        let reviewer = Ownership::owner("INSERT INTO registry.release_reviewers VALUES (${Ownership::principalOf("7202")})").status == 0
+        let reviewer = appointed()
         let unbound = Ownership::asSession(ada, "registry.request_release('${pkg}','${commit}',1,1)") == ""
         let strangerBinds = Ownership::asSession(eve, "registry.bind_repository('${pkg}',4242,'main','')") == ""
         let bound = Ownership::asSession(ada, "registry.bind_repository('${pkg}',4242,'main','')") == pkg
@@ -99,14 +99,14 @@ module Publication {
         && contains(listing, "\"nextOrdinal\" : 2") && contains(listing, "\"handle\" : \"atlas\"")
         let private = Ownership::asSession(eve, accountListing) == "{\"organizations\" : [], \"packages\" : []}"
         && Ownership::asSession(ada { digest: "sha256:" + (repeat("9", 64) ?: "") }, accountListing) == ""
-        let scanned = (worker(job, digest, bytes, fn() => ScanWorkerTests::agent("accepted")(fn() => ScanJob::run(job))) ?: "") == job
-        let early = (worker(job, digest, bytes, ScanJob::publish) ?: "") == "idle" && scanner("registry.publish_approved_release('${job}','MIT','HTTP tools','[]','[]')") == ""
-        let strangerDenied = Ownership::asSession(eve, "registry.approve_submission('${job}','${digest}')") == ""
-        let substituted = Ownership::asSession(rex, "registry.approve_submission('${job}','sha256:${repeat("0", 64) ?: ""}')") == ""
-        let approved = Ownership::asSession(rex, "registry.approve_submission('${job}','${digest}')") == job
+        let scanned = scannedAs(job, digest, bytes)
+        let early = publishing(job, digest, bytes) == "idle" && scanner("registry.publish_approved_release('${job}','MIT','HTTP tools','[]','[]')") == ""
+        let strangerDenied = approval(eve, job, digest) == ""
+        let substituted = approval(rex, job, unknownDigest()) == ""
+        let approved = approval(rex, job, digest) == job
         let forged = scanner("1; INSERT INTO registry.releases VALUES ('${job}','${org}','${pkg}',1,2,'${digest}','${adaId}','Atlas Engineering','MIT','x','[]','[]','[]','eligible',statement_timestamp())") == "error"
-        let published = (worker(job, digest, bytes, ScanJob::publish) ?: "") == job
-        let replayed = (worker(job, digest, bytes, ScanJob::publish) ?: "") == "idle" && scanner("registry.publish_approved_release('${job}','MIT','Other','[]','[]')") == ""
+        let published = publishing(job, digest, bytes) == job
+        let replayed = publishing(job, digest, bytes) == "idle" && scanner("registry.publish_approved_release('${job}','MIT','Other','[]','[]')") == ""
         let listed = CatalogWriter::refreshed() && catalogLists(digest, adaId)
         let clean = Ownership::owner(cleanup).status == 0
         checkAll("an approved version reaches the public catalog", [ada.digest != "", rex.digest != "", eve.digest != "", reviewer, unbound, strangerBinds, bound, rebound,
@@ -114,20 +114,28 @@ module Publication {
                 early, strangerDenied, substituted, approved, forged, published, replayed, listed, clean])
     }
 
+    fn reviewerPerson() = Ownership::person("2", "6a1f0e8e-1c1d-4f3a-9b5e-1e2d3c4b5a72", "7202")
+    fn appointed() = Ownership::owner("INSERT INTO registry.release_reviewers VALUES (${Ownership::principalOf("7202")})").status == 0
+    fn unknownDigest() = "sha256:${repeat("0", 64) ?: ""}"
+    fn approval(who, job, digest) = Ownership::asSession(who, "registry.approve_submission('${job}','${digest}')")
+    fn scannedAs(job, digest, bytes) = (worker(job, digest, bytes, fn() => ScanWorkerTests::agent("accepted")(fn() => ScanJob::run(job))) ?: "") == job
+    fn publishing(job, digest, bytes) = worker(job, digest, bytes, ScanJob::publish) ?: ""
+    fn consumed(digest) = Consume::fromPublished(fn() => Success { value: CatalogWriter::readerBody() }, "@atlas/net", "e1.r1", digest, unknownDigest())
+
     fn carried(digest, bytes) = {
-        let rex = Ownership::person("2", "6a1f0e8e-1c1d-4f3a-9b5e-1e2d3c4b5a72", "7202")
-        let reviewer = Ownership::owner("INSERT INTO registry.release_reviewers VALUES (${Ownership::principalOf("7202")})").status == 0
+        let rex = reviewerPerson()
+        let reviewer = appointed()
         let job = collectAs(digest, bytes, "421") ?: "error"
-        let scanned = (worker(job, digest, bytes, fn() => ScanWorkerTests::agent("accepted")(fn() => ScanJob::run(job))) ?: "") == job
-        let approved = Ownership::asSession(rex, "registry.approve_submission('${job}','${digest}')") == job
-        let published = (worker(job, digest, bytes, ScanJob::publish) ?: "") == job
+        let scanned = scannedAs(job, digest, bytes)
+        let approved = approval(rex, job, digest) == job
+        let published = publishing(job, digest, bytes) == job
         let listed = CatalogWriter::refreshed()
         // Stand-in until [PLAN-ROLLOUT-PUBLICATION-SOURCE]: the publisher does not yet write the published-source bucket.
         let stored = onFixture("mkdir -p ${Consume::publishedDir}").status == 0 && match writeFile("${Consume::publishedDir}/${drop(digest, 7)}.json", bytes) {
             Success => true
             Error => false
         }
-        let downloaded = stored && Consume::fromPublished(fn() => Success { value: CatalogWriter::readerBody() }, "@atlas/net", "e1.r1", digest, "sha256:${repeat("0", 64) ?: ""}")
+        let downloaded = stored && consumed(digest)
         let clean = Ownership::owner(cleanup).status == 0
         let _checked = checkAll("the release requested on /release/ is collected, approved, published and consumed", [rex.digest != "", reviewer, registry::Bytes::canonicalUuid(job), scanned, approved, published, listed, downloaded, clean])
         rex.digest != "" && reviewer && registry::Bytes::canonicalUuid(job) && scanned && approved && published && listed && downloaded && clean
