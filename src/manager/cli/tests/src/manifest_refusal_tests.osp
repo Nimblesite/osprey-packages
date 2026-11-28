@@ -1,5 +1,6 @@
 namespace registry_tests;
 import registry::Json
+import registry_cli::Fetch
 import registry::JsonRead
 
 /// `lock` over a hostile root `osprey.toml`: every malformed byte sequence
@@ -89,12 +90,12 @@ module ManifestRefusalTests {
 
     /// A project of every manifest shape `lock` binds: the ML flavor, a test
     /// dependency and documentation and runtime-data assets of each kind.
-    fn rich(pngDigit) = "[project]\nname = \"app\"\nsource_roots = [\"src\"]\nflavor = \"ml\"\n\n[dependencies]\n\"@demo/one\" = { epoch = 1, min_release = 1 }\n\n[test-dependencies]\n\"@demo/two\" = { epoch = 1, min_release = 1 }\n"
+    fn rich(flavor, pngDigit) = "[project]\nname = \"app\"\nsource_roots = [\"src\"]\nflavor = \"${flavor}\"\n\n[dependencies]\n\"@demo/one\" = { epoch = 1, min_release = 1 }\n\n[test-dependencies]\n\"@demo/two\" = { epoch = 1, min_release = 1 }\n"
     + asset("docs/guide.md", docs, "text", "", "a")
     + asset("data/weights.json", "runtime-data", "json", "required_capability = \"io/files\"\n", "b")
     + asset("docs/diagram.png", docs, "png", "", pngDigit)
 
-    fn richRun(pngDigit) = RegistryFixture::run(RegistryFixture::reads(rich(pngDigit), [RegistryFixture::one(), RegistryFixture::two()]),
+    fn richRun(flavor, pngDigit) = RegistryFixture::run(RegistryFixture::reads(rich(flavor, pngDigit), [RegistryFixture::one(), RegistryFixture::two()]),
         RegistryFixture::websYanking([RegistryFixture::one(), RegistryFixture::two()], []), ["lock", "--project", RegistryFixture::project])
 
     fn lockedDigest(a) = match Json::parse(RegistryFixture::writtenTo(a, RegistryFixture::lockPath)) {
@@ -104,13 +105,16 @@ module ManifestRefusalTests {
 
     /// `lock` accepts the rich project and binds its assets into the manifest digest.
     fn bindsAssets() = {
-        let a = richRun("c")
-        let b = richRun("d")
+        let a = richRun("ml", "c")
+        let b = richRun("ml", "d")
+        let c = richRun("default", "c")
         checkAll("lock binds flavor, test edges and assets into the manifest digest", [
                 RegistryFixture::accepted(a),
                 RegistryFixture::accepted(b),
+                RegistryFixture::accepted(c),
                 startsWith(lockedDigest(a), "sha256:"),
-                lockedDigest(a) != lockedDigest(b)
+                lockedDigest(a) != lockedDigest(b),
+                lockedDigest(a) != lockedDigest(c)
         ])
     }
 
@@ -127,6 +131,32 @@ module ManifestRefusalTests {
         refusal(header + asset("a.md", docs, "text", "colour = 1\n", "a"), "manifest.asset.unknown-key at 11:1")
     ]
 
+    fn tails() = [
+        refusal("[project] # the project\nname = \"app\" # its name\nsource_roots = [\"src\"]\nname = \"b\"\n", "toml.duplicate-key at 4:1"),
+        refusal("[project]\nname = \"app\" é\nsource_roots = [\"src\"]\n", "toml.non-ascii at 2:14"),
+        refusal("[project]\nname = \"app\" x\nsource_roots = [\"src\"]\n", "toml.trailing-text at 2:14"),
+        refusal(header + "entry = \"\\u12", "toml.bad-escape at 4:14"),
+        refusal("[[a]\n" + header, "toml.unexpected-token at 1:4"),
+        refusal("[a\n" + header, "toml.unexpected-token at 1:3"),
+        refusal("a.b = 1\na.b.c = 2\n" + header, "toml.not-a-table at 2:3"),
+        refusal("a = [1]\n[[a.b]]\n" + header, notATable),
+        refusal("[a]\n[[a]]\n" + header, notATable),
+        refusal("a = \"x\"\n[a]\n" + header, notATable),
+        refusal("[[a]]\n[a.b]\nc = 1\n[[a.b]]\n" + header, "toml.not-a-table at 4:1")
+    ]
+
+    /// `lock` asks a hostile registry for its package listing.
+    fn listedBy(body) = RegistryFixture::run([RegistryFixture::rootRead(RegistryFixture::rootManifest(1))],
+        [RegistryFixture::webRouteAt("http://127.0.0.1:8787", Fetch::packagesListingPath, 200, body)], ["lock", "--project", RegistryFixture::project])
+
+    fn listings() = ["{\"packages\":tr", "{\"packages\":tru}", "{\"packages\":{}}", "{\"packages\":[1]}", "{\"packages\":[{\"key\":\"@demo/one\",\"releases\":{}}]}", "{\"packages\":[{\"key\":\"@demo/one\",\"releases\":[{\"epoch\":\"1\"}]}]}", "[", "{\"packages\":[] ", "{\"packages\":[]}x"]
+
+    /// Every hostile listing is refused as a package-shape fault, and nothing is written.
+    fn hostileListings() = check("hostile registry listings lock accepted", "", join(filterList(listings(), fn(b) => {
+                    let a = listedBy(b)
+                    !(RegistryFixture::statusOf(a) == 1 && RegistryFixture::lineOf(a, 0) == "fetch.package-shape" && RegistryFixture::writeLogOf(a) == "")
+            }), "\n"))
+
     fn refusedAll(label, cases) = check(label, "", shown(misanswered(cases)))
 
     /// Every malformed-manifest case.
@@ -137,6 +167,8 @@ module ManifestRefusalTests {
             { name: "manifest: quoting, inline table and flavor refusals", work: fn() => refusedAll("quoting, inline table and flavor cases misanswered", quoted()) },
             { name: "manifest: asset refusals", work: fn() => refusedAll("asset declarations misanswered", assetCases()) },
             { name: "manifest: lock binds flavor, test edges and assets", work: bindsAssets },
+            { name: "manifest: line tails, headers and nested table refusals", work: fn() => refusedAll("line tails, headers and nested tables misanswered", tails()) },
+            { name: "lock: a hostile registry listing is a package-shape fault", work: hostileListings },
             { name: "manifest: accepted comments and flavors reach the registry", work: fn() => check("accepted manifests that stopped early", "", shown(filterList(accepted(), fn(c: Refusal) => RegistryFixture::lineOf(locked(c.text), 0) != c.line))) }
     ])
 }
