@@ -34,12 +34,12 @@ tables:
           permissive: true
           operations: [Select]
           roles: [registry_session_runtime]
-          using: "current_setting('session_authorization') = 'registry_session_runtime' AND state = 'active' AND EXISTS (SELECT 1 FROM registry.memberships m WHERE m.principal_id = principals.id AND m.organization_id = nullif(current_setting('registry.publisher_org',true),'')::uuid AND m.state = 'active')"
+          using: "current_setting('session_authorization') = 'registry_session_runtime' AND state = 'active' AND EXISTS (SELECT 1 FROM registry.memberships m WHERE m.principal_id = principals.id AND m.organization_id = registry.context_uuid('registry.publisher_org') AND m.state = 'active')"
         - name: invitation_target_principal
           permissive: true
           operations: [Select]
           roles: [registry_session_runtime]
-          using: "current_setting('session_authorization') = 'registry_session_runtime' AND kind = 'human' AND state = 'active' AND EXISTS (SELECT 1 FROM registry.auth_bindings b WHERE b.principal_id = principals.id AND lower(b.provider_login) = lower(current_setting('registry.invitation_login',true)))"
+          using: "current_setting('session_authorization') = 'registry_session_runtime' AND kind = 'human' AND state = 'active' AND EXISTS (SELECT 1 FROM registry.auth_bindings b WHERE b.principal_id = principals.id AND lower(b.provider_login) = lower(registry.context_text('registry.invitation_login')))"
         # [PACKAGE-HOSTED-AUTH] A first GitHub sign-in registers: the issuer creates one authority-free
         # principal and, in the same statement, sees only that row to bind it.
         - { name: issuer_registers_principal, permissive: true, operations: [Insert], roles: [registry_session_issuer], withCheck: &registered_principal "kind = 'human' AND state = 'active' AND credential_epoch = 1 AND created_at = statement_timestamp()" }
@@ -99,12 +99,12 @@ tables:
           permissive: true
           operations: [Select]
           roles: [registry_session_runtime]
-          using: "current_setting('session_authorization') = 'registry_session_runtime' AND provider = 'github' AND state = 'active' AND EXISTS (SELECT 1 FROM registry.memberships m WHERE m.principal_id = auth_bindings.principal_id AND m.organization_id = nullif(current_setting('registry.publisher_org',true),'')::uuid AND m.state = 'active')"
+          using: "current_setting('session_authorization') = 'registry_session_runtime' AND provider = 'github' AND state = 'active' AND EXISTS (SELECT 1 FROM registry.memberships m WHERE m.principal_id = auth_bindings.principal_id AND m.organization_id = registry.context_uuid('registry.publisher_org') AND m.state = 'active')"
         - name: invitation_target_binding
           permissive: true
           operations: [Select]
           roles: [registry_session_runtime]
-          using: "current_setting('session_authorization') = 'registry_session_runtime' AND provider = 'github' AND state = 'active' AND issuer = current_setting('registry.session_issuer') AND lower(provider_login) = lower(current_setting('registry.invitation_login',true))"
+          using: "current_setting('session_authorization') = 'registry_session_runtime' AND provider = 'github' AND state = 'active' AND issuer = current_setting('registry.session_issuer') AND lower(provider_login) = lower(registry.context_text('registry.invitation_login'))"
 
   - name: organizations
     schema: registry
@@ -140,14 +140,14 @@ tables:
           permissive: true
           operations: [Update]
           roles: [registry_session_runtime]
-          using: "id = nullif(current_setting('registry.publisher_org',true),'')::uuid AND state = 'active'"
-          withCheck: "id = nullif(current_setting('registry.publisher_org',true),'')::uuid AND state = 'active' AND governance_epoch > 1"
+          using: "id = registry.context_uuid('registry.publisher_org') AND state = 'active'"
+          withCheck: "id = registry.context_uuid('registry.publisher_org') AND state = 'active' AND governance_epoch > 1"
         - name: invitee_updates_organization
           permissive: true
           operations: [Update]
           roles: [registry_session_runtime]
-          using: "id = nullif(current_setting('registry.publisher_org',true),'')::uuid AND state = 'active' AND EXISTS (SELECT 1 FROM registry.invitations i WHERE i.organization_id = organizations.id AND i.target_principal_id = registry.review_session_principal() AND i.state = 'pending')"
-          withCheck: "id = nullif(current_setting('registry.publisher_org',true),'')::uuid AND state = 'active' AND governance_epoch > 1"
+          using: "id = registry.context_uuid('registry.publisher_org') AND state = 'active' AND EXISTS (SELECT 1 FROM registry.invitations i WHERE i.organization_id = organizations.id AND i.target_principal_id = registry.review_session_principal() AND i.state = 'pending')"
+          withCheck: "id = registry.context_uuid('registry.publisher_org') AND state = 'active' AND governance_epoch > 1"
         - { name: collector_organizations, permissive: true, operations: [Select], roles: [registry_publication_collector], using: "state = 'active'" }
         - { name: scan_scope, permissive: true, operations: [Select], roles: [registry_scan_worker], using: "current_setting('session_authorization') = 'registry_scan_worker' AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.organization_id = organizations.id)" }
         - { name: catalog_writer_organizations, permissive: true, operations: [Select], roles: [], using: "pg_catalog.\"current_user\"() = 'registry_catalog_writer' AND state = 'active'" }
@@ -179,19 +179,19 @@ tables:
       forced: true
       policies:
         - { name: session_founds_organization, permissive: true, operations: [Insert], roles: [registry_session_runtime], withCheck: "role = 'custodian' AND principal_kind = 'human' AND state = 'active' AND authority_epoch = 1 AND accepted_at = statement_timestamp() AND principal_id = registry.review_session_principal() AND EXISTS (SELECT 1 FROM registry.organizations o WHERE o.id = organization_id AND o.created_at = statement_timestamp())" }
-        - { name: own_review_membership, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "state = 'active' AND principal_id = COALESCE(nullif(current_setting('registry.session_principal',true),'')::uuid, registry.review_session_principal())" }
-        - { name: publisher_org_memberships, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND organization_id = nullif(current_setting('registry.publisher_org',true),'')::uuid" }
+        - { name: own_review_membership, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "state = 'active' AND principal_id = registry.review_session_principal()" }
+        - { name: publisher_org_memberships, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND organization_id = registry.context_uuid('registry.publisher_org')" }
         - name: invitee_accepts_membership
           permissive: true
           operations: [Insert]
           roles: [registry_session_runtime]
-          withCheck: "organization_id = nullif(current_setting('registry.publisher_org',true),'')::uuid AND principal_id = registry.review_session_principal() AND principal_kind = 'human' AND state = 'active' AND authority_epoch = 1 AND accepted_at = statement_timestamp() AND EXISTS (SELECT 1 FROM registry.invitations i WHERE i.organization_id = memberships.organization_id AND i.target_principal_id = memberships.principal_id AND i.role = memberships.role AND i.state = 'pending' AND i.expires_at > statement_timestamp())"
+          withCheck: "organization_id = registry.context_uuid('registry.publisher_org') AND principal_id = registry.review_session_principal() AND principal_kind = 'human' AND state = 'active' AND authority_epoch = 1 AND accepted_at = statement_timestamp() AND EXISTS (SELECT 1 FROM registry.invitations i WHERE i.organization_id = memberships.organization_id AND i.target_principal_id = memberships.principal_id AND i.role = memberships.role AND i.state = 'pending' AND i.expires_at > statement_timestamp())"
         - name: custodian_changes_membership
           permissive: true
           operations: [Update]
           roles: [registry_session_runtime]
-          using: "organization_id = nullif(current_setting('registry.publisher_org',true),'')::uuid AND state = 'active'"
-          withCheck: "organization_id = nullif(current_setting('registry.publisher_org',true),'')::uuid AND authority_epoch > 1"
+          using: "organization_id = registry.context_uuid('registry.publisher_org') AND state = 'active'"
+          withCheck: "organization_id = registry.context_uuid('registry.publisher_org') AND authority_epoch > 1"
         - { name: scanner_approved_memberships, permissive: true, operations: [Select], roles: [registry_scan_worker], using: "state = 'active' AND EXISTS (SELECT 1 FROM registry.review_submissions j WHERE j.publisher_id = memberships.principal_id AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = j.package_id AND p.organization_id = memberships.organization_id) AND EXISTS (SELECT 1 FROM registry.release_approvals a WHERE a.submission_id = j.id))" }
         - { name: collector_memberships, permissive: true, operations: [Select], roles: [registry_publication_collector], using: "state = 'active'" }
 
@@ -438,18 +438,18 @@ tables:
           permissive: true
           operations: [Select]
           roles: [registry_session_runtime]
-          using: "current_setting('session_authorization') = 'registry_session_runtime' AND package_id = nullif(current_setting('registry.publisher_package',true),'')::uuid"
+          using: "current_setting('session_authorization') = 'registry_session_runtime' AND package_id = registry.context_uuid('registry.publisher_package')"
         - name: package_admin_grants_permission
           permissive: true
           operations: [Insert]
           roles: [registry_session_runtime]
-          withCheck: "package_id = nullif(current_setting('registry.publisher_package',true),'')::uuid AND organization_id = nullif(current_setting('registry.publisher_org',true),'')::uuid AND permission = 'publish-release' AND state = 'active' AND granted_at = statement_timestamp() AND (expires_at IS NULL OR expires_at > granted_at) AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = package_permissions.package_id AND p.organization_id = package_permissions.organization_id AND p.admin_membership_id = package_permissions.granted_by_membership_id AND p.authority_epoch = package_permissions.authority_epoch) AND EXISTS (SELECT 1 FROM registry.memberships m WHERE m.id = package_permissions.granted_by_membership_id AND m.principal_id = registry.review_session_principal() AND m.state = 'active') AND EXISTS (SELECT 1 FROM registry.memberships m WHERE m.id = package_permissions.membership_id AND m.organization_id = package_permissions.organization_id AND m.state = 'active' AND m.authority_epoch = package_permissions.membership_authority_epoch)"
+          withCheck: "package_id = registry.context_uuid('registry.publisher_package') AND organization_id = registry.context_uuid('registry.publisher_org') AND permission = 'publish-release' AND state = 'active' AND granted_at = statement_timestamp() AND (expires_at IS NULL OR expires_at > granted_at) AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = package_permissions.package_id AND p.organization_id = package_permissions.organization_id AND p.admin_membership_id = package_permissions.granted_by_membership_id AND p.authority_epoch = package_permissions.authority_epoch) AND EXISTS (SELECT 1 FROM registry.memberships m WHERE m.id = package_permissions.granted_by_membership_id AND m.principal_id = registry.review_session_principal() AND m.state = 'active') AND EXISTS (SELECT 1 FROM registry.memberships m WHERE m.id = package_permissions.membership_id AND m.organization_id = package_permissions.organization_id AND m.state = 'active' AND m.authority_epoch = package_permissions.membership_authority_epoch)"
         - name: package_admin_revokes_permission
           permissive: true
           operations: [Update]
           roles: [registry_session_runtime]
-          using: "package_id = nullif(current_setting('registry.publisher_package',true),'')::uuid AND state = 'active'"
-          withCheck: "package_id = nullif(current_setting('registry.publisher_package',true),'')::uuid AND state = 'revoked'"
+          using: "package_id = registry.context_uuid('registry.publisher_package') AND state = 'active'"
+          withCheck: "package_id = registry.context_uuid('registry.publisher_package') AND state = 'revoked'"
         - { name: scanner_approved_package_permissions, permissive: true, operations: [Select], roles: [registry_scan_worker], using: "permission = 'publish-release' AND state = 'active' AND EXISTS (SELECT 1 FROM registry.review_submissions j WHERE j.package_id = package_permissions.package_id AND EXISTS (SELECT 1 FROM registry.memberships m WHERE m.id = package_permissions.membership_id AND m.principal_id = j.publisher_id) AND EXISTS (SELECT 1 FROM registry.release_approvals a WHERE a.submission_id = j.id))" }
         - { name: collector_package_permissions, permissive: true, operations: [Select], roles: [registry_publication_collector], using: "permission = 'publish-release' AND state = 'active' AND (expires_at IS NULL OR expires_at > statement_timestamp())" }
 
@@ -518,13 +518,15 @@ tables:
           permissive: true
           operations: [Insert]
           roles: [registry_session_runtime]
-          withCheck: "organization_id = nullif(current_setting('registry.publisher_org',true),'')::uuid AND role = 'member' AND state = 'pending' AND created_at = statement_timestamp() AND expires_at > created_at AND expected_governance_epoch > 1 AND EXISTS (SELECT 1 FROM registry.memberships m WHERE m.id = issuer_membership_id AND m.organization_id = invitations.organization_id AND m.principal_id = registry.review_session_principal() AND m.role = 'custodian' AND m.state = 'active')"
+          withCheck: "organization_id = registry.context_uuid('registry.publisher_org') AND role = 'member' AND state = 'pending' AND created_at = statement_timestamp() AND expires_at > created_at AND expected_governance_epoch > 1 AND EXISTS (SELECT 1 FROM registry.memberships m WHERE m.id = issuer_membership_id AND m.organization_id = invitations.organization_id AND m.principal_id = registry.review_session_principal() AND m.role = 'custodian' AND m.state = 'active')"
         - name: invitee_answers_invitation
           permissive: true
           operations: [Update]
           roles: [registry_session_runtime]
           using: "target_principal_id = registry.review_session_principal() AND state = 'pending'"
           withCheck: "target_principal_id = registry.review_session_principal() AND state IN ('accepted', 'declined', 'expired')"
+
+  - name: maintenance_reports
     schema: registry
     columns:
       - { name: id, type: Uuid, isNullable: false }
@@ -1237,20 +1239,44 @@ functions:
     executeRoles: []
     body: DELETE FROM registry.release_reviewers WHERE principal_id=person
 
+  # Request context for RLS: a transaction-local setting, or NULL when the request never set it.
+  - schema: registry
+    name: context_text
+    arguments: [{ name: setting, type: text }]
+    returns: text
+    language: sql
+    volatility: stable
+    executeRoles: [registry_session_runtime]
+    body: SELECT nullif(current_setting(setting, true), '')
+
+  - schema: registry
+    name: context_uuid
+    arguments: [{ name: setting, type: text }]
+    returns: uuid
+    language: sql
+    volatility: stable
+    executeRoles: [registry_session_runtime]
+    body: SELECT registry.context_text(setting)::uuid
+
   - schema: registry
     name: review_session_principal
     returns: uuid
     language: plpgsql
     volatility: volatile
     executeRoles: [registry_session_runtime]
+    # Memoised per session digest and statement. While the lookup runs, the member-visibility policies it
+    # passes through call back here and see NULL (deny), which ends the principals/memberships policy cycle.
     body: >-
-      DECLARE found uuid;
+      DECLARE key text := current_setting('registry.session_digest') || '@' || statement_timestamp(); found uuid;
       BEGIN
+        IF registry.context_text('registry.session_principal_key') = key THEN
+          RETURN registry.context_uuid('registry.session_principal'); END IF;
+        PERFORM set_config('registry.session_principal_key', key, true), set_config('registry.session_principal', '', true);
         SELECT s.principal_id INTO found FROM registry.browser_sessions s JOIN registry.principals p
         ON p.id=s.principal_id AND p.credential_epoch=s.credential_epoch JOIN registry.auth_bindings b
         ON b.id=s.binding_id AND b.principal_id=p.id WHERE s.cookie_digest=current_setting('registry.session_digest')
         AND p.kind='human' AND p.state='active' AND b.state='active';
-        PERFORM set_config('registry.session_principal',COALESCE(found::text,''),true);
+        PERFORM set_config('registry.session_principal', COALESCE(found::text, ''), true);
         RETURN found;
       END
 
@@ -1752,7 +1778,7 @@ functions:
   # Revocation is immediate and retains the historical grant row.
   - schema: registry
     name: revoke_package_permission
-    arguments: [{name: org, type: uuid}, {name: pkg, type: uuid}, {name: grant, type: uuid}]
+    arguments: [{name: org, type: uuid}, {name: pkg, type: uuid}, {name: grant_id, type: uuid}]
     returns: text
     language: plpgsql
     volatility: volatile
@@ -1767,7 +1793,7 @@ functions:
         IF admin IS NULL THEN RETURN NULL; END IF;
         IF admin<>mine THEN RETURN 'publisher.forbidden'; END IF;
         PERFORM set_config('registry.publisher_org',org::text,true),set_config('registry.publisher_package',pkg::text,true);
-        UPDATE registry.package_permissions g SET state='revoked' WHERE g.organization_id=org AND g.package_id=pkg AND g.id=grant AND g.state='active' RETURNING g.id INTO made;
+        UPDATE registry.package_permissions g SET state='revoked' WHERE g.organization_id=org AND g.package_id=pkg AND g.id=grant_id AND g.state='active' RETURNING g.id INTO made;
         RETURN made::text;
       END
 
