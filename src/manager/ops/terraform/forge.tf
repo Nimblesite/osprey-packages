@@ -176,3 +176,37 @@ resource "google_service_account_iam_member" "deploy_collector" {
   role               = "roles/iam.serviceAccountUser"
   member             = "serviceAccount:${google_service_account.deploy.email}"
 }
+
+# The API wakes the collector on each intent; a pending intent (absent forge account, outage, lost
+# wake) is retried hourly by a dedicated trigger identity. Cloud Run bills each task at least 60 s,
+# so 720 idle runs a month (about 43k vCPU-s) stay inside the free tier.
+resource "google_service_account" "collector_trigger" {
+  count        = length(google_cloud_run_v2_job.collect)
+  account_id   = "registry-${var.environment}-trigger"
+  display_name = "Start the registry collector"
+  depends_on   = [google_project_service.required]
+}
+
+resource "google_cloud_run_v2_job_iam_member" "collector_trigger" {
+  count    = length(google_cloud_run_v2_job.collect)
+  location = var.region
+  name     = google_cloud_run_v2_job.collect[0].name
+  role     = "roles/run.invoker"
+  member   = "serviceAccount:${google_service_account.collector_trigger[0].email}"
+}
+
+resource "google_cloud_scheduler_job" "collect" {
+  count     = length(google_cloud_run_v2_job.collect)
+  name      = "${local.name}-collect"
+  region    = var.region
+  schedule  = "0 * * * *"
+  time_zone = "Etc/UTC"
+  http_target {
+    http_method = "POST"
+    uri         = "https://run.googleapis.com/v2/${google_cloud_run_v2_job.collect[0].id}:run"
+    oauth_token {
+      service_account_email = google_service_account.collector_trigger[0].email
+    }
+  }
+  depends_on = [google_cloud_run_v2_job_iam_member.collector_trigger]
+}

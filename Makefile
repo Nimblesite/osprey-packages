@@ -246,9 +246,10 @@ _registry-infra-check:
 	shellcheck -S warning src/manager/ops/deploy.sh src/manager/ops/deploy-supabase.sh scripts/packages/check-website-release.sh scripts/packages/check-registry-logins.sh scripts/packages/test-deploy-main-only.sh
 	scripts/packages/test-deploy-main-only.sh
 	node scripts/packages/test-edge-worker.mjs
-	terraform -chdir=$(REGISTRY_TERRAFORM) fmt -check
+	terraform -chdir=$(REGISTRY_TERRAFORM) fmt -recursive -check
 	terraform -chdir=$(REGISTRY_TERRAFORM) init -backend=false -lockfile=readonly -input=false
 	terraform -chdir=$(REGISTRY_TERRAFORM) validate
+	terraform -chdir=$(REGISTRY_TERRAFORM) test
 	scripts/packages/check-registry-logins.sh
 
 .PHONY: deploy
