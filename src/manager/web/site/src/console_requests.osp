@@ -113,13 +113,26 @@ module ConsoleRequests {
         else { withOrg(account, path, fn(id) => empty("POST", "/v1/organizations/${id}/memberships/${membership}/revoke")) }
     }
 
-    fn expiry(fields) = if ConsoleData::field(fields, 2) == "" { Json::Null } else { text(fields, 2) }
+    /// The grant lasts through the end of the chosen UTC day; a blank date sends no expiry at all.
+    fn expiry(fields) = {
+        let date = ConsoleData::field(fields, 2)
+        if date == "" { [] } else { [Json::member("expiresAt", Json::str(date + "T23:59:59Z"))] }
+    }
+    let badDate = "Write the expiry date as YYYY-MM-DD, or leave it blank."
+
     fn grant(account, fields) = {
         let membership = ConsoleData::field(fields, 1)
         if !ConsoleData::uuid(membership) { invalid("Choose a member for this grant.") }
-        else if !ConsoleData::dateOk(ConsoleData::field(fields, 2)) { invalid("Write the expiry date as YYYY-MM-DD, or leave it blank.") }
-        else { withNamedPackage(account, ConsoleData::field(fields, 0), fn(pkg) => body("POST", ConsoleData::scopedPackage(pkg) + "/permissions", [
-                        Json::member("membershipId", text(fields, 1)), Json::member("permission", Json::str("publish-release")), Json::member("expiresAt", expiry(fields))])) }
+        else if !ConsoleData::dateOk(ConsoleData::field(fields, 2)) { invalid(badDate) }
+        else { withNamedPackage(account, ConsoleData::field(fields, 0), fn(pkg) => body("POST", ConsoleData::scopedPackage(pkg) + "/permissions", listConcat([
+                            Json::member("membershipId", text(fields, 1)), Json::member("permission", Json::str("publish-release"))], expiry(fields)))) }
+    }
+
+    fn renew(account, fields) = {
+        let grant = ConsoleData::field(fields, 1)
+        if !ConsoleData::uuid(grant) { invalid("Choose a grant to renew.") }
+        else if !ConsoleData::dateOk(ConsoleData::field(fields, 2)) { invalid(badDate) }
+        else { withNamedPackage(account, ConsoleData::field(fields, 0), fn(pkg) => body("POST", ConsoleData::scopedPackage(pkg) + "/permissions/${grant}/renew", expiry(fields))) }
     }
 
     fn revoke(account, fields) = {
@@ -152,6 +165,7 @@ module ConsoleRequests {
         "permissions" => withNamedPackage(account, ConsoleData::field(fields, 0), fn(pkg) => packageGet(pkg, "/permissions"))
         "permission-grant" => grant(account, fields)
         "permission-revoke" => revoke(account, fields)
+        "permission-renew" => renew(account, fields)
         "invitation-accept" => invitation(action, fields)
         "invitation-decline" => invitation(action, fields)
         _ => if listContains(ConsoleSigning::actions, action) { ConsoleSigning::request(action, fields) } else { invalid(ConsoleData::unavailable) }

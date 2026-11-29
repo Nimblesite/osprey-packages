@@ -1799,6 +1799,27 @@ functions:
         RETURN made::text;
       END
 
+  # Renewal retires the grant and issues its successor with the new expiry in one step; any refusal keeps the original.
+  - schema: registry
+    name: renew_package_permission
+    arguments: [{name: org, type: uuid}, {name: pkg, type: uuid}, {name: grant_id, type: uuid}, {name: expiry, type: text}]
+    returns: text
+    language: plpgsql
+    volatility: volatile
+    executeRoles: [registry_session_runtime]
+    body: >-
+      DECLARE retired text; member uuid; capability text; made text;
+      BEGIN
+        IF expiry<>'' AND expiry::timestamptz<=statement_timestamp() THEN RETURN 'publisher.conflict'; END IF;
+        retired := registry.revoke_package_permission(org,pkg,grant_id);
+        IF retired IS NULL OR retired='publisher.forbidden' THEN RETURN retired; END IF;
+        SELECT g.membership_id,g.permission INTO member,capability FROM registry.package_permissions g WHERE g.id=grant_id;
+        made := registry.grant_package_permission(org,pkg,member,capability,expiry);
+        IF made IS NULL OR made LIKE 'publisher.%' THEN RAISE EXCEPTION USING MESSAGE=COALESCE(made,'publisher.not-found'); END IF;
+        RETURN made;
+      EXCEPTION WHEN raise_exception THEN RETURN SQLERRM;
+      END
+
   # [PACKAGE-OWNERSHIP-RLS] The live session's organizations and their packages, each with its bound repository
   # and the next version to request, as `{"organizations":[...],"packages":[...]}`; RLS limits every row.
   - schema: registry

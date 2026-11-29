@@ -105,6 +105,13 @@ module HostedPublishers {
     fn grant(token, org, pkg, body, call) = andThen(objectOf(body, 2, 3), fn(doc) => andThen(permissionBody(doc), fn(values) => invoke(token, "grant_package_permission",
                 ["uuid", "uuid", "uuid", "", ""], listConcat([org, pkg], values), call, false)))
 
+    /// `{"expiresAt"}` for the renewed grant; an absent expiry renews it without one.
+    fn renew(token, ids, body, call) = andThen(objectOf(body, 0, 1), fn(doc) => {
+            let expiry = JsonRead::textOf(doc, "expiresAt")
+            if !onlyKeys(doc, ["expiresAt"]) || (has(doc, "expiresAt") && !timestampOk(expiry)) { bad() }
+            else { invoke(token, "renew_package_permission", ["uuid", "uuid", "uuid", ""], listAppend(ids, expiry), call, false) }
+    })
+
     /// `parts` names exactly `count` segments and the request is a `verb`.
     fn exact(parts, method, count, verb) = length(parts) == count && method == verb
     /// `parts` names at least `count` segments and `parts[index]` is `segment`.
@@ -135,9 +142,10 @@ module HostedPublishers {
         if !uuid(org) || !uuid(pkg) { bad() }
         else if exact(parts, method, 7, "GET") { invoke(token, "package_permission_list", ["uuid", "uuid"], [org, pkg], call, true) }
         else if exact(parts, method, 7, "POST") { grant(token, org, pkg, body, call) }
-        else if exact(parts, method, 9, "POST") && uuid(part(parts, 7)) && part(parts, 8) == "revoke" {
+        else if !exact(parts, method, 9, "POST") || !uuid(part(parts, 7)) { bad() }
+        else if part(parts, 8) == "revoke" {
             andThen(emptyBody(body), fn(_) => invoke(token, "revoke_package_permission", ["uuid", "uuid", "uuid"], [org, pkg, part(parts, 7)], call, false))
-        } else { bad() }
+        } else if part(parts, 8) == "renew" { renew(token, [org, pkg, part(parts, 7)], body, call) } else { bad() }
     }
 
     fn organizationRoute(parts, method, token, body, call) = {

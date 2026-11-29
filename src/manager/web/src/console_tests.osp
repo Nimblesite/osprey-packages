@@ -21,6 +21,8 @@ module ConsoleTests {
     let newPackagePath = "/publishers/acme/packages/new/"
     let repositoryLink = "repository-link"
     let permissionGrant = "permission-grant"
+    let permissionRenew = "permission-renew"
+    let grants = "/v1/organizations/${org}/packages/${pkg}/permissions"
 
     let unavailable = "error\nThe registry is unavailable. Try again shortly."
     let noCredential = "Your passkey returned no credential. Try again."
@@ -46,7 +48,10 @@ module ConsoleTests {
             request("member-role", publisherPath, [member, "custodian"]) == "POST\n/v1/organizations/${org}/memberships/${member}/role\n{\"role\":\"custodian\"}",
             request("member-remove", publisherPath, [member]) == "POST\n/v1/organizations/${org}/memberships/${member}/revoke\n",
             request("permissions", publisherPath, ["@acme/net"]) == "GET\n/v1/organizations/${org}/packages/${pkg}/permissions\n",
-            request(permissionGrant, publisherPath, ["@acme/net", member, "2027-01-02"]) == "POST\n/v1/organizations/${org}/packages/${pkg}/permissions\n{\"expiresAt\":\"2027-01-02\",\"membershipId\":\"${member}\",\"permission\":\"publish-release\"}",
+            request(permissionGrant, publisherPath, ["@acme/net", member, "2027-01-02"]) == "POST\n${grants}\n{\"expiresAt\":\"2027-01-02T23:59:59Z\",\"membershipId\":\"${member}\",\"permission\":\"publish-release\"}",
+            request(permissionGrant, publisherPath, ["@acme/net", member, ""]) == "POST\n${grants}\n{\"membershipId\":\"${member}\",\"permission\":\"publish-release\"}",
+            request(permissionRenew, publisherPath, ["@acme/net", grant, "2028-03-04"]) == "POST\n${grants}/${grant}/renew\n{\"expiresAt\":\"2028-03-04T23:59:59Z\"}",
+            request(permissionRenew, publisherPath, ["@acme/net", grant, ""]) == "POST\n${grants}/${grant}/renew\n{}",
             request("permission-revoke", publisherPath, ["@acme/net", grant]) == "POST\n/v1/organizations/${org}/packages/${pkg}/permissions/${grant}/revoke\n",
             request("invitation-accept", minePath, [member]) == "POST\n/v1/invitations/${member}/accept\n"
     ])
@@ -65,7 +70,10 @@ module ConsoleTests {
             invalid(publisherEdit, "/publishers/ghost/settings/", ["Ghost", ""], "You have no publisher @ghost."),
             invalid(repositoryLink, "/packages/@ghost/nope/settings/", ["4242", "main", ""], "You do not administer @ghost/nope."),
             invalid("member-role", publisherPath, [member, "owner"], "Choose member or custodian."),
-            invalid(permissionGrant, publisherPath, ["@acme/net", member, "01-02-2027"], "Write the expiry date as YYYY-MM-DD, or leave it blank.")
+            invalid(permissionGrant, publisherPath, ["@acme/net", member, "01-02-2027"], "Write the expiry date as YYYY-MM-DD, or leave it blank."),
+            invalid(permissionRenew, publisherPath, ["@acme/net", grant, "2028-3-4"], "Write the expiry date as YYYY-MM-DD, or leave it blank."),
+            invalid(permissionRenew, publisherPath, ["@acme/net", "not-a-grant", ""], "Choose a grant to renew."),
+            invalid(permissionRenew, publisherPath, ["@ghost/nope", grant, ""], "You do not administer @ghost/nope.")
     ])
 
     fn replies() = checkAll("console: replies name success and each refusal", [
@@ -81,8 +89,24 @@ module ConsoleTests {
             Console::reply("invite", 403, "", publisherPath) == "error\nOnly a publisher custodian can manage members.",
             Console::reply(permissionGrant, 403, "", publisherPath) == "error\nOnly the package administrator can manage package permissions.",
             Console::reply("members", 404, "", publisherPath) == "error\nThe registry could not find this publisher, package or member.",
+            Console::reply(permissionRenew, 200, "{\"id\":\"${grant}\"}", publisherPath) == "ok\nPublish-release permission renewed.\n\n",
+            Console::reply(permissionRenew, 400, "", publisherPath) == "error\nCheck the expiry date.",
+            Console::reply(permissionRenew, 403, "", publisherPath) == "error\nOnly the package administrator can manage package permissions.",
+            Console::reply(permissionRenew, 409, "{\"code\":\"publisher.conflict\"}", publisherPath) == "error\nChoose an expiry date after today.",
+            Console::reply(permissionGrant, 409, "{\"code\":\"publisher.conflict\"}", publisherPath) == "error\nThat member already holds publish-release. Renew it instead.",
             Console::reply("release", 503, "", releasePath) == unavailable
     ])
+
+    /// Active grants offer renew and revoke; retired grants stay listed without actions.
+    fn grantList() = {
+        let listed = Console::reply("permissions", 200, "{\"permissions\":[{\"id\":\"${grant}\",\"githubLogin\":\"octocat\",\"permission\":\"publish-release\",\"state\":\"active\",\"expiresAt\":\"2027-01-02T23:59:59Z\"},{\"id\":\"${member}\",\"githubLogin\":\"ada\",\"permission\":\"publish-release\",\"state\":\"revoked\",\"expiresAt\":null}],\"members\":[]}", publisherPath + "?package=@acme/net")
+        checkAll("console: grants list renews and revokes only active grants", [
+                contains(listed, "data-console-action=\"permission-renew\""), contains(listed, "value=\"${grant}\""),
+                contains(listed, "<label for=\"renew-expiry-${grant}\">New expiry date (optional)</label>"),
+                contains(listed, "octocat</strong> · publish-release · active · expires 2027-01-02T23:59:59Z"),
+                contains(listed, "ada</strong> · publish-release · revoked</p></article>"), !contains(listed, "value=\"${member}\"")
+        ])
+    }
 
     fn pages() = {
         let mine = Console::reply("account", 200, account, "/publishers/mine/?publisher=atlas")
@@ -185,6 +209,7 @@ module ConsoleTests {
 
     export fn run() = {
         test("console: sign-in returns", returns)
+        test("console: grants list", grantList)
         test("console: sign-in passkey", signInPasskey)
         test("console: signing requests", signRequests)
         test("console: signing replies", signReplies)

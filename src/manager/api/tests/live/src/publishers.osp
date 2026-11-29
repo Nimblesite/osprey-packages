@@ -8,6 +8,7 @@ module Publishers {
     type World = { ada: Ownership::Person, eve: Ownership::Person, org: string, pkg: string, otherOrg: string, otherPkg: string }
     let unknown = "99999999-9999-4999-8999-999999999999"
     let forbidden = "publisher.forbidden"
+    let conflict = "publisher.conflict"
 
     fn founded() = {
         let ada = Ownership::person("a", "7a1f0e8e-1c1d-4f3a-9b5e-1e2d3c4b5a70", "7201")
@@ -47,7 +48,7 @@ module Publishers {
         let after = Ownership::asSession(w.eve, "registry.account_listing()")
         let missing = Ownership::asSession(w.ada, "registry.invite_member('${w.org}','nobody')")
         checkAll("only the invited principal declines or accepts a fresh pending invitation", [
-                Bytes::canonicalUuid(invite), duplicate == "publisher.conflict", wrong == "", contains(pending, invite),
+                Bytes::canonicalUuid(invite), duplicate == conflict, wrong == "", contains(pending, invite),
                 JsonRead::number(Ownership::at(account, "pendingInvitations")) == 1, declined == invite, Bytes::canonicalUuid(reinvited),
                 Bytes::canonicalUuid(member), JsonRead::number(Ownership::at(after, "pendingInvitations")) == 0, missing == "",
                 Ownership::answers("SELECT state FROM registry.invitations WHERE id='${invite}'", "declined"),
@@ -88,10 +89,32 @@ module Publishers {
         let nonMember = Ownership::asSession(w.ada, "registry.grant_package_permission('${w.org}','${w.pkg}','${foreignMember}','publish-release','')")
         let past = Ownership::asSession(w.ada, "registry.grant_package_permission('${w.org}','${w.pkg}','${foreignMember}','publish-release','2000-01-01T00:00:00Z')")
         checkAll("only the package administrator grants live members publish-release", [
-                Bytes::canonicalUuid(made), duplicate == "publisher.conflict", memberGrant == forbidden,
+                Bytes::canonicalUuid(made), duplicate == conflict, memberGrant == forbidden,
                 nonMember == "publisher.not-found", past == "publisher.not-found"
         ])
         made
+    }
+
+    fn renew(w: World, who, grant, expiry) = Ownership::asSession(who, "registry.renew_package_permission('${w.org}','${w.pkg}','${grant}','${expiry}')")
+    fn grantState(id) = trim(Ownership::owner("SELECT state || ' ' || COALESCE(expires_at::date::text, 'never') FROM registry.package_permissions WHERE id='${id}'").stdout)
+
+    /// Renewal retires the grant for a successor with the new expiry; a refused renewal keeps the original.
+    fn renewals(w, grant) = {
+        let byMember = renew(w, w.eve, grant, "3000-01-01T00:00:00Z")
+        let past = renew(w, w.ada, grant, "2000-01-01T00:00:00Z")
+        let kept = grantState(grant)
+        let renewed = renew(w, w.ada, grant, "3000-01-01T00:00:00Z")
+        let retired = grantState(grant)
+        let successor = grantState(renewed)
+        let again = renew(w, w.ada, grant, "")
+        let foreign = Ownership::asSession(w.ada, "registry.renew_package_permission('${w.otherOrg}','${w.otherPkg}','${renewed}','')")
+        let open = renew(w, w.ada, renewed, "")
+        checkAll("the administrator renews a grant into a successor and keeps the retired row", [
+                byMember == forbidden, past == conflict, kept == "active 2999-01-01",
+                Bytes::canonicalUuid(renewed), renewed != grant, retired == "revoked 2999-01-01", successor == "active 3000-01-01",
+                again == "", foreign == "", Bytes::canonicalUuid(open), grantState(renewed) == "revoked 3000-01-01", grantState(open) == "active never"
+        ])
+        open
     }
 
     fn grantViews(w: World, grant) = {
@@ -103,7 +126,7 @@ module Publishers {
         let revoked = Ownership::asSession(w.ada, "registry.revoke_package_permission('${w.org}','${w.pkg}','${grant}')")
         let after = Ownership::collector("registry.can_submit_version('${eveId}','${w.pkg}')")
         checkAll("the administrator alone views and revokes grants, which immediately lose authority", [
-                contains(listed, grant), contains(listed, "2999-01-01"), memberList == forbidden, outsider == "",
+                contains(listed, grant), contains(listed, "\"state\" : \"revoked\", \"expiresAt\" : \"2999-01-01"), memberList == forbidden, outsider == "",
                 canPublish == "t", revoked == grant, after == "f",
                 Ownership::answers("SELECT state FROM registry.package_permissions WHERE id='${grant}'", "revoked")
         ])
@@ -134,7 +157,7 @@ module Publishers {
         let _refusals = memberRefusals(w, member)
         let _roles = roles(w, member)
         let grant = grants(w, member)
-        let _views = grantViews(w, grant)
+        let _views = grantViews(w, renewals(w, grant))
         let _departure = departure(w, member)
         check("publisher live fixtures leave no rows", true, cleanup())
     }

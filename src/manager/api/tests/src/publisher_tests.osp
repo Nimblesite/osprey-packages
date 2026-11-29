@@ -15,6 +15,8 @@ module PublisherTests {
     let permissions = orgPath + "/packages/" + pkg + "/permissions"
     let noItems = "{\"items\":[]}"
     let invitationsPath = "/invitations"
+    let renewal = permissions + "/" + grant + "/renew"
+    let expiry = "2030-01-01T00:00:00Z"
 
     fn call(_token, routine, _casts, values) = if routine == "organization_details" {
         Success { value: "{\"id\":\"${org}\",\"members\":[]}" }
@@ -22,6 +24,8 @@ module PublisherTests {
         Success { value: noItems }
     } else if routine == "invite_member" && structuralEquals(values, [org, "octocat"]) {
         Success { value: invitation }
+    } else if routine == "renew_package_permission" && (structuralEquals(values, [org, pkg, grant, expiry]) || structuralEquals(values, [org, pkg, grant, ""])) {
+        Success { value: pkg }
     } else { Success { value: member } }
 
     fn route(method, path, body) = HostedPublishers::route(method, path, token, body, call)
@@ -44,7 +48,10 @@ module PublisherTests {
                 code("POST", permissions, "{\"membershipId\":\"${member}\",\"permission\":\"publish-release\"}") == "",
                 routed("POST", permissions, ["{\"membershipId\":\"${member}\",\"permission\":\"yank-release\"}",
                         "{\"membershipId\":\"${member}\",\"permission\":\"publish-release\",\"expiresAt\":\"tomorrow\"}",
-                        "{\"membershipId\":\"${member}\",\"permission\":\"publish-release\",\"expiresAt\":null}"], bad)
+                        "{\"membershipId\":\"${member}\",\"permission\":\"publish-release\",\"expiresAt\":null}"], bad),
+                routed("POST", renewal, ["{\"expiresAt\":\"tomorrow\"}", "{\"expiresAt\":null}", "{\"expiresAt\":\"${expiry}\",\"permission\":\"publish-release\"}", "[]", "not json"], bad),
+                routed("POST", permissions + "/" + grant + "/extend", ["{}"], bad),
+                routed("POST", permissions + "/not-a-uuid/renew", ["{}"], bad)
         ])
     }
 
@@ -56,6 +63,8 @@ module PublisherTests {
                 (route("POST", accepted, "") ?: "") == "{\"id\":\"${member}\"}",
                 (route("POST", orgPath + "/memberships/" + member + "/role", "{\"role\":\"custodian\"}") ?: "") == "{\"id\":\"${member}\"}",
                 (route("POST", permissions + "/" + grant + "/revoke", "") ?: "") == "{\"id\":\"${member}\"}",
+                (route("POST", renewal, "{\"expiresAt\":\"${expiry}\"}") ?: "") == "{\"id\":\"${pkg}\"}",
+                (route("POST", renewal, "{}") ?: "") == "{\"id\":\"${pkg}\"}",
                 (route("GET", "/v1/invitations", "") ?: "") == noItems,
                 (route("GET", permissions, "") ?: "") == noItems,
                 code("PATCH", orgPath, "{\"name\":\"Atlas\",\"description\":\"Tools\"}") == ""

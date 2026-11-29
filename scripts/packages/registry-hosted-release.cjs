@@ -91,7 +91,7 @@ function packageReply(state, call) {
     return [201, {}];
   }
   if (call.method === 'POST' && call.path.endsWith('/role')) {
-    state.members[0].role = JSON.parse(call.body).role;
+    state.members.find(row => call.path.includes(row.id)).role = JSON.parse(call.body).role;
     return [204, {}];
   }
   return null;
@@ -273,6 +273,12 @@ async function memberControls(page, state) {
   await own.getByRole('button', {name:'Remove member'}).click();
   await page.getByText('A publisher must keep at least one custodian. Hand over custodianship first.', {exact:true}).waitFor();
   lastCall(state, 'POST', `/v1/organizations/${org}/memberships/${member}/revoke`);
+  // Handover: with octocat now a custodian, ada steps down to member.
+  await own.getByLabel('Role for ada', {exact:true}).selectOption('member');
+  await own.getByRole('button', {name:'Change role'}).click();
+  await page.getByText('Member role changed.', {exact:true}).waitFor();
+  lastCall(state, 'POST', `/v1/organizations/${org}/memberships/${member}/role`, '{"role":"member"}');
+  assert.deepEqual(state.members.map(row => row.role), ['member', 'custodian']);
   state.override = {status:403, body:{code:'organization.not-custodian'}};
   await invite(page, 'newcat', 'Only a publisher custodian can manage members.');
 }
@@ -283,7 +289,7 @@ async function permissionControls(page, state) {
   await panel.getByLabel('Expiry date (optional)', {exact:true}).fill('2027-01-02');
   await panel.getByRole('button', {name:'Grant publish-release'}).click();
   await page.getByText('Publish-release permission granted.', {exact:true}).waitFor();
-  lastCall(state, 'POST', `${scope}/permissions`, `{"expiresAt":"2027-01-02","membershipId":"${otherMember}","permission":"publish-release"}`);
+  lastCall(state, 'POST', `${scope}/permissions`, `{"expiresAt":"2027-01-02T23:59:59Z","membershipId":"${otherMember}","permission":"publish-release"}`);
   state.override = {status:403, body:{code:'package.not-administrator'}};
   await panel.getByRole('button', {name:'Grant publish-release'}).click();
   await page.getByText('Only the package administrator can manage package permissions.', {exact:true}).waitFor();
@@ -291,6 +297,13 @@ async function permissionControls(page, state) {
   state.grants = [{id:grant, githubLogin:'octocat', permission:'publish-release', state:'active', expiresAt:'2027-01-02'}];
   await page.reload();
   const revoked = page.locator('.console-grant').filter({hasText:'octocat'});
+  await revoked.getByLabel('New expiry date (optional)', {exact:true}).fill('2028-03-04');
+  await revoked.getByRole('button', {name:'Renew publish-release'}).click();
+  await page.getByText('Publish-release permission renewed.', {exact:true}).waitFor();
+  lastCall(state, 'POST', `${scope}/permissions/${grant}/renew`, '{"expiresAt":"2028-03-04T23:59:59Z"}');
+  state.override = {status:409, body:{code:'publisher.conflict'}};
+  await revoked.getByRole('button', {name:'Renew publish-release'}).click();
+  await page.getByText('Choose an expiry date after today.', {exact:true}).waitFor();
   await revoked.getByRole('button', {name:'Revoke publish-release'}).click();
   await page.getByText('Publish-release permission revoked.', {exact:true}).waitFor();
   lastCall(state, 'POST', `${scope}/permissions/${grant}/revoke`);
