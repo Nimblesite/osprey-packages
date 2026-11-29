@@ -2,6 +2,25 @@
 // Publishers, Packages, signed-in identity and Sign out once signed in.
 // Anonymous visitors make no API request: only a browser that signed in here asks for its session again.
 // The phone menu closes on Escape or a click outside it and hands focus back to its toggle.
+function addCopyControls() {
+  for (const pre of document.querySelectorAll('main pre')) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'prose-copy';
+    button.textContent = 'Copy';
+    button.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(pre.textContent);
+        button.textContent = 'Copied';
+      } catch {
+        button.textContent = 'Select and copy';
+      }
+      setTimeout(() => { button.textContent = 'Copy'; }, 2000);
+    });
+    pre.before(button);
+  }
+}
+addCopyControls();
 const menu = document.querySelector('.prose-mobile-menu');
 const close = () => { if (menu?.open) { menu.open = false; menu.querySelector('summary').focus(); } };
 document.addEventListener('keydown', event => { if (event.key === 'Escape') close(); });
