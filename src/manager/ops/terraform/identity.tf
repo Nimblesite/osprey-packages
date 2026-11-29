@@ -67,3 +67,17 @@ output "database_logins" {
   value     = { for service, role in local.database_logins : role => random_password.database[service].result }
   sensitive = true
 }
+
+# Discover optional workers before rolling the listener. Updates remain scoped to individual jobs.
+resource "google_project_iam_custom_role" "list_workers" {
+  project     = var.project_id
+  role_id     = "registryListWorkers"
+  title       = "List registry worker jobs"
+  permissions = ["run.jobs.list"]
+}
+
+resource "google_project_iam_member" "list_workers" {
+  project = var.project_id
+  role    = google_project_iam_custom_role.list_workers.name
+  member  = "serviceAccount:${google_service_account.deploy.email}"
+}

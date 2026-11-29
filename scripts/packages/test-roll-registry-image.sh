@@ -8,23 +8,42 @@ cat > "$scratch/gcloud" <<'MOCK'
 #!/usr/bin/env bash
 echo "$*" >> "$ROLLOUT_LOG"
 case "$2 $3" in
-  "jobs describe") [[ "$SCANNER_STATUS" != absent ]] ;;
-  "jobs update") [[ "$SCANNER_STATUS" == ok ]] ;;
+  "jobs list")
+    case "$SCANNER_STATUS" in
+      absent) ;;
+      inventory-failed) exit 1 ;;
+      scan-only) echo registry-scan ;;
+      orphan) echo registry-collect ;;
+      *) printf '%s\n' unrelated registry-collect registry-scan ;;
+    esac ;;
+  "jobs update")
+    [[ "$SCANNER_STATUS" != failed && ( "$SCANNER_STATUS" != collect-failed || "$4" != registry-collect ) ]] ;;
 esac
 MOCK
 chmod +x "$scratch/gcloud"
 export ROLLOUT_LOG="$scratch/calls" PATH="$scratch:$PATH"
 image="region-docker.pkg.dev/project/registry/api@sha256:$(printf '%064d' 1)"
 roll() { : > "$ROLLOUT_LOG"; SCANNER_STATUS="$1" bash "$root/scripts/packages/roll-registry-image.sh" registry region project "$2"; }
-describe() { echo "run jobs describe registry-$1 --region=region --project=project"; }
-update() { echo "run jobs update registry-$1 --region=region --project=project --image=$image --quiet"; }
-service="run services update registry --region=region --project=project --image=$image --quiet"
+inventory="run jobs list --region=region --project=project --format=value(metadata.name)"
+update="--region=region --project=project --image=$image --quiet"
+service="run services update registry $update"
+scan="run jobs update registry-scan $update"
+collect="run jobs update registry-collect $update"
+expect_calls() { printf '%s\n' "$@" | diff - "$ROLLOUT_LOG"; }
 roll ok "$image"
-printf '%s\n' "$(describe scan)" "$(update scan)" "$(describe collect)" "$(update collect)" "$service" | diff - "$ROLLOUT_LOG"
+expect_calls "$inventory" "$scan" "$collect" "$service"
+roll scan-only "$image"
+expect_calls "$inventory" "$scan" "$service"
 roll absent "$image"
-printf '%s\n' "$(describe scan)" "$(describe collect)" "$service" | diff - "$ROLLOUT_LOG"
+expect_calls "$inventory" "$service"
+for state in orphan inventory-failed; do
+  if roll "$state" "$image"; then exit 1; fi
+  expect_calls "$inventory"
+done
 if roll failed "$image"; then exit 1; fi
-[[ $(wc -l < "$ROLLOUT_LOG") -eq 2 ]]
+expect_calls "$inventory" "$scan"
+if roll collect-failed "$image"; then exit 1; fi
+expect_calls "$inventory" "$scan" "$collect"
 if roll ok registry.example/repo/api:latest; then exit 1; fi
 [[ ! -s "$ROLLOUT_LOG" ]]
 
