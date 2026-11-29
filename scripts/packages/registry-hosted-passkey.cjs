@@ -9,12 +9,18 @@ const checkHostedPasskey = browser => withHostedPage(browser, checkPasskeySignIn
 const csrfToken = 'sha256:' + 'c'.repeat(64);
 const base64url = bytes => Buffer.from(bytes).toString('base64url');
 
-async function virtualAuthenticator(page, rpId) {
+// A user-verifying platform authenticator that holds no credential until one is created or added.
+async function authenticator(page) {
   const cdp = await page.context().newCDPSession(page);
   await cdp.send('WebAuthn.enable');
   const {authenticatorId} = await cdp.send('WebAuthn.addVirtualAuthenticator', {options:{
     protocol:'ctap2', transport:'internal', hasResidentKey:true, hasUserVerification:true,
     isUserVerified:true, automaticPresenceSimulation:true}});
+  return {cdp, authenticatorId};
+}
+
+async function virtualAuthenticator(page, rpId) {
+  const {cdp, authenticatorId} = await authenticator(page);
   const privateKey = generateKeyPairSync('ec', {namedCurve:'P-256'}).privateKey.export({format:'der', type:'pkcs8'});
   const credentialId = randomBytes(16);
   await cdp.send('WebAuthn.addCredential', {authenticatorId, credential:{credentialId:credentialId.toString('base64'),
@@ -176,4 +182,4 @@ async function checkPasskeySignIn({page, website, api, failures}) {
   await page.close();
 }
 
-module.exports = { checkHostedPasskey };
+module.exports = { checkHostedPasskey, authenticator };
