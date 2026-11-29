@@ -75,7 +75,7 @@ module ListenerTests {
 
     fn sessions(port, edge) = {
         let browser = edge + "\r\nOrigin: ${website}"
-        let cookie = "\r\nCookie: __Host-registry=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        let cookie = "\r\nCookie: __Host-registry=${unverifiable}"
         let visitorWith = fn(extra) => fetch(port, sessionPath, browser + extra) == visitor
         checkAll("browser session absence versus unavailable verification", [
                 visitorWith(""),
@@ -108,23 +108,29 @@ module ListenerTests {
         }
     }
 
+    /// One fetch per request: each reply answers both its status and its body checks.
+    fn replied(port, path, headers, status, fragment) = {
+        let reply = fetch(port, path, headers)
+        startsWith(reply, status) && contains(reply, fragment)
+    }
+
     fn repositoryRequests(port, edge) = {
         let root = "/v1/organizations/22222222-2222-4222-8222-222222222222/packages/33333333-3333-4333-8333-333333333333"
         let candidatesPath = root + "/repository-candidates"
         let cookie = edge + "\r\nOrigin: https://packages.example.test\r\nCookie: __Host-registry=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
         let candidates = fetch(port, candidatesPath, cookie)
-        let resolved = fetch(port, root + "/source-resolutions?ref=tag:v1", cookie)
+        let source = fn(ref, status, fragment) => replied(port, root + "/source-resolutions?ref=" + ref, cookie, status, fragment)
         checkAll("repository picker and source resolution HTTP contracts", [
                 startsWith(candidates, "200|no-store|application/json|https://packages.example.test|{\"repositories\":"),
                 contains(candidates, "\"fullName\":\"atlas/net\"") && !contains(candidates, "ghs_fixture"),
-                startsWith(fetch(port, root + "/repository-candidates/4242/branches", cookie), "200|") && contains(fetch(port, root + "/repository-candidates/4242/branches", cookie), "release/v1"),
-                startsWith(fetch(port, root + "/repository-candidates/9999/branches", cookie), "404|"),
-                startsWith(resolved, "200|") && contains(resolved, "\"commit\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""),
-                startsWith(fetch(port, root + "/source-resolutions?ref=tag:v2", cookie), "409|") && contains(fetch(port, root + "/source-resolutions?ref=tag:v2", cookie), "source.outside-branch"),
-                startsWith(fetch(port, root + "/source-resolutions?ref=tag:missing", cookie), "404|") && contains(fetch(port, root + "/source-resolutions?ref=tag:missing", cookie), "source.unknown-ref"),
-                startsWith(fetch(port, root + "/source-resolutions?ref=tag:HEAD", cookie), "400|") && contains(fetch(port, root + "/source-resolutions?ref=tag:HEAD", cookie), "repository.request"),
-                startsWith(fetch(port, candidatesPath, edge), "401|"),
-                startsWith(fetch(port, candidatesPath, edge + "\r\nCookie: __Host-registry=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"), "403|")
+                replied(port, candidatesPath + "/4242/branches", cookie, "200|", "release/v1"),
+                replied(port, candidatesPath + "/9999/branches", cookie, "404|", ""),
+                source("tag:v1", "200|", "\"commit\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""),
+                source("tag:v2", "409|", "source.outside-branch"),
+                source("tag:missing", "404|", "source.unknown-ref"),
+                source("tag:HEAD", "400|", "repository.request"),
+                replied(port, candidatesPath, edge, "401|", ""),
+                replied(port, candidatesPath, edge + "\r\nCookie: __Host-registry=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "403|", "")
         ])
     }
 
@@ -164,10 +170,13 @@ module ListenerTests {
     }
 
     let revoked = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+    /// A well-formed token the session store cannot verify while it is unavailable.
+    let unverifiable = "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD"
 
-    /// The session store's answer: the review fixture's token is live, every other well-formed token is revoked.
+    /// The session store's answer: the review fixture's token is live, `revoked` is revoked, and the store is
+    /// unavailable for any other token.
     fn probed(_method, token) = if token == ReviewHttpTests::token { Success { value: HostedLogin::csrfToken(token) } }
-    else { Error { message: HostedLogin::sessionRequired } }
+    else if token == revoked { Error { message: HostedLogin::sessionRequired } } else { HostedLogin::unavailable() }
 
     /// A live, a revoked and an absent session through the probe, beside the private read that still challenges.
     fn probeRequests(port) = {
@@ -269,6 +278,9 @@ module ListenerTests {
     ])
 
     export fn run() = {
+        // Rotation starts five listener pairs: it runs first because the v0.35 native runtime stops
+        // opening listeners after many earlier HTTP cycles in one process (reported to OspreySupport1).
+        test("hosted API edge rotation", rotating)
         test("CLI native loopback browser handoff", LoopbackTests::exercise)
         test("native folder catalog lifecycle", TransportTests::serveFolder)
         test("folder registry configuration", TransportTests::settings)
@@ -276,9 +288,8 @@ module ListenerTests {
         test("hosted listeners release resources after a partial bind", fn() => constructed(HostedService::config(valid), "hosted config", failedStartup))
         test("hosted configuration", invalidConfig)
         test("read-only registry refuses all native identity operations", fn() => DisabledLoginTests::exercise(valid))
-        test("hosted API live listeners", fn() => live(valid, unavailableSession, requests))
-        test("hosted API session probe", fn() => live(valid, probed, probeRequests))
-        test("hosted API edge rotation", rotating)
+        // One listener pair serves both sequences: the native runtime caps the listeners one process opens.
+        test("hosted API live listeners", fn() => live(valid, probed, fn(port) => andThen(requests(port), fn(_done) => probeRequests(port))))
         test("hosted configuration edge overlap", invalidOverlap)
     }
 }
