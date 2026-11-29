@@ -1,11 +1,12 @@
 // The release journey against the live Osprey API and PostgreSQL [PLAN-ROLLOUT-PUBLICATION-JOURNEY]:
 // sign in through the fixture GitHub callback, then create publisher atlas on the console, create package net,
-// pick repository atlas/net and branch main, and release the latest commit of main as e1.r1.
+// pick repository atlas/net and branch main, release the latest commit of main as e1.r1, and sign it with a
+// passkey that the first release enrols on Chromium's virtual authenticator.
 // Every API request goes to the live listener; only Supabase's authorize redirect is a fixture.
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
 const { withHostedPage } = require('./registry-browser-fixture.cjs');
 const { submit } = require('./registry-hosted-release.cjs');
+const { authenticator } = require('./registry-hosted-passkey.cjs');
 
 const commit = '0123456789abcdef0123456789abcdef01234567';
 const edge = {'x-edge-host': '127.0.0.1', 'x-edge-secret': 'fixture-edge-secret-at-least-32-bytes'};
@@ -83,8 +84,23 @@ async function releaseLatest(page, website, seen) {
   assert.match(await page.locator('.console-resolution').innerText(), new RegExp(commit));
   assert.equal(await label(page, 'Version').inputValue(), 'e1.r1');
   await submit(page, 'release', 'Request release');
-  await page.waitForURL(website + '/packages/@atlas/net/');
+  await page.getByText('Release requested. Sign it with your passkey to send it for review.', {exact:true}).waitFor();
   assert.equal(statusOf(seen, /^POST \/v1\/packages\/[^/]+\/releases 201$/).length, 1, seen.join(', '));
+  await signRelease(page, website, seen);
+}
+
+// No passkey is enrolled yet: the first tap enrols one on the device, the second signs the exact intent.
+async function signRelease(page, website, seen) {
+  await authenticator(page);
+  await submit(page, 'sign', 'Sign with your passkey');
+  await page.getByText('Enrol a passkey to sign releases. It stays on your device.', {exact:true}).waitFor();
+  await submit(page, 'enrol', 'Enrol a passkey');
+  await page.getByText('Passkey enrolled. Sign the release with it.', {exact:true}).waitFor();
+  await submit(page, 'sign', 'Sign with your passkey');
+  await page.waitForURL(website + '/packages/@atlas/net/');
+  assert.deepEqual(statusOf(seen, /\/(enrollment-challenges|enrollments|challenges|authorizations) \d+$/).map(line => line.replace(/[0-9a-f-]{36}/, 'I')), [
+    'POST /v1/releases/I/challenges 200', 'POST /v1/auth/webauthn/enrollment-challenges 200', 'POST /v1/auth/webauthn/enrollments 200',
+    'POST /v1/releases/I/challenges 200', 'POST /v1/releases/I/authorizations 200']);
 }
 
 const checkLiveRelease = (browser, port) => withHostedPage(browser, async ({page, website, api}) => {
@@ -97,8 +113,6 @@ const checkLiveRelease = (browser, port) => withHostedPage(browser, async ({page
   assert.ok(seen.includes('GET /v1/auth/github/callback 303'), seen.join(', '));
   const cookies = await page.context().cookies(api);
   assert.ok(cookies.some(cookie => cookie.name === '__Host-registry' && cookie.httpOnly && cookie.secure), 'signed in: ' + seen.join(', '));
-  // The suite signs the release intent as this browser's publisher, so it needs the session.
-  fs.writeFileSync('target/live-release.cookie', cookies.find(cookie => cookie.name === '__Host-registry').value);
   await createPublisher(page, website, seen);
   await linkRepository(page, website, seen);
   await releaseLatest(page, website, seen);

@@ -132,7 +132,7 @@ function contextPath(state, named) {
   const publisher = localStorage.getItem('registry-publisher');
   if (publisher) params.set('publisher', publisher);
   for (const control of named) {
-    if (['package', 'version'].includes(control.name)) params.set(control.name, control.value);
+    if (['package', 'version', 'intent'].includes(control.name)) params.set(control.name, control.value);
   }
   const pkg = state.packages?.find(item => location.pathname.startsWith(`/packages/${item.key}/`));
   if (pkg?.branch) params.set('branch', pkg.branch);
@@ -168,9 +168,10 @@ function bindConsole(parts) {
     if (body) headers['Content-Type'] = 'application/json';
     return accountRequest(script.dataset.api + path, {method, headers, body: body || undefined});
   }
-  async function call(element, action) {
+  async function call(element, action, given) {
     const generation = state.generation;
-    const {values, named} = readFields(element);
+    const {values: read, named} = readFields(element);
+    const values = given ?? read;
     const request = (await guest(['console-request', action, location.pathname + location.search, state.account, values.join('\t')])).split('\n');
     if (request[0] === 'invalid') { showError(element, request[1]); return; }
     let code = '0', body = '';
@@ -187,14 +188,29 @@ function bindConsole(parts) {
     state.account = body;
     try { state.packages = JSON.parse(body).packages ?? []; } catch { state.packages = []; }
   }
+  // The guest's WebAuthn step: run the browser ceremony it names, then hand the credential to `next`.
+  async function ceremony(element, [kind, options, next, intent, failure]) {
+    try {
+      const publicKey = JSON.parse(options);
+      const credential = kind === 'create'
+        ? await navigator.credentials.create({publicKey: PublicKeyCredential.parseCreationOptionsFromJSON(publicKey)})
+        : await navigator.credentials.get({publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(publicKey)});
+      await call(element, next, [intent, JSON.stringify(credential.toJSON())]);
+    } catch {
+      showError(element, failure);
+    }
+  }
   function applyReply(element, action, reply) {
     const [outcome, message = '', next = '', ...html] = reply.split('\n');
+    if (outcome === 'webauthn') { void ceremony(element, [message, next, ...html]); return; }
     if (outcome !== 'ok') { showError(element, message); return; }
     const target = targetOf(element);
     const fragment = html.join('\n').trim();
-    // The words first: when the form has no status line they share the target, and the fragment wins.
-    if (message) showError(element, message);
+    // A fragment brings its own status line for the words; without one they share the target and the fragment wins.
     if (fragment) target.innerHTML = fragment;
+    const status = fragment ? target.querySelector('[data-console-error]') : null;
+    if (message && status) status.textContent = message;
+    else if (message && !(fragment && (target === element || !element.isConnected))) showError(element, message);
     const marker = target.querySelector('[data-console-publisher]');
     if (marker) localStorage.setItem('registry-publisher', marker.dataset.consolePublisher);
     if (next) { location.assign(next); return; }
