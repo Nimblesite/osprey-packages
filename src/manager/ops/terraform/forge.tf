@@ -44,13 +44,6 @@ resource "google_kms_crypto_key_iam_member" "forge" {
   member        = "serviceAccount:${each.value}"
 }
 
-resource "google_kms_key_ring_import_job" "forge" {
-  key_ring         = google_kms_key_ring.registry.id
-  import_job_id    = "forge-import"
-  import_method    = "RSA_OAEP_3072_SHA1_AES_256"
-  protection_level = "SOFTWARE"
-}
-
 locals {
   forge_open = var.forge_app_id != "" && var.forge_installation_id != "" && var.forge_key_version != ""
   forge_config = {
@@ -60,8 +53,8 @@ locals {
   }
 }
 
-output "forge_import" {
-  value = { key = google_kms_crypto_key.forge.id, job = google_kms_key_ring_import_job.forge.id }
+output "forge_key" {
+  value = google_kms_crypto_key.forge.id
 }
 
 # The collector freezes one waiting intent through the App, then wakes the scanner.
