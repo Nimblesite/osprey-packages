@@ -56,6 +56,34 @@ async function checkGuides(page, website) {
   assert.equal(await primary.getByRole('link', {name:'Publishing guide'}).getAttribute('href'), '/publishing/');
 }
 
+// The phone menu closes on Escape and on a click outside, handing focus back to its toggle; the current
+// page is marked in it.
+async function checkMenu(page, website) {
+  await page.setViewportSize({width:390, height:844});
+  await page.goto(website + '/guide/');
+  const menu = page.locator('.prose-mobile-menu');
+  const toggle = menu.locator('summary');
+  const isOpen = () => menu.evaluate(node => node.open);
+  const toggleFocused = () => toggle.evaluate(node => node === document.activeElement);
+  await toggle.click();
+  assert.equal(await isOpen(), true);
+  assert.equal(await menu.getByRole('link', {name:'Package guide'}).getAttribute('aria-current'), 'page');
+  assert.equal(await menu.getByRole('link', {name:'Publishing guide'}).getAttribute('aria-current'), null);
+  await menu.getByRole('link', {name:'By tag'}).focus();
+  await page.keyboard.press('Escape');
+  assert.equal(await isOpen(), false, 'Escape closes the menu');
+  assert.equal(await toggleFocused(), true, 'Escape returns focus to the toggle');
+  await toggle.click();
+  await page.mouse.click(8, 800);
+  assert.equal(await isOpen(), false, 'an outside click closes the menu');
+  assert.equal(await toggleFocused(), true, 'an outside click returns focus to the toggle');
+  await toggle.click();
+  await menu.locator('nav').click({position:{x:4, y:4}});
+  assert.equal(await isOpen(), true, 'a click inside keeps the menu open');
+  await page.keyboard.press('Escape');
+  await page.setViewportSize({width:1280, height:720});
+}
+
 // One API route serves every case; `current` holds the reply the case under test wants.
 async function checkCase({page, website}, current, [visit, read, reply, expected]) {
   current.reply = reply;
@@ -91,6 +119,7 @@ const checkHostedCatalog = browser => withHostedPage(browser, async fixture => {
     assert.equal(await page.locator('meta[name=description]').count(), 1, `${visit} description`);
   }
   await checkGuides(page, website);
+  await checkMenu(page, website);
   for (const testCase of cases) await checkCase(fixture, current, testCase);
 });
 
