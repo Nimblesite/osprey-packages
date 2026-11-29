@@ -6,6 +6,11 @@ resource "google_iam_workload_identity_pool" "github" {
   depends_on                = [google_project_service.required]
 }
 
+# GitHub's immutable OIDC subject pins the owner and repository IDs alongside their names.
+locals {
+  github_subject = "repo:${replace(var.github_repository, "/", "@${var.github_owner_id}/")}@${var.github_repository_id}:environment:registry-${var.environment}"
+}
+
 resource "google_iam_workload_identity_pool_provider" "github" {
   workload_identity_pool_id          = google_iam_workload_identity_pool.github.workload_identity_pool_id
   workload_identity_pool_provider_id = "github"
@@ -14,7 +19,7 @@ resource "google_iam_workload_identity_pool_provider" "github" {
     "attribute.repository_id"       = "assertion.repository_id"
     "attribute.repository_owner_id" = "assertion.repository_owner_id"
   }
-  attribute_condition = "assertion.repository_id == '${var.github_repository_id}' && assertion.repository_owner_id == '${var.github_owner_id}' && assertion.repository == '${var.github_repository}' && assertion.sub == 'repo:${var.github_repository}:environment:registry-${var.environment}'${var.environment == "production" ? " && assertion.ref == 'refs/heads/main'" : ""}"
+  attribute_condition = "assertion.repository_id == '${var.github_repository_id}' && assertion.repository_owner_id == '${var.github_owner_id}' && assertion.repository == '${var.github_repository}' && assertion.sub == '${local.github_subject}'${var.environment == "production" ? " && assertion.ref == 'refs/heads/main'" : ""}"
   oidc {
     issuer_uri = "https://token.actions.githubusercontent.com"
   }
@@ -54,21 +59,6 @@ resource "google_service_account" "deploy" {
 }
 
 # Consumed by scripts/deploy (GitHub environment variables, database logins).
-output "github_environment" {
-  value = {
-    GCP_PROJECT_ID          = var.project_id
-    GCP_REGION              = var.region
-    GCP_WORKLOAD_IDENTITY   = google_iam_workload_identity_pool_provider.github.name
-    GCP_DEPLOY_SA           = google_service_account.deploy.email
-    REGISTRY_IMAGE_REPO     = "${var.region}-docker.pkg.dev/${var.project_id}/${google_artifact_registry_repository.registry.repository_id}"
-    REGISTRY_SCAN_JOB       = local.release_scanner
-    REGISTRY_SERVICE        = local.name
-    REGISTRY_WEBSITE_ORIGIN = "https://${var.website_hostname}"
-    REGISTRY_API_ORIGIN     = "https://${var.api_hostname}"
-    REGISTRY_CONTENT_ORIGIN = "https://${var.content_hostname}"
-  }
-}
-
 output "run_host" {
   value = local.run_host
 }

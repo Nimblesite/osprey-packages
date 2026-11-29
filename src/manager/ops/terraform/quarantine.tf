@@ -181,14 +181,6 @@ resource "google_cloud_run_v2_job_iam_member" "collect_and_scan" {
   member   = "serviceAccount:${google_service_account.publication["collector"].email}"
 }
 
-locals {
-  release_scanner = var.scan_agent_secret_version == "" ? "disabled" : google_cloud_run_v2_job.scan[0].name
-}
-
-output "release_scanner" {
-  value = local.release_scanner
-}
-
 resource "google_cloud_run_v2_job_iam_member" "deploy_scanner" {
   count    = length(google_cloud_run_v2_job.scan)
   location = var.region

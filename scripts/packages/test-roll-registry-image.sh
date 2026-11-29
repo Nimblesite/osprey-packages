@@ -7,23 +7,24 @@ trap 'rm -rf "$scratch"' EXIT
 cat > "$scratch/gcloud" <<'MOCK'
 #!/usr/bin/env bash
 echo "$*" >> "$ROLLOUT_LOG"
-[[ "$2" != jobs || "$SCANNER_STATUS" == ok ]]
+case "$2 $3" in
+  "jobs describe") [[ "$SCANNER_STATUS" != absent ]] ;;
+  "jobs update") [[ "$SCANNER_STATUS" == ok ]] ;;
+esac
 MOCK
 chmod +x "$scratch/gcloud"
 export ROLLOUT_LOG="$scratch/calls" PATH="$scratch:$PATH"
 image="region-docker.pkg.dev/project/registry/api@sha256:$(printf '%064d' 1)"
-roll() { : > "$ROLLOUT_LOG"; SCANNER_STATUS="$2" bash "$root/scripts/packages/roll-registry-image.sh" registry region project "$1" "$3"; }
-roll registry-scan ok "$image"
-printf '%s\n' "run jobs update registry-scan --region=region --project=project --image=$image --quiet" "run services update registry --region=region --project=project --image=$image --quiet" | diff - "$ROLLOUT_LOG"
-roll disabled ok "$image"
-[[ $(wc -l < "$ROLLOUT_LOG") -eq 1 ]]
-if roll registry-scan failed "$image"; then exit 1; fi
-[[ $(wc -l < "$ROLLOUT_LOG") -eq 1 ]]
-for scanner in '' other-job; do
-  if roll "$scanner" ok "$image"; then exit 1; fi
-  [[ ! -s "$ROLLOUT_LOG" ]]
-done
-if roll registry-scan ok registry.example/repo/api:latest; then exit 1; fi
+roll() { : > "$ROLLOUT_LOG"; SCANNER_STATUS="$1" bash "$root/scripts/packages/roll-registry-image.sh" registry region project "$2"; }
+describe="run jobs describe registry-scan --region=region --project=project"
+service="run services update registry --region=region --project=project --image=$image --quiet"
+roll ok "$image"
+printf '%s\n' "$describe" "run jobs update registry-scan --region=region --project=project --image=$image --quiet" "$service" | diff - "$ROLLOUT_LOG"
+roll absent "$image"
+printf '%s\n' "$describe" "$service" | diff - "$ROLLOUT_LOG"
+if roll failed "$image"; then exit 1; fi
+[[ $(wc -l < "$ROLLOUT_LOG") -eq 2 ]]
+if roll ok registry.example/repo/api:latest; then exit 1; fi
 [[ ! -s "$ROLLOUT_LOG" ]]
 
 wrong_paths=(
@@ -32,7 +33,7 @@ wrong_paths=(
   region-docker.pkg.dev/project/registry/nested/api region-docker.pkg.dev/project/registry/api:tag
 )
 for wrong in "${wrong_paths[@]}"; do
-  if roll registry-scan ok "$wrong@${image##*@}"; then
+  if roll ok "$wrong@${image##*@}"; then
     echo "Rollout accepted an image outside the configured API image path" >&2; exit 1
   fi
   [[ ! -s "$ROLLOUT_LOG" ]]
@@ -108,11 +109,11 @@ done
 # Run the workflow step and its Make target with a local BuildKit exporter.
 (
   IMAGE="region-docker.pkg.dev/project/registry/api:$(git rev-parse HEAD)"
-  export REGION=region IMAGE
+  export GCP_REGION=region IMAGE
   export GITHUB_OUTPUT="$scratch/github-output"
   export upstream_sha="${IMAGE##*:}"
   ruby -ryaml -e 'puts YAML.load_file(ARGV.fetch(0)).fetch("jobs").fetch("api").fetch("steps").find { |s| s["id"] == "push" }.fetch("run")' \
-    "$root/.github/workflows/deploy.yml" > "$scratch/push-step"
+    "$root/.github/workflows/pages.yml" > "$scratch/push-step"
   cat > "$scratch/gcloud" <<'MOCK'
 #!/usr/bin/env bash
 [[ "$*" == "auth configure-docker region-docker.pkg.dev --quiet" ]]
