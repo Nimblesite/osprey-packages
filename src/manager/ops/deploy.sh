@@ -251,9 +251,6 @@ step_github() {
   else
     gh api -X PUT "repos/$REPO/environments/$env" >/dev/null
   fi
-  tf output -json github_environment | jq -r 'to_entries[] | "\(.key)\t\(.value)"' | while IFS=$'\t' read -r key value; do
-    gh variable set "$key" --env "$env" --repo "$REPO" --body "$value"
-  done
   gh api -X PUT "repos/$REPO/pages" -f cname="$(host packages)" >/dev/null
   log "GitHub environment $env synced"
 }
@@ -261,7 +258,7 @@ step_github() {
 dispatch() {
   local url run sha
   sha="$(git -C "$ROOT" rev-parse HEAD)"
-  url="$(gh workflow run deploy.yml --repo "$REPO" --ref main -f environment="$ENV_NAME" -f expected_sha="$sha")" || die "workflow dispatch failed"
+  url="$(gh workflow run deploy.yml --repo "$REPO" --ref main -f expected_sha="$sha")" || die "workflow dispatch failed"
   run="${url##*/}"
   [[ "$run" =~ ^[1-9][0-9]*$ && "$url" == "https://github.com/$REPO/actions/runs/$run" ]] || die "GitHub did not identify the dispatched run"
   log "watching deploy run $run (CI at the exact SHA first)"
@@ -391,7 +388,7 @@ step_smoke() {
 # Operator release of HEAD: image via Cloud Build, Cloud Run rolled to its digest.
 step_ship() {
   local image; image="$(build_image)"
-  "$ROOT/scripts/packages/roll-registry-image.sh" "$NAME" "$REGION" "$GCP_PROJECT_ID" "$(tf output -raw release_scanner)" "$image" >&2
+  "$ROOT/scripts/packages/roll-registry-image.sh" "$NAME" "$REGION" "$GCP_PROJECT_ID" "$image" >&2
 }
 
 # Production takes main's pushed head and nothing else: no feature branch, no unmerged commit, no
