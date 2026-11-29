@@ -25,10 +25,14 @@ module ConsoleTests {
     let unavailable = "error\nThe registry is unavailable. Try again shortly."
     let noCredential = "Your passkey returned no credential. Try again."
 
+    let minePath = "/publishers/mine/"
+    let sessionEnded = "error\nYour session has ended. Sign in again."
+    let passkeySaved = "passkey-saved"
+
     fn request(action, path, fields) = Console::request(action, path, account, fields)
     fn invalid(action, path, fields, message) = request(action, path, fields) == "invalid\n${message}"
     fn requests() = checkAll("console: guest builds every request", [
-            request("account", "/publishers/mine/", []) == "GET\n/v1/account\n",
+            request("account", minePath, []) == "GET\n/v1/account\n",
             request(publisherCreate, newPublisherPath, ["acme", "Acme"]) == "POST\n/v1/organizations\n{\"handle\":\"acme\",\"name\":\"Acme\"}",
             request(publisherEdit, publisherPath, ["Acme Labs", "Tools"]) == "PATCH\n/v1/organizations/${org}\n{\"description\":\"Tools\",\"name\":\"Acme Labs\"}",
             request(packageCreate, newPackagePath, ["net"]) == "POST\n/v1/organizations/${org}/packages\n{\"name\":\"net\"}",
@@ -44,7 +48,7 @@ module ConsoleTests {
             request("permissions", publisherPath, ["@acme/net"]) == "GET\n/v1/organizations/${org}/packages/${pkg}/permissions\n",
             request(permissionGrant, publisherPath, ["@acme/net", member, "2027-01-02"]) == "POST\n/v1/organizations/${org}/packages/${pkg}/permissions\n{\"expiresAt\":\"2027-01-02\",\"membershipId\":\"${member}\",\"permission\":\"publish-release\"}",
             request("permission-revoke", publisherPath, ["@acme/net", grant]) == "POST\n/v1/organizations/${org}/packages/${pkg}/permissions/${grant}/revoke\n",
-            request("invitation-accept", "/publishers/mine/", [member]) == "POST\n/v1/invitations/${member}/accept\n"
+            request("invitation-accept", minePath, [member]) == "POST\n/v1/invitations/${member}/accept\n"
     ])
 
     fn malformed() = checkAll("console: malformed and unknown input never reaches fetch", [
@@ -73,7 +77,7 @@ module ConsoleTests {
             Console::reply("repository-link", 409, "{\"code\":\"ownership.refused\"}", "/packages/@acme/net/settings/") == "error\nOnly an admin of that GitHub repository can link it.",
             Console::reply("member-remove", 409, "{\"code\":\"organization.last-custodian\"}", publisherPath) == "error\nA publisher must keep at least one custodian. Hand over custodianship first.",
             Console::reply(publisherEdit, 400, "", publisherPath) == "error\nCheck the display name and description.",
-            Console::reply(publisherEdit, 401, "", publisherPath) == "error\nYour session has ended. Sign in again.",
+            Console::reply(publisherEdit, 401, "", publisherPath) == sessionEnded,
             Console::reply("invite", 403, "", publisherPath) == "error\nOnly a publisher custodian can manage members.",
             Console::reply(permissionGrant, 403, "", publisherPath) == "error\nOnly the package administrator can manage package permissions.",
             Console::reply("members", 404, "", publisherPath) == "error\nThe registry could not find this publisher, package or member.",
@@ -142,13 +146,34 @@ module ConsoleTests {
                 Console::reply("enrolled", 400, "", signPath) == "error\nYour passkey could not be enrolled. Try again.",
                 Console::reply("authorize", 400, "", signPath) == "error\nYour passkey could not sign this release. Try again.",
                 Console::reply("sign", 403, "", signPath) == "error\nYou need the publish-release permission for this package.",
-                Console::reply("sign", 401, "", signPath) == "error\nYour session has ended. Sign in again.",
+                Console::reply("sign", 401, "", signPath) == sessionEnded,
                 Console::reply("sign", 200, "not json", signPath) == unavailable,
                 Console::reply("sign", 503, "", signPath) == unavailable
         ])
     }
 
+    fn signInPasskey() = {
+        let page = Console::reply("account", 200, account, minePath)
+        let enrolling = "/v1/auth/passkey/enrollment/"
+        checkAll("console: a signed-in person adds a passkey for sign-in from their publishers page", [
+                contains(page, "<h2>Sign-in passkey</h2>"), contains(page, "data-console-action=\"passkey\""), contains(page, "Add a passkey for sign-in"),
+                request("passkey", minePath, []) == "POST\n${enrolling}options\n{}",
+                request(passkeySaved, minePath, ["", credential]) == "POST\n${enrolling}verify\n${credential}",
+                invalid(passkeySaved, minePath, [""], noCredential),
+                invalid(passkeySaved, minePath, ["", "{\"id\":\"x\"}"], noCredential),
+                invalid(passkeySaved, minePath, ["", "not json"], noCredential),
+                Console::reply("passkey", 200, "{\"publicKey\":${options}}", minePath) == "webauthn\ncreate\n${options}\npasskey-saved\n\nThe passkey step was cancelled or failed. Try again.",
+                Console::reply(passkeySaved, 204, "", minePath) == "ok\nPasskey added. Next time, sign in with it.\n\n",
+                Console::reply(passkeySaved, 400, "", minePath) == "error\nYour passkey could not be added, or it is already added. Try again.",
+                Console::reply("passkey", 401, "", minePath) == sessionEnded,
+                Console::reply("passkey", 200, "not json", minePath) == unavailable,
+                Console::reply("passkey", 503, "", minePath) == unavailable,
+                Console::reply(passkeySaved, 503, "", minePath) == unavailable
+        ])
+    }
+
     export fn run() = {
+        test("console: sign-in passkey", signInPasskey)
         test("console: signing requests", signRequests)
         test("console: signing replies", signReplies)
         test("console: requests", requests)
