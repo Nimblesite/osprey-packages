@@ -1,5 +1,6 @@
 # Implements [PACKAGE-HOSTED-RELEASE]. Provider federation is restricted to the
-# stable repository/owner IDs and the GitHub environment approval boundary.
+# stable repository/owner IDs and the GitHub environment approval boundary. The repository issues
+# GitHub's immutable subject, `repo:<owner>@<owner id>/<name>@<repository id>:environment:<name>`.
 resource "google_iam_workload_identity_pool" "github" {
   workload_identity_pool_id = "registry-${var.environment}"
   display_name              = "Registry ${var.environment} deploys"
@@ -14,7 +15,7 @@ resource "google_iam_workload_identity_pool_provider" "github" {
     "attribute.repository_id"       = "assertion.repository_id"
     "attribute.repository_owner_id" = "assertion.repository_owner_id"
   }
-  attribute_condition = "assertion.repository_id == '${var.github_repository_id}' && assertion.repository_owner_id == '${var.github_owner_id}' && assertion.repository == '${var.github_repository}' && assertion.sub == 'repo:${var.github_repository}:environment:registry-${var.environment}'${var.environment == "production" ? " && assertion.ref == 'refs/heads/main'" : ""}"
+  attribute_condition = "assertion.repository_id == '${var.github_repository_id}' && assertion.repository_owner_id == '${var.github_owner_id}' && assertion.repository == '${var.github_repository}' && assertion.sub == 'repo:${split("/", var.github_repository)[0]}@${var.github_owner_id}/${split("/", var.github_repository)[1]}@${var.github_repository_id}:environment:registry-${var.environment}'${var.environment == "production" ? " && assertion.ref == 'refs/heads/main'" : ""}"
   oidc {
     issuer_uri = "https://token.actions.githubusercontent.com"
   }
