@@ -258,7 +258,7 @@ step_github() {
 dispatch() {
   local url run sha
   sha="$(git -C "$ROOT" rev-parse HEAD)"
-  url="$(gh workflow run deploy.yml --repo "$REPO" --ref main -f expected_sha="$sha")" || die "workflow dispatch failed"
+  url="$(gh workflow run pages.yml --repo "$REPO" --ref main -f expected_sha="$sha")" || die "workflow dispatch failed"
   run="${url##*/}"
   [[ "$run" =~ ^[1-9][0-9]*$ && "$url" == "https://github.com/$REPO/actions/runs/$run" ]] || die "GitHub did not identify the dispatched run"
   log "watching deploy run $run (CI at the exact SHA first)"
