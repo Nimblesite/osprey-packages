@@ -364,6 +364,33 @@ PSQL
   log "schema migrated and restricted logins converged"
 )
 
+# --- GitHub App key [PACKAGE-HOSTED-PUBLISH-FLOW] ----------------------------------------------
+# The App's private key goes from its downloaded PEM straight into the import-only KMS key; nothing
+# else keeps it. deploy.env then names the version (TF_VAR_forge_key_version) for STEP=infra.
+step_forge() (
+  [[ -f "${FORGE_APP_PEM:-}" ]] || die "set FORGE_APP_PEM to the GitHub App's downloaded private key"
+  local scratch key ring job state version
+  scratch=$(mktemp -d "$WORK/forge.XXXXXX")
+  trap 'rm -rf -- "$scratch"' EXIT
+  openssl pkcs8 -topk8 -nocrypt -inform PEM -outform DER -in "$FORGE_APP_PEM" -out "$scratch/key.der" 2>/dev/null || die "unreadable App private key"
+  key="$(tf output -raw forge_key)"
+  ring="${key%/cryptoKeys/*}"
+  [[ "$key" == "projects/$GCP_PROJECT_ID/locations/"*"/keyRings/"*"/cryptoKeys/forge" ]] || die "unexpected forge key $key"
+  job="forge-$(date -u +%Y%m%d%H%M%S)"
+  gcloud kms import-jobs create "$job" --keyring="$ring" --import-method=rsa-oaep-3072-sha1-aes-256 --protection-level=software >/dev/null
+  for _ in $(seq 1 30); do
+    state="$(gcloud kms import-jobs describe "$job" --keyring="$ring" --format='value(state)')"
+    [[ "$state" == ACTIVE ]] && break
+    sleep 2
+  done
+  [[ "$state" == ACTIVE ]] || die "KMS import job $job is $state"
+  version="$(gcloud kms keys versions import --import-job="$ring/importJobs/$job" --key="$key" \
+    --algorithm=rsa-sign-pkcs1-2048-sha256 --target-key-file="$scratch/key.der" --format='value(name)')"
+  version="${version##*/}"
+  [[ "$version" =~ ^[1-9][0-9]*$ ]] || die "KMS did not return the imported key version"
+  log "App key imported as forge version $version: set TF_VAR_forge_key_version=$version in deploy.env, delete $FORGE_APP_PEM, then run STEP=infra"
+)
+
 # --- Smoke [PACKAGE-HOSTED-CONFORMANCE] origin row ------------------------------------------------
 status() { curl -sS -o /dev/null -w '%{http_code}' --max-time 20 "$@" || true; }
 
@@ -410,12 +437,12 @@ main() {
   load_config
   ensure_project
   ensure_spend_cap
-  case "$STEP" in github|database|ship) tf_init ;; esac
+  case "$STEP" in github|database|ship|forge) tf_init ;; esac
   case "$STEP" in
     all|release) step_supabase; step_infra; step_github; step_database; dispatch; step_smoke ;;
     # Straight from this checkout's HEAD, without the GitHub workflow.
     local) step_supabase; step_infra; step_database; step_smoke ;;
-    supabase|infra|github|database|reviewer|ship) "step_$STEP" ;;
+    supabase|infra|github|database|reviewer|ship|forge) "step_$STEP" ;;
     *) die "unknown step $STEP" ;;
   esac
   log "$STEP done"

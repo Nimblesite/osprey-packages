@@ -239,6 +239,17 @@ module HostedLogin {
     /// GitHub through the registry's App once it is provisioned; until then every forge call fails closed.
     fn forge(config: Settings) = if ForgeGithub::configured(config.forge) { ForgeGithub::github(config.forge, now) } else { Forge::closed() }
 
+    /// One signed-in person's passkey context: the RP ID is the website's host.
+    fn signer(config: Settings, cookie, identity: Supabase::Identity) = PublisherSigning::Signer { origin: config.oauth.websiteOrigin,
+        rpId: drop(config.oauth.websiteOrigin, byteLength("https://")), nonce: OAuth::nonce, verify: PublisherSigning::openssl,
+        call: fn(name, casts, values) => BrowserSessions::publisherRoutine(cookie, issuerOf(config.oauth), identity.authSubject, identity.githubId, name, casts, values) }
+
+    /// A signed intent is durable once recorded; waking the collector is best effort and a later signature retries it.
+    fn collected(id) = {
+        let _woken = ProviderNative::transport()(fn() => ScanDispatch::collector())
+        Success { value: id }
+    }
+
     export fn reviewOperations(config) = HostedReview::Operations {
         approve: fn(token, id, digest) => approve(config, token, id, digest),
         receipt: fn(token, id) => receipt(config, token, id),
@@ -247,7 +258,10 @@ module HostedLogin {
         bind: fn(token, pkg, repository, branch, dir) => ProviderNative::transport()(fn() => forge(config)(fn() => owned(config, token, fn(cookie, issuer, subject, github) =>
                     bound(cookie, issuer, subject, github, pkg, repository, branch, dir)))),
         release: fn(token, pkg, commit, epoch, ordinal) => owned(config, token, fn(cookie, issuer, subject, github) => BrowserSessions::requestRelease(cookie, issuer, subject, github, pkg, commit, epoch, ordinal)),
-        account: fn(token) => owned(config, token, BrowserSessions::account)
+        account: fn(token) => owned(config, token, BrowserSessions::account),
+        publisher: fn(token, path, body) => andThen(nativeAction(config, token, fn(cookie, identity: Supabase::Identity) =>
+                PublisherSigning::route(signer(config, cookie, identity), path, body)), fn(reply) =>
+            if endsWith(path, PublisherSigning::authorizationsSuffix) { collected(reply) } else { Success { value: reply } })
     }
 
     /// Bind only a repository the forge says this GitHub account administers [PACKAGE-HOSTED-PUBLISH-FLOW].

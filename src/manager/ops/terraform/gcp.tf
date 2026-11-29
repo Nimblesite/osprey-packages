@@ -119,6 +119,14 @@ resource "google_cloud_run_v2_service" "api" {
       ports {
         container_port = 8080
       }
+      # The API wakes the collector after each release intent [PACKAGE-HOSTED-PUBLISH-FLOW].
+      dynamic "env" {
+        for_each = google_cloud_run_v2_job.collect[*].id
+        content {
+          name  = "REGISTRY_COLLECT_RESOURCE"
+          value = env.value
+        }
+      }
       resources {
         limits            = { cpu = "1", memory = "512Mi" }
         cpu_idle          = true

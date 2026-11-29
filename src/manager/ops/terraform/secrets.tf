@@ -30,7 +30,7 @@ locals {
     EOT
   }
   pg_service = join("\n", [for service in keys(local.api_database_logins) : local.service_entries[service]])
-  runtime_config = jsonencode({
+  runtime_config = jsonencode(merge(local.forge_config, {
     apiHost                = var.api_hostname
     websiteOrigin          = "https://${var.website_hostname}"
     contentHost            = var.content_hostname
@@ -39,7 +39,7 @@ locals {
     supabasePublishableKey = var.supabase_publishable_key
     loginKmsKey            = google_kms_crypto_key.sealing["login"].id
     sessionKmsKey          = google_kms_crypto_key.sealing["session"].id
-  })
+  }))
   # Name → mount path, file name, payload. The API reads these exact paths.
   secret_files = {
     runtime-config  = { mount = "/run/registry", file = "runtime.json", data = local.runtime_config }

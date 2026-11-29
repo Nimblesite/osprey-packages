@@ -8,7 +8,7 @@ module DispatchTests {
     let op = "projects/123456789/locations/us-central1/operations/operation-123"
     fn reply(status, body) = Success { value: Supabase::Reply { status: status, body: body } }
 
-    fn dispatch(target, status, body) = {
+    fn dispatchWith(variable, wake, target, status, body) = {
         handle Supabase::Provider {
             request method base path headers payload =>
             if method == "GET" && base == "http://metadata.google.internal" && headers == "Metadata-Flavor: Google"
@@ -19,12 +19,16 @@ module DispatchTests {
             else { Error { message: "unexpected-request" } }
         }
         handle Host::Process {
-            run command => Host::Run { status: if command == "printenv REGISTRY_SCAN_RESOURCE" && target != "" { 0 } else { 1 }, stdout: target, stderr: "" }
+            run command => Host::Run { status: if command == "printenv " + variable && target != "" { 0 } else { 1 }, stdout: target, stderr: "" }
         }
-        ScanDispatch::mounted() ?: "refused"
+        wake() ?: "refused"
     }
 
-    export fn run() = test("collector wakes the configured scanner [PACKAGE-SECURITY-SCAN-VERDICT]", fn() => {
+    fn dispatch(target, status, body) = dispatchWith("REGISTRY_SCAN_RESOURCE", ScanDispatch::mounted, target, status, body)
+
+    fn collect(variable, target) = dispatchWith(variable, ScanDispatch::collector, target, 200, "{\"name\":\"" + op + "\"}")
+
+    export fn run() = test("the API wakes the collector and the collector wakes the scanner [PACKAGE-SECURITY-SCAN-VERDICT] [PACKAGE-HOSTED-PUBLISH-FLOW]", fn() => {
             let accepted = "{\"name\":\"" + op + "\"}"
             checkAll("Cloud Run accepts a fixed job with no caller overrides", [
                     dispatch(job, 200, accepted) == op,
@@ -32,7 +36,11 @@ module DispatchTests {
                     dispatch(job, 200, "{}") == "refused", dispatch(job, 200, "invalid") == "refused",
                     dispatch(job, 200, "{\"name\":\"" + op + "\",\"error\":{}}") == "refused",
                     dispatch(job, 200, "{\"name\":\"" + job + "\"}") == "refused",
-                    dispatch(job + "?x", 200, accepted) == "refused", dispatch("", 200, accepted) == "refused"
+                    dispatch(job + "?x", 200, accepted) == "refused", dispatch("", 200, accepted) == "refused",
+                    collect("REGISTRY_COLLECT_RESOURCE", job) == op,
+                    collect("REGISTRY_SCAN_RESOURCE", job) == "refused",
+                    collect("REGISTRY_COLLECT_RESOURCE", "") == "refused",
+                    collect("REGISTRY_COLLECT_RESOURCE", job + "/x") == "refused"
             ])
     })
 }
