@@ -1,0 +1,140 @@
+namespace registry_live_tests;
+import registry::Bytes
+
+/// Live publisher governance [PACKAGE-HOSTED-ROUTES-CONSOLE-PUBLISHERS]: real restricted roles,
+/// SECURITY INVOKER functions and forced RLS, with two people and two independent publishers.
+module Publishers {
+    type World = { ada: Ownership::Person, eve: Ownership::Person, org: string, pkg: string, otherOrg: string, otherPkg: string }
+    let unknown = "99999999-9999-4999-8999-999999999999"
+    let forbidden = "publisher.forbidden"
+
+    fn founded() = {
+        let ada = Ownership::person("a", "7a1f0e8e-1c1d-4f3a-9b5e-1e2d3c4b5a70", "7201")
+        let eve = Ownership::person("b", "7a1f0e8e-1c1d-4f3a-9b5e-1e2d3c4b5a71", "7202")
+        let org = Ownership::asSession(ada, "registry.create_organization('publisher-atlas','Atlas')")
+        let otherOrg = Ownership::asSession(eve, "registry.create_organization('publisher-wren','Wren')")
+        let pkg = Ownership::asSession(ada, "registry.create_package('${org}','tools')")
+        let otherPkg = Ownership::asSession(eve, "registry.create_package('${otherOrg}','tools')")
+        World { ada: ada, eve: eve, org: org, pkg: pkg, otherOrg: otherOrg, otherPkg: otherPkg }
+    }
+
+    fn foundation(w: World) = {
+        let detail = Ownership::asSession(w.ada, "registry.organization_details('${w.org}')")
+        let outsider = Ownership::asSession(w.eve, "registry.organization_details('${w.org}')")
+        let foreign = Ownership::asSession(w.ada, "registry.organization_details('${w.otherOrg}')")
+        let edited = Ownership::asSession(w.ada, "registry.update_organization('${w.org}','Atlas Engineering','Publisher tools',true,true)")
+        let foreignEdit = Ownership::asSession(w.ada, "registry.update_organization('${w.otherOrg}','Stolen','',true,true)")
+        let shown = Ownership::asSession(w.ada, "registry.organization_details('${w.org}')")
+        let epoch = Ownership::answers("SELECT governance_epoch FROM registry.organizations WHERE id='${w.org}'", "3")
+        checkAll("custodian edits a publisher while opaque foreign publishers stay hidden", [
+                Bytes::canonicalUuid(w.org), Bytes::canonicalUuid(w.otherOrg), Bytes::canonicalUuid(w.pkg), Bytes::canonicalUuid(w.otherPkg),
+                contains(detail, "\"handle\":\"publisher-atlas\""), contains(detail, "\"githubLogin\":\"github-7201\""),
+                outsider == "", foreign == "", edited == w.org, foreignEdit == "",
+                contains(shown, "\"name\":\"Atlas Engineering\""), contains(shown, "\"description\":\"Publisher tools\""), epoch
+        ])
+    }
+
+    fn invitations(w: World) = {
+        let invite = Ownership::asSession(w.ada, "registry.invite_member('${w.org}','GITHUB-7202')")
+        let duplicate = Ownership::asSession(w.ada, "registry.invite_member('${w.org}','github-7202')")
+        let wrong = Ownership::asSession(w.ada, "registry.answer_invitation('${invite}','accepted')")
+        let pending = Ownership::asSession(w.eve, "registry.pending_invitations()")
+        let account = Ownership::asSession(w.eve, "registry.account_listing()")
+        let declined = Ownership::asSession(w.eve, "registry.answer_invitation('${invite}','declined')")
+        let reinvited = Ownership::asSession(w.ada, "registry.invite_member('${w.org}','github-7202')")
+        let member = Ownership::asSession(w.eve, "registry.answer_invitation('${reinvited}','accepted')")
+        let after = Ownership::asSession(w.eve, "registry.account_listing()")
+        let missing = Ownership::asSession(w.ada, "registry.invite_member('${w.org}','nobody')")
+        checkAll("only the invited principal declines or accepts a fresh pending invitation", [
+                Bytes::canonicalUuid(invite), duplicate == "publisher.conflict", wrong == "", contains(pending, invite),
+                contains(account, "\"pendingInvitations\":1"), declined == invite, Bytes::canonicalUuid(reinvited),
+                Bytes::canonicalUuid(member), contains(after, "\"pendingInvitations\":0"), missing == "",
+                Ownership::answers("SELECT state FROM registry.invitations WHERE id='${invite}'", "declined"),
+                Ownership::answers("SELECT state FROM registry.invitations WHERE id='${reinvited}'", "accepted")
+        ])
+        member
+    }
+
+    fn memberRefusals(w: World, member) = {
+        let edit = Ownership::asSession(w.eve, "registry.update_organization('${w.org}','Member edit','',true,false)")
+        let invite = Ownership::asSession(w.eve, "registry.invite_member('${w.org}','github-7201')")
+        let role = Ownership::asSession(w.eve, "registry.change_membership_role('${w.org}','${member}','custodian')")
+        let foreignRole = Ownership::asSession(w.ada, "registry.change_membership_role('${w.otherOrg}','${member}','custodian')")
+        checkAll("ordinary members are forbidden and foreign membership IDs do not leak", [
+                edit == forbidden, invite == forbidden, role == forbidden, foreignRole == ""
+        ])
+    }
+
+    fn roles(w: World, member) = {
+        let promoted = Ownership::asSession(w.ada, "registry.change_membership_role('${w.org}','${member}','custodian')")
+        let custodianGrant = Ownership::asSession(w.eve, "registry.grant_package_permission('${w.org}','${w.pkg}','${member}','publish-release','')")
+        let demoted = Ownership::asSession(w.ada, "registry.change_membership_role('${w.org}','${member}','member')")
+        let admin = trim(Ownership::owner("SELECT admin_membership_id FROM registry.packages WHERE id='${w.pkg}'").stdout)
+        let lastRole = Ownership::asSession(w.ada, "registry.change_membership_role('${w.org}','${admin}','member')")
+        let lastRevoke = Ownership::asSession(w.ada, "registry.revoke_membership('${w.org}','${admin}')")
+        checkAll("roles change both ways without removing the final custodian or delegating package admin", [
+                promoted == member, custodianGrant == forbidden, demoted == member,
+                lastRole == "organization.last-custodian", lastRevoke == "organization.last-custodian",
+                Ownership::answers("SELECT role || ' ' || authority_epoch FROM registry.memberships WHERE id='${member}'", "member 3")
+        ])
+    }
+
+    fn grants(w: World, member) = {
+        let made = Ownership::asSession(w.ada, "registry.grant_package_permission('${w.org}','${w.pkg}','${member}','publish-release','2999-01-01T00:00:00Z')")
+        let duplicate = Ownership::asSession(w.ada, "registry.grant_package_permission('${w.org}','${w.pkg}','${member}','publish-release','')")
+        let memberGrant = Ownership::asSession(w.eve, "registry.grant_package_permission('${w.org}','${w.pkg}','${member}','publish-release','')")
+        let foreignMember = trim(Ownership::owner("SELECT id FROM registry.memberships WHERE organization_id='${w.otherOrg}'").stdout)
+        let nonMember = Ownership::asSession(w.ada, "registry.grant_package_permission('${w.org}','${w.pkg}','${foreignMember}','publish-release','')")
+        let past = Ownership::asSession(w.ada, "registry.grant_package_permission('${w.org}','${w.pkg}','${foreignMember}','publish-release','2000-01-01T00:00:00Z')")
+        checkAll("only the package administrator grants live members publish-release", [
+                Bytes::canonicalUuid(made), duplicate == "publisher.conflict", memberGrant == forbidden,
+                nonMember == "publisher.not-found", past == "publisher.not-found"
+        ])
+        made
+    }
+
+    fn grantViews(w: World, member, grant) = {
+        let listed = Ownership::asSession(w.ada, "registry.package_permission_list('${w.org}','${w.pkg}')")
+        let memberList = Ownership::asSession(w.eve, "registry.package_permission_list('${w.org}','${w.pkg}')")
+        let outsider = Ownership::asSession(w.ada, "registry.package_permission_list('${w.otherOrg}','${w.otherPkg}')")
+        let eveId = trim(Ownership::owner("SELECT ${Ownership::principalOf("7202")}").stdout)
+        let canPublish = Ownership::collector("registry.can_submit_version('${eveId}','${w.pkg}')")
+        let revoked = Ownership::asSession(w.ada, "registry.revoke_package_permission('${w.org}','${w.pkg}','${grant}')")
+        let after = Ownership::collector("registry.can_submit_version('${eveId}','${w.pkg}')")
+        checkAll("the administrator alone views and revokes grants, which immediately lose authority", [
+                contains(listed, grant), contains(listed, "2999-01-01"), memberList == forbidden, outsider == "",
+                canPublish == "t", revoked == grant, after == "f",
+                Ownership::answers("SELECT state FROM registry.package_permissions WHERE id='${grant}'", "revoked")
+        ])
+    }
+
+    fn departure(w: World, member) = {
+        let revoked = Ownership::asSession(w.ada, "registry.revoke_membership('${w.org}','${member}')")
+        let detail = Ownership::asSession(w.ada, "registry.organization_details('${w.org}')")
+        let departed = Ownership::asSession(w.eve, "registry.organization_details('${w.org}')")
+        let foreign = Ownership::asSession(w.ada, "registry.revoke_membership('${w.org}','${unknown}')")
+        checkAll("revocation removes only the target live member and retains a custodian", [
+                revoked == member, !contains(detail, "github-7202"), contains(detail, "github-7201"), departed == "", foreign == "",
+                Ownership::answers("SELECT state || ' ' || authority_epoch FROM registry.memberships WHERE id='${member}'", "revoked 4")
+        ])
+    }
+
+    fn cleanup() = Ownership::owner(join([
+                "DELETE FROM registry.package_permissions", "DELETE FROM registry.packages", "DELETE FROM registry.invitations",
+                "DELETE FROM registry.memberships", "DELETE FROM registry.organizations", "DELETE FROM registry.browser_sessions",
+                "DELETE FROM registry.auth_bindings WHERE provider_subject IN ('7201','7202')",
+                "DELETE FROM registry.principals p WHERE NOT EXISTS (SELECT FROM registry.auth_bindings b WHERE b.principal_id=p.id)"
+            ], "; ")).status == 0
+
+    export fn check() = {
+        let w = founded()
+        let _foundation = foundation(w)
+        let member = invitations(w)
+        let _refusals = memberRefusals(w, member)
+        let _roles = roles(w, member)
+        let grant = grants(w, member)
+        let _views = grantViews(w, member, grant)
+        let _departure = departure(w, member)
+        check("publisher live fixtures leave no rows", true, cleanup())
+    }
+}

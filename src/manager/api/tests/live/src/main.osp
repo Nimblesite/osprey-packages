@@ -163,12 +163,12 @@ let sessionIdentity = "md5('subject')::uuid,'421'"
 fn sessionStatement(name, types, sql) = "PREPARE ${name}(${types}) AS ${sql};"
 fn sessionSql() = join([
         sessionSetup,
-        sessionStatement("issue", "text,text,uuid,text,text", BrowserSessions::issue()),
+        sessionStatement("issue", "text,text,uuid,text,text,text", BrowserSessions::issue()),
         sessionStatement("lookup", "text", BrowserSessions::lookup()),
         sessionStatement("touch", "text,text,uuid,text", BrowserSessions::touch()),
         sessionStatement("revoke", "text", BrowserSessions::revoke())
     ], "")
-fn sessionIssue(issuer, identity) = "EXECUTE issue(${sessionCookie},${issuer},${identity},'encrypted-provider-token');"
+fn sessionIssue(issuer, identity) = "EXECUTE issue(${sessionCookie},${issuer},${identity},'octocat','encrypted-provider-token');"
 let lookup = "EXECUTE lookup(${sessionCookie});"
 fn issued() = sessionIssue(sessionIssuer, sessionIdentity)
 fn competingBinding() = "INSERT INTO auth_bindings(id,principal_id,issuer,provider,provider_subject,auth_subject,state,verified_at) SELECT md5('other-binding')::uuid,md5('person2')::uuid,issuer,provider,'999',auth_subject,'active',now() FROM auth_bindings;"
@@ -213,7 +213,7 @@ fn restrictedSessionIssue() = checkAll("only a scoped issuer can create a correc
 fn roleClient(role) = "psql -XqAt --no-password -U ${role} -v ON_ERROR_STOP=1"
 fn issuerClient() = roleClient(issuerRole)
 
-fn issueWithRole(client, subject, digest, envelope) = runScript(client, BrowserSessions::issueScript(digest, issuerOrigin, subject, "421", envelope))
+fn issueWithRole(client, subject, digest, envelope) = runScript(client, BrowserSessions::issueScript(digest, issuerOrigin, subject, "421", "octocat", envelope))
 
 fn sessionIssuerConnection() = {
     let setup = "SET search_path=registry,pg_catalog; INSERT INTO principals(id,kind,state,credential_epoch,created_at) VALUES (md5('person1')::uuid,'human','active',1,now()); " + sessionSetup
@@ -329,7 +329,7 @@ fn kmsFixture() = handler Supabase::Provider {
         jsonReply("{\"access_token\":\"fixture-provider-rotated\",\"refresh_token\":\"fixture-provider-next\",\"expires_in\":600}")
     } else if method == "GET" && base == fixtureOAuth.supabaseOrigin && path == "/auth/v1/user"
     && listContains(["apikey: sb_publishable_fixture\r\nAuthorization: Bearer fixture-provider-access", "apikey: sb_publishable_fixture\r\nAuthorization: Bearer fixture-provider-rotated"], headers) {
-        jsonReply("{\"id\":\"${fixtureBrowserSubject}\",\"identities\":[{\"provider\":\"github\",\"id\":\"421\",\"user_id\":\"${fixtureBrowserSubject}\"}]}")
+        jsonReply("{\"id\":\"${fixtureBrowserSubject}\",\"identities\":[{\"provider\":\"github\",\"id\":\"421\",\"user_id\":\"${fixtureBrowserSubject}\"}],\"user_metadata\":{\"user_name\":\"octocat\"}}")
     } else { Error { message: "fixture.unexpected-encryption-request" } }
 }
 /// The session key's paired envelopes, the current token's first and the rotated token's second: each plaintext beside the ciphertext it seals to.
@@ -357,7 +357,7 @@ fn storedLogin(flowState, browser, envelope) = {
 fn openLogin() = kmsFixture()(fn() => HostedLogin::start(fixtureOAuth, fn(aad, verifier) => LoginKms::seal(kmsKey, aad, verifier), storedLogin))
 fn claimLogin(flowState, browser) = Database::completed(claimAs(flowState, browser), "fixture.login-claim-failed")
 
-fn storeBrowser(digest, issuer, subject, github, envelope) = andThen(BrowserSessions::issueScript(digest, issuer, subject, github, envelope),
+fn storeBrowser(digest, issuer, subject, github, login, envelope) = andThen(BrowserSessions::issueScript(digest, issuer, subject, github, login, envelope),
     fn(script) => Database::completed(fixtureScript(issuerClient(), script), "fixture.session-storage"))
 fn loginCallback(path, headers) = kmsFixture()(fn() => andThen(HostedLogin::callback(fixtureOAuth, path, headers,
             claimLogin, fn(aad, envelope) => LoginKms::unseal(kmsKey, aad, envelope)), fn(identity) =>

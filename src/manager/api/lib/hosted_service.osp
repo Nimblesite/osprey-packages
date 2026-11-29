@@ -152,6 +152,7 @@ module HostedService {
         else if method == "POST" && path == passkeyVerifyPath { passkeyVerify(passkeys.verify, HostedLogin::passkeyChallenge(headers), body, cors) }
         else if method == "POST" && HostedOwnership::owns(path) { ownershipRequest(headers, path, body, cors, reviews) }
         else if method == "POST" && PublisherSigning::owns(path) { publisherRequest(headers, path, body, cors, reviews.publisher) }
+        else if listContains(["GET", "PATCH", "POST"], method) && HostedPublishers::owns(path) { publisherConsoleRequest(headers, method, path, body, cors, reviews.publishers) }
         else { unavailable(cors) }
     }
 
@@ -198,6 +199,21 @@ module HostedService {
     fn publisherRequest(headers, path, body, cors, publisher) = signedIn(headers, cors, fn(token) => match publisher(token, path, body) {
             Success { value } => replyWith(200, jsonType, value, cors)
             Error { message } => refusal(message, cors, PublisherSigning::badRequest, PublisherSigning::refused, 403)
+    })
+
+    fn consoleStatus(method, path) = if method == "POST" && (endsWith(path, "/invitations") || endsWith(path, "/permissions")) { 201 } else { 200 }
+
+    fn consoleRefusal(message, cors) = if message == HostedPublishers::badRequest { problemWith(400, message, cors) }
+    else if message == HostedLogin::sessionRequired { signedOut(cors) }
+    else if message == HostedPublishers::missing { problemWith(404, message, cors) }
+    else if message == HostedPublishers::denied { problemWith(403, message, cors) }
+    else if listContains([HostedPublishers::conflict, HostedPublishers::lastCustodian], message) { problemWith(409, message, cors) }
+    else { unavailable(cors) }
+
+    fn publisherConsoleRequest(headers, method, path, body, cors, call) = signedIn(headers, cors, fn(token) =>
+        match HostedPublishers::route(method, path, token, body, call) {
+            Success { value } => replyWith(consoleStatus(method, path), jsonType, value, cors)
+            Error { message } => consoleRefusal(message, cors)
     })
 
     fn sessionRequest(headers, session, cors) = {
@@ -359,7 +375,8 @@ module HostedService {
 
     fn requestPolicy(policy, contentHost, method, path, fields) =
     if contentRequest(fields, contentHost, method, path) { policy { allowedHost: contentHost } }
-    else if method == "POST" && (path == logoutPath || startsWith(path, HostedReview::prefix) || HostedOwnership::owns(path) || PublisherSigning::owns(path)) {
+    else if listContains(["POST", "PATCH"], method) && (path == logoutPath || startsWith(path, HostedReview::prefix) || HostedOwnership::owns(path)
+        || PublisherSigning::owns(path) || HostedPublishers::owns(path)) {
         policy { csrfToken: HostedLogin::csrfToken(HostedLogin::browserToken(fields)) }
     } else if method == "POST" && (path == passkeyOptionsPath || path == passkeyVerifyPath) {
         // Passkey sign-in is the one mutation made before a session exists: it is admitted on its exact
