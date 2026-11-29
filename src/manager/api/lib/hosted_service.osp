@@ -173,28 +173,25 @@ module HostedService {
         sessionRead(headers, cors, fn(token) => if Bytes::canonicalUuid(id) { receipt(token, id) } else { Error { message: HostedReview::badRequest } })
     }
 
+    /// A signed-in action's refusal: 400 for `bad`, 401 signed out, `status` for `refused`, else 503.
+    fn refusal(message, cors, bad, refused, status) = if message == bad { problemWith(400, message, cors) }
+    else if message == HostedLogin::sessionRequired { signedOut(cors) }
+    else if message == refused { problemWith(status, message, cors) }
+    else { unavailable(cors) }
+
     fn reviewRequest(headers, path, cors, approve) = signedIn(headers, cors, fn(token) => match HostedReview::route(path, token, approve) {
             Success => replyWith(204, "text/plain", "", cors)
-            Error { message } => if message == HostedReview::badRequest { problemWith(400, message, cors) }
-            else if message == HostedLogin::sessionRequired { signedOut(cors) }
-            else if message == HostedReview::denied { problemWith(403, message, cors) }
-            else { unavailable(cors) }
+            Error { message } => refusal(message, cors, HostedReview::badRequest, HostedReview::denied, 403)
     })
 
     fn ownershipRequest(headers, path, body, cors, reviews) = signedIn(headers, cors, fn(token) => match HostedOwnership::route(path, token, body, reviews) {
             Success { value } => replyWith(201, jsonType, "{\"id\":\"${value}\"}", cors)
-            Error { message } => if message == HostedOwnership::badRequest { problemWith(400, message, cors) }
-            else if message == HostedLogin::sessionRequired { signedOut(cors) }
-            else if message == HostedOwnership::refused { problemWith(409, message, cors) }
-            else { unavailable(cors) }
+            Error { message } => refusal(message, cors, HostedOwnership::badRequest, HostedOwnership::refused, 409)
     })
 
     fn publisherRequest(headers, path, body, cors, publisher) = signedIn(headers, cors, fn(token) => match publisher(token, path, body) {
             Success { value } => replyWith(200, jsonType, value, cors)
-            Error { message } => if message == PublisherSigning::badRequest { problemWith(400, message, cors) }
-            else if message == HostedLogin::sessionRequired { signedOut(cors) }
-            else if message == PublisherSigning::refused { problemWith(403, message, cors) }
-            else { unavailable(cors) }
+            Error { message } => refusal(message, cors, PublisherSigning::badRequest, PublisherSigning::refused, 403)
     })
 
     fn sessionRequest(headers, session, cors) = {
