@@ -107,6 +107,10 @@ resource "google_cloud_run_v2_job" "collect" {
           name  = "REGISTRY_SCAN_RESOURCE"
           value = google_cloud_run_v2_job.scan[0].id
         }
+        env {
+          name  = "REGISTRY_WEBSITE_ORIGIN"
+          value = "https://${var.website_hostname}"
+        }
         resources {
           limits = { cpu = "1", memory = "1Gi" }
         }

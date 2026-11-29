@@ -16,7 +16,7 @@ import registry_host::Host
 /// person's challenge, a key the authenticator did not attest, a wrong origin, a missing user-verification flag, a forged signature, a key
 /// nobody enrolled, a replayed challenge and a second authorization.
 module Passkeys {
-    let origin = "https://packages.example.test"
+    export let origin = "https://packages.example.test"
     let rpId = "packages.example.test"
     let credential = "Y3JlZGVudGlhbC1hZGEtMDE"
     let keyDir = "/tmp/osprey-registry-passkey"
@@ -27,7 +27,7 @@ module Passkeys {
             quoted(listGet(values, i) ?: "", listGet(casts, i) ?: "")), ",") + ")"
 
     /// The real passkey routes over PostgreSQL in `who`'s session scope, at `at` origin.
-    export fn signer(who: Ownership::Person, at) = PublisherSigning::Signer { origin: at, rpId: rpId, nonce: OAuth::nonce, verify: PublisherSigning::openssl,
+    export fn signer(who: Ownership::Person, at) = PublisherSigning::Signer { origin: at, rpId: rpId, person: "ada", nonce: OAuth::nonce, verify: PublisherSigning::openssl,
         call: fn(name, casts, values) => {
             let answer = Ownership::asSession(who, sql(name, casts, values))
             if answer == "error" { Error { message: "fixture.refused" } } else { Success { value: answer } }
@@ -68,16 +68,20 @@ module Passkeys {
     fn route(who, at, path, body) = PublisherSigning::route(signer(who, at), path, body)
 
     /// The enrolment of `spki`, attesting `attested`'s key.
-    fn enrolment(challenge, spki, attested, flags) = Canonical::serialize(Json::obj([Json::strMember("authenticatorData", Dsse::base64Url(authenticator(flags, attestedCredential(attested)))),
-                Json::strMember("challenge", challenge), Json::strMember("clientDataJSON", Dsse::base64Url(Bytes::ofString(clientJson("webauthn.create", challenge, origin)))),
-                Json::strMember("credentialId", credential), Json::strMember("publicKey", spki)])) ?: ""
+    fn enrolment(challenge, spki, attested, flags) = browserJson([Json::strMember("authenticatorData", Dsse::base64Url(authenticator(flags, attestedCredential(attested)))),
+            Json::strMember("clientDataJSON", Dsse::base64Url(Bytes::ofString(clientJson("webauthn.create", challenge, origin)))), Json::strMember("publicKey", spki),
+            Json::member("publicKeyAlgorithm", Json::num(-7))])
+
+    /// A credential as the browser's `PublicKeyCredential.toJSON()` sends it, with `response`.
+    fn browserJson(response) = Canonical::serialize(Json::obj([Json::strMember("id", credential), Json::strMember("rawId", credential),
+                Json::member("response", Json::obj(response)), Json::strMember("type", "public-key")])) ?: ""
 
     fn assertion(challenge, at, flags, forged) = {
         let client = Bytes::ofString(clientJson("webauthn.get", challenge, at))
         let data = authenticator(flags, [])
         let honest = signed(Bytes::concatAll([data, Sha256::digest(client)]))
-        Canonical::serialize(Json::obj([Json::strMember("authenticatorData", Dsse::base64Url(data)), Json::strMember("clientDataJSON", Dsse::base64Url(client)),
-                    Json::strMember("credentialId", credential), Json::strMember("signature", if forged { signed(Bytes::ofString("forged")) } else { honest })])) ?: ""
+        browserJson([Json::strMember("authenticatorData", Dsse::base64Url(data)), Json::strMember("clientDataJSON", Dsse::base64Url(client)),
+                Json::strMember("signature", if forged { signed(Bytes::ofString("forged")) } else { honest })])
     }
 
     fn refusedBy(result) = match result {

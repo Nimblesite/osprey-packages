@@ -230,6 +230,9 @@ Owner order 2026-11-29: the single four-step `/release/` form is replaced by edi
 
 ## Hosted rollout: Supabase ownership and RLS `[PLAN-ROLLOUT-OWNERSHIP]`
 
+- [x] Reproduce the 2026-11-29 production migration failure on disposable PostgreSQL 16 by upgrading the deployed baseline. The generated identity-binding policy compared a UUID with text (SQLSTATE 42883). A fresh install and replay missed this upgrade path [PACKAGE-OWNERSHIP-RLS].
+- [ ] Correct and verify identity isolation on upgrade. On the disposable upgraded database, the installed `session_identity_binding` predicate allowed the issuer branch to match independently of the identity filters. Verify both issuer and session-runtime visibility on existing bindings and principals, and inspect the installed production policies after rollout [PACKAGE-OWNERSHIP-RLS].
+
 Governed by the Organization Package Governance spec and `src/manager/ops/supabase/migrations/schema.yaml`: provision the private `registry` schema as a platform resource before table migration, keep the bootstrap FORCE-RLS/default-deny with no runtime grants, and reject `ownership.not-ready` until policies, handlers and tests ship together.
 
 - [ ] Create the isolated local and production projects and apply the pinned DataProvider migration YAML (same-org composite FKs, one non-null active-member administrator, organization/name uniqueness, immutable identities, non-cascading history; no handwritten SQL or ORM schema) [PACKAGE-OWNERSHIP-DATABASE].

@@ -279,6 +279,7 @@ tables:
       forced: true
       policies:
         - { name: owner_sees_credentials, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND principal_id = registry.review_session_principal()" }
+        - { name: collector_reads_credentials, permissive: true, operations: [Select], roles: [registry_publication_collector], using: "current_setting('session_authorization') = 'registry_publication_collector' AND revoked_at IS NULL" }
         - name: owner_enrolls_credential
           permissive: true
           operations: [Insert]
@@ -326,6 +327,8 @@ tables:
             AND authorized_at = statement_timestamp() AND authenticator_data IS NOT NULL AND client_data_json IS NOT NULL AND signature IS NOT NULL
             AND EXISTS (SELECT 1 FROM registry.publisher_credentials c WHERE c.id = release_intents.credential_id
             AND c.principal_id = release_intents.publisher_id AND c.revoked_at IS NULL)
+            AND EXISTS (SELECT 1 FROM registry.webauthn_challenges w WHERE w.intent_id = release_intents.id AND w.principal_id = release_intents.publisher_id
+            AND w.purpose = 'release' AND w.consumed_at = statement_timestamp())
         - name: publisher_requests_release
           permissive: true
           operations: [Insert]
@@ -885,6 +888,7 @@ tables:
       - { name: challenge, type: Text, isNullable: false, checkConstraint: "challenge ~ '^[A-Za-z0-9_-]{43}$'" }
       - { name: expires_at, type: DateTimeOffset, isNullable: false }
       - { name: consumed_at, type: DateTimeOffset, isNullable: true }
+      - { name: payload, type: Text, isNullable: true, checkConstraint: "payload IS NULL OR length(payload) BETWEEN 2 AND 4096" }
     primaryKey: { columns: [id] }
     uniqueConstraints:
       - { name: uq_webauthn_challenge, columns: [challenge] }
@@ -903,7 +907,7 @@ tables:
           withCheck: >-
             current_setting('session_authorization') = 'registry_session_runtime' AND principal_id = registry.review_session_principal()
             AND consumed_at IS NULL AND expires_at = statement_timestamp() + interval '5 minutes'
-            AND (purpose = 'enroll') = (intent_id IS NULL)
+            AND (purpose = 'enroll') = (intent_id IS NULL) AND (purpose = 'enroll') = (payload IS NULL)
             AND (intent_id IS NULL OR EXISTS (SELECT 1 FROM registry.release_intents i WHERE i.id = webauthn_challenges.intent_id
             AND i.publisher_id = webauthn_challenges.principal_id AND i.authorized_at IS NULL))
         - name: owner_consumes_challenge
@@ -912,6 +916,7 @@ tables:
           roles: [registry_session_runtime]
           using: "current_setting('session_authorization') = 'registry_session_runtime' AND principal_id = registry.review_session_principal() AND consumed_at IS NULL AND expires_at > statement_timestamp()"
           withCheck: "current_setting('session_authorization') = 'registry_session_runtime' AND principal_id = registry.review_session_principal() AND consumed_at = statement_timestamp()"
+        - { name: collector_reads_release_challenges, permissive: true, operations: [Select], roles: [registry_publication_collector], using: "current_setting('session_authorization') = 'registry_publication_collector' AND purpose = 'release' AND consumed_at IS NOT NULL" }
 
 roles:
   - { name: registry_catalog_reader, login: true }
@@ -941,6 +946,8 @@ grants:
   - { schema: registry, target: Table, objectName: release_intents, privileges: [SELECT, INSERT, UPDATE], roles: [registry_session_runtime] }
   - { schema: registry, target: Table, objectName: publisher_credentials, privileges: [SELECT, INSERT], roles: [registry_session_runtime] }
   - { schema: registry, target: Table, objectName: webauthn_challenges, privileges: [SELECT, INSERT, UPDATE], roles: [registry_session_runtime] }
+  - { schema: registry, target: Table, objectName: publisher_credentials, privileges: [SELECT], roles: [registry_publication_collector] }
+  - { schema: registry, target: Table, objectName: webauthn_challenges, privileges: [SELECT], roles: [registry_publication_collector] }
   - { schema: registry, target: Table, objectName: package_repositories, privileges: [SELECT], roles: [registry_publication_collector] }
   - { schema: registry, target: Table, objectName: release_intents, privileges: [SELECT], roles: [registry_publication_collector] }
   - { schema: registry, target: Table, objectName: browser_sessions, privileges: [INSERT], roles: [registry_session_issuer] }
@@ -1397,9 +1404,12 @@ functions:
     body: >-
       SELECT json_build_object('id',i.id,'packageId',i.package_id,'publisherId',i.publisher_id,'repositoryId',i.repository_id::text,
       'bindingAccount',b.github_account,'branch',r.branch,'subdirectory',r.subdirectory,'commit',i.commit_sha,'epoch',i.epoch::text,'ordinal',i.ordinal::text,
-      'dir','@'||o.handle||'/'||p.name||'/'||i.epoch||'.'||i.ordinal)::text
+      'dir','@'||o.handle||'/'||p.name||'/'||i.epoch||'.'||i.ordinal,
+      'signed',w.payload,'challenge',w.challenge,'publicKey',k.public_key,'authenticatorData',i.authenticator_data,'clientDataJSON',i.client_data_json,'signature',i.signature)::text
       FROM registry.release_intents i JOIN registry.package_repositories r ON r.package_id=i.package_id AND r.repository_id=i.repository_id
       JOIN registry.repository_binding_accounts b ON b.package_id=r.package_id
+      JOIN registry.webauthn_challenges w ON w.intent_id=i.id AND w.principal_id=i.publisher_id AND w.purpose='release' AND w.consumed_at IS NOT NULL
+      JOIN registry.publisher_credentials k ON k.id=i.credential_id AND k.principal_id=i.publisher_id AND k.revoked_at IS NULL
       JOIN registry.packages p ON p.id=i.package_id JOIN registry.organizations o ON o.id=p.organization_id
       WHERE i.authorized_at IS NOT NULL AND registry.can_submit_version(i.publisher_id,i.package_id) AND NOT registry.intent_is_frozen(i.id,i.publisher_id)
       ORDER BY i.requested_at,i.id LIMIT 1
@@ -1427,7 +1437,7 @@ functions:
   # (no intent) or the signature over one of their unauthorized release intents. NULL when refused.
   - schema: registry
     name: issue_webauthn_challenge
-    arguments: [{name: challenge_purpose, type: text}, {name: intent, type: text}, {name: value, type: text}]
+    arguments: [{name: challenge_purpose, type: text}, {name: intent, type: text}, {name: value, type: text}, {name: signed, type: text}]
     returns: uuid
     language: plpgsql
     volatility: volatile
@@ -1436,8 +1446,8 @@ functions:
       DECLARE me uuid := registry.review_session_principal(); made uuid;
       BEGIN
         IF me IS NULL THEN RETURN NULL; END IF;
-        INSERT INTO registry.webauthn_challenges(id,principal_id,purpose,intent_id,challenge,expires_at)
-        VALUES (gen_random_uuid(),me,challenge_purpose,NULLIF(intent,'')::uuid,value,statement_timestamp()+interval '5 minutes') RETURNING id INTO made;
+        INSERT INTO registry.webauthn_challenges(id,principal_id,purpose,intent_id,challenge,expires_at,payload)
+        VALUES (gen_random_uuid(),me,challenge_purpose,NULLIF(intent,'')::uuid,value,statement_timestamp()+interval '5 minutes',NULLIF(signed,'')) RETURNING id INTO made;
         RETURN made;
       EXCEPTION WHEN unique_violation THEN RETURN NULL;
       END

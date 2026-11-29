@@ -22,7 +22,7 @@ module PublisherSigning {
 
     /// One signed-in person's passkey context: the website origin and RP ID, a session routine call
     /// `call(name, casts, values)` answering "" when refused, a fresh challenge, and a P-256 verifier.
-    export type Signer = { origin: string, rpId: string, call: fn(string, List<string>, List<string>) -> Result<string, string>,
+    export type Signer = { origin: string, rpId: string, person: string, call: fn(string, List<string>, List<string>) -> Result<string, string>,
         nonce: fn() -> string, verify: fn(string, List<int>, string) -> bool }
 
     fn intentOf(path) = Bytes::before(drop(path, byteLength(releases)), "/")
@@ -42,21 +42,56 @@ module PublisherSigning {
 
     fn reply(members) = Canonical::serialize(Json::obj(members))
 
-    fn issued(s: Signer, purpose, intent, challenge, members) = andThen(s.call("issue_webauthn_challenge", ["", "", ""], [purpose, intent, challenge]), fn(row) =>
-        andThen(uuidOr(row, refused), fn(_) => reply(listConcat([Json::strMember("challenge", challenge), Json::strMember("rpId", s.rpId)], members))))
+    fn options(challenge, publicKey) = Json::member("publicKey", Json::obj(listPrepend(publicKey, Json::strMember("challenge", challenge))))
 
-    fn enrollmentChallenge(s, body) = andThen(document(body, 0), fn(_) => issued(s, "enroll", "", s.nonce(), []))
+    fn issued(s: Signer, purpose, intent, challenge, signed, publicKey, members) = {
+        use row <- andThen(s.call("issue_webauthn_challenge", ["", "", "", ""], [purpose, intent, challenge, signed]))
+        use _id <- andThen(uuidOr(row, refused))
+        reply(listPrepend(members, options(challenge, publicKey)))
+    }
 
-    let clientKey = "clientDataJSON"
-    let authenticatorKey = "authenticatorData"
-    let credentialKey = "credentialId"
+    fn allowed(id) = Json::obj([Json::strMember("id", JsonRead::text(id)), Json::strMember("type", publicKeyType)])
+
+    fn credentialList(s: Signer) = {
+        use ids <- andThen(s.call("publisher_credential_ids", [], []))
+        use list <- andThen(parsed(ids))
+        Success { value: Json::arr(mapList(JsonRead::items(list), allowed)) }
+    }
+
+    let publicKeyType = "public-key"
+    fn required() = Json::strMember("userVerification", "required")
+    fn timeout() = Json::member("timeout", Json::num(300000))
+
+    /// WebAuthn creation options for a P-256 passkey on this site, excluding the person's enrolled ones.
+    fn enrollmentChallenge(s, body) = {
+        use _empty <- andThen(document(body, 0))
+        use enrolled <- andThen(credentialList(s))
+        issued(s, "enroll", "", s.nonce(), "", [Json::member("rp", Json::obj([Json::strMember("id", s.rpId), Json::strMember("name", "Osprey packages")])),
+                Json::member("user", Json::obj([Json::strMember("id", Dsse::base64Url(Bytes::ofString("github:" + s.person))), Json::strMember("name", s.person), Json::strMember("displayName", s.person)])),
+                Json::member("pubKeyCredParams", Json::arr([Json::obj([Json::strMember("type", publicKeyType), Json::member("alg", Json::num(-7))])])),
+                Json::member("authenticatorSelection", Json::obj([Json::strMember("residentKey", "preferred"), required()])), Json::strMember("attestation", "none"),
+                Json::member("excludeCredentials", enrolled), timeout()], [])
+    }
+
+    /// One WebAuthn credential as the browser's `PublicKeyCredential.toJSON()` sends it.
+    type Credential = { id: string, client: string, auth: string, key: string, sig: string }
+
+    fn credentialOf(body) = andThen(parsed(body), fn(doc) => {
+            let answer = JsonRead::field(doc, "response")
+            let id = text(doc, "id")
+            if text(doc, "type") == publicKeyType && id != "" && text(doc, "rawId") == id {
+                Success { value: Credential { id: id, client: text(answer, "clientDataJSON"), auth: text(answer, "authenticatorData"), key: text(answer, "publicKey"),
+                        sig: text(answer, "signature") } }
+            } else { no(badRequest) }
+    })
 
     fn text(doc, key) = JsonRead::textOf(doc, key)
 
-    fn enrollmentChecked(s: Signer, doc) = {
-        use _client <- andThen(WebAuthn::clientData(text(doc, clientKey), WebAuthn::createType, text(doc, "challenge"), s.origin))
-        use data <- andThen(WebAuthn::authenticatorData(text(doc, authenticatorKey), s.rpId, true))
-        if WebAuthn::p256Key(text(doc, "publicKey")) && WebAuthn::attests(data, text(doc, credentialKey), text(doc, "publicKey")) { Success { value: doc } } else { no(refused) }
+    fn enrollmentChecked(s: Signer, c: Credential) = {
+        use challenge <- andThen(WebAuthn::challengeOf(c.client))
+        use _client <- andThen(WebAuthn::clientData(c.client, WebAuthn::createType, challenge, s.origin))
+        use data <- andThen(WebAuthn::authenticatorData(c.auth, s.rpId, true))
+        if WebAuthn::p256Key(c.key) && WebAuthn::attests(data, c.id, c.key) { Success { value: challenge } } else { no(refused) }
     }
 
     /// `{"id"}` of the row routine `name` recorded, or the refusal.
@@ -64,9 +99,9 @@ module PublisherSigning {
         andThen(uuidOr(row, refused), fn(id) => reply([Json::strMember("id", id)])))
 
     fn enroll(s, body) = {
-        use doc <- andThen(document(body, 5))
-        use _checked <- andThen(enrollmentChecked(s, doc))
-        recorded(s, "enroll_publisher_credential", ["", "", ""], [text(doc, "challenge"), text(doc, credentialKey), text(doc, "publicKey")])
+        use c <- andThen(credentialOf(body))
+        use challenge <- andThen(enrollmentChecked(s, c))
+        recorded(s, "enroll_publisher_credential", ["", "", ""], [challenge, c.id, c.key])
     }
 
     fn nonced(payload, nonce) = match Json::parse(payload) {
@@ -85,30 +120,29 @@ module PublisherSigning {
         Error => no(refused)
     }
 
-    /// The challenge over the exact intent, the intent itself and the person's enrolled credential IDs.
+    /// WebAuthn request options whose challenge commits to the exact intent, which is shown beside them.
     fn releaseChallenge(s, intent, body) = {
         use _empty <- andThen(document(body, 0))
         use payload <- andThen(intentPayload(s, intent))
         use challenge <- andThen(WebAuthn::intentChallenge(payload))
-        use ids <- andThen(s.call("publisher_credential_ids", [], []))
-        use credentials <- andThen(parsed(ids))
+        use allowed <- andThen(credentialList(s))
         use signed <- andThen(parsed(payload))
-        issued(s, "release", intent, challenge, [Json::member("credentials", credentials), Json::member("intent", signed)])
+        issued(s, "release", intent, challenge, payload, [Json::strMember("rpId", s.rpId), Json::member("allowCredentials", allowed), required(), timeout()], [Json::member("intent", signed)])
     }
 
-    fn assertionChecked(s: Signer, doc) = {
-        use challenge <- andThen(WebAuthn::challengeOf(text(doc, clientKey)))
-        use client <- andThen(WebAuthn::clientData(text(doc, clientKey), WebAuthn::getType, challenge, s.origin))
-        use data <- andThen(WebAuthn::authenticatorData(text(doc, authenticatorKey), s.rpId, false))
-        use key <- andThen(s.call("publisher_credential_key", [""], [text(doc, credentialKey)]))
-        if key != "" && s.verify(key, WebAuthn::signedBytes(data, client), text(doc, "signature")) { Success { value: challenge } } else { no(refused) }
+    /// The challenge an assertion signed once its client data, authenticator data and signature by `key` verify.
+    fn assertionChecked(s: Signer, c: Credential, key) = {
+        use challenge <- andThen(WebAuthn::challengeOf(c.client))
+        use client <- andThen(WebAuthn::clientData(c.client, WebAuthn::getType, challenge, s.origin))
+        use data <- andThen(WebAuthn::authenticatorData(c.auth, s.rpId, false))
+        if key != "" && s.verify(key, WebAuthn::signedBytes(data, client), c.sig) { Success { value: challenge } } else { no(refused) }
     }
 
     fn authorize(s, intent, body) = {
-        use doc <- andThen(document(body, 4))
-        use challenge <- andThen(assertionChecked(s, doc))
-        recorded(s, "authorize_release", ["uuid", "", "", "", "", ""],
-            [intent, challenge, text(doc, credentialKey), text(doc, authenticatorKey), text(doc, clientKey), text(doc, "signature")])
+        use c <- andThen(credentialOf(body))
+        use key <- andThen(s.call("publisher_credential_key", [""], [c.id]))
+        use challenge <- andThen(assertionChecked(s, c, key))
+        recorded(s, "authorize_release", ["uuid", "", "", "", "", ""], [intent, challenge, c.id, c.auth, c.client, c.sig])
     }
 
     /// The JSON reply for one passkey route, or its request or signature refusal.
@@ -117,6 +151,25 @@ module PublisherSigning {
     else if releaseAction(path, challengesSuffix) { releaseChallenge(s, intentOf(path), body) }
     else if releaseAction(path, authorizationsSuffix) { authorize(s, intentOf(path), body) }
     else { no(badRequest) }
+
+    fn names(signed, doc) = text(signed, "intent") == text(doc, "id") && foldList(["packageId", "repositoryId", "branch", "subdirectory", "commit"], true,
+        fn(ok, key) => ok && text(signed, key) == text(doc, key))
+    && toString(JsonRead::number(JsonRead::field(signed, "epoch"))) == text(doc, "epoch") && toString(JsonRead::number(JsonRead::field(signed, "ordinal"))) == text(doc, "ordinal")
+
+    /// The collector's own check of a recorded release signature [PACKAGE-HOSTED-PUBLISH-FLOW], independent of
+    /// the API that stored it: the signed payload names exactly this intent, the recorded challenge commits to
+    /// it, and the stored assertion verifies at `origin` with the enrolled key.
+    export fn signedIntent(origin, verify, doc) = {
+        let s = Signer { origin: origin, rpId: rpIdOf(origin), person: "", nonce: fn() => "", verify: verify, call: fn(_name, _casts, _values) => no(refused) }
+        let c = Credential { id: "", client: text(doc, "clientDataJSON"), auth: text(doc, "authenticatorData"), key: "", sig: text(doc, "signature") }
+        use expected <- andThen(WebAuthn::intentChallenge(text(doc, "signed")))
+        use signed <- andThen(parsed(text(doc, "signed")))
+        use challenge <- andThen(assertionChecked(s, c, text(doc, "publicKey")))
+        if Bytes::equalToken(expected, challenge) && Bytes::equalToken(challenge, text(doc, "challenge")) && names(signed, doc) { Success { value: doc } } else { no(refused) }
+    }
+
+    /// The relying-party ID of an `https://` website origin: its host.
+    export fn rpIdOf(origin) = drop(origin, byteLength("https://"))
 
     fn standard(encoded) = match Dsse::decodeBase64Url(encoded) {
         Success { value } => Dsse::base64(value)

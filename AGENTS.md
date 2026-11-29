@@ -7,6 +7,7 @@
 - 🤖 [Python flavor for AI](https://www.ospreylang.dev/docs/python/for-ai/) · [formal verification](https://www.ospreylang.dev/docs/proofs/formal-verification/) · [hunt](https://www.ospreylang.dev/docs/hunt/) · [package manager](https://www.ospreylang.dev/docs/package-manager/) · [install](https://www.ospreylang.dev/docs/installation/)
 
 ## 🏗️ Architecture & Toolchain
+- Work towards standardizing the Nimblesite terraform scripts across repos
 - 🗄️ Backend = Osprey + Supabase + GCP (❌ Rust)
 - 🚢 Releases = signed intent for a commit in the bound GitHub repo; registry fetches it (`[PACKAGE-HOSTED-PUBLISH-FLOW]`)
 - 🧠 Memory (never a matrix, see `Makefile`): CLI = GC, API = ARC, WASM = ARC
