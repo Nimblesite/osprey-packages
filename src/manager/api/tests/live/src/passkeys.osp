@@ -3,7 +3,6 @@ import registry::Bytes
 import registry::Canonical
 import registry::Dsse
 import registry::Json
-import registry::JsonRead
 import registry::Sha256
 import registry::WebAuthn
 import registry_api::OAuth
@@ -60,11 +59,6 @@ module Passkeys {
         Bytes::concatAll([mapList(range(0, 16) |> toList, fn(_i) => 0), [0, length(id)], id, WebAuthn::coseKeyOf(Dsse::decodeBase64Url(spki) ?: [])])
     }
 
-    fn field(json, key) = match Json::parse(json) {
-        Success { value } => JsonRead::textOf(value, key)
-        Error => ""
-    }
-
     fn route(who, at, path, body) = PublisherSigning::route(signer(who, at), path, body)
 
     /// The enrolment of `spki`, attesting `attested`'s key.
@@ -98,13 +92,13 @@ module Passkeys {
 
     /// Ada enrols `spki` once every refusal is seen; the enrolment challenge she used.
     fn enrols(ada, eve, spki) = {
-        let challenge = field(ok(route(ada, origin, PublisherSigning::enrollmentChallenges, "{}")), "challenge")
+        let challenge = Ownership::textAt(ok(route(ada, origin, PublisherSigning::enrollmentChallenges, "{}")), "challenge")
         let other = take(spki, 121) + (if endsWith(spki, "A") { "B" } else { "A" })
         let unverified = refusedBy(enrolAs(ada, challenge, spki, spki, 65))
         let stranger = refusedBy(enrolAs(eve, challenge, spki, spki, 69))
         let swapped = refusedBy(enrolAs(ada, challenge, other, spki, 69))
         let unattested = refusedBy(enrolAs(ada, challenge, spki, other, 69))
-        let enrolled = Bytes::canonicalUuid(field(ok(enrolAs(ada, challenge, spki, spki, 69)), "id"))
+        let enrolled = Bytes::canonicalUuid(Ownership::textAt(ok(enrolAs(ada, challenge, spki, spki, 69)), "id"))
         let replayed = refusedBy(enrolAs(ada, challenge, spki, spki, 69))
         checkAll("a publisher enrols only the passkey the authenticator attested", [spki != "", challenge != "", unverified, stranger, swapped, unattested, enrolled, replayed])
         challenge
@@ -118,7 +112,7 @@ module Passkeys {
         let challengePath = PublisherSigning::releases + job + PublisherSigning::challengesSuffix
         let strangerChallenge = refusedBy(route(eve, origin, challengePath, "{}"))
         let reply = ok(route(ada, origin, challengePath, "{}"))
-        let challenge = field(reply, "challenge")
+        let challenge = Ownership::textAt(reply, "challenge")
         let shown = contains(reply, "\"commit\":") && contains(reply, "\"package\":\"@atlas/net\"") && contains(reply, credential)
         let attempt = fn(at, from, flags, forged) => refusedBy(authorizeAs(ada, job, at, from, flags, forged))
         let wrongOrigin = attempt(challenge, "https://evil.example.test", 5, false)
@@ -126,7 +120,7 @@ module Passkeys {
         let forged = attempt(challenge, origin, 5, true)
         let otherChallenge = attempt(enrolChallenge, origin, 5, false)
         let pending = Ownership::collector("registry.pending_release_intent()") == ""
-        let authorized = field(ok(authorizeAs(ada, job, challenge, origin, 5, false)), "id") == job
+        let authorized = Ownership::textAt(ok(authorizeAs(ada, job, challenge, origin, 5, false)), "id") == job
         let replayed = attempt(challenge, origin, 5, false)
         let evidence = Ownership::answers("SELECT count(*) FROM registry.release_intents WHERE id='${job}' AND authorized_at IS NOT NULL AND signature IS NOT NULL", "1")
         checkAll("a publisher signs the exact release intent with an enrolled passkey", [strangerChallenge, challenge != "", shown, wrongOrigin, unverified, forged,

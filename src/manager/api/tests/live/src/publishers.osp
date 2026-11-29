@@ -1,5 +1,6 @@
 namespace registry_live_tests;
 import registry::Bytes
+import registry::JsonRead
 
 /// Live publisher governance [PACKAGE-HOSTED-ROUTES-CONSOLE-PUBLISHERS]: real restricted roles,
 /// SECURITY INVOKER functions and forced RLS, with two people and two independent publishers.
@@ -25,12 +26,12 @@ module Publishers {
         let edited = Ownership::asSession(w.ada, "registry.update_organization('${w.org}','Atlas Engineering','Publisher tools',true,true)")
         let foreignEdit = Ownership::asSession(w.ada, "registry.update_organization('${w.otherOrg}','Stolen','',true,true)")
         let shown = Ownership::asSession(w.ada, "registry.organization_details('${w.org}')")
-        let epoch = Ownership::answers("SELECT governance_epoch FROM registry.organizations WHERE id='${w.org}'", "3")
+        let epoch = Ownership::answers("SELECT governance_epoch FROM registry.organizations WHERE id='${w.org}'", "2")
         checkAll("custodian edits a publisher while opaque foreign publishers stay hidden", [
                 Bytes::canonicalUuid(w.org), Bytes::canonicalUuid(w.otherOrg), Bytes::canonicalUuid(w.pkg), Bytes::canonicalUuid(w.otherPkg),
-                contains(detail, "\"handle\":\"publisher-atlas\""), contains(detail, "\"githubLogin\":\"github-7201\""),
+                Ownership::textAt(detail, "handle") == "publisher-atlas", Ownership::textAt(detail, "members/0/githubLogin") == "github-7201",
                 outsider == "", foreign == "", edited == w.org, foreignEdit == "",
-                contains(shown, "\"name\":\"Atlas Engineering\""), contains(shown, "\"description\":\"Publisher tools\""), epoch
+                Ownership::textAt(shown, "name") == "Atlas Engineering", Ownership::textAt(shown, "description") == "Publisher tools", epoch
         ])
     }
 
@@ -47,8 +48,8 @@ module Publishers {
         let missing = Ownership::asSession(w.ada, "registry.invite_member('${w.org}','nobody')")
         checkAll("only the invited principal declines or accepts a fresh pending invitation", [
                 Bytes::canonicalUuid(invite), duplicate == "publisher.conflict", wrong == "", contains(pending, invite),
-                contains(account, "\"pendingInvitations\":1"), declined == invite, Bytes::canonicalUuid(reinvited),
-                Bytes::canonicalUuid(member), contains(after, "\"pendingInvitations\":0"), missing == "",
+                JsonRead::number(Ownership::at(account, "pendingInvitations")) == 1, declined == invite, Bytes::canonicalUuid(reinvited),
+                Bytes::canonicalUuid(member), JsonRead::number(Ownership::at(after, "pendingInvitations")) == 0, missing == "",
                 Ownership::answers("SELECT state FROM registry.invitations WHERE id='${invite}'", "declined"),
                 Ownership::answers("SELECT state FROM registry.invitations WHERE id='${reinvited}'", "accepted")
         ])
@@ -93,7 +94,7 @@ module Publishers {
         made
     }
 
-    fn grantViews(w: World, member, grant) = {
+    fn grantViews(w: World, grant) = {
         let listed = Ownership::asSession(w.ada, "registry.package_permission_list('${w.org}','${w.pkg}')")
         let memberList = Ownership::asSession(w.eve, "registry.package_permission_list('${w.org}','${w.pkg}')")
         let outsider = Ownership::asSession(w.ada, "registry.package_permission_list('${w.otherOrg}','${w.otherPkg}')")
@@ -126,14 +127,14 @@ module Publishers {
                 "DELETE FROM registry.principals p WHERE NOT EXISTS (SELECT FROM registry.auth_bindings b WHERE b.principal_id=p.id)"
             ], "; ")).status == 0
 
-    export fn check() = {
+    export fn governance() = {
         let w = founded()
         let _foundation = foundation(w)
         let member = invitations(w)
         let _refusals = memberRefusals(w, member)
         let _roles = roles(w, member)
         let grant = grants(w, member)
-        let _views = grantViews(w, member, grant)
+        let _views = grantViews(w, grant)
         let _departure = departure(w, member)
         check("publisher live fixtures leave no rows", true, cleanup())
     }

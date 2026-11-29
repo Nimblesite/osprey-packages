@@ -1627,8 +1627,10 @@ functions:
         IF target IS NULL THEN RETURN NULL; END IF;
         IF EXISTS (SELECT FROM registry.memberships m WHERE m.organization_id=org AND m.principal_id=target AND m.state='active') THEN RETURN 'publisher.conflict'; END IF;
         UPDATE registry.organizations o SET governance_epoch=o.governance_epoch+1 WHERE o.id=org RETURNING o.governance_epoch INTO epoch;
+        -- No RETURNING: only the invitee may read the row, so the ID is chosen here.
+        made := gen_random_uuid();
         INSERT INTO registry.invitations(id,organization_id,target_principal_id,issuer_membership_id,role,token_digest,state,expected_governance_epoch,created_at,expires_at)
-        VALUES(gen_random_uuid(),org,target,mine,'member','sha256:'||encode(sha256(convert_to(gen_random_uuid()::text,'UTF8')),'hex'),'pending',epoch,statement_timestamp(),statement_timestamp()+interval '7 days') RETURNING id INTO made;
+        VALUES(made,org,target,mine,'member','sha256:'||encode(sha256(convert_to(gen_random_uuid()::text,'UTF8')),'hex'),'pending',epoch,statement_timestamp(),statement_timestamp()+interval '7 days');
         RETURN made::text;
       EXCEPTION WHEN unique_violation THEN RETURN 'publisher.conflict';
       END
@@ -1761,7 +1763,7 @@ functions:
         SELECT m.id INTO mine FROM registry.memberships m WHERE m.organization_id=org AND m.principal_id=me AND m.state='active';
         IF mine IS NULL THEN RETURN NULL; END IF;
         PERFORM 1 FROM registry.organizations o WHERE o.id=org AND o.state='active' FOR UPDATE;
-        SELECT p.admin_membership_id,p.authority_epoch INTO admin,package_epoch FROM registry.packages p WHERE p.organization_id=org AND p.id=pkg AND p.state='active' FOR UPDATE;
+        SELECT p.admin_membership_id,p.authority_epoch INTO admin,package_epoch FROM registry.packages p WHERE p.organization_id=org AND p.id=pkg AND p.state='active';
         IF admin IS NULL THEN RETURN NULL; END IF;
         IF admin<>mine THEN RETURN 'publisher.forbidden'; END IF;
         PERFORM set_config('registry.publisher_org',org::text,true),set_config('registry.publisher_package',pkg::text,true);
@@ -1789,7 +1791,7 @@ functions:
         SELECT m.id INTO mine FROM registry.memberships m WHERE m.organization_id=org AND m.principal_id=me AND m.state='active';
         IF mine IS NULL THEN RETURN NULL; END IF;
         PERFORM 1 FROM registry.organizations o WHERE o.id=org AND o.state='active' FOR UPDATE;
-        SELECT p.admin_membership_id INTO admin FROM registry.packages p WHERE p.organization_id=org AND p.id=pkg AND p.state='active' FOR UPDATE;
+        SELECT p.admin_membership_id INTO admin FROM registry.packages p WHERE p.organization_id=org AND p.id=pkg AND p.state='active';
         IF admin IS NULL THEN RETURN NULL; END IF;
         IF admin<>mine THEN RETURN 'publisher.forbidden'; END IF;
         PERFORM set_config('registry.publisher_org',org::text,true),set_config('registry.publisher_package',pkg::text,true);
