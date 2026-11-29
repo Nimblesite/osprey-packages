@@ -289,4 +289,4 @@ const checkHostedRelease = browser => withHostedPage(browser, async ({page, webs
   assert.deepEqual(failures, []);
 });
 
-module.exports = { checkHostedRelease };
+module.exports = { checkHostedRelease, submit };

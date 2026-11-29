@@ -129,7 +129,7 @@ async function checkLocalLicense(browser) {
 async function checkCoverGeometry(browser) {
   const base = 'http://127.0.0.1:4187';
   const paths = ['/', '/publishers/', '/publishers/osprey-repository/', '/tags/',
-    '/tags/python-flavor/', '/packages/@osprey/flash-attn/', '/release/', '/guide/', '/publishing/'];
+    '/tags/python-flavor/', '/packages/@osprey/flash-attn/', '/packages/mine/', '/guide/', '/publishing/'];
   for (const width of [320, 390, 768, 1440, 1600]) {
     const page = await browser.newPage({viewport:{width, height:900}});
     let origin;
@@ -181,7 +181,7 @@ async function checkMobileMenu(browser) {
   await page.setViewportSize({width:1440, height:900});
   assert.equal(await menu.isVisible(), false);
   assert.ok(await page.locator('.prose-bar').getByRole('link', {name:'Sign in'}).isVisible());
-  assert.equal(await page.locator('.prose-bar').getByRole('link', {name:'Release a package'}).count(), 0, 'no release action while signed out');
+  assert.equal(await page.locator('.prose-bar').getByRole('link', {name:'Publish a package'}).count(), 0, 'no publish action in the header');
   await page.close();
 }
 
@@ -240,7 +240,7 @@ async function checkMobileMenu(browser) {
       const cover = await box('.prose-intro');
       await page.evaluate(() => scrollTo(0, 600));
       assert.deepEqual(await box('.prose-bar'), header, 'Header stays anchored while scrolling');
-      for (const path of ['/release/', '/guide/', '/publishing/', '/tags/', '/publishers/', '/packages/@osprey/express/e1.r1/docs/api/index.html']) {
+      for (const path of ['/packages/mine/', '/guide/', '/publishing/', '/tags/', '/publishers/', '/packages/@osprey/express/e1.r1/docs/api/index.html']) {
         await page.goto(new URL(path, page.url()).href);
         assert.deepEqual(await box('.prose-bar'), header, path);
         assert.equal((await box('main')).x, cover.x, path);
@@ -283,9 +283,10 @@ async function checkMobileMenu(browser) {
       assert.equal(bundle.digest, await page.locator('[id="e1.r1"] code').textContent());
       assert.ok(bundle.files.some(file => file.path === 'osprey.toml'));
       await page.goto(new URL('/release/', page.url()).href);
-      await page.getByRole('heading', { name: 'Release a package' }).waitFor();
-      assert.equal(await page.locator('[data-release-steps]').count(), 0, 'a folder preview has no hosted release steps');
-      assert.equal(await page.getByText('Hosted releases are unavailable.').count(), 1);
+      await page.waitForURL(new URL('/packages/mine/', page.url()).href);
+      await page.getByRole('heading', { name: 'Your packages' }).waitFor();
+      assert.equal(await page.locator('form[data-console-action]').count(), 0, 'a folder preview has no console forms');
+      assert.equal(await page.getByText('Sign-in is unavailable on this registry.').count(), 1);
       await page.getByRole('link', { name: 'Browse packages' }).click();
       await page.getByRole('heading', { name: 'Browse packages' }).waitFor();
       assert.equal(await page.evaluate(() => document.body.scrollWidth <= innerWidth), true);

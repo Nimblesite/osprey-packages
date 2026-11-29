@@ -1,10 +1,10 @@
 // The release journey against the live Osprey API and PostgreSQL [PLAN-ROLLOUT-PUBLICATION-JOURNEY]:
-// sign in through the fixture GitHub callback, then found the organization, create the package,
-// bind repository 4242 and request commit 0123…4567 as e1.r1 on the packaged `/release/` page.
+// sign in through the fixture GitHub callback, then create publisher atlas on the console, create package net,
+// pick repository atlas/net and branch main, and release the latest commit of main as e1.r1.
 // Every API request goes to the live listener; only Supabase's authorize redirect is a fixture.
 const assert = require('node:assert/strict');
 const { withHostedPage } = require('./registry-browser-fixture.cjs');
-const { stepOf, fill, press } = require('./registry-hosted-release.cjs');
+const { submit } = require('./registry-hosted-release.cjs');
 
 const commit = '0123456789abcdef0123456789abcdef01234567';
 const edge = {'x-edge-host': '127.0.0.1', 'x-edge-secret': 'fixture-edge-secret-at-least-32-bytes'};
@@ -35,10 +35,50 @@ function proxyApi(page, api, port, seen) {
   });
 }
 
-async function submit(step, button, expected) {
-  const text = await press(step, button);
-  assert.match(text, expected);
-  return text;
+const label = (page, name) => page.getByLabel(name, {exact:true});
+const statusOf = (seen, pattern) => seen.filter(line => pattern.test(line));
+
+async function createPublisher(page, website, seen) {
+  await page.goto(website + '/packages/mine/');
+  await page.getByRole('link', {name:'Publish a package', exact:true}).click();
+  await page.waitForURL(website + '/publishers/new/?next=package');
+  await label(page, 'Handle').fill('atlas');
+  await label(page, 'Display name').fill('Atlas Engineering');
+  await submit(page, 'publisher-create', 'Create publisher');
+  await page.waitForURL(website + '/publishers/atlas/packages/new/');
+  await page.goto(website + '/publishers/new/');
+  await label(page, 'Handle').fill('atlas');
+  await label(page, 'Display name').fill('Atlas again');
+  await submit(page, 'publisher-create', 'Create publisher');
+  await page.getByText('That handle is taken. Choose another.', {exact:true}).waitFor();
+  assert.deepEqual(statusOf(seen, /^POST \/v1\/organizations /), ['POST /v1/organizations 201', 'POST /v1/organizations 409']);
+}
+
+async function linkRepository(page, website, seen) {
+  await page.goto(website + '/publishers/atlas/packages/new/');
+  await label(page, 'Package name').fill('net');
+  await submit(page, 'package-create', 'Create package');
+  await page.waitForURL(website + '/packages/@atlas/net/settings/');
+  await label(page, 'Repository').selectOption({label:'atlas/other'});
+  await submit(page, 'repository-link', 'Link repository');
+  await page.getByText('You do not have permission to change this publisher.', {exact:true}).waitFor();
+  assert.equal(page.url(), website + '/packages/@atlas/net/settings/');
+  await label(page, 'Repository').selectOption({label:'atlas/net'});
+  await label(page, 'Release branch').waitFor();
+  assert.equal(await label(page, 'Release branch').inputValue(), 'main');
+  await submit(page, 'repository-link', 'Link repository');
+  await page.waitForURL(website + '/packages/@atlas/net/release/');
+  assert.deepEqual(statusOf(seen, /\/repository \d+$/).map(line => line.slice(-3)), ['403', '200']);
+}
+
+async function releaseLatest(page, website, seen) {
+  await page.getByRole('button', {name:'Release latest from main', exact:true}).click();
+  await page.getByRole('heading', {name:'Resolved commit', exact:true}).waitFor();
+  assert.match(await page.locator('.console-resolution').innerText(), new RegExp(commit));
+  assert.equal(await label(page, 'Version').inputValue(), 'e1.r1');
+  await submit(page, 'release', 'Request release');
+  await page.waitForURL(website + '/packages/@atlas/net/');
+  assert.equal(statusOf(seen, /^POST \/v1\/packages\/[^/]+\/releases 201$/).length, 1, seen.join(', '));
 }
 
 const checkLiveRelease = (browser, port) => withHostedPage(browser, async ({page, website, api}) => {
@@ -51,26 +91,10 @@ const checkLiveRelease = (browser, port) => withHostedPage(browser, async ({page
   assert.ok(seen.includes('GET /v1/auth/github/callback 303'), seen.join(', '));
   const cookies = await page.context().cookies(api);
   assert.ok(cookies.some(cookie => cookie.name === '__Host-registry' && cookie.httpOnly && cookie.secure), 'signed in: ' + seen.join(', '));
-  await page.goto(website + '/release/');
-  await page.locator('[data-release-steps]').waitFor();
-  const organization = stepOf(page, '1. Found an organization');
-  const pkg = stepOf(page, '2. Create its package');
-  const repository = stepOf(page, '3. Link its GitHub repository');
-  const release = stepOf(page, '4. Release a commit');
-  await fill(organization, {Handle: 'atlas', Name: 'Atlas Engineering'});
-  await submit(organization, 'Create organization', /^Organization created\. Now create its package\.$/);
-  await submit(organization, 'Create organization', /^That handle is taken\. Choose another\.$/);
-  await fill(pkg, {'Package name': 'net'});
-  await submit(pkg, 'Create package', /^Package created\. Now link its GitHub repository\.$/);
-  await fill(repository, {'GitHub repository ID': '777', 'Subdirectory (blank for the repository root)': ''});
-  await submit(repository, 'Link repository', /not an admin of that repository/);
-  await fill(repository, {'GitHub repository ID': '4242'});
-  await submit(repository, 'Link repository', /^Repository linked\. Now name the commit to release\.$/);
-  await fill(release, {'Git commit': commit, Version: 'e1.r1'});
-  const requested = await submit(release, 'Request release', /^Release requested\..*Submission ID: [0-9a-f-]{36}$/);
-  await submit(release, 'Request release', /./);
-  assert.ok(seen.filter(line => line.startsWith('POST /v1/packages/') && line.endsWith('/releases 201')).length === 1, seen.join(', '));
-  console.error('live release: ' + requested);
+  await createPublisher(page, website, seen);
+  await linkRepository(page, website, seen);
+  await releaseLatest(page, website, seen);
+  console.error('live release: ' + statusOf(seen, /releases 201$/)[0]);
 });
 
 module.exports = { checkLiveRelease };
