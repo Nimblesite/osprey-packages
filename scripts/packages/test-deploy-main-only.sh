@@ -207,9 +207,9 @@ printf '%s\n' workflow watched | diff - "$work/dispatched"
 if DISPATCH_URL=https://github.com/other/project/actions/runs/123 verify_dispatch; then exit 1; fi
 
 need() { grep -Fq -- "$2" "$root/$1" || { echo "$1 lost its main-only guard: $2" >&2; exit 1; }; }
-need .github/workflows/deploy.yml 'run: test "$GITHUB_REF" = refs/heads/main'
-need .github/workflows/deploy.yml 'needs: main-only'
-need .github/workflows/deploy.yml 'run: test "$GITHUB_SHA" = "$EXPECTED_SHA"'
+need .github/workflows/pages.yml 'run: test "$GITHUB_REF" = refs/heads/main'
+need .github/workflows/pages.yml 'needs: main-only'
+need .github/workflows/pages.yml 'run: test "$GITHUB_SHA" = "$EXPECTED_SHA"'
 need .github/workflows/pages.yml 'run: test "$GITHUB_REF" = refs/heads/main'
 need .github/workflows/pages.yml 'branches: [main]'
 need src/manager/ops/terraform/identity.tf "assertion.ref == 'refs/heads/main'"

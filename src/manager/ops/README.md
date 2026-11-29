@@ -49,7 +49,7 @@ The only operator-held credentials are the Cloudflare tokens, the Supabase acces
 
 ## Releases [PACKAGE-HOSTED-RELEASE]
 
-`.github/workflows/deploy.yml` (dispatched by `make deploy`, or by hand from the Actions tab) reruns CI at the exact SHA. It then builds the image from that commit, pushes `api:<sha>` and rolls Cloud Run to the digest in the BuildKit export receipt. Operator releases take the digest from the successful Cloud Build result for that same image name. The website ships separately: `.github/workflows/pages.yml` builds it (`make _registry-website-release`) on every merge to `main` (CI gates the pull request), deploys it to GitHub Pages and checks the live bytes against the artifact. Terraform creates the service from the first CI-built digest and then ignores image changes. Rolling back means redeploying an older digest: `gcloud run services update osprey-registry-<env> --image=<repo>/api@sha256:…`.
+`.github/workflows/pages.yml` (the Deploy workflow) runs on every merge to `main`, after CI gated the pull request; `make deploy` or the Actions tab dispatches it again. It builds the website (`make _registry-website-release`), deploys it to GitHub Pages and checks the live bytes against the artifact. It also builds the image from that commit, pushes `api:<sha>` and rolls Cloud Run to the digest in the BuildKit export receipt. Operator releases take the digest from the successful Cloud Build result for that same image name. Terraform creates the service from the first CI-built digest and then ignores image changes. Rolling back means redeploying an older digest: `gcloud run services update osprey-registry-<env> --image=<repo>/api@sha256:…`.
 
 Migrations are explicit: `make deploy STEP=database`, never at build or startup.
 
