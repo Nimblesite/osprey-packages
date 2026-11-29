@@ -309,7 +309,7 @@ _registry-website-fixture: export REGISTRY_CONTENT_ORIGIN = https://content.exam
 
 # _registry-website: Compile the registry website to WASM and render its GitHub Pages directory. Pages
 #                   serves 404.html for every path it has no file for, so the client-rendered package
-#                   page is the fallback for /packages/, /publishers/ and /tags/. Pages sets no headers:
+#                   and console pages are the fallback for dynamic routes. Pages sets no headers:
 #                   each page carries its Content-Security-Policy and referrer policy as <meta>.
 WEBSITE_CSP = default-src 'none'; style-src 'self'; img-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' $$origin; base-uri 'none'; form-action 'self'
 _registry-website _registry-website-fixture _registry-website-release: $(TOOLCHAIN)
@@ -329,9 +329,10 @@ _registry-website _registry-website-fixture _registry-website-release: $(TOOLCHA
 	  asset() { file="$$1"; name="$$2.$$(shasum -a 256 "$$file" | cut -c1-12).$$3"; cp "$$file" "$$out/$$name"; echo "$$name"; }; \
 	  catalog=$$(asset src/manager/web/assets/registry-catalog.mjs catalog mjs); host=$$(asset target/osprey/wasi-shim.mjs wasi mjs); guest=$$(asset target/registry-site-build/site.wasm site wasm); \
 	  printf "%s\n" home "$$origin" "$$catalog" "$$host" "$$guest" "$$content" | wasmtime target/registry-site-build/site.wasm > "$$out/index.html"; \
-	  printf "%s\n" hosted-package "$$origin" "$$catalog" "$$host" "$$guest" "$$content" | wasmtime target/registry-site-build/site.wasm > "$$out/404.html"; \
-	  for dir in publishers tags; do mkdir "$$out/$$dir"; printf "%s\n" "$$dir" "$$origin" "$$catalog" "$$host" "$$guest" "$$content" | wasmtime target/registry-site-build/site.wasm > "$$out/$$dir/index.html"; done; \
-	  printf "%s\n" release "$$origin" "$$adapter" "$$host" "$$guest" | wasmtime target/registry-site-build/site.wasm > "$$out/release/index.html"; \
+	  printf "%s\n" hosted-package "$$origin" "$$adapter" "$$catalog" "$$host" "$$guest" "$$content" | wasmtime target/registry-site-build/site.wasm > "$$out/404.html"; \
+	  for dir in publishers tags; do mkdir -p "$$out/$$dir"; printf "%s\n" "$$dir" "$$origin" "" "$$catalog" "$$host" "$$guest" "$$content" | wasmtime target/registry-site-build/site.wasm > "$$out/$$dir/index.html"; done; \
+	  printf "%s\n" release | wasmtime target/registry-site-build/site.wasm > "$$out/release/index.html"; \
+	  for spec in console-publishers:publishers/mine console-new-publisher:publishers/new console-packages:packages/mine; do mode=$${spec%%:*}; dir=$${spec#*:}; mkdir -p "$$out/$$dir"; printf "%s\n" "$$mode" "$$origin" "$$adapter" "$$host" "$$guest" | wasmtime target/registry-site-build/site.wasm > "$$out/$$dir/index.html"; done; \
 	  for page in signin register recover; do mkdir "$$out/$$page"; printf "%s\n" "$$page" "$$origin" "$$adapter" | wasmtime target/registry-site-build/site.wasm > "$$out/$$page/index.html"; done; \
 	  nav="nav.$$(shasum -a 256 $(REGISTRY_WEB)/assets/registry-nav.mjs | cut -c1-12).mjs"; grep -Fq "src=\"/$$nav\"" "$$out/index.html"; cp $(REGISTRY_WEB)/assets/registry-nav.mjs "$$out/$$nav"; \
 	  if grep -rl --include='*.html' 'Bail out!' "$$out"; then echo "The site guest faulted while rendering these pages." >&2; exit 1; fi; \

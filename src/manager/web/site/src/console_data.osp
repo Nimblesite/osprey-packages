@@ -1,0 +1,112 @@
+namespace registry_web;
+import registry::Bytes
+import registry::Json
+import registry::JsonRead
+import registry::Names
+
+/// Shared, total parsing and validation for the console protocol. IDs come only from the account or
+/// control-route replies; no page asks a visitor to type one [PACKAGE-HOSTED-ROUTES-CONSOLE].
+module ConsoleData {
+    export let unavailable = "The registry is unavailable. Try again shortly."
+
+    export fn pathOnly(path) = Bytes::before(path, "?")
+    export fn field(fields, i) = trim(listGet(fields, i) ?: "")
+    export fn text(value, key) = JsonRead::text(JsonRead::field(value, key))
+    export fn number(value, key) = JsonRead::number(JsonRead::field(value, key))
+    export fn items(value, key) = JsonRead::items(JsonRead::field(value, key))
+
+    export fn query(path, key) = {
+        let prefix = "${key}="
+        let query = match indexOf(path, "?") {
+            Success { value } => drop(path, value + 1)
+            Error => ""
+        }
+        let found = filterList(split(query, "&") ?: [], fn(part) => startsWith(part, prefix))
+        decodeQuery(drop(listGet(found, 0) ?: "", byteLength(prefix)))
+    }
+
+    fn decodeQuery(text) = decodeQueryAt(text, 0, "")
+    fn queryEscape(text, i, out) = {
+        let high = Bytes::hexValue(byteAt(text, i + 1) ?: 0)
+        let low = Bytes::hexValue(byteAt(text, i + 2) ?: 0)
+        if high >= 0 && low >= 0 { decodeQueryAt(text, i + 3, out + (fromCodePoint(high * 16 + low) ?: "")) }
+        else { decodeQueryAt(text, i + 1, out + "%") }
+    }
+    fn decodeQueryAt(text, i, out) = if i >= byteLength(text) { out }
+    else if (byteAt(text, i) ?: 0) == 37 && i + 2 < byteLength(text) { queryEscape(text, i, out) }
+    else { decodeQueryAt(text, i + 1, out + (substring(text, i, i + 1) ?: "")) }
+
+    export fn recognized(path) = listContains([
+        "/publishers/mine/", "/publishers/new/", "/packages/mine/"
+    ], pathOnly(path)) || publisherHandle(path) != "" || packageKey(path) != ""
+
+    export fn publisherHandle(path) = {
+        let clean = pathOnly(path)
+        let orgHandle = if startsWith(clean, "/publishers/") { Bytes::before(drop(clean, 12), "/") } else { "" }
+        let suffix = drop(clean, 12 + byteLength(orgHandle))
+        if Names::scopeCode(orgHandle) == "" && (suffix == "/settings/" || suffix == "/packages/new/") { orgHandle } else { "" }
+    }
+
+    export fn packageKey(path) = {
+        let clean = pathOnly(path)
+        let rest = if startsWith(clean, "/packages/@") { drop(clean, 10) } else { "" }
+        let suffix = if endsWith(clean, "/settings/") { "/settings/" } else if endsWith(clean, "/release/") { "/release/" } else { "" }
+        let key = if suffix == "" { "" } else { take(rest, byteLength(rest) - byteLength(suffix)) }
+        match Names::parse(key) {
+            Success => key
+            Error => ""
+        }
+    }
+
+    fn found(items, key, value) = foldList(items, Json::Null, fn(found, item) =>
+        if Json::isNull(found) && text(item, key) == value { item } else { found })
+
+    export fn organizations(account) = items(account, "organizations")
+    export fn packages(account) = items(account, "packages")
+    export fn organization(account, orgHandle) = found(organizations(account), "handle", orgHandle)
+    export fn package(account, key) = found(packages(account), "key", key)
+    export fn organizationAt(account, path) = organization(account, publisherHandle(path))
+    export fn packageAt(account, path) = package(account, packageKey(path))
+
+    export fn scopedPackage(value) = "/v1/organizations/${text(value, "organizationId")}/packages/${text(value, "id")}"
+    export fn missingPublisher(path) = "You have no publisher @${publisherHandle(path)}."
+    export fn missingPackage(path) = "You do not administer ${packageKey(path)}."
+
+    export fn bool(value, key) = match JsonRead::field(value, key) {
+        Json::Bool { flag } => flag
+        _ => false
+    }
+
+    fn nameOk(value, max) = byteLength(value) >= 1 && byteLength(value) <= max && !Bytes::anyByte(value, fn(b) => b < 32 || b == 127)
+    export fn displayNameOk(value) = nameOk(value, 128)
+    export fn descriptionOk(value) = byteLength(value) <= 512 && !Bytes::anyByte(value, fn(b) => (b < 32 && b != 10) || b == 127)
+
+    fn loginByte(b) = Bytes::isAlnum(b) || b == Bytes::hyphen
+    export fn loginOk(value) = byteLength(value) >= 1 && byteLength(value) <= 39 && Bytes::everyByte(value, loginByte)
+    export fn uuid(value) = Bytes::canonicalUuid(value)
+    export fn commitOk(value) = byteLength(value) == 40 && Bytes::lowerHexBetween(value, 0, 40)
+
+    fn repositoryOk(value) = byteLength(value) >= 1 && byteLength(value) <= 19 && Bytes::everyByte(value, Bytes::isDigit)
+        && (byteLength(value) < 19 || value <= "9223372036854775807") && value != "0" && !startsWith(value, "0")
+    export fn repositoryIdOk(value) = repositoryOk(value)
+
+    fn gitByte(b) = Bytes::isAlnum(b) || listContains([Bytes::hyphen, Bytes::underscore, Bytes::dot, Bytes::slash], b)
+    fn componentOk(component) = component != "" && !startsWith(component, ".") && !endsWith(component, ".lock")
+    export fn gitRefOk(value) = byteLength(value) >= 1 && byteLength(value) <= 255 && value != "HEAD"
+        && !startsWith(value, "-") && !endsWith(value, ".") && !contains(value, "..")
+        && Bytes::everyByte(value, gitByte) && foldList(split(value, "/") ?: [], true, fn(ok, part) => ok && componentOk(part))
+
+    fn digits(value) = byteLength(value) >= 1 && byteLength(value) <= 9 && Bytes::everyByte(value, Bytes::isDigit)
+    fn positive(value) = if digits(value) && !startsWith(value, "0") { parseInt(value) ?: 0 } else { 0 }
+    export fn epoch(version) = if startsWith(version, "e") { positive(Bytes::before(drop(version, 1), ".r")) } else { 0 }
+    export fn ordinal(version) = match indexOf(version, ".r") {
+        Success { value } => positive(drop(version, value + 2))
+        Error => 0
+    }
+    export fn versionOk(version) = epoch(version) > 0 && ordinal(version) > 0
+
+    export fn dateOk(value) = value == "" || (byteLength(value) == 10
+        && Bytes::everyByte(take(value, 4), Bytes::isDigit) && (byteAt(value, 4) ?: 0) == 45
+        && Bytes::everyByte(take(drop(value, 5), 2), Bytes::isDigit) && (byteAt(value, 7) ?: 0) == 45
+        && Bytes::everyByte(drop(value, 8), Bytes::isDigit))
+}

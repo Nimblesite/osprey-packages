@@ -1,0 +1,106 @@
+namespace registry_web;
+
+/// Guest contract for the publisher, package and release console. The browser adapter has no route,
+/// validation or wording policy of its own [PACKAGE-HOSTED-ROUTES-CONSOLE].
+module ConsoleTests {
+    let org = "22222222-2222-4222-8222-222222222222"
+    let otherOrg = "55555555-5555-4555-8555-555555555555"
+    let pkg = "33333333-3333-4333-8333-333333333333"
+    let member = "44444444-4444-4444-8444-444444444444"
+    let grant = "66666666-6666-4666-8666-666666666666"
+    let commit = "0123456789abcdef0123456789abcdef01234567"
+    let publisherPath = "/publishers/acme/settings/"
+    let packagePath = "/packages/@acme/net/settings/"
+    let releasePath = "/packages/@acme/net/release/"
+    let account = "{\"organizations\":[{\"id\":\"${org}\",\"handle\":\"acme\",\"name\":\"Acme\"},{\"id\":\"${otherOrg}\",\"handle\":\"atlas\",\"name\":\"Atlas\"}],\"packages\":[{\"id\":\"${pkg}\",\"key\":\"@acme/net\",\"organizationId\":\"${org}\",\"epoch\":2,\"nextOrdinal\":7,\"bound\":true,\"repositoryId\":\"4242\",\"branch\":\"main\",\"subdirectory\":\"\"}]}"
+
+    fn request(action, path, fields) = Console::request(action, path, account, fields)
+    fn invalid(action, path, fields, message) = request(action, path, fields) == "invalid\n${message}"
+    fn requests() = checkAll("console: guest builds every request", [
+            request("account", "/publishers/mine/", []) == "GET\n/v1/account\n",
+            request("publisher-create", "/publishers/new/", ["acme", "Acme"]) == "POST\n/v1/organizations\n{\"handle\":\"acme\",\"name\":\"Acme\"}",
+            request("publisher-edit", publisherPath, ["Acme Labs", "Tools"]) == "PATCH\n/v1/organizations/${org}\n{\"description\":\"Tools\",\"name\":\"Acme Labs\"}",
+            request("package-create", "/publishers/acme/packages/new/", ["net"]) == "POST\n/v1/organizations/${org}/packages\n{\"name\":\"net\"}",
+            request("candidates", packagePath, []) == "GET\n/v1/organizations/${org}/packages/${pkg}/repository-candidates\n",
+            request("branches", packagePath, ["4242"]) == "GET\n/v1/organizations/${org}/packages/${pkg}/repository-candidates/4242/branches\n",
+            request("repository-link", packagePath, ["4242", "main", "src"]) == "POST\n/v1/packages/${pkg}/repository\n{\"branch\":\"main\",\"repositoryId\":\"4242\",\"subdirectory\":\"src\"}",
+            request("resolve", releasePath, ["commit", commit]) == "GET\n/v1/organizations/${org}/packages/${pkg}/source-resolutions?ref=commit:${commit}\n",
+            request("resolve", releasePath, ["branch", "main"]) == "GET\n/v1/organizations/${org}/packages/${pkg}/source-resolutions?ref=branch:main\n",
+            request("release", releasePath, [commit, "e2.r7"]) == "POST\n/v1/packages/${pkg}/releases\n{\"commit\":\"${commit}\",\"epoch\":2,\"ordinal\":7}",
+            request("invite", publisherPath, ["octocat"]) == "POST\n/v1/organizations/${org}/invitations\n{\"githubLogin\":\"octocat\"}",
+            request("member-role", publisherPath, [member, "custodian"]) == "POST\n/v1/organizations/${org}/memberships/${member}/role\n{\"role\":\"custodian\"}",
+            request("member-remove", publisherPath, [member]) == "POST\n/v1/organizations/${org}/memberships/${member}/revoke\n",
+            request("permissions", publisherPath, ["@acme/net"]) == "GET\n/v1/organizations/${org}/packages/${pkg}/permissions\n",
+            request("permission-grant", publisherPath, ["@acme/net", member, "2027-01-02"]) == "POST\n/v1/organizations/${org}/packages/${pkg}/permissions\n{\"expiresAt\":\"2027-01-02\",\"membershipId\":\"${member}\",\"permission\":\"publish-release\"}",
+            request("permission-revoke", publisherPath, ["@acme/net", grant]) == "POST\n/v1/organizations/${org}/packages/${pkg}/permissions/${grant}/revoke\n",
+            request("invitation-accept", "/publishers/mine/", [member]) == "POST\n/v1/invitations/${member}/accept\n"
+    ])
+
+    fn malformed() = checkAll("console: malformed and unknown input never reaches fetch", [
+            invalid("publisher-create", "/publishers/new/", ["Bad", "Acme"], "Use a lowercase handle of letters, digits and interior hyphens."),
+            invalid("publisher-create", "/publishers/new/", ["acme", ""], "Enter a display name of 1 to 128 characters."),
+            invalid("package-create", "/publishers/acme/packages/new/", ["Bad"], "Use a lowercase package name of letters, digits and interior hyphens."),
+            invalid("repository-link", packagePath, ["4242", "HEAD", ""], "Enter a valid Git branch name."),
+            invalid("repository-link", packagePath, ["x", "main", ""], "Choose a repository from the list."),
+            invalid("resolve", releasePath, ["commit", "abc"], "Enter the full 40-character lowercase commit hash."),
+            invalid("resolve", releasePath, ["tag", "../bad"], "Enter a valid Git tag name."),
+            invalid("resolve", releasePath, ["branch", "release..one"], "Enter a valid Git branch name."),
+            invalid("release", releasePath, ["abc", "e2.r7"], "Resolve a source to its exact commit first."),
+            invalid("release", releasePath, [commit, "2.7"], "Write the version as e<epoch>.r<release>, for example e1.r1."),
+            invalid("publisher-edit", "/publishers/ghost/settings/", ["Ghost", ""], "You have no publisher @ghost."),
+            invalid("repository-link", "/packages/@ghost/nope/settings/", ["4242", "main", ""], "You do not administer @ghost/nope."),
+            invalid("member-role", publisherPath, [member, "owner"], "Choose member or custodian."),
+            invalid("permission-grant", publisherPath, ["@acme/net", member, "01-02-2027"], "Write the expiry date as YYYY-MM-DD, or leave it blank.")
+    ])
+
+    fn replies() = checkAll("console: replies name success and each refusal", [
+            Console::reply("publisher-create", 201, "{\"id\":\"${org}\",\"handle\":\"acme\"}", "/publishers/new/?next=package") == "ok\nPublisher created. Create its first package.\n/publishers/acme/packages/new/\n",
+            Console::reply("package-create", 201, "{\"id\":\"${pkg}\",\"key\":\"@acme/net\"}", "/publishers/acme/packages/new/") == "ok\nPackage created. Link its GitHub repository.\n/packages/@acme/net/settings/\n",
+            Console::reply("release", 201, "{}", releasePath) == "ok\nRelease requested. Its status appears on the package page.\n/packages/@acme/net/\n",
+            Console::reply("publisher-edit", 204, "", publisherPath) == "ok\nPublisher settings saved.\n\n",
+            Console::reply("resolve", 409, "{\"code\":\"source.outside-branch\"}", releasePath + "?branch=main") == "error\nThat tag/commit is not on the release branch main.",
+            Console::reply("member-remove", 409, "{\"code\":\"organization.last-custodian\"}", publisherPath) == "error\nA publisher must keep at least one custodian. Hand over custodianship first.",
+            Console::reply("publisher-edit", 400, "", publisherPath) == "error\nCheck the display name and description.",
+            Console::reply("publisher-edit", 401, "", publisherPath) == "error\nYour session has ended. Sign in again.",
+            Console::reply("invite", 403, "", publisherPath) == "error\nOnly a publisher custodian can manage members.",
+            Console::reply("permission-grant", 403, "", publisherPath) == "error\nOnly the package administrator can manage package permissions.",
+            Console::reply("members", 404, "", publisherPath) == "error\nThe registry could not find this publisher, package or member.",
+            Console::reply("release", 503, "", releasePath) == "error\nThe registry is unavailable. Try again shortly."
+    ])
+
+    fn pages() = {
+        let mine = Console::reply("account", 200, account, "/publishers/mine/?publisher=atlas")
+        let packages = Console::reply("account", 200, account, "/packages/mine/?publisher=atlas")
+        let release = Console::reply("account", 200, account, releasePath)
+        checkAll("console: account pages and release defaults", [
+                Console::page("/packages/@acme/net/release/") != "none",
+                Console::page("/packages/@acme/net/") == "none",
+                contains(mine, "<h1 class=\"console-heading\">Your publishers</h1>"),
+                before(mine, "@atlas", "@acme"),
+                contains(mine, "href=\"/publishers/new/\""),
+                contains(packages, "<h1 class=\"console-heading\">Your packages</h1>"),
+                contains(packages, "href=\"/packages/@acme/net/settings/\""),
+                contains(packages, "href=\"/packages/@acme/net/release/\""),
+                contains(packages, "href=\"/publishers/atlas/packages/new/\""),
+                contains(release, "value=\"e2.r7\""),
+                contains(release, "Release latest from main"),
+                contains(Console::reply("account", 200, account, "/publishers/ghost/settings/"), "You have no publisher @ghost"),
+                contains(Console::reply("account", 200, account, "/packages/@ghost/nope/settings/"), "You do not administer @ghost/nope")
+        ])
+    }
+
+    fn before(html, first, second) = match indexOf(html, first) {
+        Success { value: a } => match indexOf(html, second) {
+            Success { value: b } => a < b
+            Error => false
+        }
+        Error => false
+    }
+
+    export fn run() = {
+        test("console: requests", requests)
+        test("console: malformed requests", malformed)
+        test("console: replies", replies)
+        test("console: pages", pages)
+    }
+}
