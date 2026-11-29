@@ -1,0 +1,165 @@
+namespace registry_api;
+import registry::Bytes
+import registry::Json
+import registry::JsonRead
+
+/// Typed publisher-console routes [PACKAGE-HOSTED-ROUTES-CONSOLE-PUBLISHERS].
+/// The callback invokes only migration-declared SECURITY INVOKER routines.
+module HostedPublishers {
+    export let badRequest = "publisher.request"
+    export let missing = "publisher.not-found"
+    export let denied = "publisher.forbidden"
+    export let conflict = "publisher.conflict"
+    export let lastCustodian = "organization.last-custodian"
+    let organizations = "/v1/organizations/"
+    let invitations = "/v1/invitations"
+
+    /// Publisher routes share the existing browser session and CSRF admission.
+    export fn owns(path) = path == invitations || startsWith(path, invitations + "/") || startsWith(path, organizations)
+
+    fn bad() = Error { message: badRequest }
+    fn uuid(value) = Bytes::canonicalUuid(value)
+    fn part(parts, index) = listGet(parts, index) ?: ""
+    fn pathParts(path) = split(path, "/") ?: []
+    fn jsonBody(body, count) = Json::objectOfSize(body, count, badRequest)
+    fn has(doc, key) = match Json::get(doc, key) {
+        Success => true
+        Error => false
+    }
+    fn onlyKeys(doc, keys) = match doc {
+        Json::Obj { members } => foldList(members, true, fn(ok, member) => ok && listContains(keys, member.key))
+        _ => false
+    }
+
+    fn nameOk(value) = trim(value) == value && byteLength(value) >= 1 && byteLength(value) <= 128
+    fn descriptionOk(value) = byteLength(value) <= 512
+    fn loginByte(b) = Bytes::isAlnum(b) || b == Bytes::hyphen
+    fn loginOk(value) = byteLength(value) >= 1 && byteLength(value) <= 39 && Bytes::everyByte(value, loginByte)
+    && !startsWith(value, "-") && !endsWith(value, "-")
+
+    fn digitAt(value, index) = Bytes::isDigit(byteAt(value, index) ?: 0)
+    fn numberAt(value, start, count) = parseInt(take(drop(value, start), count)) ?: -1
+    fn leap(year) = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    fn monthDays(year, month) = if month == 2 { if leap(year) { 29 } else { 28 } }
+    else if listContains([4, 6, 9, 11], month) { 30 } else { 31 }
+
+    fn timestampShape(value) = (byteLength(value) == 20 || (byteLength(value) >= 22 && (byteAt(value, 19) ?: 0) == 46
+            && Bytes::everyByte(take(drop(value, 20), byteLength(value) - 21), Bytes::isDigit)))
+    && (byteAt(value, 4) ?: 0) == 45 && (byteAt(value, 7) ?: 0) == 45 && (byteAt(value, 10) ?: 0) == 84
+    && (byteAt(value, 13) ?: 0) == 58 && (byteAt(value, 16) ?: 0) == 58 && endsWith(value, "Z")
+    && foldList([0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18], true, fn(ok, i) => ok && digitAt(value, i))
+
+    fn timestampOk(value) = timestampShape(value) && numberAt(value, 0, 4) >= 1970
+    && numberAt(value, 5, 2) >= 1 && numberAt(value, 5, 2) <= 12
+    && numberAt(value, 8, 2) >= 1 && numberAt(value, 8, 2) <= monthDays(numberAt(value, 0, 4), numberAt(value, 5, 2))
+    && numberAt(value, 11, 2) <= 23 && numberAt(value, 14, 2) <= 59 && numberAt(value, 17, 2) <= 59
+
+    fn failure(raw) = listContains([missing, denied, conflict, lastCustodian], raw)
+    fn reply(raw, document) = if failure(raw) { Error { message: raw } }
+    else if raw == "" { Error { message: missing } }
+    else if document { Success { value: raw } }
+    else if uuid(raw) { Success { value: "{\"id\":\"${raw}\"}" } }
+    else { Error { message: conflict } }
+
+    fn finish(result, document) = andThen(result, fn(raw) => reply(raw, document))
+    fn invoke(token, routine, casts, values, call, document) = finish(call(token, routine, casts, values), document)
+    fn read(token, routine, values, call) = invoke(token, routine, ["uuid"], values, call, true)
+    fn emptyBody(body) = if body == "" { Success { value: "" } } else { bad() }
+
+    fn editOrganization(token, org, body, call) = match Json::parse(body) {
+        Error => bad()
+        Success { value } => match value {
+            Json::Obj { members } => if length(members) < 1 || length(members) > 2 { bad() }
+            else { editDocument(token, org, value, call) }
+            _ => bad()
+        }
+    }
+
+    fn editDocument(token, org, doc, call) = {
+        let changeName = has(doc, "name")
+        let changeDescription = has(doc, "description")
+        let name = JsonRead::textOf(doc, "name")
+        let description = JsonRead::textOf(doc, "description")
+        if !onlyKeys(doc, ["name", "description"]) || (!changeName && !changeDescription) || (changeName && !nameOk(name)) || (changeDescription && !descriptionOk(description)) { bad() }
+        else { invoke(token, "update_organization", ["uuid", "", "", "boolean", "boolean"],
+            [org, name, description, toString(changeName), toString(changeDescription)], call, false) }
+    }
+
+    fn invite(token, org, body, call) = andThen(jsonBody(body, 1), fn(doc) => {
+            let login = JsonRead::textOf(doc, "githubLogin")
+            if !loginOk(login) { bad() } else { invoke(token, "invite_member", ["uuid", ""], [org, login], call, false) }
+        })
+
+    fn role(token, org, member, body, call) = andThen(jsonBody(body, 1), fn(doc) => {
+            let value = JsonRead::textOf(doc, "role")
+            if !listContains(["member", "custodian"], value) { bad() }
+            else { invoke(token, "change_membership_role", ["uuid", "uuid", ""], [org, member, value], call, false) }
+        })
+
+    fn permissionBody(doc) = {
+        let member = JsonRead::textOf(doc, "membershipId")
+        let permission = JsonRead::textOf(doc, "permission")
+        let expiry = JsonRead::textOf(doc, "expiresAt")
+        if !onlyKeys(doc, ["membershipId", "permission", "expiresAt"]) || !uuid(member) || permission != "publish-release" || (has(doc, "expiresAt") && !timestampOk(expiry)) { Error { message: badRequest } }
+        else { Success { value: [member, permission, expiry] } }
+    }
+
+    fn grant(token, org, pkg, body, call) = match Json::parse(body) {
+        Error => bad()
+        Success { value } => match value {
+            Json::Obj { members } => if length(members) < 2 || length(members) > 3 { bad() }
+            else { andThen(permissionBody(value), fn(values) => invoke(token, "grant_package_permission",
+                    ["uuid", "uuid", "uuid", "", ""], listConcat([org, pkg], values), call, false)) }
+            _ => bad()
+        }
+    }
+
+    fn invitationRoute(parts, method, token, body, call) = {
+        let id = part(parts, 3)
+        let action = part(parts, 4)
+        if method == "GET" && length(parts) == 3 { invoke(token, "pending_invitations", [], [], call, true) }
+        else if method != "POST" || length(parts) != 5 || !uuid(id) || !listContains(["accept", "decline"], action) { bad() }
+        else { andThen(emptyBody(body), fn(_) => invoke(token, "answer_invitation", ["uuid", ""],
+                [id, if action == "accept" { "accepted" } else { "declined" }], call, false)) }
+    }
+
+    fn membershipRoute(parts, token, body, call) = {
+        let org = part(parts, 3)
+        let member = part(parts, 5)
+        let action = part(parts, 6)
+        if length(parts) != 7 || !uuid(org) || !uuid(member) { bad() }
+        else if action == "role" { role(token, org, member, body, call) }
+        else if action == "revoke" { andThen(emptyBody(body), fn(_) => invoke(token, "revoke_membership", ["uuid", "uuid"], [org, member], call, false)) }
+        else { bad() }
+    }
+
+    fn permissionRoute(parts, method, token, body, call) = {
+        let org = part(parts, 3)
+        let pkg = part(parts, 5)
+        if !uuid(org) || !uuid(pkg) { bad() }
+        else if length(parts) == 7 && method == "GET" { invoke(token, "package_permission_list", ["uuid", "uuid"], [org, pkg], call, true) }
+        else if length(parts) == 7 && method == "POST" { grant(token, org, pkg, body, call) }
+        else if length(parts) == 9 && method == "POST" && uuid(part(parts, 7)) && part(parts, 8) == "revoke" {
+            andThen(emptyBody(body), fn(_) => invoke(token, "revoke_package_permission", ["uuid", "uuid", "uuid"], [org, pkg, part(parts, 7)], call, false))
+        } else { bad() }
+    }
+
+    fn organizationRoute(parts, method, token, body, call) = {
+        let org = part(parts, 3)
+        if !uuid(org) { bad() }
+        else if length(parts) == 4 && method == "GET" { read(token, "organization_details", [org], call) }
+        else if length(parts) == 4 && method == "PATCH" { editOrganization(token, org, body, call) }
+        else if length(parts) == 5 && method == "POST" && part(parts, 4) == "invitations" { invite(token, org, body, call) }
+        else if length(parts) >= 7 && part(parts, 4) == "memberships" && method == "POST" { membershipRoute(parts, token, body, call) }
+        else if length(parts) >= 7 && part(parts, 4) == "packages" && part(parts, 6) == "permissions" { permissionRoute(parts, method, token, body, call) }
+        else { bad() }
+    }
+
+    /// A response document, or a stable refusal translated by HostedService.
+    export fn route(method, path, token, body, call) = {
+        let parts = pathParts(path)
+        if length(parts) >= 3 && part(parts, 1) == "v1" && part(parts, 2) == "invitations" { invitationRoute(parts, method, token, body, call) }
+        else if length(parts) >= 4 && part(parts, 1) == "v1" && part(parts, 2) == "organizations" { organizationRoute(parts, method, token, body, call) }
+        else { bad() }
+    }
+}

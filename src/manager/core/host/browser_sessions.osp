@@ -14,18 +14,19 @@ module BrowserSessions {
     let principal = "registry.auth_bindings b JOIN registry.principals p ON p.id=b.principal_id"
     fn claims(cookie) = "s.cookie_digest=${cookie} AND b.id=s.binding_id AND " + samePrincipal + " AND " + eligibility + " AND " + live
 
-    fn insert(cookie, issuer, subject, github, envelope) = "SELECT id FROM registry.issue_browser_session(${cookie},${issuer},${subject},${github},${envelope}) AS id WHERE id IS NOT NULL"
+    fn insert(cookie, issuer, subject, github, login, envelope) = "SELECT id FROM registry.issue_browser_session(${cookie},${issuer},${subject},${github},${login},${envelope}) AS id WHERE id IS NOT NULL"
 
     /// Issue only for an approved and active binding, never by email or provider username.
-    export fn issue() = insert("$1", "$2", "$3", "$4", "$5")
+    export fn issue() = insert("$1", "$2", "$3", "$4", "$5", "$6")
 
     fn validIdentity(issuer, subject, github) = startsWith(issuer, "https://") && endsWith(issuer, "/auth/v1")
     && byteLength(issuer) <= 320 && Bytes::canonicalUuid(subject)
     && byteLength(github) > 0 && byteLength(github) <= 32 && !startsWith(github, "0") && Bytes::everyByte(github, Bytes::isDigit)
 
-    fn boundInsert(values, envelope) = {
-        let query = decodedIdentity(fn(cookie, issuer, subject, github) => insert(cookie, issuer, subject, github, Database::decoded(5)))
-        Success { value: Database::sessionIssueScript(values, query, listAppend(values, envelope)) }
+    fn boundInsert(cookie, issuer, subject, github, login, envelope) = {
+        let scope = [cookie, issuer, subject, github]
+        let query = insert(Database::decoded(1), Database::decoded(2), Database::decoded(3) + "::uuid", Database::decoded(4), Database::decoded(5), Database::decoded(6))
+        Success { value: Database::sessionIssueScript(scope, query, listConcat(scope, [login, envelope])) }
     }
 
     /// `work()` once `cookie` parses as a digest; the parse refusal otherwise.
@@ -43,15 +44,18 @@ module BrowserSessions {
     fn runtime(script) = andThen(script, Database::sessionRuntime)
 
     /// Bind values through the extended protocol before an authenticated session exists.
-    export fn issueScript(cookie, issuer, subject, github, envelope) = match Digests::parse(cookie) {
+    fn loginOk(login) = byteLength(login) >= 1 && byteLength(login) <= 39 && !startsWith(login, "-") && !endsWith(login, "-")
+    && Bytes::everyByte(login, fn(b) => Bytes::isAlnum(b) || b == Bytes::hyphen)
+
+    export fn issueScript(cookie, issuer, subject, github, login, envelope) = match Digests::parse(cookie) {
         Error { message } => Error { message: message }
-        Success => if !validIdentity(issuer, subject, github) || byteLength(envelope) < 1 || byteLength(envelope) > 65536 {
+        Success => if !validIdentity(issuer, subject, github) || !loginOk(login) || byteLength(envelope) < 1 || byteLength(envelope) > 65536 {
             Error { message: invalidIdentity }
-        } else { boundInsert([cookie, issuer, subject, github], envelope) }
+        } else { boundInsert(cookie, issuer, subject, github, login, envelope) }
     }
 
-    export fn save(cookie, issuer, subject, github, envelope) =
-    andThen(issueScript(cookie, issuer, subject, github, envelope), Database::issueSession)
+    export fn save(cookie, issuer, subject, github, login, envelope) =
+    andThen(issueScript(cookie, issuer, subject, github, login, envelope), Database::issueSession)
 
     /// Get the envelope for provider verification. A lookup never extends inactivity.
     export fn lookup() = "SELECT s.token_envelope FROM registry.browser_sessions s," + principal + " WHERE " + claims("$1")
