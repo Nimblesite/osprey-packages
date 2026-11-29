@@ -1,6 +1,7 @@
 namespace registry_live_tests;
 import registry_api::HostedLogin
 import registry_api::HostedOwnership
+import registry_api::HostedRepositories
 import registry_api::HostedReview
 import registry_api::OAuth
 import registry_api::PublisherSigning
@@ -15,6 +16,7 @@ module Journey {
     let issuer = "https://project.supabase.co/auth/v1"
     let subject = "11111111-1111-4111-8111-111111111111"
     let github = "421"
+    let releaseCommit = "0123456789abcdef0123456789abcdef01234567"
 
     fn arguments(casts) = join(mapList(range(0, length(casts)) |> toList, fn(i) => Database::decoded(i + 1) + (listGet(casts, i) ?: "")), ",")
 
@@ -41,6 +43,19 @@ module Journey {
         account: fn(token) => row(verify, run, token, "account_listing", [], []),
         publishers: fn(token, routine, casts, values) => row(verify, run, token, routine, mapList(casts, fn(c) => if c == "" { "" } else { "::" + c }), values),
         publisher: fn(token, path, body) => PublisherSigning::route(signer(verify, run, token), path, body)
+    }
+
+    /// The registry GitHub App as the fixture: its installation reads repositories 4242 (`atlas/net`, administered
+    /// by account 421) and 777 (`atlas/other`); `main` of 4242 is the one release commit.
+    export fn gateway() = handler HostedRepositories::Gateway {
+        candidates => Success { value: [
+                HostedRepositories::Candidate { id: "4242", fullName: "atlas/net", defaultBranch: "main", private: false },
+                HostedRepositories::Candidate { id: "777", fullName: "atlas/other", defaultBranch: "main", private: true }
+            ] }
+        branches _repository => Success { value: ["main"] }
+        resolve repository branch kind name => if repository == "4242" && branch == "main" && kind == "branch" && name == "main" {
+            Success { value: HostedRepositories::Resolution { commit: releaseCommit, message: "Release net", author: "Ada", date: "2026-11-29T10:00:00Z" } }
+        } else { Error { message: HostedRepositories::unknownSource } }
     }
 
     /// The real passkey checks and the host's P-256 verifier, over PostgreSQL in the session's scope.
