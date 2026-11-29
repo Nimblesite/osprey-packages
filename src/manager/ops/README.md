@@ -51,7 +51,7 @@ The only operator-held credentials are the Cloudflare tokens, the Supabase acces
 
 `.github/workflows/pages.yml` (the Deploy workflow) runs on every merge to `main`, after CI gated the pull request; `make deploy` or the Actions tab dispatches it again. It builds the website (`make _registry-website-release`), deploys it to GitHub Pages and checks the live bytes against the artifact. It also builds the image from that commit, pushes `api:<sha>` and rolls Cloud Run to the digest in the BuildKit export receipt. Operator releases take the digest from the successful Cloud Build result for that same image name. Terraform creates the service from the first CI-built digest and then ignores image changes. Rolling back means redeploying an older digest: `gcloud run services update osprey-registry-<env> --image=<repo>/api@sha256:…`.
 
-Migrations are explicit: `make deploy STEP=database`, never at build or startup.
+Every merge to `main` migrates before the API rolls (the Deploy workflow's `database` job builds the migrator from that commit and Cloud Build applies `schema.yaml` as the migration identity); `make deploy STEP=database` runs the same migration by hand. Never at image build or startup.
 
 ## Edge credential rotation [PACKAGE-HOSTED-EDGE]
 

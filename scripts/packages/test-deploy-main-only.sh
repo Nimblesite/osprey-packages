@@ -210,8 +210,8 @@ need() { grep -Fq -- "$2" "$root/$1" || { echo "$1 lost its main-only guard: $2"
 need .github/workflows/pages.yml 'run: test "$GITHUB_REF" = refs/heads/main'
 need .github/workflows/pages.yml 'needs: main-only'
 need .github/workflows/pages.yml 'run: test "$GITHUB_SHA" = "$EXPECTED_SHA"'
-need .github/workflows/pages.yml 'run: test "$GITHUB_REF" = refs/heads/main'
 need .github/workflows/pages.yml 'branches: [main]'
+need .github/workflows/pages.yml 'needs: database'
 need src/manager/ops/terraform/identity.tf "assertion.ref == 'refs/heads/main'"
 need src/manager/ops/deploy.sh '--ref main'
 echo "deploys run from main only: 10 deploy.sh steps refused, 5 guards present"
