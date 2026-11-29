@@ -29,7 +29,6 @@ cp -R "$site/guide" "$site/publishing" "$site/release" "$site/signin" "$site/reg
 form_asset=("$out"/form.*.mjs)
 render release "" "$(basename "${form_asset[0]}")" > "$out/release/index.html"
 cp "$site/registry.$(shasum -a 256 src/manager/web/assets/registry.css | cut -c1-12).css" "$out/"
-sed "s/script-src 'self'/script-src 'self' 'wasm-unsafe-eval'/;s/form-action 'none'/form-action 'self'/" "$site/_headers" > "$out/_headers"
 fetch packages > "$work/catalog"
 jq -er '.packages | type == "array"' "$work/catalog" >/dev/null
 jq -r '.packages[].key' "$work/catalog" > "$work/keys"

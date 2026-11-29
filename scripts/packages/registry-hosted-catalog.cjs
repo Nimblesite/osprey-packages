@@ -24,7 +24,13 @@ const cases = [
   ['/packages/@demo/one/', '/v1/packages', 'abort', pageFailed],
   ['/publishers/11111111-1111-4111-8111-111111111111/', '/v1/publishers/11111111-1111-4111-8111-111111111111/releases', {status:404}, 'Page not found.'],
   ['/publishers/11111111-1111-4111-8111-111111111111/', '/v1/publishers/11111111-1111-4111-8111-111111111111/releases', {status:503}, `${busy} Please retry in a moment.`],
+  // GitHub Pages answers every unknown path with 404.html, the catalog page: only catalog routes render.
+  ['/no-such-page/', '/v1/packages', {status:200, body:'{"packages":[]}'}, 'Page not found.'],
+  ['/packagesx/@demo/one/', '/v1/packages', {status:200, body:'{"packages":[]}'}, 'Page not found.'],
 ];
+
+// GitHub Pages answers a path it has no file for with 404.html and status 404; the index pages are 200.
+const pagesStatuses = [['/', 200], ['/publishers/', 200], ['/tags/', 200], ['/packages/@demo/one/', 404], ['/no-such-page/', 404]];
 
 // One API route serves every case; `current` holds the reply the case under test wants.
 async function checkCase({page, website}, current, [visit, read, reply, expected]) {
@@ -48,6 +54,7 @@ const checkHostedCatalog = browser => withHostedPage(browser, async fixture => {
     const headers = {'access-control-allow-origin':website, 'access-control-expose-headers':'Retry-After', ...current.reply.headers};
     return route.fulfill({status:current.reply.status, headers, contentType:'application/json', body:current.reply.body ?? '{"code":"x"}'});
   });
+  for (const [visit, status] of pagesStatuses) assert.equal((await page.goto(website + visit)).status(), status, visit);
   for (const testCase of cases) await checkCase(fixture, current, testCase);
 });
 

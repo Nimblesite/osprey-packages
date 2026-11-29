@@ -66,14 +66,7 @@ output "github_environment" {
     REGISTRY_WEBSITE_ORIGIN = "https://${var.website_hostname}"
     REGISTRY_API_ORIGIN     = "https://${var.api_hostname}"
     REGISTRY_CONTENT_ORIGIN = "https://${var.content_hostname}"
-    PAGES_PROJECT           = cloudflare_pages_project.website.name
-    CLOUDFLARE_ACCOUNT_ID   = var.cloudflare_account_id
   }
-}
-
-output "pages_token" {
-  value     = cloudflare_account_token.pages.value
-  sensitive = true
 }
 
 output "run_host" {

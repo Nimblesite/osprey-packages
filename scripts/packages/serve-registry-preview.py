@@ -2,16 +2,9 @@
 from functools import partial
 from http.client import HTTPConnection, HTTPException
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 
 
 class Preview(SimpleHTTPRequestHandler):
-    def end_headers(self):
-        for line in (Path(self.directory) / "_headers").read_text().splitlines()[1:]:
-            name, value = line.strip().split(":", 1)
-            self.send_header(name, value.strip())
-        super().end_headers()
-
     def do_GET(self):
         if self.path != "/v1/packages":
             return super().do_GET()

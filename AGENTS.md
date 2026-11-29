@@ -1,6 +1,6 @@
 # AGENTS.md 📦
 
-**Osprey package manager:** `osprey-pkg` CLI, registry API (folder + hosted Cloud Run on Supabase), registry website, VS Code workspace. 🌐 <https://nimblesite.github.io/osprey-packages/>
+**Osprey package manager:** `osprey-pkg` CLI, registry API (folder + hosted Cloud Run on Supabase), registry website, VS Code workspace. 🌐 <https://packages.ospreylang.dev/>
 
 ## 🐦 Osprey
 - 📖 [docs](https://www.ospreylang.dev/docs/) · [types](https://www.ospreylang.dev/docs/types/) · [functions](https://www.ospreylang.dev/docs/functions/) · [operators](https://www.ospreylang.dev/docs/operators/) · [keywords](https://www.ospreylang.dev/docs/keywords/) · [stdlib](https://www.ospreylang.dev/docs/stdlib/) · [effects](https://www.ospreylang.dev/docs/effects/) · [spec](https://www.ospreylang.dev/spec/) · [releases](https://www.ospreylang.dev/docs/releases/)

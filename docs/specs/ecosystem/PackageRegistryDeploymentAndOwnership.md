@@ -22,7 +22,6 @@ flowchart LR
     end
 
     subgraph CF["Cloudflare (DOMAIN zone)"]
-        Pages["Pages (Direct Upload)<br/>packages.DOMAIN"]
         Worker["Transport Worker<br/>packages-api.DOMAIN<br/>packages-content.DOMAIN<br/>TLS ≥ 1.2 · per-IP rate limit<br/>sets X-Edge-Secret, X-Edge-Host"]
     end
 
@@ -39,6 +38,7 @@ flowchart LR
     end
 
     subgraph GH["GitHub"]
+        Pages["GitHub Pages<br/>packages.DOMAIN (proxied CNAME)"]
         OAuth["OAuth app"]
         App["GitHub App<br/>bound commits"]
     end
@@ -58,7 +58,7 @@ flowchart LR
 
 Production is the only hosted environment. A test environment is an exact copy of production (Prod → Dev), never provisioned from scratch, and is paused for now. Use distinct local and production Supabase projects, GCP resources, storage, GitHub OAuth applications, GitHub Apps, signing identities and secrets. The runtime region is `us-central1`, the cheapest US GCP region (Tier 1), and Supabase runs in `us-east-2`, the nearest Supabase region to it (Supabase compute costs the same in every region). Account IDs, domains and capacity limits MUST be inventoried before provisioning; reference projects' IDs and secrets MUST NOT be reused.
 
-The website gets a dedicated hostname, separate from the existing language documentation site; the API gets a dedicated hostname. Exact hostnames are deployment inputs, not asserted existing DNS. Host the prebuilt WASM website in a dedicated Cloudflare Pages Direct Upload project, with immutable deployment IDs and prior-deployment rollback; no Pages Functions or automatic unaudited push deployments. The Osprey operations client publishes the prebuilt artifact through the platform API. Registry writes and all application data access go through the Osprey API. Hostile package documentation uses a third, cookieless origin per `[PACKAGE-PUBLISH]`. No service credentials enter a browser bundle. See [Pages prebuilt deployment](https://developers.cloudflare.com/pages/get-started/direct-upload/) and [rollback](https://developers.cloudflare.com/pages/configuration/rollbacks/).
+The website gets a dedicated hostname, separate from the existing language documentation site; the API gets a dedicated hostname. Exact hostnames are deployment inputs, not asserted existing DNS. Host the prebuilt WASM website on GitHub Pages at its custom hostname, behind a proxied Cloudflare CNAME. `.github/workflows/pages.yml` deploys only a `main` commit whose CI passed, then checks the live bytes against the deployed artifact. GitHub Pages sets no response headers, so every page carries its Content-Security-Policy and referrer policy as `<meta>`, and `404.html` is the client-rendered package page that answers `/packages/`, `/publishers/` and `/tags/`. GitHub also serves the site at its own addresses, outside Cloudflare; the site is public static bytes, and every write and data read goes through the API, which only the edge Worker can reach. Registry writes and all application data access go through the Osprey API. Hostile package documentation uses a third, cookieless origin per `[PACKAGE-PUBLISH]`. No service credentials enter a browser bundle. See [GitHub Pages custom domains](https://docs.github.com/en/pages/configuring-a-custom-domain-for-your-github-pages-site).
 
 The registry runs Cloudflare → Cloud Run → Supabase with a host-rewrite Worker and shares no resource, rule or setting with any other deployment. Cloud Run routes by `Host`, and Cloudflare's Host override is not on the free plan, so the Worker fetches the service's `run.app` URL (the runtime sets `Host` to it). It overwrites `X-Edge-Secret` from a Worker secret binding and `X-Edge-Host` with the public hostname. The Worker is transport only: it makes no routing, authorization or package decision, so `[PACKAGE-IMPLEMENTATION-LANGUAGE]` still holds. All of that stays in the Osprey API. This replaces a GCP HTTPS load balancer, Cloud Armor and Certificate Manager (about US$20/month idle) with Cloudflare's free tier. The Worker's outbound fetch validates the Google-issued `run.app` certificate, redirects plain HTTP to HTTPS, refuses TLS below 1.2 (426) and rate-limits per client IP through a Workers rate-limit binding (429). The registry owns no zone-wide rule or setting, so it shares a zone without touching anything else in it. HSTS follows certificate and subdomain checks. Terraform (`src/manager/ops/terraform`) declares the Worker, routes, DNS, Pages project and every GCP resource; `make deploy` drives it ([DEPLOY.md](../../DEPLOY.md)). See [Cloudflare Workers fetch](https://developers.cloudflare.com/workers/runtime-apis/fetch/) and [Google's ingress contract](https://docs.cloud.google.com/run/docs/securing/ingress).
 

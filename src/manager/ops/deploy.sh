@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Implements [PACKAGE-HOSTED-TOPOLOGY] and [PACKAGE-HOSTED-RELEASE]: one idempotent operator command
 # that stands up (or converges) an environment: Cloudflare → Cloud Run → Supabase.
-#   src/manager/ops/deploy.sh production [all|local|supabase|infra|github|database|reviewer|release|ship|website|smoke]
+#   src/manager/ops/deploy.sh production [all|local|supabase|infra|github|database|reviewer|release|ship|smoke]
 # Reads src/manager/ops/deploy.env (template: deploy.env.example). Secrets go through stdin,
 # environment variables or Secret Manager, never argv. Every step is safe to re-run.
 set -euo pipefail
@@ -193,8 +193,7 @@ bootstrap_image() {
   tfvars "$(image_repo)/api@sha256:$(printf '0%.0s' $(seq 1 64))"
   tf apply -input=false -auto-approve -var-file="$WORK/terraform.tfvars.json" \
     -target=google_artifact_registry_repository_iam_member.image_build \
-    -target='google_storage_bucket_iam_member.build_source["image"]' -target='google_project_iam_member.build_logs["image"]' \
-    -target=cloudflare_pages_project.website >&2
+    -target='google_storage_bucket_iam_member.build_source["image"]' -target='google_project_iam_member.build_logs["image"]' >&2
   build_image
 }
 
@@ -255,7 +254,7 @@ step_github() {
   tf output -json github_environment | jq -r 'to_entries[] | "\(.key)\t\(.value)"' | while IFS=$'\t' read -r key value; do
     gh variable set "$key" --env "$env" --repo "$REPO" --body "$value"
   done
-  tf output -raw pages_token | gh secret set CLOUDFLARE_PAGES_TOKEN --env "$env" --repo "$REPO"
+  gh api -X PUT "repos/$REPO/pages" -f cname="$(host packages)" >/dev/null
   log "GitHub environment $env synced"
 }
 
@@ -389,33 +388,10 @@ step_smoke() {
   [[ "$edge" == 200 ]] && [[ "$direct" == 403 ]] && [[ "$web" == 200 ]] || die "smoke failed"
 }
 
-# Website: the content-addressed archive, uploaded to Pages with the Terraform-minted token.
-# Built from a git archive of HEAD with a fresh digest-verified toolchain.
-step_website() {
-  local src="$WORK/site-src" revision
-  revision="$(git -C "$ROOT" rev-parse HEAD)"
-  log "publishing Pages from $revision"
-  rm -rf "$src" && mkdir -p "$src/target"
-  git -C "$ROOT" archive "$revision" | tar -x -C "$src"
-  make -s -C "$src" _toolchain >&2
-  REGISTRY_API_ORIGIN="https://$(host packages-api)" REGISTRY_CONTENT_ORIGIN="https://$(host packages-content)" \
-    make -s -C "$src" _registry-website-archive >&2
-  local archive upload="$WORK/pages-upload"; archive="$(ls "$src"/target/registry-artifacts/*.zip)"
-  [[ "$(wc -l <<<"$archive" | tr -d ' ')" == 1 ]] || die "expected one website archive, found: $archive"
-  rm -rf "$upload" && mkdir -p "$upload" && unzip -q "$archive" -d "$upload"
-  local publisher="$src/src/manager/ops/cloudflare"
-  npm ci --prefix "$publisher" --ignore-scripts --no-audit --no-fund >&2
-  CLOUDFLARE_API_TOKEN="$(tf output -raw pages_token)" CLOUDFLARE_ACCOUNT_ID="$CLOUDFLARE_ACCOUNT_ID" \
-    "$publisher/node_modules/.bin/wrangler" pages deploy "$upload" --project-name="$NAME" --branch=main \
-    --commit-hash="$revision" >&2
-  "$ROOT/scripts/packages/check-website-release.sh" "https://$(host packages)" "$upload"
-}
-
-# Operator release of HEAD: image via Cloud Build, Cloud Run rolled to its digest, website uploaded.
+# Operator release of HEAD: image via Cloud Build, Cloud Run rolled to its digest.
 step_ship() {
   local image; image="$(build_image)"
   "$ROOT/scripts/packages/roll-registry-image.sh" "$NAME" "$REGION" "$GCP_PROJECT_ID" "$(tf output -raw release_scanner)" "$image" >&2
-  step_website
 }
 
 # Production takes main's pushed head and nothing else: no feature branch, no unmerged commit, no
@@ -437,12 +413,12 @@ main() {
   load_config
   ensure_project
   ensure_spend_cap
-  case "$STEP" in github|database|ship|website) tf_init ;; esac
+  case "$STEP" in github|database|ship) tf_init ;; esac
   case "$STEP" in
     all|release) step_supabase; step_infra; step_github; step_database; dispatch; step_smoke ;;
     # Straight from this checkout's HEAD, without the GitHub workflow.
-    local) step_supabase; step_infra; step_database; step_website; step_smoke ;;
-    supabase|infra|github|database|reviewer|ship|website) "step_$STEP" ;;
+    local) step_supabase; step_infra; step_database; step_smoke ;;
+    supabase|infra|github|database|reviewer|ship) "step_$STEP" ;;
     *) die "unknown step $STEP" ;;
   esac
   log "$STEP done"
