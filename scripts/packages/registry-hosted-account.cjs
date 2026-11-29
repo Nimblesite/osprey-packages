@@ -112,12 +112,17 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
   }
   await page.route(api + '/v1/packages', route => route.fulfill({headers,json:{packages:[]}}));
   const csrfToken = 'sha256:' + 'a'.repeat(64);
-  let signOutRequests = 0;
-  await page.route(api + '/v1/auth/logout', route => {
+  // A CSRF-guarded POST: returns the CORS preflight's answer, otherwise asserts the method and token.
+  const preflight = route => {
     if (route.request().method() === 'OPTIONS') return route.fulfill({status:204,headers:{...headers,
       'access-control-allow-methods':'POST','access-control-allow-headers':'X-CSRF-Token'}});
     assert.equal(route.request().method(), 'POST');
     assert.equal(route.request().headers()['x-csrf-token'], csrfToken);
+  };
+  let signOutRequests = 0;
+  await page.route(api + '/v1/auth/logout', route => {
+    const answered = preflight(route);
+    if (answered) return answered;
     assert.equal(route.request().postData(), null);
     signOutRequests++;
     if (signOutRequests === 1) return route.fulfill({status:503,headers,json:{code:'registry.not-ready',status:503}});
@@ -149,10 +154,8 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
       const receipt = {submissionId:id, packageId:"22222222-2222-4222-8222-222222222222", digest, epoch:1, ordinal:2, status:'rejected', messages:['Fix <img src=x>'], canApprove:false};
       await page.route(api + '/v1/publications/' + id, route => route.fulfill({headers,json:receipt}));
       await page.route(api + '/v1/reviews/' + id + '/' + digest + '/approve', route => {
-        if (route.request().method() === 'OPTIONS') return route.fulfill({status:204,headers:{...headers,
-          'access-control-allow-methods':'POST','access-control-allow-headers':'X-CSRF-Token'}});
-        assert.equal(route.request().method(), 'POST');
-        assert.equal(route.request().headers()['x-csrf-token'], csrfToken);
+        const answered = preflight(route);
+        if (answered) return answered;
         receipt.status = 'approved';
         return route.fulfill({status:204,headers});
       });
@@ -251,6 +254,8 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
     await page.goto(website + '/' + query);
     await page.getByText('No packages published yet.', {exact:true}).waitFor();
     assert.equal(await page.getByText('No packages match').count(), 0);
+    for (const [name, href] of [['release your first package', '/release/'], ['publishing guide', '/publishing/']])
+      assert.equal(await page.locator('#results').getByRole('link', {name, exact:true}).getAttribute('href'), href);
     assert.equal(await page.getByText('The public catalog is unavailable.').count(), 0);
   }
   const tagged = Array.from({length:4}, (_, i) => ({

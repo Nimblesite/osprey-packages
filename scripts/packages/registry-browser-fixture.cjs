@@ -27,7 +27,13 @@ async function pagesSite(browser) {
   const failures = [];
   page.on('pageerror', error => failures.push(error.message));
   page.on('requestfailed', request => failures.push({url:request.url(), error:request.failure()?.errorText}));
-  await page.route(website + '/**', async route => {
+  await routePages(page, website);
+  return {page, website, api, failures};
+}
+
+// Answer `website` on `target` (a page or a browser context) from the built site.
+function routePages(target, website) {
+  return target.route(website + '/**', async route => {
     const pathname = new URL(route.request().url()).pathname;
     const {file, status} = served(pathname);
     const body = await fs.promises.readFile(file);
@@ -37,7 +43,6 @@ async function pagesSite(browser) {
     if (hash) assert.equal(createHash('sha256').update(body).digest('hex').slice(0,12), hash[1]);
     await route.fulfill({status, body, contentType});
   });
-  return {page, website, api, failures};
 }
 
-module.exports = { withHostedPage };
+module.exports = { withHostedPage, routePages };

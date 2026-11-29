@@ -1,7 +1,7 @@
 // What the packaged website shows for every hosted catalog reply [PACKAGE-HOSTED-ROUTES-CATALOG]: the
 // Osprey guest (CatalogReply) picks the API path and turns each status into the page's words.
 const assert = require('node:assert/strict');
-const { withHostedPage } = require('./registry-browser-fixture.cjs');
+const { withHostedPage, routePages } = require('./registry-browser-fixture.cjs');
 
 const busy = 'The package catalog is temporarily busy.';
 const unavailable = 'The public catalog is unavailable.';
@@ -56,6 +56,32 @@ async function checkGuides(page, website) {
   assert.equal(await primary.getByRole('link', {name:'Publishing guide'}).getAttribute('href'), '/publishing/');
 }
 
+// Retry reloads the page: once the catalog answers, the packages and the browse links come back.
+async function checkRetry(page, website, current) {
+  current.reply = {status:503};
+  await page.goto(website + '/');
+  const retry = page.getByRole('button', {name:'Retry', exact:true});
+  await retry.waitFor();
+  current.reply = {status:200, body:'{"packages":[]}'};
+  await retry.click();
+  await page.getByText('No packages published yet.', {exact:true}).waitFor();
+  assert.equal(await retry.isVisible(), false);
+  assert.deepEqual(await page.locator('.prose-browse a').evaluateAll(nodes => nodes.map(node => node.getAttribute('href'))), ['/publishers/', '/tags/']);
+}
+
+// Without JavaScript the catalog pages explain why nothing loads instead of promising packages forever.
+async function checkWithoutScript(page, website) {
+  const context = await page.context().browser().newContext({javaScriptEnabled:false});
+  await routePages(context, website);
+  const plain = await context.newPage();
+  for (const path of ['/', '/tags/', '/packages/@demo/one/']) {
+    await plain.goto(website + path);
+    assert.equal(await plain.getByText('Loading packages…').count(), 0, `${path} promises nothing without JavaScript`);
+    assert.ok(await plain.getByText('Turn on JavaScript and WebAssembly to browse packages.', {exact:true}).isVisible(), `${path} explains itself`);
+  }
+  await context.close();
+}
+
 // The phone menu closes on Escape and on a click outside, handing focus back to its toggle; the current
 // page is marked in it.
 async function checkMenu(page, website) {
@@ -69,15 +95,13 @@ async function checkMenu(page, website) {
   assert.equal(await isOpen(), true);
   assert.equal(await menu.getByRole('link', {name:'Package guide'}).getAttribute('aria-current'), 'page');
   assert.equal(await menu.getByRole('link', {name:'Publishing guide'}).getAttribute('aria-current'), null);
-  await menu.getByRole('link', {name:'By tag'}).focus();
-  await page.keyboard.press('Escape');
-  assert.equal(await isOpen(), false, 'Escape closes the menu');
-  assert.equal(await toggleFocused(), true, 'Escape returns focus to the toggle');
-  await toggle.click();
-  await page.mouse.click(8, 800);
-  assert.equal(await isOpen(), false, 'an outside click closes the menu');
-  assert.equal(await toggleFocused(), true, 'an outside click returns focus to the toggle');
-  await toggle.click();
+  for (const [how, close] of [['Escape', () => page.keyboard.press('Escape')], ['an outside click', () => page.mouse.click(8, 800)]]) {
+    await menu.getByRole('link', {name:'By tag'}).focus();
+    await close();
+    assert.equal(await isOpen(), false, `${how} closes the menu`);
+    assert.equal(await toggleFocused(), true, `${how} returns focus to the toggle`);
+    await toggle.click();
+  }
   await menu.locator('nav').click({position:{x:4, y:4}});
   assert.equal(await isOpen(), true, 'a click inside keeps the menu open');
   await page.keyboard.press('Escape');
@@ -90,11 +114,19 @@ async function checkCase({page, website}, current, [visit, read, reply, expected
   current.requested = [];
   await page.goto(website + visit);
   const status = page.locator('#catalog-status');
-  await page.waitForFunction(() => document.getElementById('catalog-status').textContent !== 'Loading packages…');
+  await page.waitForFunction(() => !['', 'Loading packages…'].includes(document.getElementById('catalog-status').textContent));
   assert.equal((await status.textContent()).trim(), expected, `${visit} ${JSON.stringify(reply)}`);
   assert.deepEqual(current.requested, [read], `${visit} reads ${read}`);
   const results = page.locator('#package-details, #results').first();
   assert.equal(await results.evaluate(node => node.childElementCount), 0, `${visit} shows no stale results`);
+  // A failed or busy read offers Retry and disables the browse links that would fail too; a missing page does not.
+  const retryable = expected !== 'Page not found.';
+  assert.equal(await page.getByRole('button', {name:'Retry', exact:true}).isVisible(), retryable, `${visit} ${JSON.stringify(reply)} retry`);
+  if (visit === '/') {
+    const links = page.locator('.prose-browse a');
+    assert.deepEqual(await links.evaluateAll(nodes => nodes.map(node => [node.getAttribute('aria-disabled'), node.hasAttribute('href')])),
+      [['true', false], ['true', false]], 'dead browse links are disabled');
+  }
   // Only a missing page leaves the search index; a busy or failed read stays indexable.
   const robots = await page.locator('meta[name=robots]').evaluateAll(nodes => nodes.map(node => node.content));
   assert.deepEqual(robots, expected === 'Page not found.' ? ['noindex'] : [], `${visit} ${JSON.stringify(reply)} robots`);
@@ -119,6 +151,8 @@ const checkHostedCatalog = browser => withHostedPage(browser, async fixture => {
     assert.equal(await page.locator('meta[name=description]').count(), 1, `${visit} description`);
   }
   await checkGuides(page, website);
+  await checkRetry(page, website, current);
+  await checkWithoutScript(page, website);
   await checkMenu(page, website);
   for (const testCase of cases) await checkCase(fixture, current, testCase);
 });

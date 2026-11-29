@@ -10,6 +10,18 @@ const followUrl = () => { if (field) field.value = new URLSearchParams(location.
 followUrl();
 addEventListener('pageshow', followUrl);
 const kind = detail ? 'detail' : 'results';
+const retry = document.querySelector('[data-retry]');
+status.textContent = status.dataset.loading;
+retry.addEventListener('click', () => location.reload());
+
+// A failed read offers Retry and disables the browse links that would fail the same way.
+function offerRetry() {
+  retry.hidden = false;
+  for (const link of document.querySelectorAll('.prose-browse a')) {
+    link.setAttribute('aria-disabled', 'true');
+    link.removeAttribute('href');
+  }
+}
 const oneLine = text => text.replace(/[\r\n]/gu, ' ');
 
 async function guest(wasm, runModule, lines) {
@@ -37,7 +49,8 @@ try {
   const [code, retryAfter, body] = await reply(endpoint);
   const out = await guest(wasm, runModule, ['catalog-reply', location.pathname, oneLine(field?.value ?? ''), binding.dataset.content, kind, code, retryAfter, oneLine(body)]);
   const split = out.indexOf('\n');
-  const [target, canonical, robots] = out.slice(0, split).split('\t');
+  const [target, canonical, robots, again] = out.slice(0, split).split('\t');
+  if (again) offerRetry();
   if (robots) document.head.append(Object.assign(document.createElement('meta'), {name:'robots', content:robots}));
   const text = out.slice(split + 1);
   if (target === 'html') {
@@ -57,4 +70,5 @@ try {
 } catch {
   results.replaceChildren();
   status.textContent = status.dataset.error;
+  offerRetry();
 }
