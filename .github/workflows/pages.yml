@@ -25,6 +25,12 @@ env:
   GCP_WORKLOAD_IDENTITY: projects/810984476220/locations/global/workloadIdentityPools/registry-production/providers/github
   GCP_DEPLOY_SA: registry-production-deploy@osprey-registry.iam.gserviceaccount.com
   REGISTRY_SERVICE: osprey-registry-production
+  IMAGE_REPO: us-central1-docker.pkg.dev/osprey-registry/osprey-registry-production
+  DATABASE_REF: adhpkrcgqgwwpbaplcfs
+  DATABASE_POOLER: aws-1-us-east-2.pooler.supabase.com
+  DATABASE_OWNER_SECRET: osprey-registry-production-db-owner
+  MIGRATE_SA: projects/osprey-registry/serviceAccounts/registry-production-migrate@osprey-registry.iam.gserviceaccount.com
+  MIGRATE_SOURCE: gs://osprey-registry-registry-migrations/source
 
 concurrency:
   group: deploy-production
@@ -96,9 +102,45 @@ jobs:
           tar -xf target/pages-artifact/artifact.tar -C target/pages-site
           scripts/packages/check-website-release.sh https://packages.ospreylang.dev target/pages-site
 
+  # The merged schema before the API that needs it: the migrator image is built from this commit and
+  # Cloud Build applies schema.yaml as the migration identity, the only one that reads the owner secret.
+  database:
+    name: Database migration
+    needs: main-only
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    environment: registry-production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          workload_identity_provider: ${{ env.GCP_WORKLOAD_IDENTITY }}
+          service_account: ${{ env.GCP_DEPLOY_SA }}
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - name: Build the migrator and apply schema.yaml
+        run: |
+          gcloud auth configure-docker "$GCP_REGION-docker.pkg.dev" --quiet
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          make _registry-hosted-image-push REGISTRY_HOSTED_IMAGE="$IMAGE_REPO/migrator:$GITHUB_SHA" REGISTRY_HOSTED_METADATA="$work/metadata" \
+            REGISTRY_HOSTED_DOCKERFILE=src/manager/ops/Dockerfile.migrator REGISTRY_HOSTED_CONTEXT="Makefile src/manager/ops/Dockerfile.migrator"
+          digest=$(jq -er '."containerimage.digest" | strings | select(test("^sha256:[0-9a-f]{64}$"))' "$work/metadata")
+          version=$(gcloud secrets versions describe latest --secret="$DATABASE_OWNER_SECRET" --project="$GCP_PROJECT_ID" --format='value(name)')
+          version=${version##*/}
+          [[ "$version" =~ ^[1-9][0-9]*$ ]]
+          git archive --format=tar.gz --output="$work/migrate.tar.gz" "$GITHUB_SHA" src/manager/ops/supabase/migrations/schema.yaml \
+            src/manager/ops/supabase/supabase-root-2021.crt src/manager/ops/cloudbuild-migrate.yaml
+          gcloud builds submit "$work/migrate.tar.gz" --project="$GCP_PROJECT_ID" --region="$GCP_REGION" \
+            --config=src/manager/ops/cloudbuild-migrate.yaml --service-account="$MIGRATE_SA" --gcs-source-staging-dir="$MIGRATE_SOURCE" \
+            --substitutions="_HOST=$DATABASE_POOLER,_USER=postgres.$DATABASE_REF,_SECRET=$DATABASE_OWNER_SECRET,_OWNER_VERSION=$version,_MIGRATOR_IMAGE=$IMAGE_REPO/migrator@$digest"
+
   api:
     name: API image → Cloud Run
-    needs: main-only
+    needs: database
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: registry-production
