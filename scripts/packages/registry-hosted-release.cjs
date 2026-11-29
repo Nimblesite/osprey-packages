@@ -101,6 +101,12 @@ async function routeApi(page, api, website, state, session) {
   await page.route(url => url.origin === api, route => {
     if (route.request().method() === 'OPTIONS') return reply(route, website, 204, {});
     const call = record(state, route);
+    // GitHub sign-in, collapsed: the callback lands on the configured /packages/mine/ with a session
+    // (a refresh, since Playwright does not route the target of a fulfilled redirect).
+    if (call.path === '/v1/auth/github/start') {
+      session.value = 200;
+      return route.fulfill({contentType:'text/html', body:`<meta http-equiv="refresh" content="0; url=${website}/packages/mine/">`});
+    }
     if (call.path === '/v1/auth/session') return reply(route, website, session.value,
       {authenticated:session.value === 200, csrfToken, githubLogin:'ada'});
     if (state.override) {
@@ -144,6 +150,24 @@ async function invite(page, login, answer) {
   await fill(page, 'GitHub login', login);
   await submit(page, 'invite', 'Invite member');
   await page.getByText(answer, {exact:true}).waitFor();
+}
+
+// Signed out, Publish a package keeps its destination through GitHub sign-in; a stored destination
+// that is not a console page is dropped [PACKAGE-HOSTED-ROUTES-CONSOLE-PACKAGES].
+async function signInJourney(page, state, website, session) {
+  await page.goto(website + '/packages/mine/');
+  await page.evaluate(() => sessionStorage.setItem('registry-return', '//evil.example/'));
+  session.value = 200;
+  await open(page, website, '/packages/mine/', 'Your packages');
+  assert.equal(page.url(), website + '/packages/mine/');
+  assert.equal(await page.evaluate(() => sessionStorage.getItem('registry-return')), null);
+  session.value = 401;
+  await page.goto(website + '/publishers/new/?next=package');
+  await page.getByRole('link', {name:'Sign in with GitHub', exact:true}).click();
+  await page.waitForURL(website + '/publishers/new/?next=package');
+  await page.getByLabel('Handle', {exact:true}).waitFor();
+  assert.equal(session.value, 200);
+  lastCall(state, 'GET', '/v1/auth/github/start');
 }
 
 async function createJourney(page, state, website) {
@@ -217,6 +241,10 @@ async function publisherSwitcher(page, state, website) {
   await page.getByRole('heading', {name:'@atlas settings', exact:true}).waitFor();
   await open(page, website, '/publishers/mine/', '@atlas');
   assert.equal((await page.locator('.console-card h2').allTextContents())[0], '@atlas');
+  // With a publisher, Publish a package opens the last publisher's package editor.
+  await open(page, website, '/packages/mine/', 'Your packages');
+  await followTo(page, 'link', 'Publish a package', website + '/publishers/atlas/packages/new/');
+  await page.getByLabel('Package name', {exact:true}).waitFor();
 }
 
 async function publisherControls(page, state, website) {
@@ -336,7 +364,7 @@ const checkHostedRelease = browser => withHostedPage(browser, async ({page, webs
   await page.goto(website + '/packages/mine/');
   await page.getByRole('link', {name:'Sign in with GitHub', exact:true}).waitFor();
   assert.equal(await page.locator('[data-console-workspace]').isVisible(), false);
-  session.value = 200;
+  await signInJourney(page, state, website, session);
   await createJourney(page, state, website);
   await linkRepository(page, state, website);
   await releaseLatest(page, state, website);

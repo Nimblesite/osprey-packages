@@ -33,7 +33,7 @@ async function forward(route, api, page, port, seen) {
     if (url.pathname.endsWith('/start')) {
       assert.equal(destination.origin + destination.pathname, 'https://project.supabase.co/auth/v1/authorize');
     } else {
-      assert.equal(destination.href, 'https://packages.example.test/release/');
+      assert.equal(destination.href, 'https://packages.example.test/packages/mine/');
     }
     delete replied.location;
     return route.fulfill({status: 200, headers: replied, body: ''});

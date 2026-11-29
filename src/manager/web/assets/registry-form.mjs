@@ -32,7 +32,7 @@ function signedIn(parts, csrfToken, identity = '') {
   parts.login.hidden = true;
   parts.signOut.hidden = false;
   parts.csrfToken = csrfToken;
-  parts.console?.open();
+  void parts.console?.open();
 }
 
 async function postJson(url, body) {
@@ -142,6 +142,7 @@ function contextPath(state, named) {
 
 // One adapter for all console forms and loaders. `data-console-target` names where a returned
 // fragment goes; selects with data-console-load load on change, other loaders load when shown.
+const returnKey = 'registry-return';
 function bindConsole(parts) {
   const workspace = document.querySelector('[data-console-workspace]');
   const script = document.querySelector('script[data-guest]');
@@ -234,10 +235,24 @@ function bindConsole(parts) {
     const loader = event.target.closest('select[data-console-load]');
     if (loader) call(loader, loader.dataset.consoleLoad).catch(error => showError(loader, error.message));
   });
+  // GitHub sign-in leaves the site; remember the console page it left so sign-in can come back to it.
+  document.addEventListener('click', event => {
+    if (event.target.closest('a[href$="/v1/auth/github/start"]')) sessionStorage.setItem(returnKey, location.pathname + location.search);
+  });
+  async function resume() {
+    const saved = sessionStorage.getItem(returnKey);
+    sessionStorage.removeItem(returnKey);
+    if (!saved || saved === location.pathname + location.search) return false;
+    const destination = (await guest(['console-return', saved])).trim();
+    if (destination === 'none') return false;
+    location.replace(destination);
+    return true;
+  }
   return {
-    open() {
+    async open() {
       if (state.active) return;
       state.active = true;
+      if (await resume()) return;
       workspace.hidden = false;
       loadWithin(workspace);
     },
