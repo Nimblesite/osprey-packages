@@ -23,7 +23,9 @@ module HostedLogin {
     /// A passkey challenge reply and the cookie that carries its id back.
     export type PasskeyStart = { body: string, cookie: string }
     /// Passkey sign-in: `options()` starts a challenge, `verify(challenge, credential)` issues the browser session.
-    export type Passkeys = { options: fn() -> Result<PasskeyStart, string>, verify: fn(string, string) -> Result<Redirect, string> }
+    /// Enrolment for the signed-in `token`: `enroll(token)` starts a registration, `enrolled(token, challenge, credential)` keeps it.
+    export type Passkeys = { options: fn() -> Result<PasskeyStart, string>, verify: fn(string, string) -> Result<Redirect, string>,
+        enroll: fn(string) -> Result<PasskeyStart, string>, enrolled: fn(string, string, string) -> Result<string, string> }
 
     export fn configure(source, policy: HostedRequest::Policy) = {
         let doc = Json::parse(source) ?: Json::Null
@@ -229,6 +231,12 @@ module HostedLogin {
     fn approve(config, token, id, digest) = nativeRead(config, token, fn(cookie, issuer, subject, github) =>
         BrowserSessions::approve(cookie, issuer, subject, github, id, digest))
 
+    /// `act` with the verified session's current provider access token, read again after any rotation.
+    fn withAccess(config, token, act) = if config.key == "" { unavailable() } else { nativeAction(config, token, fn(digest, _identity) =>
+            andThen(BrowserSessions::read(digest), fn(envelope) =>
+                andThen(sessionKey(config, LoginKms::openSession)(sessionContext(config.oauth, digest), envelope), fn(stored: Supabase::Session) =>
+                    act(stored.accessToken)))) }
+
     fn owned(config, token, create) = nativeAction(config, token, fn(cookie, identity: Supabase::Identity) =>
         create(cookie, issuerOf(config.oauth), identity.authSubject, identity.githubId))
 
@@ -289,20 +297,30 @@ module HostedLogin {
         if admin { BrowserSessions::bindRepository(cookie, issuer, subject, github, pkg, repository, branch, dir) } else { Error { message: HostedOwnership::refused } })
 
     /// The challenge id travels only in a five-minute HttpOnly cookie; Supabase consumes the challenge once.
-    export fn passkeyStart(oauth) = andThen(Supabase::passkeyChallenge(oauth), fn(challenge: Supabase::Challenge) => Success { value: PasskeyStart {
+    fn challenged(started) = andThen(started, fn(challenge: Supabase::Challenge) => Success { value: PasskeyStart {
                 body: challenge.body, cookie: "${passkeyCookieName}=${challenge.id}; Path=/; Max-Age=300; Secure; HttpOnly; SameSite=Lax" } })
+
+    export fn passkeyStart(oauth) = challenged(Supabase::passkeyChallenge(oauth))
+
+    /// A registration challenge for the person holding `access`, its id in the same one-use cookie as sign-in.
+    export fn enrollmentStart(oauth, access) = challenged(Supabase::passkeyEnrollment(oauth, access))
 
     /// The challenge id this browser was given, or "" without exactly one.
     export fn passkeyChallenge(headers) = HostedCookies::foundValue(HostedCookies::select(HostedHeaders::find(headers, "cookie") ?: "", passkeyCookieName))
 
     /// The provider session for a WebAuthn assertion `body` over `challenge`. Only a JSON object is relayed.
-    export fn passkeyAssertion(oauth, challenge, body) = match Json::parse(body) {
+    fn credential(body, relay) = match Json::parse(body) {
         Success { value } => match value {
-            Json::Obj { members } => if isEmpty(members) { Error { message: Supabase::passkeyRejected } } else { Supabase::passkeySession(oauth, challenge, value) }
+            Json::Obj { members } => if isEmpty(members) { Error { message: Supabase::passkeyRejected } } else { relay(value) }
             _ => Error { message: Supabase::passkeyRejected }
         }
         Error => Error { message: Supabase::passkeyRejected }
     }
+
+    export fn passkeyAssertion(oauth, challenge, body) = credential(body, fn(value) => Supabase::passkeySession(oauth, challenge, value))
+
+    /// Keep the new credential `body` answering `challenge` for the person holding `access`. Only a JSON object is relayed.
+    export fn enrollment(oauth, access, challenge, body) = credential(body, fn(value) => Supabase::passkeyRegistered(oauth, access, challenge, value))
 
     fn passkeySignIn(config, challenge, body) = andThen(passkeyAssertion(config.oauth, challenge, body), fn(session) =>
         andThen(verifyCurrent(config.oauth, session), fn(current) => issueNative(config, current)))
@@ -310,11 +328,14 @@ module HostedLogin {
     /// A passkey issues the same sealed browser session as the GitHub callback [PACKAGE-HOSTED-AUTH].
     export fn nativePasskeys(config: Settings) = Passkeys {
         options: fn() => if config.key == "" { unavailable() } else { ProviderNative::transport()(fn() => passkeyStart(config.oauth)) },
-        verify: fn(challenge, body) => if config.key == "" { unavailable() } else { ProviderNative::transport()(fn() => passkeySignIn(config, challenge, body)) }
+        verify: fn(challenge, body) => if config.key == "" { unavailable() } else { ProviderNative::transport()(fn() => passkeySignIn(config, challenge, body)) },
+        enroll: fn(token) => withAccess(config, token, fn(access) => enrollmentStart(config.oauth, access)),
+        enrolled: fn(token, challenge, body) => withAccess(config, token, fn(access) => enrollment(config.oauth, access, challenge, body))
     }
 
     /// No passkey provider: every request is refused.
-    export fn noPasskeys() = Passkeys { options: unavailable, verify: fn(_challenge, _body) => unavailable() }
+    export fn noPasskeys() = Passkeys { options: unavailable, verify: fn(_challenge, _body) => unavailable(),
+        enroll: fn(_token) => unavailable(), enrolled: fn(_token, _challenge, _body) => unavailable() }
 
     export fn nativeSession(config, method, token) = if method == "POST" { BrowserSessions::logout(sessionDigest(token)) }
     else { nativeRead(config, token, BrowserSessions::revalidate) }

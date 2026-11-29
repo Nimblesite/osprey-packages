@@ -44,6 +44,7 @@ async function routeApi(page, website, api, state) {
   const problem = (route, code, status) => route.fulfill({status, headers, contentType:'application/problem+json', body:JSON.stringify({code, status})});
   await page.route(api + '/v1/packages', route => route.fulfill({headers, json:{packages:[]}}));
   await page.route(api + '/v1/account', route => route.fulfill({headers, json:{organizations:[], packages:[]}}));
+  await page.route(api + '/v1/invitations', route => route.fulfill({headers, json:{invitations:[]}}));
   await page.route(api + '/v1/auth/session', route => route.fulfill({headers,
     json:state.signedIn ? {authenticated:true, csrfToken} : {authenticated:false}}));
   await post('/v1/auth/passkey/options', route => {
@@ -58,6 +59,50 @@ async function routeApi(page, website, api, state) {
     if (state.verifyStatus === 204) { state.signedIn = true; return route.fulfill({status:204, headers}); }
     return problem(route, 'auth.passkey-rejected', state.verifyStatus);
   });
+  // Enrolment for sign-in [PACKAGE-HOSTED-AUTH]: creation options, then the attestation to keep.
+  await post('/v1/auth/passkey/enrollment/options', route => {
+    state.enrolChallenge = base64url(randomBytes(32));
+    state.enrolHeaders.push(route.request().headers());
+    return route.fulfill({headers, json:{publicKey:{challenge:state.enrolChallenge, rp:{id:state.rpId, name:'Osprey packages'},
+      user:{id:base64url(Buffer.from('octocat')), name:'octocat', displayName:'octocat'}, pubKeyCredParams:[{type:'public-key', alg:-7}],
+      authenticatorSelection:{residentKey:'required', userVerification:'required'}, excludeCredentials:[], timeout:60000}}});
+  });
+  await post('/v1/auth/passkey/enrollment/verify', route => {
+    state.enrolled.push({challenge:state.enrolChallenge, credential:JSON.parse(route.request().postData())});
+    return state.enrolStatus === 204 ? route.fulfill({status:204, headers}) : problem(route, 'auth.passkey-rejected', state.enrolStatus);
+  });
+}
+
+// A signed-in person adds a sign-in passkey from their publishers page; the API receives Chromium's
+// attestation over its own challenge from the website origin, and a refusal or cancel says so.
+async function assertEnrols(page, state, website, cdp, authenticatorId) {
+  const add = page.getByRole('button', {name:'Add a passkey for sign-in'});
+  const section = page.locator('section', {has:page.getByRole('heading', {name:'Sign-in passkey'})});
+  await page.goto(website + '/publishers/mine/');
+  await add.click();
+  await section.getByText('Passkey added. Next time, sign in with it.', {exact:true}).waitFor();
+  assert.equal(state.enrolled.length, 1);
+  const {challenge, credential} = state.enrolled[0];
+  assert.equal(credential.type, 'public-key');
+  assert.equal(credential.id, credential.rawId);
+  for (const field of ['attestationObject', 'clientDataJSON']) assert.match(credential.response[field], /^[A-Za-z0-9_-]+$/u, field);
+  const client = JSON.parse(Buffer.from(credential.response.clientDataJSON, 'base64url').toString('utf8'));
+  assert.deepEqual([client.type, client.challenge, client.origin], ['webauthn.create', challenge, website]);
+  assert.equal(state.enrolHeaders.at(-1)['x-csrf-token'], csrfToken, 'enrolment is a CSRF-guarded mutation');
+  const {credentials} = await cdp.send('WebAuthn.getCredentials', {authenticatorId});
+  assert.ok(credentials.some(c => Buffer.from(c.credentialId, 'base64').toString('base64url') === credential.id), 'the authenticator holds the new passkey');
+  state.enrolStatus = 400;
+  await page.goto(website + '/publishers/mine/');
+  await add.click();
+  await section.getByText('Your passkey could not be added, or it is already added. Try again.', {exact:true}).waitFor();
+  await cdp.send('WebAuthn.setUserVerified', {authenticatorId, isUserVerified:false});
+  const before = state.enrolled.length;
+  await page.goto(website + '/publishers/mine/');
+  await add.click();
+  await section.getByText('The passkey step was cancelled or failed. Try again.', {exact:true}).waitFor();
+  assert.equal(state.enrolled.length, before, 'a refused ceremony never reaches the API');
+  await cdp.send('WebAuthn.setUserVerified', {authenticatorId, isUserVerified:true});
+  state.enrolStatus = 204;
 }
 
 function actions(page) {
@@ -111,7 +156,8 @@ async function assertSignedIn(page, state, website, credentialId) {
 
 async function checkPasskeySignIn({page, website, api, failures}) {
   const rpId = new URL(website).hostname;
-  const state = {rpId, signedIn:false, options:0, optionsStatus:200, verifyStatus:204, verified:[], challenge:''};
+  const state = {rpId, signedIn:false, options:0, optionsStatus:200, verifyStatus:204, verified:[], challenge:'',
+    enrolChallenge:'', enrolStatus:204, enrolled:[], enrolHeaders:[]};
   page.api = api;
   await routeApi(page, website, api, state);
   const {cdp, authenticatorId, credentialId} = await virtualAuthenticator(page, rpId);
@@ -172,6 +218,7 @@ async function checkPasskeySignIn({page, website, api, failures}) {
   await cdp.send('WebAuthn.setUserVerified', {authenticatorId, isUserVerified:true});
   await page.goto(website + '/packages/mine/');
   await assertSignedIn(page, state, website, credentialId);
+  await assertEnrols(page, state, website, cdp, authenticatorId);
   state.signedIn = false;
   await page.addInitScript(() => { delete window.PublicKeyCredential; });
   await page.goto(website + '/packages/mine/');

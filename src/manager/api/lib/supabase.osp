@@ -23,6 +23,7 @@ module Supabase {
     export let passkeyRejected = "auth.passkey-rejected"
     let providerUnavailable = "auth.provider-unavailable"
     let passkeys = "/auth/v1/passkeys/authentication/"
+    let registrations = "/auth/v1/passkeys/registration/"
 
     /// Handler inputs originate in trusted application code, not route JSON.
     export effect Provider {
@@ -106,8 +107,13 @@ module Supabase {
         problem => Error { message: problem }
     }
 
-    fn jsonRequest(config, path, body) = perform Provider.request("POST", config.supabaseOrigin, path,
-        "apikey: ${config.publishableKey}\r\nContent-Type: application/json", body)
+    fn postAs(config, path, auth, body) = perform Provider.request("POST", config.supabaseOrigin, path,
+        "apikey: ${config.publishableKey}\r\n${auth}Content-Type: application/json", body)
+
+    fn jsonRequest(config, path, body) = postAs(config, path, "", body)
+
+    /// A signed-in person's own request: their access token is the bearer.
+    fn bearer(access) = "Authorization: Bearer ${access}\r\n"
 
     fn challengeOf(document) = {
         let id = AuthText::field(document, "challenge_id")
@@ -124,28 +130,46 @@ module Supabase {
         Success { value } => challengeOf(value)
     }
 
-    /// Ask Supabase Auth passkeys for a sign-in challenge [PACKAGE-HOSTED-AUTH]. Supabase keeps the
-    /// challenge and consumes it once; the API relays only its id and the request options.
-    export fn passkeyChallenge(config) = if OAuth::configCode(config) != "" { Error { message: passkeyUnavailable } }
-    else { match jsonRequest(config, passkeys + "options", "{}") {
+    fn challengeAt(config, path, auth) = if OAuth::configCode(config) != "" { Error { message: passkeyUnavailable } }
+    else { match postAs(config, path, auth, "{}") {
             Error => Error { message: passkeyUnavailable }
             Success { value } => challengeReply(value)
         } }
 
+    /// Ask Supabase Auth passkeys for a sign-in challenge [PACKAGE-HOSTED-AUTH]. Supabase keeps the
+    /// challenge and consumes it once; the API relays only its id and the request options.
+    export fn passkeyChallenge(config) = challengeAt(config, passkeys + "options", "")
+
+    /// A registration challenge for the signed-in person holding `access`: the `{"publicKey"}`
+    /// creation options their browser answers with a new passkey for sign-in.
+    export fn passkeyEnrollment(config, access) = if bearerCode(access) != "" { Error { message: passkeyUnavailable } }
+    else { challengeAt(config, registrations + "options", bearer(access)) }
+
     fn assertionReply(config, reply) = if reply.status >= 400 && reply.status < 500 { Error { message: passkeyRejected } }
     else { exchangeReply(config, reply) }
 
-    /// Supabase verifies the assertion against the challenge; only its signed session for a
-    /// GitHub-bound account returns, exactly as after the OAuth exchange.
-    export fn passkeySession(config, challenge, credential) = if OAuth::configCode(config) != "" || !Bytes::canonicalUuid(challenge) {
+    /// Relay one browser `credential` answering `challenge` to `path`; `reply` reads Supabase's answer.
+    fn answered(config, path, auth, challenge, credential, reply) = if OAuth::configCode(config) != "" || !Bytes::canonicalUuid(challenge) {
         Error { message: passkeyRejected }
     } else { match Canonical::serialize(Json::obj([Json::member("challenge_id", Json::str(challenge)), Json::member("credential", credential)])) {
             Error => Error { message: passkeyRejected }
-            Success { value } => match jsonRequest(config, passkeys + "verify", value) {
+            Success { value } => match postAs(config, path, auth, value) {
                 Error => Error { message: providerUnavailable }
-                Success { value } => assertionReply(config, value)
+                Success { value } => reply(value)
             }
         } }
+
+    /// Supabase verifies the assertion against the challenge; only its signed session for a
+    /// GitHub-bound account returns, exactly as after the OAuth exchange.
+    export fn passkeySession(config, challenge, credential) = answered(config, passkeys + "verify", "", challenge, credential, fn(reply) => assertionReply(config, reply))
+
+    fn registrationReply(reply: Reply) = if reply.status == 200 || reply.status == 201 { Success { value: "enrolled" } }
+    else if reply.status >= 400 && reply.status < 500 { Error { message: passkeyRejected } }
+    else { Error { message: providerUnavailable } }
+
+    /// Supabase verifies the new credential against the person's registration challenge and keeps it for sign-in.
+    export fn passkeyRegistered(config, access, challenge, credential) = if bearerCode(access) != "" { Error { message: passkeyRejected } }
+    else { answered(config, registrations + "verify", bearer(access), challenge, credential, registrationReply) }
 
     /// The caller must hold the database refresh claim for the stored credential pair.
     export fn refresh(config, token) = if OAuth::configCode(config) != "" || bearerCode(token) != "" {

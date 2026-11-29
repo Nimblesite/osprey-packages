@@ -12,6 +12,7 @@ const otherMember = '77777777-7777-4777-8777-777777777777';
 const grant = '66666666-6666-4666-8666-666666666666';
 const invitation = '88888888-8888-4888-8888-888888888888';
 const commit = '0123456789abcdef0123456789abcdef01234567';
+const intent = '99999999-9999-4999-8999-999999999999';
 const scope = `/v1/organizations/${org}/packages/${pkg}`;
 const packagePath = '/packages/@acme/net';
 
@@ -83,7 +84,7 @@ function packageReply(state, call) {
     Object.assign(state.packages[0], {bound:true, ...JSON.parse(call.body)});
     return [201, {}];
   }
-  if (call.method === 'POST' && call.path === `/v1/packages/${pkg}/releases`) return [201, {}];
+  if (call.method === 'POST' && call.path === `/v1/packages/${pkg}/releases`) return [201, {id:intent}];
   if (call.method === 'POST' && call.path === `${scope}/permissions`) {
     state.grants.push({id:grant, githubLogin:'octocat', permission:'publish-release', state:'active', expiresAt:'2027-01-02'});
     return [201, {}];
@@ -173,8 +174,14 @@ async function releaseLatest(page, state, website) {
   assert.equal(await page.locator('.console-resolution ready').count(), 0);
   assert.match(await page.locator('.console-resolution').innerText(), /Network tools <ready>/);
   assert.equal(await page.getByLabel('Version', {exact:true}).inputValue(), 'e1.r1');
-  await submitTo(page, state, website, 'release', 'Request release', packagePath + '/', 'POST', `/v1/packages/${pkg}/releases`, `{"commit":"${commit}","epoch":1,"ordinal":1}`);
-  await page.getByRole('heading', {name:'@acme/net', exact:true}).waitFor();
+  await submit(page, 'release', 'Request release');
+  // A requested release stays on the page until its publisher signs it [PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE].
+  await page.getByText('Release requested. Sign it with your passkey to send it for review.', {exact:true}).waitFor();
+  lastCall(state, 'POST', `/v1/packages/${pkg}/releases`, `{"commit":"${commit}","epoch":1,"ordinal":1}`);
+  const sign = page.locator('form[data-console-action="sign"]');
+  assert.equal(await sign.getByRole('button', {name:'Sign with your passkey', exact:true}).isVisible(), true);
+  assert.equal(await sign.locator('input[name="intent"]').inputValue(), intent);
+  assert.equal(page.url(), website + packagePath + '/release/');
 }
 
 async function outsideBranch(page, state, website) {
