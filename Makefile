@@ -173,17 +173,12 @@ _registry-blockers: $(TOOLCHAIN)
 REGISTRY_WEB = src/manager/web
 REGISTRY_TERRAFORM = src/manager/ops/terraform
 # DataProviderMigrate compiled ahead of time (native AOT) from one pinned source revision: the last
-# release predates private-schema support. The build needs the .NET SDK; running it needs nothing.
-REGISTRY_MIGRATOR_REV = 3b4e356522affc61b466d8e87ef5232319c9d7a0
-REGISTRY_MIGRATOR_SHA256 = 87192312ca3a313fa0c786705c2fa2cbafebe76a0afb522b39df82f08aaa740a
+# release predates private-schema support, the function inspector fix (#138) and predicates added
+# to existing tables keeping their parentheses (#144). The build needs the .NET SDK; running it needs nothing.
+REGISTRY_MIGRATOR_REV = 12a147c9a1a9e85320488682a96d15eed578fc65
+REGISTRY_MIGRATOR_SHA256 = b867cf8d5c560d3919feaa7e944018313b1752ff7dbcdf1fdcd411eda0b3af68
 REGISTRY_MIGRATOR_RID := $(subst darwin,osx,$(shell uname -s | tr A-Z a-z))-$(subst x86_64,x64,$(subst aarch64,arm64,$(shell uname -m)))
-# Until Nimblesite/DataProvider#137 is released the pinned source gets its three-line fix here: the
-# function inspector read owner, search path and public-execute at each other's column ordinals, so
-# no schema with a function could migrate. Delete REGISTRY_MIGRATOR_FIX when the pin moves past it.
-REGISTRY_MIGRATOR_FIX = -e 's/OwnerRole = reader.GetString(10)/OwnerRole = reader.GetString(9)/' \
-  -e 's/IsDBNull(11) ? null : reader.GetString(11)/IsDBNull(10) ? null : reader.GetString(10)/' \
-  -e 's/RevokePublicExecute = reader.GetBoolean(9)/RevokePublicExecute = reader.GetBoolean(11)/'
-REGISTRY_MIGRATOR_DIR = target/registry-tools/$(REGISTRY_MIGRATOR_REV)-137-$(REGISTRY_MIGRATOR_RID)
+REGISTRY_MIGRATOR_DIR = target/registry-tools/$(REGISTRY_MIGRATOR_REV)-$(REGISTRY_MIGRATOR_RID)
 REGISTRY_MIGRATOR = $(REGISTRY_MIGRATOR_DIR)/bin/DataProviderMigrate
 
 .PHONY: _registry-migration-tool _registry-migration-check
@@ -196,9 +191,6 @@ $(REGISTRY_MIGRATOR):
 	  curl -fsSL --retry 2 --max-time 120 -o "$$archive" "https://codeload.github.com/Nimblesite/DataProvider/tar.gz/$(REGISTRY_MIGRATOR_REV)"; \
 	  echo "$(REGISTRY_MIGRATOR_SHA256)  $$archive" | shasum -a 256 -c - >/dev/null; \
 	  tar -xzf "$$archive" --strip-components=1 -C $(REGISTRY_MIGRATOR_DIR)/src; \
-	  inspector="$(REGISTRY_MIGRATOR_DIR)/src/Migration/Nimblesite.DataProvider.Migration.Postgres/PostgresSupportSchemaInspector.cs"; \
-	  sed -i.orig $(REGISTRY_MIGRATOR_FIX) "$$inspector"; \
-	  grep -q 'OwnerRole = reader.GetString(9)' "$$inspector"; grep -q 'RevokePublicExecute = reader.GetBoolean(11)' "$$inspector"; \
 	  dotnet publish $(REGISTRY_MIGRATOR_DIR)/src/Migration/DataProviderMigrate -c Release -f net10.0 \
 	    -r $(REGISTRY_MIGRATOR_RID) -p:PublishAot=true -o "$(abspath $(REGISTRY_MIGRATOR_DIR))/bin" >/dev/null; \
 	  test -x "$@"
@@ -206,6 +198,10 @@ $(REGISTRY_MIGRATOR):
 # _registry-migration-check: Apply the registry schema twice on disposable socket-only PostgreSQL.
 _registry-migration-check: $(REGISTRY_MIGRATOR) target/osprey-pkg
 	$(MAKE) _registry-migration-verify
+
+# The schema production already runs: this commit's schema must upgrade it to exactly what a fresh
+# migration creates [PACKAGE-OWNERSHIP-RLS].
+REGISTRY_MIGRATION_BASE ?= origin/main
 
 .PHONY: _registry-migration-verify
 _registry-migration-verify:
@@ -218,9 +214,15 @@ _registry-migration-verify:
 	  "$$pg/initdb" -D "$$db/data" -U "$$PGUSER" --auth-local=trust --auth-host=reject --no-locale >/dev/null; \
 	  "$$pg/pg_ctl" -D "$$db/data" -l "$$db/server.log" -o "-k $$db -p $$PGPORT -c listen_addresses=''" -w start; \
 	  "$$pg/psql" -X -v ON_ERROR_STOP=1 -c 'CREATE SCHEMA registry'; \
-	  migrate() { "$(abspath $(REGISTRY_MIGRATOR))" migrate --provider postgres --schema src/manager/ops/supabase/migrations/schema.yaml --output "Host=$$PGHOST;Port=$$PGPORT;Username=$$PGUSER;Database=$$PGDATABASE"; }; \
+	  migrate() { "$(abspath $(REGISTRY_MIGRATOR))" migrate --allow-destructive --provider postgres --schema "$${2:-src/manager/ops/supabase/migrations/schema.yaml}" --output "Host=$$PGHOST;Port=$$PGPORT;Username=$$PGUSER;Database=$${1:-$$PGDATABASE}"; }; \
 	  migrate; migrate >"$$db/replay.log" || { cat "$$db/replay.log"; exit 1; }; cat "$$db/replay.log"; \
 	  grep -Fq 'No operations to apply' "$$db/replay.log"; \
+	  git show "$(REGISTRY_MIGRATION_BASE):src/manager/ops/supabase/migrations/schema.yaml" > "$$db/base.yaml"; \
+	  "$$pg/psql" -Xq -v ON_ERROR_STOP=1 -c 'CREATE DATABASE upgrade'; "$$pg/psql" -Xq -v ON_ERROR_STOP=1 -d upgrade -c 'CREATE SCHEMA registry'; \
+	  migrate upgrade "$$db/base.yaml" >/dev/null; migrate upgrade >/dev/null; \
+	  definitions() { "$$pg/psql" -XAt -v ON_ERROR_STOP=1 -d "$$1" -f scripts/packages/registry-catalog-definitions.sql; }; \
+	  definitions "$$PGDATABASE" > "$$db/fresh.txt"; definitions upgrade > "$$db/upgraded.txt"; \
+	  diff -u --label fresh --label "upgraded from $(REGISTRY_MIGRATION_BASE)" "$$db/fresh.txt" "$$db/upgraded.txt"; \
 	  "$$pg/psql" -XAt -v ON_ERROR_STOP=1 -f scripts/packages/registry-table-inventory.sql > "$$db/tables.jsonl"; \
 	  ruby scripts/packages/check-registry-tables.rb < "$$db/tables.jsonl"; \
 	  "$$pg/psql" -Xq -f src/manager/api/tests/live/review.sql; \
