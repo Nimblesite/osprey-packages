@@ -7,6 +7,7 @@ import registry::ReleaseFiles
 import registry_scan::ScanJob
 import registry_collect::CollectJob
 import registry_api::Forge
+import registry_api::HostedLogin
 
 /// A registered publisher's version reaches the public catalog [PACKAGE-HOSTED-PUBLISH-FLOW]: through
 /// the restricted logins alone, the publisher creates an organization and package, binds its GitHub
@@ -129,7 +130,20 @@ module Publication {
     fn publishing(job, digest, bytes) = worker(job, digest, bytes, ScanJob::publish) ?: ""
     fn consumed(digest) = Consume::fromPublished(fn() => Success { value: CatalogWriter::readerBody() }, "@atlas/net", "e1.r1", digest, unknownDigest())
 
+    /// The browser's publisher, from the session cookie the live release journey left behind.
+    fn browserPublisher() = Ownership::Person { digest: HostedLogin::sessionDigest(trim(Ownership::run("cat target/live-release.cookie").stdout)),
+        issuer: "https://project.supabase.co/auth/v1", subject: "11111111-1111-4111-8111-111111111111", github: "421" }
+
+    /// The browser's publisher signs its one pending intent with a passkey: the console has no in-browser
+    /// signing step yet, so the suite runs the same ceremony `Passkeys::sign` proves, in that person's session.
+    fn browserSigned() = {
+        let job = trim(Ownership::owner("SELECT id FROM registry.release_intents WHERE authorized_at IS NULL").stdout)
+        let _ceremony = Passkeys::sign(browserPublisher(), Ownership::person("9", "6a1f0e8e-1c1d-4f3a-9b5e-1e2d3c4b5a79", "7209"), job)
+        Ownership::answers("SELECT count(*) FROM registry.release_intents WHERE id='${job}' AND authorized_at IS NOT NULL", "1")
+    }
+
     fn carried(digest, bytes) = {
+        let signed = browserSigned()
         let rex = reviewerPerson()
         let reviewer = appointed()
         let job = collectAs(digest, bytes, "421") ?: "error"
@@ -139,7 +153,7 @@ module Publication {
         let listed = CatalogWriter::refreshed()
         let downloaded = consumed(digest)
         let clean = Ownership::owner(Passkeys::cleanup + cleanup).status == 0
-        let checks = [rex.digest != "", reviewer, registry::Bytes::canonicalUuid(job), scanned, approved, published, listed, downloaded, clean]
+        let checks = [signed, rex.digest != "", reviewer, registry::Bytes::canonicalUuid(job), scanned, approved, published, listed, downloaded, clean]
         foldList(checks, true, fn(all, step) => {
                 checkAll("the browser release reaches each publication step", [step])
                 all && step

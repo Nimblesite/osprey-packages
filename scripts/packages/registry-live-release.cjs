@@ -3,6 +3,7 @@
 // pick repository atlas/net and branch main, and release the latest commit of main as e1.r1.
 // Every API request goes to the live listener; only Supabase's authorize redirect is a fixture.
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const { withHostedPage, fill, followTo } = require('./registry-browser-fixture.cjs');
 const { submit, submitAndLand } = require('./registry-hosted-release.cjs');
 
@@ -65,13 +66,13 @@ async function linkRepository(page, website, seen) {
   await label(page, 'Repository').selectOption({label:'atlas/other'});
   await label(page, 'Release branch').waitFor();
   await submit(page, 'repository-link', 'Link repository');
-  await page.getByText('You do not have permission to change this publisher.', {exact:true}).waitFor();
+  await page.getByText('Only an admin of that GitHub repository can link it.', {exact:true}).waitFor();
   assert.equal(page.url(), website + '/packages/@atlas/net/settings/');
   await label(page, 'Repository').selectOption({label:'atlas/net'});
   await label(page, 'Release branch').waitFor();
   assert.equal(await label(page, 'Release branch').inputValue(), 'main');
   await submitAndLand(page, website, 'repository-link', 'Link repository', '/packages/@atlas/net/release/');
-  assert.deepEqual(statusOf(seen, /\/repository \d+$/).map(line => line.slice(-3)), ['403', '200']);
+  assert.deepEqual(statusOf(seen, /\/repository \d+$/).map(line => line.slice(-3)), ['409', '201']);
 }
 
 async function releaseLatest(page, website, seen) {
@@ -93,6 +94,8 @@ const checkLiveRelease = (browser, port) => withHostedPage(browser, async ({page
   }
   const cookies = await page.context().cookies(api);
   assert.ok(cookies.some(cookie => cookie.name === '__Host-registry' && cookie.httpOnly && cookie.secure), 'signed in: ' + seen.join(', '));
+  // The suite signs the release intent as this browser's publisher, so it needs the session.
+  fs.writeFileSync('target/live-release.cookie', cookies.find(cookie => cookie.name === '__Host-registry').value);
   await createPublisher(page, website, seen);
   await linkRepository(page, website, seen);
   await releaseLatest(page, website, seen);
