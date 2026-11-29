@@ -1352,6 +1352,29 @@ functions:
       EXCEPTION WHEN unique_violation THEN RETURN NULL;
       END
 
+  # Current package administration for repository picking in the exact scoped organization/package.
+  - schema: registry
+    name: repository_admin
+    arguments: [{name: org, type: uuid}, {name: pkg, type: uuid}]
+    returns: uuid
+    executeRoles: [registry_session_runtime]
+    body: >-
+      SELECT p.id FROM registry.packages p JOIN registry.memberships m ON m.id=p.admin_membership_id
+      WHERE p.id=pkg AND p.organization_id=org AND p.state='active' AND m.state='active'
+      AND m.principal_id=registry.review_session_principal()
+
+  # The bound source for a live publisher, using the same current-grant predicate as release intent insertion.
+  - schema: registry
+    name: release_source
+    arguments: [{name: pkg, type: uuid}]
+    returns: text
+    executeRoles: [registry_session_runtime]
+    body: >-
+      SELECT json_build_object('organizationId',o.id,'repositoryId',r.repository_id::text,'branch',r.branch)::text
+      FROM registry.package_repositories r JOIN registry.packages p ON p.id=r.package_id
+      JOIN registry.organizations o ON o.id=p.organization_id WHERE r.package_id=pkg
+      AND registry.can_submit_version(registry.review_session_principal(),pkg)
+
   # Queue discovery checks one job with the same scoped collector visibility as an exact retry.
   - schema: registry
     name: intent_is_frozen

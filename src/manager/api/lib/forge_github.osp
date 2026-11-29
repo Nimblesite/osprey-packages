@@ -67,12 +67,17 @@ module ForgeGithub {
         if AuthText::bounded(token, 512, [Bytes::underscore]) { Success { value: token } } else { Error { message: unavailable } }
     }
 
-    /// An installation token that can read `repository` and nothing else.
-    fn access(app, now, repository) = andThen(appToken(app, now), fn(jwt) =>
+    fn tokenRequest(app, now, body) = andThen(appToken(app, now), fn(jwt) =>
         andThen(answered(perform Supabase::Provider.request("POST", api, "/app/installations/${app.installation}/access_tokens",
-                    headers(jwt, json) + "\r\nContent-Type: application/json",
-                    "{\"permissions\":{\"contents\":\"read\",\"metadata\":\"read\"},\"repository_ids\":[${repository}]}"), 201), fn(body) =>
+                    headers(jwt, json) + "\r\nContent-Type: application/json", body), 201), fn(body) =>
             andThen(parsed(body), tokenOf)))
+
+    /// An installation token that can read `repository` and nothing else.
+    fn access(app, now, repository) = tokenRequest(app, now,
+        "{\"permissions\":{\"contents\":\"read\",\"metadata\":\"read\"},\"repository_ids\":[${repository}]}")
+
+    /// The picker alone needs the installation-wide list; it still has read-only contents and metadata.
+    fn installationAccess(app, now) = tokenRequest(app, now, "{\"permissions\":{\"contents\":\"read\",\"metadata\":\"read\"}}")
 
     fn numberText(doc, key) = toString(JsonRead::number(JsonRead::field(doc, key)))
 
@@ -152,5 +157,106 @@ module ForgeGithub {
         admin repository account => andThen(token(app, repository, clock), fn(granted) => adminWith(granted, repository, account))
         files repository branch commit subdirectory => andThen(token(app, repository, clock), fn(granted) =>
             if Forge::commitOk(commit) { filesWith(granted, repository, branch, commit, subdirectory) } else { Error { message: refused } })
+    }
+
+    // ---- package-editor repository picking and release-source resolution ----
+
+    let pageLimit = 10
+    let pageSize = 100
+
+    fn sourceReply(result) = match result {
+        Error => Error { message: unavailable }
+        Success { value } => if value.status == 200 { Success { value: value.body } }
+        else if value.status == 404 { Error { message: HostedRepositories::unknownSource } } else { failure(value.status) }
+    }
+
+    fn sourceGet(token, path) = andThen(sourceReply(perform Supabase::Provider.request("GET", api, path, headers(token, json), "")), parsed)
+
+    fn printable(text, limit) = byteLength(text) >= 1 && byteLength(text) <= limit
+    && Bytes::everyByte(text, fn(b) => b >= 32 && b != 127)
+
+    fn candidateOf(doc) = {
+        let repository = numberText(doc, "id")
+        let name = AuthText::field(doc, "full_name")
+        let branch = AuthText::field(doc, "default_branch")
+        match JsonRead::field(doc, "private") {
+            Json::Bool { flag } => if Forge::repositoryOk(repository) && printable(name, 512) && contains(name, "/") && HostedOwnership::branchOk(branch) {
+                Success { value: HostedRepositories::Candidate { id: repository, fullName: name, defaultBranch: branch, private: flag } }
+            } else { Error { message: unavailable } }
+            _ => Error { message: unavailable }
+        }
+    }
+
+    fn candidatePage(doc) = andThen(JsonRead::requiredItems(doc, "repositories", unavailable), fn(items) =>
+        if length(items) > pageSize || JsonRead::number(JsonRead::field(doc, "total_count")) < 0 { Error { message: unavailable } }
+        else { Checked::collectAll(items, candidateOf) })
+
+    fn candidateNext(token, page, accumulated, doc) = andThen(candidatePage(doc), fn(items) => {
+            let all = listConcat(accumulated, items)
+            let total = JsonRead::number(JsonRead::field(doc, "total_count"))
+            if length(items) < pageSize || length(all) >= total || page >= pageLimit { Success { value: all } }
+            else { candidatePages(token, page + 1, all) }
+    })
+
+    fn candidatePages(token, page, accumulated) = if page > pageLimit { Success { value: accumulated } }
+    else { andThen(get(token, "/installation/repositories?per_page=${pageSize}&page=${page}"), fn(doc) => candidateNext(token, page, accumulated, doc)) }
+
+    fn branchOf(doc) = {
+        let name = AuthText::field(doc, "name")
+        if HostedOwnership::branchOk(name) { Success { value: name } } else { Error { message: unavailable } }
+    }
+
+    fn branchPage(doc) = match doc {
+        Json::Arr { items } => if length(items) > pageSize { Error { message: unavailable } } else { Checked::collectAll(items, branchOf) }
+        _ => Error { message: unavailable }
+    }
+
+    fn branchNext(token, repository, page, accumulated, doc) = andThen(branchPage(doc), fn(items) => {
+            let all = listConcat(accumulated, items)
+            if length(items) < pageSize || page >= pageLimit { Success { value: all } }
+            else { branchPages(token, repository, page + 1, all) }
+    })
+
+    fn branchPages(token, repository, page, accumulated) = if page > pageLimit { Success { value: accumulated } }
+    else { andThen(get(token, "/repositories/${repository}/branches?per_page=${pageSize}&page=${page}"), fn(doc) =>
+            branchNext(token, repository, page, accumulated, doc)) }
+
+    fn resolutionOf(doc, kind, name) = {
+        let sha = AuthText::field(doc, "sha")
+        let details = JsonRead::field(doc, "commit")
+        let author = JsonRead::field(details, "author")
+        let message = AuthText::field(details, "message")
+        let person = AuthText::field(author, "name")
+        let date = AuthText::field(author, "date")
+        if Forge::commitOk(sha) && (kind != "commit" || sha == name) && byteLength(message) <= 65536
+        && printable(person, 512) && printable(date, 64) && !contains(person, "\n") && !contains(date, "\n") {
+            Success { value: HostedRepositories::Resolution { commit: sha, message: message, author: person, date: date } }
+        } else { Error { message: unavailable } }
+    }
+
+    fn reachableSource(token, repository, branch, resolved: HostedRepositories::Resolution) =
+    andThen(sourceGet(token, "/repositories/${repository}/compare/${resolved.commit}...${branch}"), fn(doc) => {
+            let status = AuthText::field(doc, "status")
+            if status == "ahead" || status == "identical" { Success { value: resolved } }
+            else { Error { message: HostedRepositories::outsideBranch } }
+    })
+
+    fn resolveWith(token, repository, branch, kind, name) =
+    andThen(sourceGet(token, "/repositories/${repository}/commits/${name}"), fn(doc) =>
+        andThen(resolutionOf(doc, kind, name), fn(resolved) => reachableSource(token, repository, branch, resolved)))
+
+    fn consoleToken(app, clock) = if !configured(app) { Error { message: Forge::unconfigured } }
+    else { andThen(Checked::mapError(clock(), fn(_reason) => unavailable), fn(now) => installationAccess(app, now)) }
+
+    fn consoleResolve(app, clock, repository, branch, kind, name) =
+    if !Forge::repositoryOk(repository) || !HostedOwnership::branchOk(branch) || !listContains(["commit", "tag", "branch"], kind)
+    || (kind == "commit" && !Forge::commitOk(name)) || (kind != "commit" && !HostedOwnership::branchOk(name)) { Error { message: refused } }
+    else { andThen(token(app, repository, clock), fn(granted) => resolveWith(granted, repository, branch, kind, name)) }
+
+    /// Installation reads for the package and release editors. Tokens stay inside this handler.
+    export fn console(app: App, clock) = handler HostedRepositories::Gateway {
+        candidates => andThen(consoleToken(app, clock), fn(granted) => candidatePages(granted, 1, []))
+        branches repository => andThen(token(app, repository, clock), fn(granted) => branchPages(granted, repository, 1, []))
+        resolve repository branch kind name => consoleResolve(app, clock, repository, branch, kind, name)
     }
 }

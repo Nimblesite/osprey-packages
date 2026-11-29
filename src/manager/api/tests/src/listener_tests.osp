@@ -101,6 +101,25 @@ module ListenerTests {
         }
     }
 
+    fn repositoryRequests(port, edge) = {
+        let root = "/v1/organizations/22222222-2222-4222-8222-222222222222/packages/33333333-3333-4333-8333-333333333333"
+        let cookie = edge + "\r\nOrigin: https://packages.example.test\r\nCookie: __Host-registry=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        let candidates = fetch(port, root + "/repository-candidates", cookie)
+        let resolved = fetch(port, root + "/source-resolutions?ref=tag:v1", cookie)
+        checkAll("repository picker and source resolution HTTP contracts", [
+                startsWith(candidates, "200|no-store|application/json|https://packages.example.test|{\"repositories\":"),
+                contains(candidates, "\"fullName\":\"atlas/net\"") && !contains(candidates, "ghs_fixture"),
+                startsWith(fetch(port, root + "/repository-candidates/4242/branches", cookie), "200|") && contains(fetch(port, root + "/repository-candidates/4242/branches", cookie), "release/v1"),
+                startsWith(fetch(port, root + "/repository-candidates/9999/branches", cookie), "404|"),
+                startsWith(resolved, "200|") && contains(resolved, "\"commit\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""),
+                startsWith(fetch(port, root + "/source-resolutions?ref=tag:v2", cookie), "409|") && contains(fetch(port, root + "/source-resolutions?ref=tag:v2", cookie), "source.outside-branch"),
+                startsWith(fetch(port, root + "/source-resolutions?ref=tag:missing", cookie), "404|") && contains(fetch(port, root + "/source-resolutions?ref=tag:missing", cookie), "source.unknown-ref"),
+                startsWith(fetch(port, root + "/source-resolutions?ref=tag:HEAD", cookie), "400|") && contains(fetch(port, root + "/source-resolutions?ref=tag:HEAD", cookie), "repository.request"),
+                startsWith(fetch(port, root + "/repository-candidates", edge), "401|"),
+                startsWith(fetch(port, root + "/repository-candidates", edge + "\r\nCookie: __Host-registry=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"), "403|")
+        ])
+    }
+
     fn requests(port) = {
         TransportTests::probe(port + 1)
         let probe = fetch(port + 1, "/v1/ready", "")
@@ -108,6 +127,7 @@ module ListenerTests {
         let edge = "X-Edge-Host: 127.0.0.1\r\nX-Edge-Secret: test-only-secret-with-at-least-32-bytes"
         sessions(port, edge)
         ReviewHttpTests::exercise(port, edge)
+        repositoryRequests(port, edge)
         PasskeyTests::exercise(port, edge)
         let admitted = fetch(port, v1Packages, edge)
         let crossOrigin = fetch(port, v1Packages, edge + "\r\nOrigin: https://packages.example.test")
@@ -135,8 +155,8 @@ module ListenerTests {
         Success { value: 0 }
     }
 
-    fn opened(policy, address, publicPort, probePort, active) = HostedService::withListeners(
-        policy { allowedHost: "127.0.0.1" }, "content.example.test", address, publicPort, probePort, fn() => Success { value: projection }, fn(_digest) => Error { message: "missing" }, HostedLogin::unavailable, fn(_path, _headers) => HostedLogin::unavailable(), fn(_method, _token) => HostedLogin::unavailable(), PasskeyTests::passkeys(), ReviewHttpTests::operations(), active)
+    fn opened(policy, address, publicPort, probePort, active) = RepositoryTests::fakeGateway("")(fn() => HostedService::withListeners(
+            policy { allowedHost: "127.0.0.1" }, "content.example.test", address, publicPort, probePort, fn() => Success { value: projection }, fn(_digest) => Error { message: "missing" }, HostedLogin::unavailable, fn(_path, _headers) => HostedLogin::unavailable(), fn(_method, _token) => HostedLogin::unavailable(), PasskeyTests::passkeys(), ReviewHttpTests::operations(), active))
 
     fn failedStartup(policy) = {
         let port = 20000 + random() % 15000
