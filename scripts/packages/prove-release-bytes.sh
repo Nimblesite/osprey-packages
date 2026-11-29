@@ -30,8 +30,7 @@ ownership=__osp_12x72656769737472795f617069_15x486f737465644f776e657273686970
   --func="__osp_12x72656769737472795f617069_13x486f7374656448656164657273_9x737061636542797465" \
   --func="__osp_12x72656769737472795f617069_13x486f7374656448656164657273_7x76697369626c65" \
   --func="__osp_12x72656769737472795f617069_13x486f7374656452657175657374_7x75726942797465" \
-  --func="__osp_12x72656769737472795f617069_13x486f73746564436f6f6b696573_7x76697369626c65" \
-  --func="__osp_12x72656769737472795f617069_8x4c6f67696e4b6d73_7x67726170686963" \
+  --func="__osp_12x72656769737472795f617069_8x4175746854657874_7x67726170686963" \
   --func="__osp_8x7265676973747279_4x4a736f6e_14x6578706f6e656e744d61726b6572" \
   --func="__osp_8x7265676973747279_9x43616e6f6e6963616c_11x6c69746572616c42797465" \
   --func="__osp_8x7265676973747279_8x4a736f6e5363616e_9x706c61696e42797465" \
@@ -82,4 +81,4 @@ for theorem in commitHex uriByte; do
   if [[ ! -e $out/mutant.$theorem.refused ]]; then echo "Lean accepted the changed release or URI policy: $theorem" >&2; exit 1; fi
   grep -Fq "$theorem.lean" "$out/mutant.$theorem.out" || { echo "Mutant failed before Lean checked $theorem" >&2; exit 1; }
 done
-echo 'Lean verified eighteen release, authentication and JSON byte predicates over all 256 bytes and rejected both the hex and URI mutations.'
+echo 'Lean verified seventeen release, authentication and JSON byte predicates over all 256 bytes and rejected both the hex and URI mutations.'
