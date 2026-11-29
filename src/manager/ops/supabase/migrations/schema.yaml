@@ -259,6 +259,34 @@ tables:
 
   # [PACKAGE-HOSTED-PUBLISH-FLOW] step 3: a publisher names one commit of the bound repository for one version.
   # The collector fetches it; the frozen submission reuses the intent's id.
+  # [PACKAGE-HOSTED-PUBLISH-FLOW] Each person's enrolled WebAuthn publication keys: P-256 SPKI, base64url.
+  - name: publisher_credentials
+    schema: registry
+    columns:
+      - { name: id, type: Uuid, isNullable: false }
+      - { name: principal_id, type: Uuid, isNullable: false }
+      - { name: credential_id, type: Text, isNullable: false, checkConstraint: "length(credential_id) BETWEEN 16 AND 1366 AND credential_id ~ '^[A-Za-z0-9_-]+$'" }
+      - { name: public_key, type: Text, isNullable: false, checkConstraint: "public_key ~ '^MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE[A-Za-z0-9_-]{86}$'" }
+      - { name: enrolled_at, type: DateTimeOffset, isNullable: false }
+      - { name: revoked_at, type: DateTimeOffset, isNullable: true }
+    primaryKey: { columns: [id] }
+    uniqueConstraints:
+      - { name: uq_publisher_credential, columns: [credential_id] }
+    foreignKeys:
+      - { columns: [principal_id], referencedSchema: registry, referencedTable: principals, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
+    rowLevelSecurity:
+      enabled: true
+      forced: true
+      policies:
+        - { name: owner_sees_credentials, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND principal_id = registry.review_session_principal()" }
+        - name: owner_enrolls_credential
+          permissive: true
+          operations: [Insert]
+          roles: [registry_session_runtime]
+          withCheck: >-
+            current_setting('session_authorization') = 'registry_session_runtime' AND principal_id = registry.review_session_principal()
+            AND enrolled_at = statement_timestamp() AND revoked_at IS NULL
+
   - name: release_intents
     schema: registry
     columns:
@@ -274,8 +302,8 @@ tables:
       # evidence anyone can re-verify; the collector takes only an authorized intent.
       - { name: authorized_at, type: DateTimeOffset, isNullable: true }
       - { name: credential_id, type: Uuid, isNullable: true }
-      - { name: authenticator_data, type: Text, isNullable: true, checkConstraint: "authenticator_data ~ '^[A-Za-z0-9_-]{50,1400}$'" }
-      - { name: client_data_json, type: Text, isNullable: true, checkConstraint: "client_data_json ~ '^[A-Za-z0-9_-]{20,2800}$'" }
+      - { name: authenticator_data, type: Text, isNullable: true, checkConstraint: "length(authenticator_data) BETWEEN 50 AND 1400 AND authenticator_data ~ '^[A-Za-z0-9_-]+$'" }
+      - { name: client_data_json, type: Text, isNullable: true, checkConstraint: "length(client_data_json) BETWEEN 20 AND 2800 AND client_data_json ~ '^[A-Za-z0-9_-]+$'" }
       - { name: signature, type: Text, isNullable: true, checkConstraint: "signature ~ '^[A-Za-z0-9_-]{8,200}$'" }
     primaryKey: { columns: [id] }
     uniqueConstraints:
@@ -846,34 +874,6 @@ tables:
 # Implements [PACKAGE-OWNERSHIP-RLS]: one restricted login per workload, none with BYPASSRLS or a role
 # membership. Deploy sets each password; the migration owns existence and every privilege, and revokes
 # any grant not declared here. registry_catalog_writer is the API's one catalog writer, admitted to row 1 alone.
-  # [PACKAGE-HOSTED-PUBLISH-FLOW] Each person's enrolled WebAuthn publication keys: P-256 SPKI, base64url.
-  - name: publisher_credentials
-    schema: registry
-    columns:
-      - { name: id, type: Uuid, isNullable: false }
-      - { name: principal_id, type: Uuid, isNullable: false }
-      - { name: credential_id, type: Text, isNullable: false, checkConstraint: "credential_id ~ '^[A-Za-z0-9_-]{16,1366}$'" }
-      - { name: public_key, type: Text, isNullable: false, checkConstraint: "public_key ~ '^MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE[A-Za-z0-9_-]{86}$'" }
-      - { name: enrolled_at, type: DateTimeOffset, isNullable: false }
-      - { name: revoked_at, type: DateTimeOffset, isNullable: true }
-    primaryKey: { columns: [id] }
-    uniqueConstraints:
-      - { name: uq_publisher_credential, columns: [credential_id] }
-    foreignKeys:
-      - { columns: [principal_id], referencedSchema: registry, referencedTable: principals, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
-    rowLevelSecurity:
-      enabled: true
-      forced: true
-      policies:
-        - { name: owner_sees_credentials, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND principal_id = registry.review_session_principal()" }
-        - name: owner_enrolls_credential
-          permissive: true
-          operations: [Insert]
-          roles: [registry_session_runtime]
-          withCheck: >-
-            current_setting('session_authorization') = 'registry_session_runtime' AND principal_id = registry.review_session_principal()
-            AND enrolled_at = statement_timestamp() AND revoked_at IS NULL
-
   # [PACKAGE-HOSTED-PUBLISH-FLOW] One-use WebAuthn challenges: enrolment, or the signature over one release intent.
   - name: webauthn_challenges
     schema: registry
@@ -1427,7 +1427,7 @@ functions:
   # (no intent) or the signature over one of their unauthorized release intents. NULL when refused.
   - schema: registry
     name: issue_webauthn_challenge
-    arguments: [{name: challenge_purpose, type: text}, {name: intent, type: uuid}, {name: value, type: text}]
+    arguments: [{name: challenge_purpose, type: text}, {name: intent, type: text}, {name: value, type: text}]
     returns: uuid
     language: plpgsql
     volatility: volatile
@@ -1437,7 +1437,7 @@ functions:
       BEGIN
         IF me IS NULL THEN RETURN NULL; END IF;
         INSERT INTO registry.webauthn_challenges(id,principal_id,purpose,intent_id,challenge,expires_at)
-        VALUES (gen_random_uuid(),me,challenge_purpose,intent,value,statement_timestamp()+interval '5 minutes') RETURNING id INTO made;
+        VALUES (gen_random_uuid(),me,challenge_purpose,NULLIF(intent,'')::uuid,value,statement_timestamp()+interval '5 minutes') RETURNING id INTO made;
         RETURN made;
       EXCEPTION WHEN unique_violation THEN RETURN NULL;
       END

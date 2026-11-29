@@ -150,6 +150,7 @@ module HostedService {
         else if method == "POST" && path == passkeyOptionsPath { passkeyOptions(passkeys.options, cors) }
         else if method == "POST" && path == passkeyVerifyPath { passkeyVerify(passkeys.verify, HostedLogin::passkeyChallenge(headers), body, cors) }
         else if method == "POST" && HostedOwnership::owns(path) { ownershipRequest(headers, path, body, cors, reviews) }
+        else if method == "POST" && PublisherSigning::owns(path) { publisherRequest(headers, path, body, cors, reviews.publisher) }
         else { unavailable(cors) }
     }
 
@@ -185,6 +186,14 @@ module HostedService {
             Error { message } => if message == HostedOwnership::badRequest { problemWith(400, message, cors) }
             else if message == HostedLogin::sessionRequired { signedOut(cors) }
             else if message == HostedOwnership::refused { problemWith(409, message, cors) }
+            else { unavailable(cors) }
+    })
+
+    fn publisherRequest(headers, path, body, cors, publisher) = signedIn(headers, cors, fn(token) => match publisher(token, path, body) {
+            Success { value } => replyWith(200, jsonType, value, cors)
+            Error { message } => if message == PublisherSigning::badRequest { problemWith(400, message, cors) }
+            else if message == HostedLogin::sessionRequired { signedOut(cors) }
+            else if message == PublisherSigning::refused { problemWith(403, message, cors) }
             else { unavailable(cors) }
     })
 
@@ -342,7 +351,7 @@ module HostedService {
 
     fn requestPolicy(policy, contentHost, method, path, fields) =
     if contentRequest(fields, contentHost, method, path) { policy { allowedHost: contentHost } }
-    else if method == "POST" && (path == logoutPath || startsWith(path, HostedReview::prefix) || HostedOwnership::owns(path)) {
+    else if method == "POST" && (path == logoutPath || startsWith(path, HostedReview::prefix) || HostedOwnership::owns(path) || PublisherSigning::owns(path)) {
         policy { csrfToken: HostedLogin::csrfToken(HostedLogin::browserToken(fields)) }
     } else if method == "POST" && (path == passkeyOptionsPath || path == passkeyVerifyPath) {
         // Passkey sign-in is the one mutation made before a session exists: it is admitted on its exact

@@ -29,10 +29,14 @@ module WebAuthn {
         Success { value: join(mapList(bytes, fn(b) => fromCodePoint(b) ?: ""), "") }
     } else { no() }
 
-    fn sameOrigin(doc) = match JsonRead::field(doc, "crossOrigin") {
+    fn notCrossOrigin(value) = match value {
         Json::Bool { flag } => !flag
-        Json::Null => true
         _ => false
+    }
+
+    fn sameOrigin(doc) = match Json::get(doc, "crossOrigin") {
+        Success { value } => notCrossOrigin(value)
+        Error => true
     }
 
     fn clientChecked(doc, kind, challenge, origin) = if JsonRead::textOf(doc, "type") == kind
@@ -47,11 +51,17 @@ module WebAuthn {
                 Error => no()
         }))
 
-    fn bit(b, mask) = intDiv(b, mask) % 2 == 1
+    /// The challenge the client data claims, before any other check.
+    export fn challengeOf(encoded) = andThen(decoded(encoded), fn(bytes) => andThen(byteText(bytes), fn(text) => match Json::parse(text) {
+                Success { value } => if byteLength(JsonRead::textOf(value, "challenge")) == 43 { Success { value: JsonRead::textOf(value, "challenge") } } else { no() }
+                Error => no()
+        }))
+
+    fn hasFlag(flags, weight) = intDiv(flags, weight) % 2 == 1
 
     fn flagged(bytes, enrolling) = {
         let flags = listGet(bytes, flagsAt) ?: 0
-        bit(flags, userPresent) && bit(flags, userVerified) && (!enrolling || bit(flags, attestedData))
+        hasFlag(flags, userPresent) && hasFlag(flags, userVerified) && (!enrolling || hasFlag(flags, attestedData))
     }
 
     /// The decoded authenticator data once it names `rpId` and the person was present and verified.
@@ -69,7 +79,10 @@ module WebAuthn {
     }
 
     /// True for a base64url uncompressed P-256 SubjectPublicKeyInfo.
-    export fn p256Key(spki) = byteLength(spki) == spkiLength && startsWith(spki, spkiPrefix) && Dsse::decodeBase64Url(spki) != Error { message: "base64url.invalid" }
+    export fn p256Key(spki) = byteLength(spki) == spkiLength && startsWith(spki, spkiPrefix) && match Dsse::decodeBase64Url(spki) {
+        Success => true
+        Error => false
+    }
 
     /// The bytes an assertion signs: authenticator data, then SHA-256 of the client data.
     export fn signedBytes(authenticator, client) = listConcat(authenticator, Sha256::digest(client))
