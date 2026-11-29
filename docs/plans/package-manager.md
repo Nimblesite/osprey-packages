@@ -13,7 +13,7 @@ Every open item below has one owner. An owner ticks an item only with the passin
 | Sections | Owner |
 | --- | --- |
 | `[PLAN-STANDUP]`, `[PLAN-ENGINE]`, `[PLAN-REGISTRY-TRUST]`, `[PLAN-ROLLOUT-CONTRACTS]`, CI and the end-to-end chain test | OspreyPackagesDeploy2 |
-| `[PLAN-REGISTRY-HOSTED]`, `[PLAN-REGISTRY-PUBLICATION]`, `[PLAN-DISCOVERY]`, `[PLAN-ROLLOUT-OWNERSHIP]`, `[PLAN-ROLLOUT-LOGIN]`, `[PLAN-ROLLOUT-PUBLICATION]`, website items of `[PLAN-ROLLOUT-EDGE]` | OspreyPackagesDeploy3 |
+| `[PLAN-CONSOLE]`, `[PLAN-REGISTRY-HOSTED]`, `[PLAN-REGISTRY-PUBLICATION]`, `[PLAN-DISCOVERY]`, `[PLAN-ROLLOUT-OWNERSHIP]`, `[PLAN-ROLLOUT-LOGIN]`, `[PLAN-ROLLOUT-PUBLICATION]`, website items of `[PLAN-ROLLOUT-EDGE]` | OspreyPackagesDeploy3 |
 | `[PLAN-REGISTRY-SECURITY-SCAN]` and the per-version review boundary | registry-review |
 | Deploy, edge and operations items of `[PLAN-ROLLOUT-EDGE]`, `[PLAN-ROLLOUT-REHEARSAL]`, `[PLAN-ROLLOUT-PRODUCTION]`, `[PLAN-LAUNCH]` | OspreyPackagesDeploy1 |
 
@@ -196,6 +196,17 @@ From the production UX audits of 2026-11-29 (desktop 1440×900, tablet 768×1024
 - [ ] Release form: disabled controls look disabled and say why at the point of need. The fieldset gets a legend naming the form. Show the commit format (40 hex characters) before validation and associate its errors with `aria-describedby`.
 - [ ] Publication receipts: deep-link and refresh by `?submission=<id>`, explain where the Submission ID comes from, show pending state and block duplicate lookups, give distinct failure messages, name the package and version on the approval UI, and keep keyboard focus and a retry control after approval succeeds or fails and after sign-out fails.
 - [x] Production `/release/` returns 404 and `package.ospreylang.dev` has no DNS record. Deploy the release page from `main` and add the singular-host redirect [PACKAGE-HOSTED-PUBLISH-FLOW]. Done 2026-11-29: `/release/` answers 200 from GitHub Pages and `package.ospreylang.dev` 308s to `packages.ospreylang.dev` keeping the path and query.
+
+## Publisher console `[PLAN-CONSOLE]`
+
+Owner order 2026-11-29: the single four-step `/release/` form is replaced by editors for publishers, packages and releases. Spec: `[PACKAGE-HOSTED-ROUTES-CONSOLE]`.
+
+- [ ] Publishers `[PACKAGE-HOSTED-ROUTES-CONSOLE-PUBLISHERS]`: create at `/publishers/new/` and edit at `/publishers/{handle}/settings/`. Add the members screen (invite by GitHub login, accept or decline, member ↔ custodian, remove, custodian handover) and the per-package permission screen (grant, renew, expire and revoke `publish-release` for a member). Include a publisher switcher. Implement `PATCH /v1/organizations/{organizationId}` and the membership role route. Add Chromium E2E across two people and two publishers, including refusals for a non-custodian and a non-administrator.
+- [ ] Publish call to action `[PACKAGE-HOSTED-ROUTES-CONSOLE-PACKAGES]`: every **Publish a package** and **Release a package** link opens the package editor when the visitor has a publisher. Otherwise it opens publisher creation and then continues into the new publisher's package editor, keeping the destination through sign-in. Add an E2E for both paths.
+- [ ] Package editor `[PACKAGE-HOSTED-ROUTES-CONSOLE-PACKAGES]`: create at `/publishers/{handle}/packages/new/` and edit at `/packages/@{handle}/{name}/settings/`. Linking GitHub is part of the editor: install or reuse the GitHub App, pick the repository by name from `GET P/repository-candidates`, and pick the release branch from its branches. Add a subdirectory field, and rebinding under the existing verification rules. Show the release-branch manifest fields with any that would be refused. Drop the typed numeric repository ID field.
+- [ ] Release page `[PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE]`: at `/packages/@{handle}/{name}/release/`, name the source as a commit, tag or branch, resolved by `GET P/source-resolutions` to one exact commit shown before signing. Offer the one-tap **Release latest from `{branch}`** and default the version to the next ordinal. Follow the submission through fetch, scan, review and publication. Refuse a tag outside the release branch. Give the CLI the same `--commit`, `--tag` and `--branch` choices. E2E: first release, then a one-tap later release, a moved branch after signing and a tag outside the branch.
+- [ ] Console controls `[PACKAGE-HOSTED-ROUTES-CONSOLE-CONTROLS]`: style every select, field, button, radio group and switcher with the site's typography, colours, focus ring and 44 px targets, with no native unstyled select chrome. Headings use the heading face, not the code face. Disabled states say why, and formats and `aria-describedby` errors appear on every field. Add Chromium checks of computed styles at 390, 768 and 1440 px, inside the 2K-line CSS budget.
+- [ ] Delete the four-step `/release/` form (`releaseForm`, `ReleaseSteps`, its adapter paths and tests) once the editors above pass, so one release path remains.
 
 ## Operational launch `[PLAN-LAUNCH]`
 
