@@ -213,13 +213,44 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
   await page.goBack();
   await page.goBack();
   assert.equal(await page.locator('#q').inputValue(), 'http');
-  await page.goto(website + '/?q=unknown');
-  await page.getByText('No matching packages.').waitFor();
+  // Search [PLAN-DISCOVERY-SITE-FIXES]: a trimmed query, an echoed heading with the count, a distinct
+  // no-match state that clears the search, and the field following the URL on Back and Forward.
+  const results = page.locator('#results');
+  for (const [query, heading, count] of [['http', 'Results for “http”', '1 package'], ['%20%20HTTP%20', 'Results for “HTTP”', '1 package']]) {
+    await page.goto(website + '/?q=' + query);
+    await results.getByRole('heading', {name:heading, exact:true}).waitFor();
+    assert.equal(await results.locator('[role=status]').textContent(), count);
+    assert.equal(await results.locator('.prose-package').count(), 1);
+  }
+  await page.goto(website + '/?q=%3Cb%3Eunknown');
+  await results.getByRole('heading', {name:'No packages match “<b>unknown”', exact:true}).waitFor();
+  assert.equal(await results.locator('b').count(), 0);
+  assert.equal(await results.locator('[role=status]').textContent(), '0 packages');
+  await results.getByRole('link', {name:'Clear search', exact:true}).click();
+  await page.waitForURL(website + '/');
+  await results.locator('.prose-package').first().waitFor();
+  assert.equal(await results.getByRole('heading', {name:/^(Results for|No packages match)/}).count(), 0, 'browsing all packages shows no results heading');
+  await page.goto(website + '/?q=%20%20');
+  await results.locator('.prose-package').first().waitFor();
+  assert.equal(await results.getByRole('heading', {name:/^(Results for|No packages match)/}).count(), 0, 'a blank query browses everything');
+  await page.fill('#q', '   ');
+  await page.press('#q', 'Enter');
+  assert.equal(await page.locator('#q').evaluate(input => input.validity.valid), false, 'a blank search is refused');
+  assert.equal(page.url(), website + '/?q=%20%20');
+  await page.fill('#q', 'net');
+  await page.press('#q', 'Enter');
+  await page.waitForURL(website + '/?q=net');
+  await page.goBack();
+  await page.waitForURL(website + '/?q=%20%20');
+  assert.equal(await page.locator('#q').inputValue(), '  ');
+  await page.goForward();
+  await page.waitForURL(website + '/?q=net');
+  assert.equal(await page.locator('#q').inputValue(), 'net');
   payload = {packages:[]};
   for (const query of ['', '?q=http']) {
     await page.goto(website + '/' + query);
     await page.getByText('No packages published yet.', {exact:true}).waitFor();
-    assert.equal(await page.getByText('No matching packages.').count(), 0);
+    assert.equal(await page.getByText('No packages match').count(), 0);
     assert.equal(await page.getByText('The public catalog is unavailable.').count(), 0);
   }
   const tagged = Array.from({length:4}, (_, i) => ({

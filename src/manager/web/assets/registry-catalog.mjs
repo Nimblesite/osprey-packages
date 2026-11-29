@@ -5,7 +5,10 @@ const detail = document.getElementById('package-details');
 const results = detail ?? document.getElementById('results');
 const status = document.getElementById('catalog-status');
 const field = document.querySelector('input[type=search]');
-if (field) field.value = new URLSearchParams(location.search).get('q') ?? '';
+// The field follows the URL, including when Back or Forward restores the page from the cache.
+const followUrl = () => { if (field) field.value = new URLSearchParams(location.search).get('q') ?? ''; };
+followUrl();
+addEventListener('pageshow', followUrl);
 const kind = detail ? 'detail' : 'results';
 const oneLine = text => text.replace(/[\r\n]/gu, ' ');
 
