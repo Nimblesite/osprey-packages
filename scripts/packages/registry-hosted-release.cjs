@@ -73,7 +73,7 @@ function organizationReply(state, call) {
     const body = JSON.parse(call.body);
     state.packages.push({id:pkg, key:`@acme/${body.name}`, organizationId:org, epoch:1, nextOrdinal:1,
       bound:false, repositoryId:null, branch:null, subdirectory:null});
-    return [201, {id:pkg, key:`@acme/${body.name}`}];
+    return [201, {id:pkg, name:body.name}];
   }
   return null;
 }

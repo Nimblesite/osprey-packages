@@ -3,6 +3,7 @@
 // pick repository atlas/net and branch main, and release the latest commit of main as e1.r1.
 // Every API request goes to the live listener; only Supabase's authorize redirect is a fixture.
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const { withHostedPage } = require('./registry-browser-fixture.cjs');
 const { submit } = require('./registry-hosted-release.cjs');
 
@@ -10,29 +11,33 @@ const commit = '0123456789abcdef0123456789abcdef01234567';
 const edge = {'x-edge-host': '127.0.0.1', 'x-edge-secret': 'fixture-edge-secret-at-least-32-bytes'};
 
 function proxyApi(page, api, port, seen) {
-  return page.route(url => url.origin === api, async route => {
-    const request = route.request();
-    const url = new URL(request.url());
-    const headers = {...await request.allHeaders(), ...edge};
-    delete headers.host;
-    const upstream = await page.request.fetch('http://127.0.0.1:' + port + url.pathname + url.search,
-      {method: request.method(), headers, data: request.postDataBuffer() ?? undefined, maxRedirects: 0});
-    seen.push(request.method() + ' ' + url.pathname + ' ' + upstream.status());
-    const replied = upstream.headers();
-    // Playwright routes the first navigation in a redirect chain. Let the caller
-    // navigate each fixture hop explicitly while Chromium processes the real cookies.
-    if (upstream.status() === 303) {
-      const destination = new URL(replied.location);
-      if (url.pathname.endsWith('/start')) {
-        assert.equal(destination.origin + destination.pathname, 'https://project.supabase.co/auth/v1/authorize');
-      } else {
-        assert.equal(destination.href, 'https://packages.example.test/release/');
-      }
-      delete replied.location;
-      return route.fulfill({status: 200, headers: replied, body: ''});
+  return page.route(url => url.origin === api, route => forward(route, api, page, port, seen)
+    // A request still in flight when the page closes has nowhere to go.
+    .catch(error => route.abort().catch(() => {}).then(() => { if (!page.isClosed()) throw error; })));
+}
+
+async function forward(route, api, page, port, seen) {
+  const request = route.request();
+  const url = new URL(request.url());
+  const headers = {...await request.allHeaders(), ...edge};
+  delete headers.host;
+  const upstream = await page.request.fetch('http://127.0.0.1:' + port + url.pathname + url.search,
+    {method: request.method(), headers, data: request.postDataBuffer() ?? undefined, maxRedirects: 0});
+  seen.push(request.method() + ' ' + url.pathname + ' ' + upstream.status());
+  const replied = upstream.headers();
+  // Playwright routes the first navigation in a redirect chain. Let the caller
+  // navigate each fixture hop explicitly while Chromium processes the real cookies.
+  if (upstream.status() === 303) {
+    const destination = new URL(replied.location);
+    if (url.pathname.endsWith('/start')) {
+      assert.equal(destination.origin + destination.pathname, 'https://project.supabase.co/auth/v1/authorize');
+    } else {
+      assert.equal(destination.href, 'https://packages.example.test/release/');
     }
-    await route.fulfill({status: upstream.status(), headers: replied, body: await upstream.body()});
-  });
+    delete replied.location;
+    return route.fulfill({status: 200, headers: replied, body: ''});
+  }
+  await route.fulfill({status: upstream.status(), headers: replied, body: await upstream.body()});
 }
 
 const label = (page, name) => page.getByLabel(name, {exact:true});
@@ -60,15 +65,16 @@ async function linkRepository(page, website, seen) {
   await submit(page, 'package-create', 'Create package');
   await page.waitForURL(website + '/packages/@atlas/net/settings/');
   await label(page, 'Repository').selectOption({label:'atlas/other'});
+  await label(page, 'Release branch').waitFor();
   await submit(page, 'repository-link', 'Link repository');
-  await page.getByText('You do not have permission to change this publisher.', {exact:true}).waitFor();
+  await page.getByText('Only an admin of that GitHub repository can link it.', {exact:true}).waitFor();
   assert.equal(page.url(), website + '/packages/@atlas/net/settings/');
   await label(page, 'Repository').selectOption({label:'atlas/net'});
   await label(page, 'Release branch').waitFor();
   assert.equal(await label(page, 'Release branch').inputValue(), 'main');
   await submit(page, 'repository-link', 'Link repository');
   await page.waitForURL(website + '/packages/@atlas/net/release/');
-  assert.deepEqual(statusOf(seen, /\/repository \d+$/).map(line => line.slice(-3)), ['403', '200']);
+  assert.deepEqual(statusOf(seen, /\/repository \d+$/).map(line => line.slice(-3)), ['409', '201']);
 }
 
 async function releaseLatest(page, website, seen) {
@@ -91,6 +97,8 @@ const checkLiveRelease = (browser, port) => withHostedPage(browser, async ({page
   assert.ok(seen.includes('GET /v1/auth/github/callback 303'), seen.join(', '));
   const cookies = await page.context().cookies(api);
   assert.ok(cookies.some(cookie => cookie.name === '__Host-registry' && cookie.httpOnly && cookie.secure), 'signed in: ' + seen.join(', '));
+  // The suite signs the release intent as this browser's publisher, so it needs the session.
+  fs.writeFileSync('target/live-release.cookie', cookies.find(cookie => cookie.name === '__Host-registry').value);
   await createPublisher(page, website, seen);
   await linkRepository(page, website, seen);
   await releaseLatest(page, website, seen);
