@@ -5,8 +5,23 @@ const detail = document.getElementById('package-details');
 const results = detail ?? document.getElementById('results');
 const status = document.getElementById('catalog-status');
 const field = document.querySelector('input[type=search]');
-if (field) field.value = new URLSearchParams(location.search).get('q') ?? '';
+// The field follows the URL, including when Back or Forward restores the page from the cache.
+const followUrl = () => { if (field) field.value = new URLSearchParams(location.search).get('q') ?? ''; };
+followUrl();
+addEventListener('pageshow', followUrl);
 const kind = detail ? 'detail' : 'results';
+const retry = document.querySelector('[data-retry]');
+status.textContent = status.dataset.loading;
+retry.addEventListener('click', () => location.reload());
+
+// A failed read offers Retry and disables the browse links that would fail the same way.
+function offerRetry() {
+  retry.hidden = false;
+  for (const link of document.querySelectorAll('.prose-browse a')) {
+    link.setAttribute('aria-disabled', 'true');
+    link.removeAttribute('href');
+  }
+}
 const oneLine = text => text.replace(/[\r\n]/gu, ' ');
 
 async function guest(wasm, runModule, lines) {
@@ -34,10 +49,19 @@ try {
   const [code, retryAfter, body] = await reply(endpoint);
   const out = await guest(wasm, runModule, ['catalog-reply', location.pathname, oneLine(field?.value ?? ''), binding.dataset.content, kind, code, retryAfter, oneLine(body)]);
   const split = out.indexOf('\n');
-  const [target, text] = [out.slice(0, split), out.slice(split + 1)];
+  const [target, canonical, robots, again] = out.slice(0, split).split('\t');
+  if (again) offerRetry();
+  if (robots) document.head.append(Object.assign(document.createElement('meta'), {name:'robots', content:robots}));
+  const text = out.slice(split + 1);
   if (target === 'html') {
     results.innerHTML = text;
     status.textContent = '';
+    const heading = results.querySelector('h1');
+    if (heading && kind === 'detail') document.title = `${heading.textContent} · Osprey Packages`;
+    if (canonical) {
+      const link = document.querySelector('link[rel=canonical]') ?? document.head.appendChild(Object.assign(document.createElement('link'), {rel:'canonical'}));
+      link.href = canonical;
+    }
     if (location.hash) document.getElementById(location.hash.slice(1))?.scrollIntoView();
   } else {
     results.replaceChildren();
@@ -46,4 +70,5 @@ try {
 } catch {
   results.replaceChildren();
   status.textContent = status.dataset.error;
+  offerRetry();
 }

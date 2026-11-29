@@ -34,12 +34,24 @@ module HostedCatalog {
         let text = toLowerCase(PublicCatalog::text(item, "key") + " " + PublicCatalog::text(item, "summary"))
         foldList(terms, true, fn(ok, term) => ok && contains(text, term))
     }
-    fn search(items, query) = {
-        let terms = split(toLowerCase(query), " ") ?: []
-        let found = filterList(items, fn(item) => matches(item, terms))
-        if isEmpty(found) { "<p>No matching packages.</p>" } else { join(mapList(found, card), "") }
+    fn count(found) = if length(found) == 1 { "1 package" } else { "${length(found)} packages" }
+
+    /// The results of a trimmed `query`: a heading that echoes it, the count, then the cards or a way back.
+    fn results(found, query) = {
+        let echoed = Shell::escape(query)
+        let heading = if isEmpty(found) { "No packages match “${echoed}”" } else { "Results for “${echoed}”" }
+        let body = if isEmpty(found) { "<a href=\"/\">Clear search</a>" } else { join(mapList(found, card), "") }
+        "<h3>${heading}</h3><p role=\"status\">${count(found)}</p>${body}"
     }
-    fn browse(items, query) = if isEmpty(items) { "<p>No packages published yet.</p>" } else { search(items, query) }
+
+    fn search(items, query) = {
+        let trimmed = trim(query)
+        let terms = split(toLowerCase(trimmed), " ") ?: []
+        if trimmed == "" { join(mapList(items, card), "") } else { results(filterList(items, fn(item) => matches(item, terms)), trimmed) }
+    }
+    let firstPublisher = "<p>No packages published yet.</p><p>Have one to share? Read the <a href=\"/publishing/\">publishing guide</a> and <a href=\"/release/\">release your first package</a>.</p>"
+
+    fn browse(items, query) = if isEmpty(items) { firstPublisher } else { search(items, query) }
     fn publisherLink(release) = {
         let id = PublicCatalog::text(release, "publisherId")
         let name = escaped(release, "publisherName")
@@ -98,6 +110,12 @@ module HostedCatalog {
 
     fn directory(title, contents) = "<header class=\"prose-cover\"><a href=\"/\">← Packages</a><h1>${title}</h1></header><section>${contents}</section>"
 
+    /// Marks a named 404: the page says what is missing and the browser keeps it out of search indexes.
+    export let absentMarker = " data-absent"
+
+    /// A named 404 for an unknown package or tag, with the way back to search and the guide.
+    fn absent(title) = "<header class=\"prose-cover\"${absentMarker}><a href=\"/\">← Packages</a><h1>${title}</h1><p>Nothing is published under this name. <a href=\"/\">Search packages</a> or read the <a href=\"/guide/\">package guide</a>.</p></header>"
+
     fn distinctPackages(items) = mapValues(foldList(items, Map(),
             fn(seen, item) => mapSet(seen, keyOf(item), item)))
 
@@ -116,7 +134,7 @@ module HostedCatalog {
     fn tagPackages(items, path) = {
         let key = Bytes::before(drop(path, byteLength("/tags/")), "/")
         let found = filterList(items, fn(item) => listContains(PublicCatalog::keywords(item), key))
-        if path != "/tags/${key}/" || length(found) < Shell::minimumTagPackages { directory("Tag not found", "") }
+        if path != "/tags/${key}/" || length(found) < Shell::minimumTagPackages { absent("Tag not found") }
         else { directory(key, "<div id=\"results\">" + join(mapList(found, card), "") + "</div>") }
     }
 
@@ -134,7 +152,7 @@ module HostedCatalog {
     fn packagePage(items, path, content) = match listGet(filterList(items,
             fn(item) => path == "/packages/" + PublicCatalog::text(item, "key") + "/"), 0) {
         Success { value } => detail(value, content, popularTags(items))
-        Error => directory("Package not found", "")
+        Error => absent("Package not found")
     }
 
     export fn render(path, query, body, content) = match PublicCatalog::decode(body) {

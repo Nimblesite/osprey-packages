@@ -39,8 +39,14 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
     await page.getByRole('heading', {name:'Tags', exact:true}).waitFor();
     await page.getByText('No tags have five packages yet.').waitFor();
     assert.equal(await page.getByRole('link', {name:'graphics', exact:true}).count(), 0);
+    assert.equal(await page.title(), 'Tags · Osprey Packages');
+    assert.deepEqual(await page.locator('link[rel=canonical]').evaluateAll(nodes => nodes.map(node => node.href)), ['https://packages.ospreylang.dev/tags/']);
     await page.goto(website + '/tags/graphics/');
     await page.getByRole('heading', {name:'Tag not found'}).waitFor();
+    assert.equal(await page.title(), 'Tag not found · Osprey Packages');
+    assert.equal(await page.locator('meta[name=robots]').getAttribute('content'), 'noindex');
+    assert.equal(await page.getByRole('link', {name:'Search packages', exact:true}).getAttribute('href'), '/');
+    assert.equal(await page.getByRole('link', {name:'package guide', exact:true}).getAttribute('href'), '/guide/');
     await page.goto(website);
     await page.getByRole('navigation', {name:'Browse packages'}).getByRole('link', {name:'By publisher'}).click();
     await page.getByRole('heading', {name:'Publishers'}).waitFor();
@@ -106,12 +112,17 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
   }
   await page.route(api + '/v1/packages', route => route.fulfill({headers,json:{packages:[]}}));
   const csrfToken = 'sha256:' + 'a'.repeat(64);
-  let signOutRequests = 0;
-  await page.route(api + '/v1/auth/logout', route => {
+  // A CSRF-guarded POST: returns the CORS preflight's answer, otherwise asserts the method and token.
+  const preflight = route => {
     if (route.request().method() === 'OPTIONS') return route.fulfill({status:204,headers:{...headers,
       'access-control-allow-methods':'POST','access-control-allow-headers':'X-CSRF-Token'}});
     assert.equal(route.request().method(), 'POST');
     assert.equal(route.request().headers()['x-csrf-token'], csrfToken);
+  };
+  let signOutRequests = 0;
+  await page.route(api + '/v1/auth/logout', route => {
+    const answered = preflight(route);
+    if (answered) return answered;
     assert.equal(route.request().postData(), null);
     signOutRequests++;
     if (signOutRequests === 1) return route.fulfill({status:503,headers,json:{code:'registry.not-ready',status:503}});
@@ -143,10 +154,8 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
       const receipt = {submissionId:id, packageId:"22222222-2222-4222-8222-222222222222", digest, epoch:1, ordinal:2, status:'rejected', messages:['Fix <img src=x>'], canApprove:false};
       await page.route(api + '/v1/publications/' + id, route => route.fulfill({headers,json:receipt}));
       await page.route(api + '/v1/reviews/' + id + '/' + digest + '/approve', route => {
-        if (route.request().method() === 'OPTIONS') return route.fulfill({status:204,headers:{...headers,
-          'access-control-allow-methods':'POST','access-control-allow-headers':'X-CSRF-Token'}});
-        assert.equal(route.request().method(), 'POST');
-        assert.equal(route.request().headers()['x-csrf-token'], csrfToken);
+        const answered = preflight(route);
+        if (answered) return answered;
         receipt.status = 'approved';
         return route.fulfill({status:204,headers});
       });
@@ -191,6 +200,10 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
   await page.getByRole('link', {name:entry.key}).click();
   assert.equal(new URL(page.url()).pathname, '/packages/@atlas/net/');
   await page.getByText('Network access', {exact:true}).waitFor();
+  // Each rendered package page is its own document: its title, canonical URL and indexable state.
+  assert.equal(await page.title(), '@atlas/net · Osprey Packages');
+  assert.equal(await page.locator('link[rel=canonical]').getAttribute('href'), 'https://packages.ospreylang.dev/packages/@atlas/net/');
+  assert.equal(await page.locator('meta[name=robots]').count(), 0);
   assert.deepEqual(await page.locator('#package-details .prose-cover').boundingBox(), homePanel);
   const metadata = page.locator('.prose-facts');
   assert.equal(await metadata.locator('.prose-license').textContent({timeout:2000}), 'MIT');
@@ -203,13 +216,46 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
   await page.goBack();
   await page.goBack();
   assert.equal(await page.locator('#q').inputValue(), 'http');
-  await page.goto(website + '/?q=unknown');
-  await page.getByText('No matching packages.').waitFor();
+  // Search [PLAN-DISCOVERY-SITE-FIXES]: a trimmed query, an echoed heading with the count, a distinct
+  // no-match state that clears the search, and the field following the URL on Back and Forward.
+  const results = page.locator('#results');
+  for (const [query, heading, count] of [['http', 'Results for “http”', '1 package'], ['%20%20HTTP%20', 'Results for “HTTP”', '1 package']]) {
+    await page.goto(website + '/?q=' + query);
+    await results.getByRole('heading', {name:heading, exact:true}).waitFor();
+    assert.equal(await results.locator('[role=status]').textContent(), count);
+    assert.equal(await results.locator('.prose-package').count(), 1);
+  }
+  await page.goto(website + '/?q=%3Cb%3Eunknown');
+  await results.getByRole('heading', {name:'No packages match “<b>unknown”', exact:true}).waitFor();
+  assert.equal(await results.locator('b').count(), 0);
+  assert.equal(await results.locator('[role=status]').textContent(), '0 packages');
+  await results.getByRole('link', {name:'Clear search', exact:true}).click();
+  await page.waitForURL(website + '/');
+  await results.locator('.prose-package').first().waitFor();
+  assert.equal(await results.getByRole('heading', {name:/^(Results for|No packages match)/}).count(), 0, 'browsing all packages shows no results heading');
+  await page.goto(website + '/?q=%20%20');
+  await results.locator('.prose-package').first().waitFor();
+  assert.equal(await results.getByRole('heading', {name:/^(Results for|No packages match)/}).count(), 0, 'a blank query browses everything');
+  await page.fill('#q', '   ');
+  await page.press('#q', 'Enter');
+  assert.equal(await page.locator('#q').evaluate(input => input.validity.valid), false, 'a blank search is refused');
+  assert.equal(page.url(), website + '/?q=%20%20');
+  await page.fill('#q', 'net');
+  await page.press('#q', 'Enter');
+  await page.waitForURL(website + '/?q=net');
+  await page.goBack();
+  await page.waitForURL(website + '/?q=%20%20');
+  assert.equal(await page.locator('#q').inputValue(), '  ');
+  await page.goForward();
+  await page.waitForURL(website + '/?q=net');
+  assert.equal(await page.locator('#q').inputValue(), 'net');
   payload = {packages:[]};
   for (const query of ['', '?q=http']) {
     await page.goto(website + '/' + query);
     await page.getByText('No packages published yet.', {exact:true}).waitFor();
-    assert.equal(await page.getByText('No matching packages.').count(), 0);
+    assert.equal(await page.getByText('No packages match').count(), 0);
+    for (const [name, href] of [['release your first package', '/release/'], ['publishing guide', '/publishing/']])
+      assert.equal(await page.locator('#results').getByRole('link', {name, exact:true}).getAttribute('href'), href);
     assert.equal(await page.getByText('The public catalog is unavailable.').count(), 0);
   }
   const tagged = Array.from({length:4}, (_, i) => ({

@@ -1,7 +1,7 @@
 // What the packaged website shows for every hosted catalog reply [PACKAGE-HOSTED-ROUTES-CATALOG]: the
 // Osprey guest (CatalogReply) picks the API path and turns each status into the page's words.
 const assert = require('node:assert/strict');
-const { withHostedPage } = require('./registry-browser-fixture.cjs');
+const { withHostedPage, routePages } = require('./registry-browser-fixture.cjs');
 
 const busy = 'The package catalog is temporarily busy.';
 const unavailable = 'The public catalog is unavailable.';
@@ -30,7 +30,83 @@ const cases = [
 ];
 
 // GitHub Pages answers a path it has no file for with 404.html and status 404; the index pages are 200.
-const pagesStatuses = [['/', 200], ['/publishers/', 200], ['/tags/', 200], ['/packages/@demo/one/', 404], ['/no-such-page/', 404]];
+const pagesStatuses = [['/', 200, 'Osprey Packages'], ['/publishers/', 200, 'Publishers · Osprey Packages'], ['/tags/', 200, 'Tags · Osprey Packages'],
+  ['/packages/@demo/one/', 404, 'Package · Osprey Packages'], ['/no-such-page/', 404, 'Package · Osprey Packages'],
+  ['/guide/', 200, 'Package guide · Osprey Packages'], ['/publishing/', 200, 'Publishing guide · Osprey Packages'], ['/release/', 200, 'Release a package · Osprey Packages'],
+  ['/signin/', 200, 'Sign in · Osprey Packages'], ['/register/', 200, 'Create your account · Osprey Packages'], ['/recover/', 200, 'Lost your passkey? · Osprey Packages']];
+const site = 'https://packages.ospreylang.dev';
+const canonical = Object.fromEntries(['/', '/publishers/', '/tags/', '/guide/', '/publishing/', '/release/', '/signin/', '/register/', '/recover/'].map(path => [path, site + path]));
+
+// The guides are for hosted-registry visitors: the installed client against this registry, releases through /release/.
+async function checkGuides(page, website) {
+  await page.goto(website + '/guide/');
+  const guide = await page.locator('main').innerText();
+  for (const text of ['Install Osprey', 'osprey-pkg', 'add @osprey/json --registry https://packages-api.ospreylang.dev', 'fetch --registry https://packages-api.ospreylang.dev', 'verify --offline'])
+    assert.ok(guide.includes(text), `guide names ${text}`);
+  await page.goto(website + '/publishing/');
+  const publishing = await page.locator('main').innerText();
+  assert.equal(await page.locator('main').getByRole('link', {name:'Release a package', exact:true}).getAttribute('href'), '/release/');
+  for (const text of ['40-character commit hash', 'license = "MIT"', 'summary =', 'keywords =', 'up to twelve tags'])
+    assert.ok(publishing.includes(text), `publishing guide names ${text}`);
+  assert.ok(guide.includes('audit status unverified') && guide.includes('nobody has vouched for it'), 'guide explains audit unverified');
+  for (const text of [guide, publishing]) for (const stale of ['127.0.0.1', 'make registry-serve', './target/osprey-pkg', 'in development'])
+    assert.ok(!text.includes(stale), `guides drop ${stale}`);
+  const primary = page.locator('.prose-desktop-nav');
+  assert.equal(await primary.getByRole('link', {name:'Package guide'}).getAttribute('href'), '/guide/');
+  assert.equal(await primary.getByRole('link', {name:'Publishing guide'}).getAttribute('href'), '/publishing/');
+}
+
+// Retry reloads the page: once the catalog answers, the packages and the browse links come back.
+async function checkRetry(page, website, current) {
+  current.reply = {status:503};
+  await page.goto(website + '/');
+  const retry = page.getByRole('button', {name:'Retry', exact:true});
+  await retry.waitFor();
+  current.reply = {status:200, body:'{"packages":[]}'};
+  await retry.click();
+  await page.getByText('No packages published yet.', {exact:true}).waitFor();
+  assert.equal(await retry.isVisible(), false);
+  assert.deepEqual(await page.locator('.prose-browse a').evaluateAll(nodes => nodes.map(node => node.getAttribute('href'))), ['/publishers/', '/tags/']);
+}
+
+// Without JavaScript the catalog pages explain why nothing loads instead of promising packages forever.
+async function checkWithoutScript(page, website) {
+  const context = await page.context().browser().newContext({javaScriptEnabled:false});
+  await routePages(context, website);
+  const plain = await context.newPage();
+  for (const path of ['/', '/tags/', '/packages/@demo/one/']) {
+    await plain.goto(website + path);
+    assert.equal(await plain.getByText('Loading packages…').count(), 0, `${path} promises nothing without JavaScript`);
+    assert.ok(await plain.getByText('Turn on JavaScript and WebAssembly to browse packages.', {exact:true}).isVisible(), `${path} explains itself`);
+  }
+  await context.close();
+}
+
+// The phone menu closes on Escape and on a click outside, handing focus back to its toggle; the current
+// page is marked in it.
+async function checkMenu(page, website) {
+  await page.setViewportSize({width:390, height:844});
+  await page.goto(website + '/guide/');
+  const menu = page.locator('.prose-mobile-menu');
+  const toggle = menu.locator('summary');
+  const isOpen = () => menu.evaluate(node => node.open);
+  const toggleFocused = () => toggle.evaluate(node => node === document.activeElement);
+  await toggle.click();
+  assert.equal(await isOpen(), true);
+  assert.equal(await menu.getByRole('link', {name:'Package guide'}).getAttribute('aria-current'), 'page');
+  assert.equal(await menu.getByRole('link', {name:'Publishing guide'}).getAttribute('aria-current'), null);
+  for (const [how, close] of [['Escape', () => page.keyboard.press('Escape')], ['an outside click', () => page.mouse.click(8, 800)]]) {
+    await menu.getByRole('link', {name:'By tag'}).focus();
+    await close();
+    assert.equal(await isOpen(), false, `${how} closes the menu`);
+    assert.equal(await toggleFocused(), true, `${how} returns focus to the toggle`);
+    await toggle.click();
+  }
+  await menu.locator('nav').click({position:{x:4, y:4}});
+  assert.equal(await isOpen(), true, 'a click inside keeps the menu open');
+  await page.keyboard.press('Escape');
+  await page.setViewportSize({width:1280, height:720});
+}
 
 // One API route serves every case; `current` holds the reply the case under test wants.
 async function checkCase({page, website}, current, [visit, read, reply, expected]) {
@@ -38,11 +114,22 @@ async function checkCase({page, website}, current, [visit, read, reply, expected
   current.requested = [];
   await page.goto(website + visit);
   const status = page.locator('#catalog-status');
-  await page.waitForFunction(() => document.getElementById('catalog-status').textContent !== 'Loading packages…');
+  await page.waitForFunction(() => !['', 'Loading packages…'].includes(document.getElementById('catalog-status').textContent));
   assert.equal((await status.textContent()).trim(), expected, `${visit} ${JSON.stringify(reply)}`);
   assert.deepEqual(current.requested, [read], `${visit} reads ${read}`);
   const results = page.locator('#package-details, #results').first();
   assert.equal(await results.evaluate(node => node.childElementCount), 0, `${visit} shows no stale results`);
+  // A failed or busy read offers Retry and disables the browse links that would fail too; a missing page does not.
+  const retryable = expected !== 'Page not found.';
+  assert.equal(await page.getByRole('button', {name:'Retry', exact:true}).isVisible(), retryable, `${visit} ${JSON.stringify(reply)} retry`);
+  if (visit === '/') {
+    const links = page.locator('.prose-browse a');
+    assert.deepEqual(await links.evaluateAll(nodes => nodes.map(node => [node.getAttribute('aria-disabled'), node.hasAttribute('href')])),
+      [['true', false], ['true', false]], 'dead browse links are disabled');
+  }
+  // Only a missing page leaves the search index; a busy or failed read stays indexable.
+  const robots = await page.locator('meta[name=robots]').evaluateAll(nodes => nodes.map(node => node.content));
+  assert.deepEqual(robots, expected === 'Page not found.' ? ['noindex'] : [], `${visit} ${JSON.stringify(reply)} robots`);
 }
 
 const checkHostedCatalog = browser => withHostedPage(browser, async fixture => {
@@ -54,7 +141,19 @@ const checkHostedCatalog = browser => withHostedPage(browser, async fixture => {
     const headers = {'access-control-allow-origin':website, 'access-control-expose-headers':'Retry-After', ...current.reply.headers};
     return route.fulfill({status:current.reply.status, headers, contentType:'application/json', body:current.reply.body ?? '{"code":"x"}'});
   });
-  for (const [visit, status] of pagesStatuses) assert.equal((await page.goto(website + visit)).status(), status, visit);
+  // The API refuses the connection here, so the bridge leaves each static page's own head untouched.
+  current.reply = 'abort';
+  for (const [visit, status, title] of pagesStatuses) {
+    assert.equal((await page.goto(website + visit, {waitUntil:'domcontentloaded'})).status(), status, visit);
+    assert.equal(await page.title(), title, `${visit} title`);
+    const link = await page.locator('link[rel=canonical]').evaluateAll(nodes => nodes.map(node => node.href));
+    assert.deepEqual(link, canonical[visit] ? [canonical[visit]] : [], `${visit} canonical`);
+    assert.equal(await page.locator('meta[name=description]').count(), 1, `${visit} description`);
+  }
+  await checkGuides(page, website);
+  await checkRetry(page, website, current);
+  await checkWithoutScript(page, website);
+  await checkMenu(page, website);
   for (const testCase of cases) await checkCase(fixture, current, testCase);
 });
 
