@@ -114,6 +114,66 @@ async function checkMenu(page, website) {
   await page.setViewportSize({width:1280, height:720});
 }
 
+async function checkCopies(page) {
+  const blocks = page.locator('main pre');
+  for (let index = 0; index < await blocks.count(); index++) {
+    const block = blocks.nth(index);
+    const copy = block.locator('xpath=preceding-sibling::button[1]');
+    assert.equal(await copy.textContent(), 'Copy');
+    const expected = await block.textContent();
+    await copy.click();
+    await copy.filter({hasText:'Copied'}).waitFor();
+    assert.equal(await copy.textContent(), 'Copied');
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), expected);
+  }
+}
+
+async function checkTargets(page) {
+  const targets = page.locator('.prose-brand, .prose-chip, .prose-browse a, .prose-bar nav a, button, .prose-download, a[href*="/v1/auth/github/start"]');
+  for (let index = 0; index < await targets.count(); index++) {
+    const target = targets.nth(index);
+    if (!await target.isVisible()) continue;
+    const box = await target.boundingBox();
+    assert.ok(box.width >= 44 && box.height >= 44, `${await target.textContent()} is at least 44×44`);
+  }
+}
+
+async function checkDarkMode(page) {
+  const read = () => page.evaluate(() => {
+    const style = getComputedStyle(document.body);
+    const luminance = value => {
+      const rgb = value.match(/[\d.]+/g).slice(0, 3).map(channel => { const c = Number(channel) / 255; return c <= .04045 ? c / 12.92 : ((c + .055) / 1.055) ** 2.4; });
+      return .2126 * rgb[0] + .7152 * rgb[1] + .0722 * rgb[2];
+    };
+    const text = luminance(style.color), background = luminance(style.backgroundColor);
+    return {background:style.backgroundColor, contrast:(Math.max(text, background) + .05) / (Math.min(text, background) + .05)};
+  });
+  await page.emulateMedia({colorScheme:'light'});
+  const light = await read();
+  await page.emulateMedia({colorScheme:'dark'});
+  const dark = await read();
+  assert.notEqual(dark.background, light.background, 'dark mode changes the body background');
+  assert.ok(light.contrast >= 4.5, `light body contrast is ${light.contrast}`);
+  assert.ok(dark.contrast >= 4.5, `dark body contrast is ${dark.contrast}`);
+}
+
+// Narrow and 200%-zoom layouts keep every control reachable and both color schemes readable.
+async function checkAccessibility(page, website) {
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], {origin:website});
+  for (const size of [{width:390, height:844}, {width:640, height:360}]) {
+    await page.setViewportSize(size);
+    for (const path of ['/', '/guide/', '/publishing/', '/release/']) {
+      await page.goto(website + path);
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${path} has no horizontal scroll`);
+      await checkCopies(page);
+      await checkTargets(page);
+      await checkDarkMode(page);
+    }
+  }
+  await page.emulateMedia({colorScheme:'light'});
+  await page.setViewportSize({width:1280, height:720});
+}
+
 // One API route serves every case; `current` holds the reply the case under test wants.
 async function checkCase({page, website}, current, [visit, read, reply, expected]) {
   current.reply = reply;
@@ -160,6 +220,7 @@ const checkHostedCatalog = browser => withHostedPage(browser, async fixture => {
   await checkRetry(page, website, current);
   await checkWithoutScript(page, website);
   await checkMenu(page, website);
+  await checkAccessibility(page, website);
   for (const testCase of cases) await checkCase(fixture, current, testCase);
 });
 
