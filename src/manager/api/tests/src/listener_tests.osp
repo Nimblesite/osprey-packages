@@ -12,6 +12,14 @@ module ListenerTests {
     let publicCache = "public, max-age=60, s-maxage=300, stale-while-revalidate=600"
     let jsonReply = "200|" + publicCache + "|application/json|"
     let problemReply = "404|no-store|application/problem+json|"
+    let website = "https://packages.example.test"
+    let sessionPath = "/v1/auth/session"
+    let accountPath = "/v1/account"
+    let accountListing = "200|no-store|application/json|${website}|{\"organizations\":[],\"packages\":[]}"
+    /// The session probe's normal answer to a visitor without a live session [PACKAGE-HOSTED-AUTH].
+    let visitor = "200|no-store|application/json|${website}|{\"authenticated\":false}"
+    /// Every other session route still challenges a signed-out browser.
+    let signedOut = "401|no-store|application/problem+json|${website}|{\"code\":\"auth.session-required\",\"status\":401}"
 
     let valid = "{\"apiHost\":\"api.example.test\",\"websiteOrigin\":\"https://packages.example.test\",\"edgeSecret\":\"test-only-secret-with-at-least-32-bytes\"}"
 
@@ -49,10 +57,10 @@ module ListenerTests {
 
     /// The account listing needs the browser cookie and the website origin [PACKAGE-OWNERSHIP-RLS].
     export fn accountChecks(port, edge, cookie, originless) = {
-        let reply = fetch(port, "/v1/account", cookie)
+        let reply = fetch(port, accountPath, cookie)
         checkAll("account listing requires the session and origin", [
-                startsWith(fetch(port, "/v1/account", edge), "401|"), startsWith(reply, "200|no-store|application/json|"),
-                endsWith(reply, "|{\"organizations\":[],\"packages\":[]}"), startsWith(fetch(port, "/v1/account", originless), "403|")
+                startsWith(fetch(port, accountPath, edge), "401|"), startsWith(reply, "200|no-store|application/json|"),
+                endsWith(reply, "|{\"organizations\":[],\"packages\":[]}"), startsWith(fetch(port, accountPath, originless), "403|")
         ])
     }
 
@@ -66,19 +74,18 @@ module ListenerTests {
     }
 
     fn sessions(port, edge) = {
-        let path = "/v1/auth/session"
-        let browser = edge + "\r\nOrigin: https://packages.example.test"
+        let browser = edge + "\r\nOrigin: ${website}"
         let cookie = "\r\nCookie: __Host-registry=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-        let signedOut = "401|no-store|application/problem+json|https://packages.example.test|{\"code\":\"auth.session-required\",\"status\":401}"
-        let signedOutWith = fn(extra) => fetch(port, path, browser + extra) == signedOut
+        let visitorWith = fn(extra) => fetch(port, sessionPath, browser + extra) == visitor
         checkAll("browser session absence versus unavailable verification", [
-                signedOutWith(""),
-                signedOutWith("\r\nCookie: theme=light"),
-                signedOutWith("\r\nCookie: __Host-registry=opaque"),
-                serving(port, path, browser + cookie, unavailableReply),
-                serving(port, path, edge + cookie, forbidden),
-                startsWith(fetch(port, path, browser + "\r\nAuthorization: Bearer opaque"), unavailableReply),
-                startsWith(fetch(port, path, ""), forbidden)
+                visitorWith(""),
+                visitorWith("\r\nCookie: theme=light"),
+                visitorWith("\r\nCookie: __Host-registry=opaque"),
+                fetch(port, accountPath, browser) == signedOut,
+                serving(port, sessionPath, browser + cookie, unavailableReply),
+                serving(port, sessionPath, edge + cookie, forbidden),
+                startsWith(fetch(port, sessionPath, browser + "\r\nAuthorization: Bearer opaque"), unavailableReply),
+                startsWith(fetch(port, sessionPath, ""), forbidden)
         ])
     }
 
@@ -135,22 +142,48 @@ module ListenerTests {
         Success { value: 0 }
     }
 
-    fn opened(policy, address, publicPort, probePort, active) = HostedService::withListeners(
-        policy { allowedHost: "127.0.0.1" }, "content.example.test", address, publicPort, probePort, fn() => Success { value: projection }, fn(_digest) => Error { message: "missing" }, HostedLogin::unavailable, fn(_path, _headers) => HostedLogin::unavailable(), fn(_method, _token) => HostedLogin::unavailable(), PasskeyTests::passkeys(), ReviewHttpTests::operations(), active)
+    let revoked = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+
+    /// The session store's answer: the review fixture's token is live, every other well-formed token is revoked.
+    fn probed(_method, token) = if token == ReviewHttpTests::token { Success { value: HostedLogin::csrfToken(token) } }
+    else { Error { message: HostedLogin::sessionRequired } }
+
+    /// A live, a revoked and an absent session through the probe, beside the private read that still challenges.
+    fn probeRequests(port) = {
+        let browser = "X-Edge-Host: 127.0.0.1\r\nX-Edge-Secret: test-only-secret-with-at-least-32-bytes\r\nOrigin: ${website}"
+        let cookie = browser + "\r\nCookie: __Host-registry="
+        let live = "200|no-store|application/json|${website}|{\"authenticated\":true,\"csrfToken\":\"${HostedLogin::csrfToken(ReviewHttpTests::token)}\"}"
+        let probe = fn(headers) => fetch(port, sessionPath, headers)
+        let account = fn(headers) => fetch(port, accountPath, headers)
+        checkAll("the session probe answers a live, revoked or absent session with 200", [
+                probe(cookie + ReviewHttpTests::token) == live,
+                probe(cookie + revoked) == visitor,
+                probe(browser) == visitor,
+                account(cookie + revoked) == signedOut,
+                account(browser) == signedOut,
+                account(cookie + ReviewHttpTests::token) == accountListing
+        ])
+        Success { value: 0 }
+    }
+
+    fn unavailableSession(_method, _token) = HostedLogin::unavailable()
+
+    fn opened(policy, session, address, publicPort, probePort, active) = HostedService::withListeners(
+        policy { allowedHost: "127.0.0.1" }, "content.example.test", address, publicPort, probePort, fn() => Success { value: projection }, fn(_digest) => Error { message: "missing" }, HostedLogin::unavailable, fn(_path, _headers) => HostedLogin::unavailable(), session, PasskeyTests::passkeys(), ReviewHttpTests::operations(), active)
 
     fn failedStartup(policy) = {
         let port = 20000 + random() % 15000
         let ready = fn() => Success { value: "serving" }
         checkAll("failed startup releases the public listener and permits retry", [
-                Fixture::code(opened(policy, "192.0.2.1", port, port + 1, ready)) == "hosted.public-listener",
-                Fixture::code(opened(policy, "127.0.0.1", port, port, ready)) == "hosted.management-listener",
-                (opened(policy, "127.0.0.1", port, port + 1, ready) ?: "refused") == "serving"
+                Fixture::code(opened(policy, unavailableSession, "192.0.2.1", port, port + 1, ready)) == "hosted.public-listener",
+                Fixture::code(opened(policy, unavailableSession, "127.0.0.1", port, port, ready)) == "hosted.management-listener",
+                (opened(policy, unavailableSession, "127.0.0.1", port, port + 1, ready) ?: "refused") == "serving"
         ])
     }
 
-    fn live(source, exercise) = {
+    fn live(source, session, exercise) = {
         let port = 20000 + random() % 15000
-        let outcome = andThen(HostedService::config(source), fn(policy) => opened(policy, "127.0.0.1", port, port + 1, fn() => exercise(port)))
+        let outcome = andThen(HostedService::config(source), fn(policy) => opened(policy, session, "127.0.0.1", port, port + 1, fn() => exercise(port)))
         match outcome {
             Error { message } => check("two listeners start", "ready", message)
             Success { value } => check("listeners finish the request sequence", 0, value)
@@ -186,7 +219,7 @@ module ListenerTests {
 
     fn quoted(text) = "\"${text}\""
     fn rotationAt(seconds, status, accepted) = clock(seconds, status)(fn() =>
-        live(withOverlap(valid, overlap(quoted(oldSecret), "2000")), fn(port) => overlapRequests(port, accepted)))
+        live(withOverlap(valid, overlap(quoted(oldSecret), "2000")), unavailableSession, fn(port) => overlapRequests(port, accepted)))
 
     fn rotating() = {
         rotationAt(1099, 0, false)
@@ -216,7 +249,8 @@ module ListenerTests {
         test("hosted listeners release resources after a partial bind", fn() => constructed(HostedService::config(valid), "hosted config", failedStartup))
         test("hosted configuration", invalidConfig)
         test("read-only registry refuses all native identity operations", fn() => DisabledLoginTests::exercise(valid))
-        test("hosted API live listeners", fn() => live(valid, requests))
+        test("hosted API live listeners", fn() => live(valid, unavailableSession, requests))
+        test("hosted API session probe", fn() => live(valid, probed, probeRequests))
         test("hosted API edge rotation", rotating)
         test("hosted configuration edge overlap", invalidOverlap)
     }

@@ -93,13 +93,14 @@ function bindLogout(parts) {
 async function showSession(parts) {
   try {
     const response = await accountRequest(parts.panel.dataset.sessionUrl);
-    if (response.status === 401) {
+    if (response.status !== 200 && response.status !== 401) throw Error('Session unavailable');
+    const session = response.status === 200 ? await response.json() : {authenticated: false};
+    // [PACKAGE-HOSTED-AUTH] The probe answers 200 {"authenticated":false} without a live session.
+    if (session.authenticated === false) {
       parts.status.textContent = '';
       signedOut(parts);
       return;
     }
-    if (response.status !== 200) throw Error('Session unavailable');
-    const session = await response.json();
     if (session.authenticated !== true || !/^sha256:[0-9a-f]{64}$/.test(session.csrfToken)) throw Error('Invalid session');
     signedIn(parts, session.csrfToken, session.githubLogin ?? session.identity ?? '');
   } catch {

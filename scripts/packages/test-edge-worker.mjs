@@ -95,4 +95,17 @@ nextOriginResponse = () => new Response('err', {
 await worker.fetch(req('https://packages-api.ospreylang.dev/v1/unavailable-test'), env, ctx);
 assert.equal(store.size, 2, '503/no-store response must never enter cache');
 
+// 6. A signed-out session probe passes through as its origin's 200 {"authenticated":false}: never a 401 the
+// browser logs as a failed request, and never cached although it is an anonymous 200 [PACKAGE-HOSTED-AUTH].
+const before = originHits;
+nextOriginResponse = () => new Response('{"authenticated":false}', {
+  status: 200, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+});
+const probe = await worker.fetch(req('https://packages-api.ospreylang.dev/v1/auth/session', { Origin: env.WEBSITE_ORIGIN }), env, ctx);
+assert.equal(probe.status, 200);
+assert.equal(probe.headers.get('cache-control'), 'no-store');
+assert.deepEqual(await probe.json(), { authenticated: false });
+assert.equal(originHits, before + 1);
+assert.equal(store.size, 2, 'a signed-out session probe must never enter cache');
+
 console.log('edge.js cache and security tests passed');
