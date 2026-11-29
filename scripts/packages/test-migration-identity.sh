@@ -13,7 +13,14 @@ ruby -ryaml -e '
   steps = YAML.load_file(ARGV.fetch(0)).fetch("steps")
   abort "privileged migration job must only execute the verified image" unless steps.size == 1 &&
     steps.first.values_at("name", "entrypoint", "secretEnv") == ["${_MIGRATOR_IMAGE}", "/usr/local/bin/registry-migrate", ["PGPASSWORD"]]
+  # make _registry-migration-verify proves the upgrade equals a fresh schema with this same flag:
+  # a policy deleted from schema.yaml must not keep granting access in production.
+  abort "production migration must drop policies removed from schema.yaml" unless
+    steps.first.fetch("args").first(2) == ["migrate", "--allow-destructive"]
 ' "$root/src/manager/ops/cloudbuild-migrate.yaml"
+grep -Fq 'migrate --allow-destructive --provider postgres' "$root/Makefile" || {
+  echo "the migration check must run the production migrate flags" >&2; exit 1
+}
 default_account=serviceAccount:123-compute@developer.gserviceaccount.com
 migration_account=projects/registry-fixture/serviceAccounts/registry-production-migrate@registry-fixture.iam.gserviceaccount.com
 tf() {
