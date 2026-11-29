@@ -6,6 +6,11 @@ resource "google_iam_workload_identity_pool" "github" {
   depends_on                = [google_project_service.required]
 }
 
+# GitHub's immutable OIDC subject pins the owner and repository IDs alongside their names.
+locals {
+  github_subject = "repo:${replace(var.github_repository, "/", "@${var.github_owner_id}/")}@${var.github_repository_id}:environment:registry-${var.environment}"
+}
+
 resource "google_iam_workload_identity_pool_provider" "github" {
   workload_identity_pool_id          = google_iam_workload_identity_pool.github.workload_identity_pool_id
   workload_identity_pool_provider_id = "github"
@@ -14,7 +19,7 @@ resource "google_iam_workload_identity_pool_provider" "github" {
     "attribute.repository_id"       = "assertion.repository_id"
     "attribute.repository_owner_id" = "assertion.repository_owner_id"
   }
-  attribute_condition = "assertion.repository_id == '${var.github_repository_id}' && assertion.repository_owner_id == '${var.github_owner_id}' && assertion.repository == '${var.github_repository}' && assertion.sub == 'repo:${var.github_repository}:environment:registry-${var.environment}'${var.environment == "production" ? " && assertion.ref == 'refs/heads/main'" : ""}"
+  attribute_condition = "assertion.repository_id == '${var.github_repository_id}' && assertion.repository_owner_id == '${var.github_owner_id}' && assertion.repository == '${var.github_repository}' && assertion.sub == '${local.github_subject}'${var.environment == "production" ? " && assertion.ref == 'refs/heads/main'" : ""}"
   oidc {
     issuer_uri = "https://token.actions.githubusercontent.com"
   }
