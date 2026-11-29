@@ -91,3 +91,30 @@ moved {
   from = google_project_iam_member.migration_logs
   to   = google_project_iam_member.build_logs["migrate"]
 }
+
+# Every merge to main migrates: the deploy identity submits the migration build as the migration
+# identity and reads only the owner secret's version number, never its value.
+resource "google_project_iam_member" "deploy_builds" {
+  project = var.project_id
+  role    = "roles/cloudbuild.builds.editor"
+  member  = "serviceAccount:${google_service_account.deploy.email}"
+}
+
+resource "google_service_account_iam_member" "deploy_migrate" {
+  service_account_id = google_service_account.build["migrate"].name
+  role               = "roles/iam.serviceAccountUser"
+  member             = "serviceAccount:${google_service_account.deploy.email}"
+}
+
+resource "google_storage_bucket_iam_member" "deploy_migration_source" {
+  for_each = toset(["roles/storage.objectAdmin", "roles/storage.legacyBucketReader"])
+  bucket   = google_storage_bucket.build_source["migrate"].name
+  role     = each.key
+  member   = "serviceAccount:${google_service_account.deploy.email}"
+}
+
+resource "google_secret_manager_secret_iam_member" "deploy_owner_version" {
+  secret_id = "${local.name}-db-owner"
+  role      = "roles/secretmanager.viewer"
+  member    = "serviceAccount:${google_service_account.deploy.email}"
+}
