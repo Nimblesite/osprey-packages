@@ -110,8 +110,9 @@ module ListenerTests {
 
     fn repositoryRequests(port, edge) = {
         let root = "/v1/organizations/22222222-2222-4222-8222-222222222222/packages/33333333-3333-4333-8333-333333333333"
+        let candidatesPath = root + "/repository-candidates"
         let cookie = edge + "\r\nOrigin: https://packages.example.test\r\nCookie: __Host-registry=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-        let candidates = fetch(port, root + "/repository-candidates", cookie)
+        let candidates = fetch(port, candidatesPath, cookie)
         let resolved = fetch(port, root + "/source-resolutions?ref=tag:v1", cookie)
         checkAll("repository picker and source resolution HTTP contracts", [
                 startsWith(candidates, "200|no-store|application/json|https://packages.example.test|{\"repositories\":"),
@@ -122,8 +123,8 @@ module ListenerTests {
                 startsWith(fetch(port, root + "/source-resolutions?ref=tag:v2", cookie), "409|") && contains(fetch(port, root + "/source-resolutions?ref=tag:v2", cookie), "source.outside-branch"),
                 startsWith(fetch(port, root + "/source-resolutions?ref=tag:missing", cookie), "404|") && contains(fetch(port, root + "/source-resolutions?ref=tag:missing", cookie), "source.unknown-ref"),
                 startsWith(fetch(port, root + "/source-resolutions?ref=tag:HEAD", cookie), "400|") && contains(fetch(port, root + "/source-resolutions?ref=tag:HEAD", cookie), "repository.request"),
-                startsWith(fetch(port, root + "/repository-candidates", edge), "401|"),
-                startsWith(fetch(port, root + "/repository-candidates", edge + "\r\nCookie: __Host-registry=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"), "403|")
+                startsWith(fetch(port, candidatesPath, edge), "401|"),
+                startsWith(fetch(port, candidatesPath, edge + "\r\nCookie: __Host-registry=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"), "403|")
         ])
     }
 
@@ -201,13 +202,19 @@ module ListenerTests {
         ])
     }
 
-    fn live(source, session, exercise) = {
+    /// Two listeners on a random port pair; a pair another test still holds is retried on a fresh pair.
+    fn started(source, session, exercise, tries) = {
         let port = 20000 + random() % 15000
         let outcome = andThen(HostedService::config(source), fn(policy) => opened(policy, session, "127.0.0.1", port, port + 1, fn() => exercise(port)))
         match outcome {
-            Error { message } => check("two listeners start", "ready", message)
-            Success { value } => check("listeners finish the request sequence", 0, value)
+            Error { message } => if tries > 1 && startsWith(message, "hosted.") && endsWith(message, "-listener") { started(source, session, exercise, tries - 1) } else { outcome }
+            Success => outcome
         }
+    }
+
+    fn live(source, session, exercise) = match started(source, session, exercise, 4) {
+        Error { message } => check("two listeners start", "ready", message)
+        Success { value } => check("listeners finish the request sequence", 0, value)
     }
 
     fn refused(source) = match HostedService::config(source) {

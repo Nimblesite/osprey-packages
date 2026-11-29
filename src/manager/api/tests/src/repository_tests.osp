@@ -26,6 +26,9 @@ module RepositoryTests {
     let pkg = "33333333-3333-4333-8333-333333333333"
     let token = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
     let root = "/v1/organizations/${org}/packages/${pkg}"
+    let candidatesPath = root + "/repository-candidates"
+    let candidateMissing = "candidate-missing"
+    let candidateServer = "candidate-server"
 
     fn app() = ForgeGithub::App { id: "77", installation: "88", key: key }
     fn ok(body) = Success { value: Supabase::Reply { status: 200, body: body } }
@@ -60,7 +63,7 @@ module RepositoryTests {
     fn githubRead(path, variant) = if variant == "paged" { repositoryPages(path, 1) }
     else if variant == "paged-branches" { branchPages(path, 1) }
     else if path == "/installation/repositories?per_page=100&page=1" {
-        if variant == "candidate-missing" { status(404) } else if variant == "candidate-server" { status(500) }
+        if variant == candidateMissing { status(404) } else if variant == candidateServer { status(500) }
         else { ok("{\"total_count\":2,\"repositories\":[" + repo(4242, "net") + "," + repo(5252, "web") + "]}") }
     } else if path == "/repositories/4242/branches?per_page=100&page=1" { ok("[{\"name\":\"main\"},{\"name\":\"release/v1\"}]") }
     else { sourceRead(path, variant) }
@@ -111,13 +114,13 @@ module RepositoryTests {
         check("branch pagination count", 1000, length(branchNames))
         check("last bounded repository", "1000", (listGet(repositories, 999) ?: HostedRepositories::Candidate { id: "", fullName: "", defaultBranch: "", private: false }).id)
         check("last bounded branch", "release/10-99", listGet(branchNames, 999) ?: "")
-        check("missing installation mapping", ForgeGithub::refused, code(candidates("candidate-missing")))
-        check("failed installation mapping", ForgeGithub::unavailable, code(candidates("candidate-server")))
+        check("missing installation mapping", ForgeGithub::refused, code(candidates(candidateMissing)))
+        check("failed installation mapping", ForgeGithub::unavailable, code(candidates(candidateServer)))
         checkAll("installation and branch pagination stop at ten pages without an eleventh request", [
                 length(repositories) == 1000, (listGet(repositories, 999) ?: HostedRepositories::Candidate { id: "", fullName: "", defaultBranch: "", private: false }).id == "1000",
                 length(branchNames) == 1000, (listGet(branchNames, 999) ?: "") == "release/10-99",
-                code(candidates("candidate-missing")) == ForgeGithub::refused,
-                code(candidates("candidate-server")) == ForgeGithub::unavailable,
+                code(candidates(candidateMissing)) == ForgeGithub::refused,
+                code(candidates(candidateServer)) == ForgeGithub::unavailable,
                 HostedRepositories::errorStatus(ForgeGithub::refused) == 409
         ])
     }
@@ -128,7 +131,7 @@ module RepositoryTests {
                     HostedRepositories::Candidate { id: "5252", fullName: "atlas/web", defaultBranch: "main", private: false }
                 ] } }
         branches repository => if repository == "4242" { Success { value: ["main", "release/v1"] } } else { Error { message: HostedRepositories::unknownRepository } }
-        resolve repository branch kind name => if variant == "denied" { Error { message: HostedRepositories::publishRequired } }
+        resolve _repository _branch kind name => if variant == "denied" { Error { message: HostedRepositories::publishRequired } }
         else if name == "v2" { Error { message: HostedRepositories::outsideBranch } }
         else if name == "missing" { Error { message: HostedRepositories::unknownSource } }
         else { Success { value: HostedRepositories::Resolution { commit: if kind == "branch" { head } else { commit }, message: "Release source", author: "Ada", date: "2026-11-29T10:00:00Z" } } }
@@ -151,7 +154,7 @@ module RepositoryTests {
     }
 
     fn routes() = {
-        let listed = body(route("", root + "/repository-candidates"))
+        let listed = body(route("", candidatesPath))
         let resolved = body(route("", root + "/source-resolutions?ref=tag:v1"))
         check("scoped candidate response", "{\"repositories\":[{\"defaultBranch\":\"main\",\"fullName\":\"atlas/net\",\"id\":\"4242\",\"private\":false},{\"defaultBranch\":\"main\",\"fullName\":\"atlas/web\",\"id\":\"5252\",\"private\":false}]}", listed)
         check("scoped source response", "{\"author\":\"Ada\",\"commit\":\"${commit}\",\"date\":\"2026-11-29T10:00:00Z\",\"message\":\"Release source\"}", resolved)
@@ -170,9 +173,9 @@ module RepositoryTests {
 
     fn denials() = {
         let malformed = ["", "commit:abc", "commit:${repeat("A", 40) ?: ""}", "tag:", "tag:HEAD", "tag:-bad", "branch:a..b", "branch:.hidden", "branch:end.", "branch:a.lock", "branch:a b", "other:main"]
-        check("non-admin refusal", HostedRepositories::adminRequired, code(route("non-admin", root + "/repository-candidates")))
+        check("non-admin refusal", HostedRepositories::adminRequired, code(route("non-admin", candidatesPath)))
         checkAll("authorization and ref grammar fail before a source can escape", [
-                code(route("non-admin", root + "/repository-candidates")) == HostedRepositories::adminRequired,
+                code(route("non-admin", candidatesPath)) == HostedRepositories::adminRequired,
                 code(route("no-grant", root + "/source-resolutions?ref=commit:${commit}")) == HostedRepositories::publishRequired,
                 isEmpty(filterList(malformed, fn(ref) => code(route("", root + "/source-resolutions?ref=${ref}")) != HostedRepositories::badRequest)),
                 HostedRepositories::errorStatus(HostedRepositories::badRequest) == 400,
