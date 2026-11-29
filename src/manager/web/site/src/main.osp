@@ -10,7 +10,7 @@ fn catalog(origin) = {
     let form = "<form role=\"search\" method=\"get\" action=\"/\"><label for=\"q\">Search packages</label><div class=\"prose-search\"><input id=\"q\" name=\"q\" type=\"search\" placeholder=\"Package name or description\"${disabled}><button${disabled}>Search</button></div></form>"
     let navigation = if hosted { browseNav() } else { "" }
     let behavior = if hosted { catalogAdapter(origin) } else { "" }
-    Shell::withEscapedTitle("Osprey Packages", "<main><header class=\"prose-intro\"><h1>Osprey Packages</h1><p>The package registry for the Osprey language. Find libraries for your next project, see who published them, and download the source for a specific release.</p></header>${form}<section><h2>Browse packages</h2>${navigation}${notice}<div id=\"results\"></div>${behavior}</section></main>")
+    Shell::page("Osprey Packages", "The package registry for the Osprey language: find libraries, see who published them and download the source of a release.", "/", "<main><header class=\"prose-intro\"><h1>Osprey Packages</h1><p>The package registry for the Osprey language. Find libraries for your next project, see who published them, and download the source for a specific release.</p></header>${form}<section><h2>Browse packages</h2>${navigation}${notice}<div id=\"results\"></div>${behavior}</section></main>")
 }
 
 fn assetInputs(render) = render(trim(input()), trim(input()), trim(input()))
@@ -21,16 +21,18 @@ fn catalogAdapter(origin) = assetInputs(fn(adapter, host, guest) => {
         "<script type=\"module\" src=\"/${adapter}\" data-catalog=\"${origin}/v1/packages\" data-content=\"${content}\" data-host=\"/${host}\" data-guest=\"/${guest}\"></script>"
 })
 
-fn hostedPackage() = {
+/// A catalog page the browser fills in: the package and publisher pages GitHub Pages serves from
+/// 404.html (`path` is ""), and the publisher and tag directories at their own paths.
+fn hostedPage(title, description, path) = {
     let origin = trim(input())
     let adapter = catalogAdapter(origin)
-    Shell::withEscapedTitle("Package · Osprey Packages", "<main><p id=\"catalog-status\" class=\"prose-cover\" role=\"status\" data-error=\"The registry could not load this page.\">Loading packages…</p><div id=\"package-details\"></div>${adapter}</main>")
+    Shell::page("${title} · Osprey Packages", description, path, "<main><p id=\"catalog-status\" class=\"prose-cover\" role=\"status\" data-error=\"The registry could not load this page.\">Loading packages…</p><div id=\"package-details\"></div>${adapter}</main>")
 }
 
 fn sessionData(origin) = "<div data-session-url=\"${origin}/v1/auth/session\" data-logout-url=\"${origin}/v1/auth/logout\" data-error=\"The registry could not verify your session. Reload to retry.\" data-active=\"Signed in. Publication requires a package grant and signature.\" data-logout-error=\"Could not sign out. Try again.\" data-signed-out=\"Signed out.\" data-passkey-options=\"${origin}/v1/auth/passkey/options\" data-passkey-verify=\"${origin}/v1/auth/passkey/verify\" data-passkey-error=\"Passkey sign-in did not complete. Sign in with GitHub instead.\">"
 
 fn publisherAccount(origin) = if origin == "" {
-    "<p role=\"status\">Hosted releases are unavailable.</p><a href=\"/publishing/\">Publish to a folder registry</a>"
+    "<p role=\"status\">Hosted releases are unavailable.</p><a href=\"/publishing/\">Read the publishing guide</a>"
 } else { join([
             sessionData(origin),
             "<p role=\"status\">Checking your registry session…</p><button hidden type=\"button\" class=\"prose-download prose-passkey\" data-passkey>Sign in with a passkey</button><a hidden class=\"prose-secondary\" href=\"${origin}/v1/auth/github/start\">Sign in with GitHub</a>",
@@ -51,7 +53,7 @@ fn githubAction(origin, label) = if origin == "" { "<p role=\"status\">Sign-in i
 else { "<a class=\"prose-auth-action prose-auth-primary\" href=\"${origin}/v1/auth/github/start\">${githubIcon}${label}</a>" }
 
 /// One auth screen: the brand panel beside the action panel, then the links to the other two screens.
-fn authScreen(title, welcome, promise, lead, actions, links) = Shell::withEscapedTitle("${title} · Osprey Packages", join([
+fn authScreen(title, path, welcome, promise, lead, actions, links) = Shell::page("${title} · Osprey Packages", lead, path, join([
             "<main><div class=\"prose-auth\"><aside class=\"prose-auth-art\"><img src=\"/registry-mark.svg?v=b3839fb6decc\" width=\"72\" height=\"72\" alt=\"\"><h2>${welcome}</h2><p>${promise}</p></aside>",
             "<section class=\"prose-auth-form\"><h1>${title}</h1><p>${lead}</p>${actions}<nav class=\"prose-auth-links\" aria-label=\"Account\">${links}</nav></section></div></main>"], ""))
 
@@ -64,13 +66,13 @@ let recoverLink = "<a href=\"/recover/\">Lost your passkey?</a>"
 fn signIn() = {
     let origin = trim(input())
     let script = if origin == "" { "" } else { "<script type=\"module\" src=\"/${trim(input())}\"></script>" }
-    authScreen("Sign in", "Welcome back.", "Your packages and publishers, behind one secure sign-in.", "Use your passkey, or sign in with GitHub.", authPanel(origin) + script, registerLink + recoverLink)
+    authScreen("Sign in", "/signin/", "Welcome back.", "Your packages and publishers, behind one secure sign-in.", "Use your passkey, or sign in with GitHub.", authPanel(origin) + script, registerLink + recoverLink)
 }
 
-fn register() = authScreen("Create your account", "Publish with Osprey.", "Share your libraries with every Osprey project.", "Your GitHub account creates your registry account. No password to choose, nothing new to remember.",
+fn register() = authScreen("Create your account", "/register/", "Publish with Osprey.", "Share your libraries with every Osprey project.", "Your GitHub account creates your registry account. No password to choose, nothing new to remember.",
     "<ol class=\"prose-auth-steps\"><li>Continue with GitHub</li><li>Sign in here from then on</li><li>Release your first package</li></ol>" + githubAction(trim(input()), "Continue with GitHub"), signInLink + recoverLink)
 
-fn recover() = authScreen("Lost your passkey?", "No passwords here.", "Nothing to forget, nothing to leak.", "The registry never stores a password, so there is none to reset. Sign in with GitHub to get back into your account.",
+fn recover() = authScreen("Lost your passkey?", "/recover/", "No passwords here.", "Nothing to forget, nothing to leak.", "The registry never stores a password, so there is none to reset. Sign in with GitHub to get back into your account.",
     githubAction(trim(input()), "Sign in with GitHub"), signInLink + registerLink)
 
 fn receiptForm() = join([
@@ -86,7 +88,7 @@ fn releasePage() = {
             let cover = "<header class=\"prose-cover\"><a href=\"/\">Browse packages</a><h1>Release a package</h1><p>Publish a release from a commit in your package’s linked repository.</p></header>"
             let steps = "<section class=\"prose-releases\"><h2>Publisher account</h2><p>Use the account with publishing permission for this package.</p>${publisherAccount(origin)}</section><aside class=\"prose-facts\"><h2>What you’ll need</h2><ol><li>A package with a linked repository</li><li>The commit you want to release</li><li>Your signing credential to authorize the submission</li></ol></aside>"
             let receipt = if origin == "" { "" } else { receiptForm() }
-            Shell::withEscapedTitle("Release a package · Osprey Packages", "<main>${cover}${form}<div class=\"prose-columns\">${steps}</div>${receipt}</main>")
+            Shell::page("Release a package · Osprey Packages", "Publish a release of an Osprey package from a commit in its linked repository.", "/release/", "<main>${cover}${form}<div class=\"prose-columns\">${steps}</div>${receipt}</main>")
     })
 }
 
@@ -120,7 +122,9 @@ fn page() = {
             "signin" => signIn()
             "register" => register()
             "recover" => recover()
-            "hosted-package" => hostedPackage()
+            "hosted-package" => hostedPage("Package", "An Osprey package: its releases, publishers, license and security warnings.", "")
+            "publishers" => hostedPage("Publishers", "Everyone who has published an Osprey package, with their releases.", "/publishers/")
+            "tags" => hostedPage("Tags", "Osprey packages grouped by tag.", "/tags/")
             "catalog-endpoint" => {
                 let path = input()
                 CatalogReply::endpoint(path, trim(input()) == "detail")

@@ -30,7 +30,31 @@ const cases = [
 ];
 
 // GitHub Pages answers a path it has no file for with 404.html and status 404; the index pages are 200.
-const pagesStatuses = [['/', 200], ['/publishers/', 200], ['/tags/', 200], ['/packages/@demo/one/', 404], ['/no-such-page/', 404]];
+const pagesStatuses = [['/', 200, 'Osprey Packages'], ['/publishers/', 200, 'Publishers · Osprey Packages'], ['/tags/', 200, 'Tags · Osprey Packages'],
+  ['/packages/@demo/one/', 404, 'Package · Osprey Packages'], ['/no-such-page/', 404, 'Package · Osprey Packages'],
+  ['/guide/', 200, 'Package guide · Osprey Packages'], ['/publishing/', 200, 'Publishing guide · Osprey Packages'], ['/release/', 200, 'Release a package · Osprey Packages'],
+  ['/signin/', 200, 'Sign in · Osprey Packages'], ['/register/', 200, 'Create your account · Osprey Packages'], ['/recover/', 200, 'Lost your passkey? · Osprey Packages']];
+const site = 'https://packages.ospreylang.dev';
+const canonical = Object.fromEntries(['/', '/publishers/', '/tags/', '/guide/', '/publishing/', '/release/', '/signin/', '/register/', '/recover/'].map(path => [path, site + path]));
+
+// The guides are for hosted-registry visitors: the installed client against this registry, releases through /release/.
+async function checkGuides(page, website) {
+  await page.goto(website + '/guide/');
+  const guide = await page.locator('main').innerText();
+  for (const text of ['Install Osprey', 'osprey-pkg', 'add @osprey/json --registry https://packages-api.ospreylang.dev', 'fetch --registry https://packages-api.ospreylang.dev', 'verify --offline'])
+    assert.ok(guide.includes(text), `guide names ${text}`);
+  await page.goto(website + '/publishing/');
+  const publishing = await page.locator('main').innerText();
+  assert.equal(await page.locator('main').getByRole('link', {name:'Release a package', exact:true}).getAttribute('href'), '/release/');
+  for (const text of ['40-character commit hash', 'license = "MIT"', 'summary =', 'keywords =', 'up to twelve tags'])
+    assert.ok(publishing.includes(text), `publishing guide names ${text}`);
+  assert.ok(guide.includes('audit status unverified') && guide.includes('nobody has vouched for it'), 'guide explains audit unverified');
+  for (const text of [guide, publishing]) for (const stale of ['127.0.0.1', 'make registry-serve', './target/osprey-pkg', 'in development'])
+    assert.ok(!text.includes(stale), `guides drop ${stale}`);
+  const primary = page.locator('.prose-desktop-nav');
+  assert.equal(await primary.getByRole('link', {name:'Package guide'}).getAttribute('href'), '/guide/');
+  assert.equal(await primary.getByRole('link', {name:'Publishing guide'}).getAttribute('href'), '/publishing/');
+}
 
 // One API route serves every case; `current` holds the reply the case under test wants.
 async function checkCase({page, website}, current, [visit, read, reply, expected]) {
@@ -43,6 +67,9 @@ async function checkCase({page, website}, current, [visit, read, reply, expected
   assert.deepEqual(current.requested, [read], `${visit} reads ${read}`);
   const results = page.locator('#package-details, #results').first();
   assert.equal(await results.evaluate(node => node.childElementCount), 0, `${visit} shows no stale results`);
+  // Only a missing page leaves the search index; a busy or failed read stays indexable.
+  const robots = await page.locator('meta[name=robots]').evaluateAll(nodes => nodes.map(node => node.content));
+  assert.deepEqual(robots, expected === 'Page not found.' ? ['noindex'] : [], `${visit} ${JSON.stringify(reply)} robots`);
 }
 
 const checkHostedCatalog = browser => withHostedPage(browser, async fixture => {
@@ -54,7 +81,16 @@ const checkHostedCatalog = browser => withHostedPage(browser, async fixture => {
     const headers = {'access-control-allow-origin':website, 'access-control-expose-headers':'Retry-After', ...current.reply.headers};
     return route.fulfill({status:current.reply.status, headers, contentType:'application/json', body:current.reply.body ?? '{"code":"x"}'});
   });
-  for (const [visit, status] of pagesStatuses) assert.equal((await page.goto(website + visit)).status(), status, visit);
+  // The API refuses the connection here, so the bridge leaves each static page's own head untouched.
+  current.reply = 'abort';
+  for (const [visit, status, title] of pagesStatuses) {
+    assert.equal((await page.goto(website + visit, {waitUntil:'domcontentloaded'})).status(), status, visit);
+    assert.equal(await page.title(), title, `${visit} title`);
+    const link = await page.locator('link[rel=canonical]').evaluateAll(nodes => nodes.map(node => node.href));
+    assert.deepEqual(link, canonical[visit] ? [canonical[visit]] : [], `${visit} canonical`);
+    assert.equal(await page.locator('meta[name=description]').count(), 1, `${visit} description`);
+  }
+  await checkGuides(page, website);
   for (const testCase of cases) await checkCase(fixture, current, testCase);
 });
 

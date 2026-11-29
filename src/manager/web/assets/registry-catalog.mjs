@@ -34,10 +34,18 @@ try {
   const [code, retryAfter, body] = await reply(endpoint);
   const out = await guest(wasm, runModule, ['catalog-reply', location.pathname, oneLine(field?.value ?? ''), binding.dataset.content, kind, code, retryAfter, oneLine(body)]);
   const split = out.indexOf('\n');
-  const [target, text] = [out.slice(0, split), out.slice(split + 1)];
+  const [target, canonical, robots] = out.slice(0, split).split('\t');
+  if (robots) document.head.append(Object.assign(document.createElement('meta'), {name:'robots', content:robots}));
+  const text = out.slice(split + 1);
   if (target === 'html') {
     results.innerHTML = text;
     status.textContent = '';
+    const heading = results.querySelector('h1');
+    if (heading && kind === 'detail') document.title = `${heading.textContent} · Osprey Packages`;
+    if (canonical) {
+      const link = document.querySelector('link[rel=canonical]') ?? document.head.appendChild(Object.assign(document.createElement('link'), {rel:'canonical'}));
+      link.href = canonical;
+    }
     if (location.hash) document.getElementById(location.hash.slice(1))?.scrollIntoView();
   } else {
     results.replaceChildren();

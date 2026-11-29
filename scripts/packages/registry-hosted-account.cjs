@@ -39,8 +39,14 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
     await page.getByRole('heading', {name:'Tags', exact:true}).waitFor();
     await page.getByText('No tags have five packages yet.').waitFor();
     assert.equal(await page.getByRole('link', {name:'graphics', exact:true}).count(), 0);
+    assert.equal(await page.title(), 'Tags · Osprey Packages');
+    assert.deepEqual(await page.locator('link[rel=canonical]').evaluateAll(nodes => nodes.map(node => node.href)), ['https://packages.ospreylang.dev/tags/']);
     await page.goto(website + '/tags/graphics/');
     await page.getByRole('heading', {name:'Tag not found'}).waitFor();
+    assert.equal(await page.title(), 'Tag not found · Osprey Packages');
+    assert.equal(await page.locator('meta[name=robots]').getAttribute('content'), 'noindex');
+    assert.equal(await page.getByRole('link', {name:'Search packages', exact:true}).getAttribute('href'), '/');
+    assert.equal(await page.getByRole('link', {name:'package guide', exact:true}).getAttribute('href'), '/guide/');
     await page.goto(website);
     await page.getByRole('navigation', {name:'Browse packages'}).getByRole('link', {name:'By publisher'}).click();
     await page.getByRole('heading', {name:'Publishers'}).waitFor();
@@ -191,6 +197,10 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
   await page.getByRole('link', {name:entry.key}).click();
   assert.equal(new URL(page.url()).pathname, '/packages/@atlas/net/');
   await page.getByText('Network access', {exact:true}).waitFor();
+  // Each rendered package page is its own document: its title, canonical URL and indexable state.
+  assert.equal(await page.title(), '@atlas/net · Osprey Packages');
+  assert.equal(await page.locator('link[rel=canonical]').getAttribute('href'), 'https://packages.ospreylang.dev/packages/@atlas/net/');
+  assert.equal(await page.locator('meta[name=robots]').count(), 0);
   assert.deepEqual(await page.locator('#package-details .prose-cover').boundingBox(), homePanel);
   const metadata = page.locator('.prose-facts');
   assert.equal(await metadata.locator('.prose-license').textContent({timeout:2000}), 'MIT');
