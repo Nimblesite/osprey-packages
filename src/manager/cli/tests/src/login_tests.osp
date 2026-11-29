@@ -45,6 +45,7 @@ module LoginTests {
     fn okReply(body) = Host::Reply { status: 200, etag: "", body: body }
     fn goodReply() = okReply("{\"accessToken\":\"${token}\",\"expiresAt\":\"${expiry}\"}")
 
+    /// The healthy macOS scene: every host command succeeds.
     fn healthy() = Scene { system: mac, entropy: Host::Run { status: 0, stdout: odText(), stderr: "" }, browser: 0, store: 0, callback: goodCallback(), reply: goodReply() }
 
     fn answer(h: Scene, command) = if startsWith(command, "od ") { h.entropy }
@@ -76,7 +77,10 @@ module LoginTests {
 
     fn line(r: Run, i) = Fixture::line(r.report, i)
     fn stores(r: Run) = filterList(r.ran, fn(c) => contains(c, "security -i") || contains(c, "secret-tool"))
-    fn refusedWith(r, code) = r.report.status == 1 && line(r, 0) == code && isEmpty(stores(r))
+    /// The run reported `status` with `code` on its first line.
+    fn failed(r, status, code) = r.report.status == status && line(r, 0) == code
+    /// The run refused with `code` and stored nothing.
+    fn refusedWith(r, code) = failed(r, 1, code) && isEmpty(stores(r))
 
     /// The RFC 7636 appendix B vector.
     fn challenge() = check("login: S256 challenge of the RFC 7636 vector", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", Login::challengeOf("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"))
@@ -101,9 +105,15 @@ module LoginTests {
         ])
     }
 
+    /// `login` on the healthy macOS scene with `change` applied.
+    fn loginOn(change) = {
+        let base = healthy()
+        login(change(base))
+    }
+
     /// Linux opens with xdg-open and files the token through secret-tool on standard input.
     fn linuxStore() = {
-        let r = login(Scene { system: linux, entropy: healthy().entropy, browser: 0, store: 0, callback: goodCallback(), reply: goodReply() })
+        let r = loginOn(fn(base) => base { system: linux })
         checkAll("login on Linux uses xdg-open and the Secret Service", [
                 r.report.status == 0,
                 listContains(r.ran, "xdg-open ${Host::shellWord(startUrl())}"),
@@ -111,7 +121,7 @@ module LoginTests {
         ])
     }
 
-    fn withCallback(callback) = login(Scene { system: mac, entropy: healthy().entropy, browser: 0, store: 0, callback: callback, reply: goodReply() })
+    fn withCallback(callback) = loginOn(fn(base) => base { callback: callback })
 
     /// A callback this attempt did not start never reaches the token endpoint.
     fn badCallbacks() = {
@@ -138,7 +148,7 @@ module LoginTests {
         ])
     }
 
-    fn withReply(reply) = login(Scene { system: mac, entropy: healthy().entropy, browser: 0, store: 0, callback: goodCallback(), reply: reply })
+    fn withReply(reply) = loginOn(fn(base) => base { reply: reply })
 
     /// A refused or partial token reply stores nothing.
     fn badReplies() = checkAll("a refused or partial token reply stores nothing", [
@@ -155,15 +165,15 @@ module LoginTests {
 
     /// Failed entropy opens nothing; a failed browser waits for nothing; a failed store reports it.
     fn hostFailures() = {
-        let noEntropy = login(Scene { system: mac, entropy: Host::Run { status: 1, stdout: "", stderr: "denied" }, browser: 0, store: 0, callback: goodCallback(), reply: goodReply() })
-        let short = login(Scene { system: mac, entropy: Host::Run { status: 0, stdout: " 00 01\n", stderr: "" }, browser: 0, store: 0, callback: goodCallback(), reply: goodReply() })
-        let noBrowser = login(Scene { system: mac, entropy: healthy().entropy, browser: 1, store: 0, callback: goodCallback(), reply: goodReply() })
-        let noStore = login(Scene { system: mac, entropy: healthy().entropy, browser: 0, store: 1, callback: goodCallback(), reply: goodReply() })
+        let noEntropy = loginOn(fn(base) => base { entropy: Host::Run { status: 1, stdout: "", stderr: "denied" } })
+        let short = loginOn(fn(base) => base { entropy: Host::Run { status: 0, stdout: " 00 01\n", stderr: "" } })
+        let noBrowser = loginOn(fn(base) => base { browser: 1 })
+        let noStore = loginOn(fn(base) => base { store: 1 })
         checkAll("host failures fail closed", [
-                noEntropy.report.status == 1 && line(noEntropy, 0) == "auth.cli-entropy" && length(noEntropy.ran) == 1,
-                short.report.status == 1 && line(short, 0) == "auth.cli-entropy" && isEmpty(short.posted),
+                failed(noEntropy, 1, "auth.cli-entropy") && length(noEntropy.ran) == 1,
+                failed(short, 1, "auth.cli-entropy") && isEmpty(short.posted),
                 refusedWith(noBrowser, "auth.cli-browser") && isEmpty(noBrowser.posted),
-                noStore.report.status == 1 && line(noStore, 0) == "auth.cli-store" && length(noStore.posted) == 1
+                failed(noStore, 1, "auth.cli-store") && length(noStore.posted) == 1
         ])
     }
 
@@ -175,7 +185,7 @@ module LoginTests {
                 fallback.report.status == 0,
                 line(fallback, 0) == "logged in to ${Login::defaultOrigin}",
                 startsWith(listGet(fallback.posted, 0) ?: "", "${Login::defaultOrigin}/v1/auth/cli/token|"),
-                bogus.report.status == 2 && line(bogus, 0) == "login.usage" && isEmpty(bogus.ran)
+                failed(bogus, 2, "login.usage") && isEmpty(bogus.ran)
         ])
     }
 

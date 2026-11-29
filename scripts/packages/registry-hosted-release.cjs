@@ -1,7 +1,7 @@
 // Chromium journey through the account-driven publisher, package and release console. The guest
 // builds every request; these mocks assert methods, paths, canonical bodies and CSRF on each mutation.
 const assert = require('node:assert/strict');
-const { withHostedPage } = require('./registry-browser-fixture.cjs');
+const { withHostedPage, open, follow, followTo, fill, fitsViewport } = require('./registry-browser-fixture.cjs');
 
 const csrfToken = 'sha256:' + 'd'.repeat(64);
 const org = '22222222-2222-4222-8222-222222222222';
@@ -125,21 +125,34 @@ async function submit(page, action, button) {
   await form.getByRole('button', {name:button, exact:true}).click();
 }
 
+// Submit the console form `action` and wait until the browser reaches `website` + `landed`.
+async function submitAndLand(page, website, action, button, landed) {
+  await submit(page, action, button);
+  await page.waitForURL(website + landed);
+}
+
+// Submit the console form `action`, wait for the page it lands on, and check the request it sent.
+async function submitTo(page, state, website, action, button, landed, method, path, body) {
+  await submitAndLand(page, website, action, button, landed);
+  lastCall(state, method, path, body);
+}
+
+// Invite `login` from the publisher settings and wait for the console's `answer`.
+async function invite(page, login, answer) {
+  await fill(page, 'GitHub login', login);
+  await submit(page, 'invite', 'Invite member');
+  await page.getByText(answer, {exact:true}).waitFor();
+}
+
 async function createJourney(page, state, website) {
-  await page.goto(website + '/packages/mine/');
-  await page.getByRole('heading', {name:'Your packages', exact:true}).waitFor();
-  await page.getByRole('link', {name:'Publish a package', exact:true}).click();
-  await page.waitForURL(website + '/publishers/new/?next=package');
-  await page.getByLabel('Handle', {exact:true}).fill('acme');
-  await page.getByLabel('Display name', {exact:true}).fill('Acme');
-  await submit(page, 'publisher-create', 'Create publisher');
-  await page.waitForURL(website + '/publishers/acme/packages/new/');
-  lastCall(state, 'POST', '/v1/organizations', '{"handle":"acme","name":"Acme"}');
+  await open(page, website, '/packages/mine/', 'Your packages');
+  await followTo(page, 'link', 'Publish a package', website + '/publishers/new/?next=package');
+  await fill(page, 'Handle', 'acme');
+  await fill(page, 'Display name', 'Acme');
+  await submitTo(page, state, website, 'publisher-create', 'Create publisher', '/publishers/acme/packages/new/', 'POST', '/v1/organizations', '{"handle":"acme","name":"Acme"}');
   await page.getByRole('heading', {name:'Create a package', exact:true}).waitFor();
-  await page.getByLabel('Package name', {exact:true}).fill('net');
-  await submit(page, 'package-create', 'Create package');
-  await page.waitForURL(website + packagePath + '/settings/');
-  lastCall(state, 'POST', `/v1/organizations/${org}/packages`, '{"name":"net"}');
+  await fill(page, 'Package name', 'net');
+  await submitTo(page, state, website, 'package-create', 'Create package', packagePath + '/settings/', 'POST', `/v1/organizations/${org}/packages`, '{"name":"net"}');
 }
 
 async function linkRepository(page, state, website) {
@@ -148,31 +161,26 @@ async function linkRepository(page, state, website) {
   await page.getByLabel('Repository', {exact:true}).selectOption({label:'acme/net'});
   await page.getByLabel('Release branch', {exact:true}).waitFor();
   assert.equal(await page.getByLabel('Release branch', {exact:true}).inputValue(), 'main');
-  await page.getByLabel('Subdirectory', {exact:true}).fill('packages/net');
-  await submit(page, 'repository-link', 'Link repository');
-  await page.waitForURL(website + packagePath + '/release/');
-  lastCall(state, 'POST', `/v1/packages/${pkg}/repository`, '{"branch":"main","repositoryId":"4242","subdirectory":"packages/net"}');
+  await fill(page, 'Subdirectory', 'packages/net');
+  await submitTo(page, state, website, 'repository-link', 'Link repository', packagePath + '/release/', 'POST', `/v1/packages/${pkg}/repository`, '{"branch":"main","repositoryId":"4242","subdirectory":"packages/net"}');
 }
 
 async function releaseLatest(page, state, website) {
   await page.getByRole('button', {name:'Release latest from main', exact:true}).waitFor();
   assert.equal(await page.getByRole('button', {name:'Request release', exact:true}).isDisabled(), true);
   assert.equal(await page.getByText('Resolve a source to enable release.').isVisible(), true);
-  await page.getByRole('button', {name:'Release latest from main', exact:true}).click();
-  await page.getByRole('heading', {name:'Resolved commit', exact:true}).waitFor();
+  await follow(page, 'button', 'Release latest from main', 'Resolved commit');
   assert.equal(await page.locator('.console-resolution ready').count(), 0);
   assert.match(await page.locator('.console-resolution').innerText(), /Network tools <ready>/);
   assert.equal(await page.getByLabel('Version', {exact:true}).inputValue(), 'e1.r1');
-  await submit(page, 'release', 'Request release');
-  await page.waitForURL(website + packagePath + '/');
-  lastCall(state, 'POST', `/v1/packages/${pkg}/releases`, `{"commit":"${commit}","epoch":1,"ordinal":1}`);
+  await submitTo(page, state, website, 'release', 'Request release', packagePath + '/', 'POST', `/v1/packages/${pkg}/releases`, `{"commit":"${commit}","epoch":1,"ordinal":1}`);
   await page.getByRole('heading', {name:'@acme/net', exact:true}).waitFor();
 }
 
 async function outsideBranch(page, state, website) {
   await page.goto(website + packagePath + '/release/');
   await page.getByRole('radio', {name:'Tag', exact:true}).check();
-  await page.getByLabel('Source value', {exact:true}).fill('v1.0.0');
+  await fill(page, 'Source value', 'v1.0.0');
   state.override = {status:409, body:{code:'source.outside-branch'}};
   await submit(page, 'resolve', 'Resolve');
   await page.getByText('That tag/commit is not on the release branch main.', {exact:true}).waitFor();
@@ -181,30 +189,25 @@ async function outsideBranch(page, state, website) {
 
 async function publisherSwitcher(page, state, website) {
   state.organizations.push({id:otherOrg, handle:'atlas', name:'Atlas'});
-  await page.goto(website + '/publishers/mine/');
-  await page.getByRole('heading', {name:'@atlas', exact:true}).waitFor();
+  await open(page, website, '/publishers/mine/', '@atlas');
   const headings = await page.locator('.console-card h2').allTextContents();
   assert.deepEqual(headings.slice(0, 2), ['@acme', '@atlas']);
   await page.locator('nav[aria-label="@atlas actions"]').getByRole('link', {name:'Settings'}).click();
   await page.getByRole('heading', {name:'@atlas settings', exact:true}).waitFor();
-  await page.goto(website + '/publishers/mine/');
-  await page.getByRole('heading', {name:'@atlas', exact:true}).waitFor();
+  await open(page, website, '/publishers/mine/', '@atlas');
   assert.equal((await page.locator('.console-card h2').allTextContents())[0], '@atlas');
 }
 
 async function publisherControls(page, state, website) {
   state.members = [{id:member, githubLogin:'ada', role:'custodian', state:'active'},
     {id:otherMember, githubLogin:'octocat', role:'member', state:'active'}];
-  await page.goto(website + '/publishers/acme/settings/');
-  await page.getByRole('heading', {name:'@acme settings', exact:true}).waitFor();
-  await page.getByLabel('Display name', {exact:true}).fill('Acme Labs');
-  await page.getByLabel('Description', {exact:true}).fill('Networking tools');
+  await open(page, website, '/publishers/acme/settings/', '@acme settings');
+  await fill(page, 'Display name', 'Acme Labs');
+  await fill(page, 'Description', 'Networking tools');
   await submit(page, 'publisher-edit', 'Save publisher');
   await page.getByText('Publisher settings saved.', {exact:true}).waitFor().catch(async error => { console.error(await page.locator('main').innerText(), state.calls); throw error; });
   lastCall(state, 'PATCH', `/v1/organizations/${org}`, '{"description":"Networking tools","name":"Acme Labs"}');
-  await page.getByLabel('GitHub login', {exact:true}).fill('newcat');
-  await submit(page, 'invite', 'Invite member');
-  await page.getByText('Invitation sent.', {exact:true}).waitFor();
+  await invite(page, 'newcat', 'Invitation sent.');
   lastCall(state, 'POST', `/v1/organizations/${org}/invitations`, '{"githubLogin":"newcat"}');
 }
 
@@ -220,9 +223,7 @@ async function memberControls(page, state) {
   await page.getByText('A publisher must keep at least one custodian. Hand over custodianship first.', {exact:true}).waitFor();
   lastCall(state, 'POST', `/v1/organizations/${org}/memberships/${member}/revoke`);
   state.override = {status:403, body:{code:'organization.not-custodian'}};
-  await page.getByLabel('GitHub login', {exact:true}).fill('newcat');
-  await submit(page, 'invite', 'Invite member');
-  await page.getByText('Only a publisher custodian can manage members.', {exact:true}).waitFor();
+  await invite(page, 'newcat', 'Only a publisher custodian can manage members.');
 }
 
 async function permissionControls(page, state) {
@@ -261,7 +262,7 @@ async function checkControls(page) {
     assert.equal(await select.evaluate(node => getComputedStyle(node).appearance), 'none');
     assert.ok((await select.boundingBox()).height >= 44);
     assert.match(await page.locator('h1').evaluate(node => getComputedStyle(node).fontFamily), /Georgia/);
-    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    assert.equal(await fitsViewport(page), true);
   }
   await page.setViewportSize(size);
 }
@@ -289,4 +290,4 @@ const checkHostedRelease = browser => withHostedPage(browser, async ({page, webs
   assert.deepEqual(failures, []);
 });
 
-module.exports = { checkHostedRelease, submit };
+module.exports = { checkHostedRelease, submit, submitAndLand };

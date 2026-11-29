@@ -87,12 +87,16 @@ module PublisherSigning {
 
     fn text(doc, key) = JsonRead::textOf(doc, key)
 
-    fn enrollmentChecked(s: Signer, c: Credential) = {
-        use challenge <- andThen(WebAuthn::challengeOf(c.client))
-        use _client <- andThen(WebAuthn::clientData(c.client, WebAuthn::createType, challenge, s.origin))
-        use data <- andThen(WebAuthn::authenticatorData(c.auth, s.rpId, true))
-        if WebAuthn::p256Key(c.key) && WebAuthn::attests(data, c.id, c.key) { Success { value: challenge } } else { no(refused) }
-    }
+    /// The verified challenge, client data and authenticator data of one ceremony.
+    type Ceremony = { challenge: string, client: List<int>, data: List<int> }
+
+    /// The ceremony of `kind` (creation or get) whose authenticator data is checked for `up` user presence.
+    fn ceremony(s: Signer, c: Credential, kind, up) = andThen(WebAuthn::challengeOf(c.client), fn(challenge) =>
+        andThen(WebAuthn::clientData(c.client, kind, challenge, s.origin), fn(client) =>
+            andThen(WebAuthn::authenticatorData(c.auth, s.rpId, up), fn(data) => Success { value: Ceremony { challenge: challenge, client: client, data: data } })))
+
+    fn enrollmentChecked(s, c) = andThen(ceremony(s, c, WebAuthn::createType, true), fn(checked) =>
+        if WebAuthn::p256Key(c.key) && WebAuthn::attests(checked.data, c.id, c.key) { Success { value: checked.challenge } } else { no(refused) })
 
     /// `{"id"}` of the row routine `name` recorded, or the refusal.
     fn recorded(s: Signer, name, casts, values) = andThen(s.call(name, casts, values), fn(row) =>
@@ -131,12 +135,8 @@ module PublisherSigning {
     }
 
     /// The challenge an assertion signed once its client data, authenticator data and signature by `key` verify.
-    fn assertionChecked(s: Signer, c: Credential, key) = {
-        use challenge <- andThen(WebAuthn::challengeOf(c.client))
-        use client <- andThen(WebAuthn::clientData(c.client, WebAuthn::getType, challenge, s.origin))
-        use data <- andThen(WebAuthn::authenticatorData(c.auth, s.rpId, false))
-        if key != "" && s.verify(key, WebAuthn::signedBytes(data, client), c.sig) { Success { value: challenge } } else { no(refused) }
-    }
+    fn assertionChecked(s, c, key) = andThen(ceremony(s, c, WebAuthn::getType, false), fn(checked) =>
+        if key != "" && s.verify(key, WebAuthn::signedBytes(checked.data, checked.client), c.sig) { Success { value: checked.challenge } } else { no(refused) })
 
     fn authorize(s, intent, body) = {
         use c <- andThen(credentialOf(body))
@@ -152,9 +152,10 @@ module PublisherSigning {
     else if releaseAction(path, authorizationsSuffix) { authorize(s, intentOf(path), body) }
     else { no(badRequest) }
 
-    fn names(signed, doc) = text(signed, "intent") == text(doc, "id") && foldList(["packageId", "repositoryId", "branch", "subdirectory", "commit"], true,
-        fn(ok, key) => ok && text(signed, key) == text(doc, key))
-    && toString(JsonRead::number(JsonRead::field(signed, "epoch"))) == text(doc, "epoch") && toString(JsonRead::number(JsonRead::field(signed, "ordinal"))) == text(doc, "ordinal")
+    /// The signed payload names exactly this intent: every text member agrees, and so do its two numbers as text.
+    fn names(signed, doc) = text(signed, "intent") == text(doc, "id")
+    && foldList(["packageId", "repositoryId", "branch", "subdirectory", "commit"], true, fn(ok, key) => ok && text(signed, key) == text(doc, key))
+    && foldList(["epoch", "ordinal"], true, fn(ok, key) => ok && AuthText::number(signed, key) == text(doc, key))
 
     /// The collector's own check of a recorded release signature [PACKAGE-HOSTED-PUBLISH-FLOW], independent of
     /// the API that stored it: the signed payload names exactly this intent, the recorded challenge commits to

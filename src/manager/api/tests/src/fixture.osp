@@ -1,5 +1,6 @@
 namespace registry_api_tests;
 import registry_host::Host
+import registry_api::Supabase
 import registry::Governance
 import registry::GovernanceTransitions
 import registry::Maybe
@@ -9,11 +10,45 @@ import registry::Names
 /// mint `HostVerified` proofs. The governance model consumes already-verified
 /// proofs and never verifies signatures itself; this mint stands in for the
 /// host's actual WebAuthn/DSSE boundary exactly as [PACKAGE-HOSTED-AUTH]
-/// defines it, so no test pretends verification happened.
+/// defines it, so no test pretends verification happened. Process and provider
+/// stand-ins shared by the suites live here too.
 module Fixture {
-    /// Supply a fixed UTC clock and refuse other process operations.
-    export fn clock(seconds) = handler Host::Process {
-        run command => Host::Run { status: if command == "date -u +%s" { 0 } else { 1 }, stdout: toString(seconds), stderr: "" }
+    /// Supply a fixed UTC clock whose `date` answers with `status`, and refuse other process operations.
+    export fn clock(seconds, status) = handler Host::Process {
+        run command => Host::Run { status: if command == "date -u +%s" { status } else { 1 }, stdout: toString(seconds), stderr: "" }
+    }
+
+    /// A provider reply: `status` carrying `body`.
+    export fn reply(status, body) = Success { value: Supabase::Reply { status: status, body: body } }
+
+    /// A 200 reply carrying `body`.
+    export fn ok(body) = reply(200, body)
+
+    /// An empty-bodied reply carrying only `status`.
+    export fn status(code) = reply(code, "{}")
+
+    /// `run(client)` on a client for the listener on `port`, closed afterwards; a client that cannot
+    /// be created fails the `ready` check instead.
+    export fn withClient(port, ready, run) = match httpCreateClient("http://127.0.0.1:${port}", 5000) {
+        Error { message } => check(ready, "ready", message)
+        Success { value } => {
+            let result = run(value)
+            let _closed = httpCloseClient(value)
+            result
+        }
+    }
+
+    /// `view` of a response, released afterwards.
+    export fn released(response, view) = {
+        let result = view(response)
+        let _released = httpResponseFree(response)
+        result
+    }
+
+    /// `view` of one POST's response; `failed` when the request itself fails.
+    export fn posted(client, path, headers, body, view, failed) = match httpPostResponse(client, path, body, headers) {
+        Error => failed
+        Success { value } => released(value, view)
     }
 
     /// Two organizations so one leaf name can live in both
@@ -88,6 +123,12 @@ module Fixture {
     /// A workflow DSSE proof the boundary accepted for a CI act.
     export fn workflow(actor, membership, statement) = accepted(Governance::EphemeralDsse, actor, membership, statement)
 
+    /// The proof `member`'s own seat signs: `p-<member>` on `m-<member>`.
+    export fn ownProof(member, statement) = verified("p-${member}", "m-${member}", statement)
+
+    /// The package key `scope/name`.
+    export fn key(scope, name) = Names::Key { scope: scope, name: name }
+
     /// The reason code of a failed transition, or "" on success.
     export fn code(result) = match result {
         Success => ""
@@ -132,4 +173,7 @@ module Fixture {
 
     /// Apply `step(world)` when it succeeds, else keep `world`.
     export fn orKeep(world, step) = step(world) ?: world
+
+    /// The world once `principal` is suspended; a failed suspension keeps `world`.
+    export fn suspended(world, principal) = orKeep(world, fn(w) => GovernanceTransitions::suspendPrincipal(w, principal))
 }

@@ -9,20 +9,24 @@ module ConsolePages {
     let packagesHeading = "Your packages"
     let subdirectory = "subdirectory"
     fn esc(text) = Html::escape(text)
-    fn hidden(name, value) = "<input type=\"hidden\" name=\"${name}\" value=\"${esc(value)}\">"
+    /// The escaped text of the string member `key` of `doc`.
+    export fn cell(doc, key) = esc(ConsoleData::text(doc, key))
+    export fn hidden(name, value) = "<input type=\"hidden\" name=\"${name}\" value=\"${esc(value)}\">"
+    /// The rendered rows, or `none` when there are no rows.
+    export fn listed(rows, none, render) = if isEmpty(rows) { none } else { join(mapList(rows, render), "") }
     fn heading(title, lead) = "<header class=\"console-cover\"><h1 class=\"console-heading\">${esc(title)}</h1><p>${esc(lead)}</p></header>"
     fn back(href, label) = "<p><a href=\"${href}\">${esc(label)}</a></p>"
     fn error(id) = "<p class=\"console-error\" id=\"${id}-error\" data-console-error role=\"status\"></p>"
 
     export fn field(id, label, name, value, hint, rules) = join([
-        "<div class=\"console-field\"><label for=\"${id}\">${esc(label)}</label>",
-        "<input id=\"${id}\" name=\"${name}\" value=\"${esc(value)}\" aria-describedby=\"${id}-hint ${id}-error\" ${rules}>",
-        "<p class=\"console-hint\" id=\"${id}-hint\">${esc(hint)}</p>", error(id), "</div>"], "")
+            "<div class=\"console-field\"><label for=\"${id}\">${esc(label)}</label>",
+            "<input id=\"${id}\" name=\"${name}\" value=\"${esc(value)}\" aria-describedby=\"${id}-hint ${id}-error\" ${rules}>",
+            "<p class=\"console-hint\" id=\"${id}-hint\">${esc(hint)}</p>", error(id), "</div>"], "")
 
     export fn area(id, label, name, value, hint, rules) = join([
-        "<div class=\"console-field\"><label for=\"${id}\">${esc(label)}</label>",
-        "<textarea id=\"${id}\" name=\"${name}\" aria-describedby=\"${id}-hint ${id}-error\" ${rules}>${esc(value)}</textarea>",
-        "<p class=\"console-hint\" id=\"${id}-hint\">${esc(hint)}</p>", error(id), "</div>"], "")
+            "<div class=\"console-field\"><label for=\"${id}\">${esc(label)}</label>",
+            "<textarea id=\"${id}\" name=\"${name}\" aria-describedby=\"${id}-hint ${id}-error\" ${rules}>${esc(value)}</textarea>",
+            "<p class=\"console-hint\" id=\"${id}-hint\">${esc(hint)}</p>", error(id), "</div>"], "")
 
     export fn form(action, body, button) = {
         let target = if action == "resolve" { " data-console-target=\"resolved-source\"" } else { "" }
@@ -30,32 +34,40 @@ module ConsolePages {
     }
     export fn loader(action, target, fields) = "<div data-console-load=\"${action}\" data-console-target=\"${target}\">${fields}</div>"
     export fn select(id, label, name, hint, options, load) = join([
-        "<div class=\"console-field\"><label for=\"${id}\">${esc(label)}</label><select id=\"${id}\" name=\"${name}\" aria-describedby=\"${id}-hint ${id}-error\"",
-        if load == "" { "" } else { " data-console-load=\"${load}\" data-console-target=\"branch-fields\"" },
-        ">${options}</select><p class=\"console-hint\" id=\"${id}-hint\">${esc(hint)}</p>", error(id), "</div>"], "")
+            "<div class=\"console-field\"><label for=\"${id}\">${esc(label)}</label><select id=\"${id}\" name=\"${name}\" aria-describedby=\"${id}-hint ${id}-error\"",
+            if load == "" { "" } else { " data-console-load=\"${load}\" data-console-target=\"branch-fields\"" },
+            ">${options}</select><p class=\"console-hint\" id=\"${id}-hint\">${esc(hint)}</p>", error(id), "</div>"], "")
 
     fn validOrg(value) = ConsoleData::uuid(ConsoleData::text(value, "id")) && Names::scopeCode(ConsoleData::text(value, "handle")) == ""
     fn validPackage(value) = ConsoleData::uuid(ConsoleData::text(value, "id")) && ConsoleData::uuid(ConsoleData::text(value, "organizationId"))
-        && match Names::parse(ConsoleData::text(value, "key")) {
-            Success => true
-            Error => false
-        }
+    && match Names::parse(ConsoleData::text(value, "key")) {
+        Success => true
+        Error => false
+    }
     fn orgs(account) = filterList(ConsoleData::organizations(account), validOrg)
     fn packages(account) = filterList(ConsoleData::packages(account), validPackage)
     fn preferred(values, last) = listConcat(filterList(values, fn(o) => ConsoleData::text(o, "handle") == last),
         filterList(values, fn(o) => ConsoleData::text(o, "handle") != last))
+    /// The caller's organizations, the one the query names first.
+    fn preferredOrgs(account, path) = preferred(orgs(account), ConsoleData::query(path, "publisher"))
+    /// The next release version of `pkg`: its epoch and the following ordinal.
+    fn nextVersion(pkg) = "e${ConsoleData::number(pkg, "epoch")}.r${ConsoleData::number(pkg, "nextOrdinal")}"
+    /// `render(found)` for the account entry `found(account, path)` names, or `missing(path)` without one.
+    fn withEntry(account, path, found, missing, render) = {
+        let entry = found(account, path)
+        if Json::isNull(entry) { missing(path) } else { render(entry) }
+    }
 
     fn publisherCard(org) = {
         let orgHandle = ConsoleData::text(org, "handle")
-        "<article class=\"console-card\"><h2>@${esc(orgHandle)}</h2><p>${esc(ConsoleData::text(org, "name"))}</p><nav aria-label=\"@${esc(orgHandle)} actions\"><a href=\"/publishers/${orgHandle}/settings/\">Settings</a><a href=\"/publishers/${orgHandle}/packages/new/\">New package</a></nav></article>"
+        "<article class=\"console-card\"><h2>@${esc(orgHandle)}</h2><p>${cell(org, "name")}</p><nav aria-label=\"@${esc(orgHandle)} actions\"><a href=\"/publishers/${orgHandle}/settings/\">Settings</a><a href=\"/publishers/${orgHandle}/packages/new/\">New package</a></nav></article>"
     }
 
     fn publishers(path, account) = {
-        let ordered = preferred(orgs(account), ConsoleData::query(path, "publisher"))
-        let list = if isEmpty(ordered) { "<p>You have no publishers yet. Create one to publish a package.</p>" } else { join(mapList(ordered, publisherCard), "") }
+        let list = listed(preferredOrgs(account, path), "<p>You have no publishers yet. Create one to publish a package.</p>", publisherCard)
         heading("Your publishers", "Choose a publisher to edit its members, packages and permissions.") + list +
-            "<p><a class=\"console-button\" href=\"/publishers/new/\">Create a publisher</a></p>" +
-            "<section><h2>Pending invitations</h2><div id=\"invitation-list\">${loader("invitations", "invitation-list", "")}</div></section>"
+        "<p><a class=\"console-button\" href=\"/publishers/new/\">Create a publisher</a></p>" +
+        "<section><h2>Pending invitations</h2><div id=\"invitation-list\">${loader("invitations", "invitation-list", "")}</div></section>"
     }
 
     fn newPublisher() = heading("Create a publisher", "A publisher owns packages and has at least one custodian.") + form("publisher-create",
@@ -65,7 +77,7 @@ module ConsolePages {
     fn packageCard(pkg) = {
         let key = ConsoleData::text(pkg, "key")
         let release = if ConsoleData::bool(pkg, "bound") { "<a href=\"/packages/${key}/release/\">Release</a>" } else { "" }
-        "<article class=\"console-card\"><h2>${esc(key)}</h2><p>Next version e${ConsoleData::number(pkg, "epoch")}.r${ConsoleData::number(pkg, "nextOrdinal")}</p><nav aria-label=\"${esc(key)} actions\"><a href=\"/packages/${key}/settings/\">Settings</a>${release}</nav></article>"
+        "<article class=\"console-card\"><h2>${esc(key)}</h2><p>Next version ${nextVersion(pkg)}</p><nav aria-label=\"${esc(key)} actions\"><a href=\"/packages/${key}/settings/\">Settings</a>${release}</nav></article>"
     }
 
     fn publishLink(account) = match listGet(orgs(account), 0) {
@@ -74,30 +86,27 @@ module ConsolePages {
     }
 
     fn packageList(path, account) = {
-        let ordered = preferred(orgs(account), ConsoleData::query(path, "publisher"))
+        let ordered = preferredOrgs(account, path)
         let selected = if isEmpty(ordered) { account } else { Json::obj([Json::member("organizations", Json::arr(ordered)), Json::member("packages", Json::arr(ConsoleData::packages(account)))]) }
         heading(packagesHeading, "Create a package, link its repository, or release an exact commit.") +
-            "<p><a class=\"console-button\" href=\"${publishLink(selected)}\">Publish a package</a></p>" + join(mapList(packages(account), packageCard), "")
+        "<p><a class=\"console-button\" href=\"${publishLink(selected)}\">Publish a package</a></p>" + join(mapList(packages(account), packageCard), "")
     }
 
     fn unknownPublisher(path) = heading("Publisher unavailable", ConsoleData::missingPublisher(path)) + back("/publishers/mine/", "Back to your publishers")
     fn unknownPackage(path) = heading("Package unavailable", ConsoleData::missingPackage(path)) + back(packagesPath, "Back to your packages")
     fn remember(orgHandle) = "<span data-console-publisher=\"${esc(orgHandle)}\" hidden></span>"
 
-    fn publisher(path, account) = {
-        let org = ConsoleData::organizationAt(account, path)
-        if Json::isNull(org) { unknownPublisher(path) } else { publisherEditor(org, account) }
-    }
+    fn publisher(path, account) = withEntry(account, path, ConsoleData::organizationAt, unknownPublisher, fn(org) => publisherEditor(org, account))
 
     fn publisherEditor(org, account) = {
         let orgHandle = ConsoleData::text(org, "handle")
         let owned = filterList(packages(account), fn(pkg) => ConsoleData::text(pkg, "organizationId") == ConsoleData::text(org, "id"))
         remember(orgHandle) + back("/publishers/mine/", "Your publishers") + heading("@${orgHandle} settings", "Edit the publisher, its members and package permissions.") +
-            "<p>Publisher handle: <strong>@${esc(orgHandle)}</strong>. The handle never changes.</p>" +
-            form("publisher-edit", field("publisher-display", "Display name", "name", ConsoleData::text(org, "name"), "1–128 characters.", "required maxlength=\"128\"") +
-                area("publisher-description", "Description", "description", ConsoleData::text(org, "description"), "At most 512 characters.", "maxlength=\"512\""), "Save publisher") +
-            "<section><h2>Members</h2><div id=\"publisher-members\">${loader("members", "publisher-members", "")}</div></section>" +
-            "<section><h2>Package permissions</h2><p>Package administrators grant publish-release permission; publisher custodianship alone does not.</p>${join(mapList(owned, permissionLoader), "")}</section>"
+        "<p>Publisher handle: <strong>@${esc(orgHandle)}</strong>. The handle never changes.</p>" +
+        form("publisher-edit", field("publisher-display", "Display name", "name", ConsoleData::text(org, "name"), "1–128 characters.", "required maxlength=\"128\"") +
+            area("publisher-description", "Description", "description", ConsoleData::text(org, "description"), "At most 512 characters.", "maxlength=\"512\""), "Save publisher") +
+        "<section><h2>Members</h2><div id=\"publisher-members\">${loader("members", "publisher-members", "")}</div></section>" +
+        "<section><h2>Package permissions</h2><p>Package administrators grant publish-release permission; publisher custodianship alone does not.</p>${join(mapList(owned, permissionLoader), "")}</section>"
     }
 
     fn permissionLoader(pkg) = {
@@ -106,54 +115,44 @@ module ConsolePages {
         "<section class=\"console-card\"><h3>${esc(key)}</h3><div id=\"permissions-${id}\">${loader("permissions", "permissions-${id}", hidden("package", key))}</div></section>"
     }
 
-    fn newPackage(path, account) = {
-        let org = ConsoleData::organizationAt(account, path)
-        if Json::isNull(org) { unknownPublisher(path) } else { newPackageFor(org) }
-    }
+    fn newPackage(path, account) = withEntry(account, path, ConsoleData::organizationAt, unknownPublisher, newPackageFor)
 
     fn newPackageFor(org) = {
         let orgHandle = ConsoleData::text(org, "handle")
         remember(orgHandle) + back("/publishers/${orgHandle}/settings/", "@${orgHandle} settings") + heading("Create a package", "Create a package under @${orgHandle}, then link its GitHub repository.") +
-            form("package-create", field("package-name", "Package name", "name", "", "1–63 lowercase letters, digits or interior hyphens.", "required maxlength=\"63\" pattern=\"[a-z0-9][a-z0-9-]*\" autocomplete=\"off\""), "Create package")
+        form("package-create", field("package-name", "Package name", "name", "", "1–63 lowercase letters, digits or interior hyphens.", "required maxlength=\"63\" pattern=\"[a-z0-9][a-z0-9-]*\" autocomplete=\"off\""), "Create package")
     }
 
     fn binding(pkg) = if ConsoleData::bool(pkg, "bound") {
-        "<section><h2>Current repository</h2><p>Repository ID ${esc(ConsoleData::text(pkg, "repositoryId"))}; branch ${esc(ConsoleData::text(pkg, "branch"))}; subdirectory ${esc(ConsoleData::text(pkg, "subdirectory"))} (blank means the repository root). You can rebind it below.</p></section>"
+        "<section><h2>Current repository</h2><p>Repository ID ${cell(pkg, "repositoryId")}; branch ${cell(pkg, "branch")}; subdirectory ${cell(pkg, "subdirectory")} (blank means the repository root). You can rebind it below.</p></section>"
     } else { "<p>No repository is linked yet.</p>" }
 
-    fn packageSettings(path, account) = {
-        let pkg = ConsoleData::packageAt(account, path)
-        if Json::isNull(pkg) { unknownPackage(path) } else { packageEditor(pkg) }
-    }
+    fn packageSettings(path, account) = withEntry(account, path, ConsoleData::packageAt, unknownPackage, packageEditor)
 
     fn packageEditor(pkg) = {
         let key = ConsoleData::text(pkg, "key")
         back(packagesPath, packagesHeading) + heading("${key} settings", "Choose the GitHub repository, release branch and package subdirectory.") +
-            "<p>Package name: <strong>${esc(key)}</strong>. The name never changes.</p>" + binding(pkg) +
-            "<section><h2>GitHub repository</h2><form class=\"console-form\" data-console-action=\"repository-link\"><div id=\"repository-fields\">${loader("candidates", "repository-fields", "")}</div><div id=\"branch-fields\"></div>" +
-            field("package-subdirectory", "Subdirectory", subdirectory, ConsoleData::text(pkg, subdirectory), "Package directory, or blank for the repository root.", "maxlength=\"255\" autocomplete=\"off\"") +
-            "<button class=\"console-button\">Link repository</button></form></section>"
+        "<p>Package name: <strong>${esc(key)}</strong>. The name never changes.</p>" + binding(pkg) +
+        "<section><h2>GitHub repository</h2><form class=\"console-form\" data-console-action=\"repository-link\"><div id=\"repository-fields\">${loader("candidates", "repository-fields", "")}</div><div id=\"branch-fields\"></div>" +
+        field("package-subdirectory", "Subdirectory", subdirectory, ConsoleData::text(pkg, subdirectory), "Package directory, or blank for the repository root.", "maxlength=\"255\" autocomplete=\"off\"") +
+        "<button class=\"console-button\">Link repository</button></form></section>"
     }
 
     fn sourceChoices() = "<fieldset class=\"console-source\" aria-describedby=\"source-hint source-error\"><legend>Source</legend><label><input type=\"radio\" name=\"source\" value=\"commit\" checked> Commit</label><label><input type=\"radio\" name=\"source\" value=\"tag\"> Tag</label><label><input type=\"radio\" name=\"source\" value=\"branch\"> Branch</label><p class=\"console-hint\" id=\"source-hint\">Choose a commit hash, tag name or branch name.</p>${error("source")}</fieldset>"
 
-    fn release(path, account) = {
-        let pkg = ConsoleData::packageAt(account, path)
-        if Json::isNull(pkg) { unknownPackage(path) }
-        else if !ConsoleData::bool(pkg, "bound") { unknownPackage(path) + "<p>Link a repository before releasing.</p>" }
-        else { releaseEditor(pkg) }
-    }
+    fn release(path, account) = withEntry(account, path, ConsoleData::packageAt, unknownPackage, fn(pkg) =>
+        if ConsoleData::bool(pkg, "bound") { releaseEditor(pkg) } else { unknownPackage(path) + "<p>Link a repository before releasing.</p>" })
 
     fn releaseEditor(pkg) = {
         let key = ConsoleData::text(pkg, "key")
         let branch = ConsoleData::text(pkg, "branch")
-        let version = "e${ConsoleData::number(pkg, "epoch")}.r${ConsoleData::number(pkg, "nextOrdinal")}"
+        let version = nextVersion(pkg)
         let latest = form("resolve", hidden("source", "branch") + hidden("reference", branch) + hidden("version", version), "Release latest from ${branch}")
         back(packagesPath, packagesHeading) + heading("Release ${key}", "Resolve a source to one exact commit before requesting the release.") +
-            "<p>Release branch: <strong>${esc(branch)}</strong></p>" + latest +
-            form("resolve", sourceChoices() + field("source-reference", "Source value", "reference", "", "Commit: 40 lowercase hex characters. Tag or branch: a valid Git ref.", "required maxlength=\"255\" autocomplete=\"off\"")
-                + hidden("version", version), "Resolve") +
-            "<div id=\"resolved-source\"><button class=\"console-button\" disabled aria-describedby=\"release-disabled\">Request release</button><p id=\"release-disabled\">Resolve a source to enable release.</p></div>"
+        "<p>Release branch: <strong>${esc(branch)}</strong></p>" + latest +
+        form("resolve", sourceChoices() + field("source-reference", "Source value", "reference", "", "Commit: 40 lowercase hex characters. Tag or branch: a valid Git ref.", "required maxlength=\"255\" autocomplete=\"off\"")
+            + hidden("version", version), "Resolve") +
+        "<div id=\"resolved-source\"><button class=\"console-button\" disabled aria-describedby=\"release-disabled\">Request release</button><p id=\"release-disabled\">Resolve a source to enable release.</p></div>"
     }
 
     export fn account(path, account) = match ConsoleData::pathOnly(path) {

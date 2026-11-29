@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import tls from 'node:tls';
 import { chromium } from 'playwright';
+import { errorPage } from './registry-browser-fixture.cjs';
 
 const [domain] = process.argv.slice(2);
 assert.ok(domain, 'usage: check-registry-deployed.mjs <domain>');
@@ -20,6 +21,16 @@ const problemCode = async response => {
   assert.equal(response.headers.get('content-type'), 'application/problem+json');
   return (await response.json()).code;
 };
+// A 200 reply of the given content type.
+const ok = async (url, contentType) => {
+  const response = await get(url);
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('content-type'), contentType);
+  return response;
+};
+// The CORS preflight a browser on the website sends before a GET with `requestHeaders`.
+const preflight = (path, requestHeaders) => get(`${api}${path}`, { method: 'OPTIONS', headers: {
+  Origin: website, 'Access-Control-Request-Method': 'GET', 'Access-Control-Request-Headers': requestHeaders } });
 const handshake = (hostname, maxVersion) => new Promise(resolve => {
   const socket = tls.connect({ host: hostname, port: 443, servername: hostname, maxVersion, minVersion: 'TLSv1' }, () => {
     resolve(socket.getProtocol()); socket.end();
@@ -52,9 +63,7 @@ await check('api: plain HTTP is redirected to HTTPS', async () => {
 });
 
 await check('api: the production catalog serves its JSON package list', async () => {
-  const response = await get(`${api}/v1/packages`);
-  assert.equal(response.status, 200);
-  assert.match(response.headers.get('content-type'), /^application\/json/);
+  const response = await ok(`${api}/v1/packages`, /^application\/json/);
   assert.ok(Array.isArray((await response.json()).packages), 'packages is a list');
 });
 
@@ -74,8 +83,7 @@ await check('api: the probe path is not reachable through the edge', async () =>
   assert.equal((await get(`${api}/v1/ready`)).status, 404));
 
 await check('api: CORS preflight admits the website origin with credentials', async () => {
-  const response = await get(`${api}/v1/auth/session`, { method: 'OPTIONS', headers: {
-    Origin: website, 'Access-Control-Request-Method': 'GET', 'Access-Control-Request-Headers': 'x-csrf-token' } });
+  const response = await preflight('/v1/auth/session', 'x-csrf-token');
   assert.equal(response.status, 204);
   assert.equal(response.headers.get('access-control-allow-origin'), website);
   assert.equal(response.headers.get('access-control-allow-credentials'), 'true');
@@ -88,8 +96,7 @@ await check('api: CORS never echoes a foreign origin', async () => {
 });
 
 await check('api: CORS preflight refuses an unlisted request header', async () => {
-  const response = await get(`${api}/v1/packages`, { method: 'OPTIONS', headers: {
-    Origin: website, 'Access-Control-Request-Method': 'GET', 'Access-Control-Request-Headers': 'x-evil' } });
+  const response = await preflight('/v1/packages', 'x-evil');
   assert.equal(response.status, 403);
   assert.equal(await problemCode(response), 'req.preflight');
 });
@@ -139,18 +146,14 @@ await check('content: an unknown release is not served', async () => {
 });
 
 await check('website: the home page is HTML over HTTPS', async () => {
-  const response = await get(`${website}/`);
-  assert.equal(response.status, 200);
-  assert.match(response.headers.get('content-type'), /^text\/html/);
+  await ok(`${website}/`, /^text\/html/);
 });
 
 await check('website: Chromium renders the catalog from this environment\'s API with no errors', async () => {
   const browser = await chromium.launch();
   try {
-    const page = await browser.newPage();
-    const errors = [];
+    const {page, errors} = await errorPage(browser);
     const apiCalls = [];
-    page.on('pageerror', error => errors.push(error.message));
     page.on('request', request => { if (request.url().startsWith(api)) apiCalls.push(request.url()); });
     page.on('requestfailed', request => {
       const reason = request.failure()?.errorText;

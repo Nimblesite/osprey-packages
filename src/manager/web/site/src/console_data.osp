@@ -11,24 +11,27 @@ module ConsoleData {
 
     export fn pathOnly(path) = Bytes::before(path, "?")
     export fn field(fields, i) = trim(listGet(fields, i) ?: "")
-    export fn text(value, key) = JsonRead::text(JsonRead::field(value, key))
-    export fn number(value, key) = JsonRead::number(JsonRead::field(value, key))
-    export fn items(value, key) = JsonRead::items(JsonRead::field(value, key))
+    /// `read` applied to member `key` of `value`, or to "" when it is absent.
+    export fn member(value, key, read) = read(JsonRead::field(value, key))
+    export fn text(value, key) = member(value, key, JsonRead::text)
+    export fn number(value, key) = member(value, key, JsonRead::number)
+    export fn items(value, key) = member(value, key, JsonRead::items)
+    /// The text of member `primary`, or of `alternate` when `primary` is absent or empty.
+    export fn orElse(value, primary, alternate) = if text(value, primary) == "" { text(value, alternate) } else { text(value, primary) }
 
+    /// The decoded value of query parameter `key`: the first `key=` pair of the part after the path.
     export fn query(path, key) = {
         let prefix = "${key}="
-        let query = match indexOf(path, "?") {
-            Success { value } => drop(path, value + 1)
-            Error => ""
-        }
+        let query = drop(path, byteLength(pathOnly(path)) + 1)
         let found = filterList(split(query, "&") ?: [], fn(part) => startsWith(part, prefix))
         decodeQuery(drop(listGet(found, 0) ?: "", byteLength(prefix)))
     }
 
     fn decodeQuery(text) = decodeQueryAt(text, 0, "")
+    fn hexAt(text, i) = Bytes::hexValue(byteAt(text, i) ?: 0)
     fn queryEscape(text, i, out) = {
-        let high = Bytes::hexValue(byteAt(text, i + 1) ?: 0)
-        let low = Bytes::hexValue(byteAt(text, i + 2) ?: 0)
+        let high = hexAt(text, i + 1)
+        let low = hexAt(text, i + 2)
         if high >= 0 && low >= 0 { decodeQueryAt(text, i + 3, out + (fromCodePoint(high * 16 + low) ?: "")) }
         else { decodeQueryAt(text, i + 1, out + "%") }
     }
@@ -37,8 +40,8 @@ module ConsoleData {
     else { decodeQueryAt(text, i + 1, out + (substring(text, i, i + 1) ?: "")) }
 
     export fn recognized(path) = listContains([
-        "/publishers/mine/", "/publishers/new/", "/packages/mine/"
-    ], pathOnly(path)) || publisherHandle(path) != "" || packageKey(path) != ""
+            "/publishers/mine/", "/publishers/new/", "/packages/mine/"
+        ], pathOnly(path)) || publisherHandle(path) != "" || packageKey(path) != ""
 
     export fn publisherHandle(path) = {
         let clean = pathOnly(path)
@@ -86,17 +89,18 @@ module ConsoleData {
     export fn uuid(value) = Bytes::canonicalUuid(value)
     export fn commitOk(value) = byteLength(value) == 40 && Bytes::lowerHexBetween(value, 0, 40)
 
-    fn repositoryOk(value) = byteLength(value) >= 1 && byteLength(value) <= 19 && Bytes::everyByte(value, Bytes::isDigit)
-        && (byteLength(value) < 19 || value <= "9223372036854775807") && value != "0" && !startsWith(value, "0")
+    /// A run of 1 to `max` ASCII digits.
+    fn digitRun(value, max) = byteLength(value) >= 1 && byteLength(value) <= max && Bytes::everyByte(value, Bytes::isDigit)
+    fn repositoryOk(value) = digitRun(value, 19) && (byteLength(value) < 19 || value <= "9223372036854775807") && value != "0" && !startsWith(value, "0")
     export fn repositoryIdOk(value) = repositoryOk(value)
 
     fn gitByte(b) = Bytes::isAlnum(b) || listContains([Bytes::hyphen, Bytes::underscore, Bytes::dot, Bytes::slash], b)
     fn componentOk(component) = component != "" && !startsWith(component, ".") && !endsWith(component, ".lock")
     export fn gitRefOk(value) = byteLength(value) >= 1 && byteLength(value) <= 255 && value != "HEAD"
-        && !startsWith(value, "-") && !endsWith(value, ".") && !contains(value, "..")
-        && Bytes::everyByte(value, gitByte) && foldList(split(value, "/") ?: [], true, fn(ok, part) => ok && componentOk(part))
+    && !startsWith(value, "-") && !endsWith(value, ".") && !contains(value, "..")
+    && Bytes::everyByte(value, gitByte) && foldList(split(value, "/") ?: [], true, fn(ok, part) => ok && componentOk(part))
 
-    fn digits(value) = byteLength(value) >= 1 && byteLength(value) <= 9 && Bytes::everyByte(value, Bytes::isDigit)
+    fn digits(value) = digitRun(value, 9)
     fn positive(value) = if digits(value) && !startsWith(value, "0") { parseInt(value) ?: 0 } else { 0 }
     export fn epoch(version) = if startsWith(version, "e") { positive(Bytes::before(drop(version, 1), ".r")) } else { 0 }
     export fn ordinal(version) = match indexOf(version, ".r") {

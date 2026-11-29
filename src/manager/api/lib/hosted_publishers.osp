@@ -22,6 +22,14 @@ module HostedPublishers {
     fn part(parts, index) = listGet(parts, index) ?: ""
     fn pathParts(path) = split(path, "/") ?: []
     fn jsonBody(body, count) = Json::objectOfSize(body, count, badRequest)
+    /// The parsed body once it is an object of `least` to `most` members.
+    fn objectOf(body, least, most) = match Json::parse(body) {
+        Error => bad()
+        Success { value } => match value {
+            Json::Obj { members } => if length(members) < least || length(members) > most { bad() } else { Success { value: value } }
+            _ => bad()
+        }
+    }
     fn has(doc, key) = match Json::get(doc, key) {
         Success => true
         Error => false
@@ -31,11 +39,8 @@ module HostedPublishers {
         _ => false
     }
 
-    fn nameOk(value) = trim(value) == value && byteLength(value) >= 1 && byteLength(value) <= 128
     fn descriptionOk(value) = byteLength(value) <= 512
-    fn loginByte(b) = Bytes::isAlnum(b) || b == Bytes::hyphen
-    fn loginOk(value) = byteLength(value) >= 1 && byteLength(value) <= 39 && Bytes::everyByte(value, loginByte)
-    && !startsWith(value, "-") && !endsWith(value, "-")
+    fn loginOk(value) = AuthText::bounded(value, 39, [Bytes::hyphen])
 
     fn digitAt(value, index) = Bytes::isDigit(byteAt(value, index) ?: 0)
     fn numberAt(value, start, count) = parseInt(take(drop(value, start), count)) ?: -1
@@ -66,21 +71,14 @@ module HostedPublishers {
     fn read(token, routine, values, call) = invoke(token, routine, ["uuid"], values, call, true)
     fn emptyBody(body) = if body == "" { Success { value: "" } } else { bad() }
 
-    fn editOrganization(token, org, body, call) = match Json::parse(body) {
-        Error => bad()
-        Success { value } => match value {
-            Json::Obj { members } => if length(members) < 1 || length(members) > 2 { bad() }
-            else { editDocument(token, org, value, call) }
-            _ => bad()
-        }
-    }
+    fn editOrganization(token, org, body, call) = andThen(objectOf(body, 1, 2), fn(doc) => editDocument(token, org, doc, call))
 
     fn editDocument(token, org, doc, call) = {
         let changeName = has(doc, "name")
         let changeDescription = has(doc, "description")
         let name = JsonRead::textOf(doc, "name")
         let description = JsonRead::textOf(doc, "description")
-        if !onlyKeys(doc, ["name", "description"]) || (!changeName && !changeDescription) || (changeName && !nameOk(name)) || (changeDescription && !descriptionOk(description)) { bad() }
+        if !onlyKeys(doc, ["name", "description"]) || (!changeName && !changeDescription) || (changeName && !HostedOwnership::displayNameOk(name)) || (changeDescription && !descriptionOk(description)) { bad() }
         else { invoke(token, "update_organization", ["uuid", "", "", "boolean", "boolean"],
                 [org, name, description, toString(changeName), toString(changeDescription)], call, false) }
     }
@@ -104,21 +102,19 @@ module HostedPublishers {
         else { Success { value: [member, permission, expiry] } }
     }
 
-    fn grant(token, org, pkg, body, call) = match Json::parse(body) {
-        Error => bad()
-        Success { value } => match value {
-            Json::Obj { members } => if length(members) < 2 || length(members) > 3 { bad() }
-            else { andThen(permissionBody(value), fn(values) => invoke(token, "grant_package_permission",
-                        ["uuid", "uuid", "uuid", "", ""], listConcat([org, pkg], values), call, false)) }
-            _ => bad()
-        }
-    }
+    fn grant(token, org, pkg, body, call) = andThen(objectOf(body, 2, 3), fn(doc) => andThen(permissionBody(doc), fn(values) => invoke(token, "grant_package_permission",
+                ["uuid", "uuid", "uuid", "", ""], listConcat([org, pkg], values), call, false)))
+
+    /// `parts` names exactly `count` segments and the request is a `verb`.
+    fn exact(parts, method, count, verb) = length(parts) == count && method == verb
+    /// `parts` names at least `count` segments and `parts[index]` is `segment`.
+    fn nested(parts, count, index, segment) = length(parts) >= count && part(parts, index) == segment
 
     fn invitationRoute(parts, method, token, body, call) = {
         let id = part(parts, 3)
         let action = part(parts, 4)
-        if method == "GET" && length(parts) == 3 { invoke(token, "pending_invitations", [], [], call, true) }
-        else if method != "POST" || length(parts) != 5 || !uuid(id) || !listContains(["accept", "decline"], action) { bad() }
+        if exact(parts, method, 3, "GET") { invoke(token, "pending_invitations", [], [], call, true) }
+        else if !exact(parts, method, 5, "POST") || !uuid(id) || !listContains(["accept", "decline"], action) { bad() }
         else { andThen(emptyBody(body), fn(_) => invoke(token, "answer_invitation", ["uuid", ""],
                     [id, if action == "accept" { "accepted" } else { "declined" }], call, false)) }
     }
@@ -137,9 +133,9 @@ module HostedPublishers {
         let org = part(parts, 3)
         let pkg = part(parts, 5)
         if !uuid(org) || !uuid(pkg) { bad() }
-        else if length(parts) == 7 && method == "GET" { invoke(token, "package_permission_list", ["uuid", "uuid"], [org, pkg], call, true) }
-        else if length(parts) == 7 && method == "POST" { grant(token, org, pkg, body, call) }
-        else if length(parts) == 9 && method == "POST" && uuid(part(parts, 7)) && part(parts, 8) == "revoke" {
+        else if exact(parts, method, 7, "GET") { invoke(token, "package_permission_list", ["uuid", "uuid"], [org, pkg], call, true) }
+        else if exact(parts, method, 7, "POST") { grant(token, org, pkg, body, call) }
+        else if exact(parts, method, 9, "POST") && uuid(part(parts, 7)) && part(parts, 8) == "revoke" {
             andThen(emptyBody(body), fn(_) => invoke(token, "revoke_package_permission", ["uuid", "uuid", "uuid"], [org, pkg, part(parts, 7)], call, false))
         } else { bad() }
     }
@@ -147,19 +143,22 @@ module HostedPublishers {
     fn organizationRoute(parts, method, token, body, call) = {
         let org = part(parts, 3)
         if !uuid(org) { bad() }
-        else if length(parts) == 4 && method == "GET" { read(token, "organization_details", [org], call) }
-        else if length(parts) == 4 && method == "PATCH" { editOrganization(token, org, body, call) }
-        else if length(parts) == 5 && method == "POST" && part(parts, 4) == "invitations" { invite(token, org, body, call) }
-        else if length(parts) >= 7 && part(parts, 4) == "memberships" && method == "POST" { membershipRoute(parts, token, body, call) }
-        else if length(parts) >= 7 && part(parts, 4) == "packages" && part(parts, 6) == "permissions" { permissionRoute(parts, method, token, body, call) }
+        else if exact(parts, method, 4, "GET") { read(token, "organization_details", [org], call) }
+        else if exact(parts, method, 4, "PATCH") { editOrganization(token, org, body, call) }
+        else if exact(parts, method, 5, "POST") && part(parts, 4) == "invitations" { invite(token, org, body, call) }
+        else if nested(parts, 7, 4, "memberships") && method == "POST" { membershipRoute(parts, token, body, call) }
+        else if nested(parts, 7, 4, "packages") && part(parts, 6) == "permissions" { permissionRoute(parts, method, token, body, call) }
         else { bad() }
     }
+
+    /// `parts` is `/v1/name/...` with at least `count` segments.
+    fn section(parts, count, name) = length(parts) >= count && part(parts, 1) == "v1" && part(parts, 2) == name
 
     /// A response document, or a stable refusal translated by HostedService.
     export fn route(method, path, token, body, call) = {
         let parts = pathParts(path)
-        if length(parts) >= 3 && part(parts, 1) == "v1" && part(parts, 2) == "invitations" { invitationRoute(parts, method, token, body, call) }
-        else if length(parts) >= 4 && part(parts, 1) == "v1" && part(parts, 2) == "organizations" { organizationRoute(parts, method, token, body, call) }
+        if section(parts, 3, "invitations") { invitationRoute(parts, method, token, body, call) }
+        else if section(parts, 4, "organizations") { organizationRoute(parts, method, token, body, call) }
         else { bad() }
     }
 }

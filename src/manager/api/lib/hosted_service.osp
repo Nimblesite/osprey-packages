@@ -35,23 +35,20 @@ module HostedService {
 
     export fn contentHost(source, policy: HostedRequest::Policy) = {
         let doc = Json::parse(source) ?: Json::Null
-        let host = field(doc, "contentHost")
+        let host = AuthText::field(doc, "contentHost")
         if host == "" { Success { value: "" } }
         else if host != policy.allowedHost && "https://" + host != policy.allowedOrigin && OAuth::validOrigin("https://" + host) {
             Success { value: host }
         } else { Error { message: "hosted.content-host-invalid" } }
     }
 
-    fn field(document, key) = JsonRead::text(JsonRead::field(document, key))
-
-    fn validSecret(value) = byteLength(value) >= 32 && byteLength(value) <= 256
-    && Bytes::everyByte(value, fn(b) => b > 32 && b < 127)
+    fn validSecret(value) = byteLength(value) >= 32 && byteLength(value) <= 256 && Bytes::everyByte(value, AuthText::graphic)
 
     fn invalidConfig() = Error { message: "hosted.config-invalid" }
 
     fn parseOverlap(value, active) = match value {
         Json::Obj { members } => {
-            let secret = field(value, "secret")
+            let secret = AuthText::field(value, "secret")
             let expiry = JsonRead::number(JsonRead::field(value, "expiresAtUnixSeconds"))
             if length(members) != 2 || !validSecret(secret) || secret == active || expiry <= HostedRequest::maxOverlapSeconds {
                 invalidConfig()
@@ -68,9 +65,9 @@ module HostedService {
     }
 
     fn policyOf(document) = {
-        let api = field(document, "apiHost")
-        let origin = field(document, "websiteOrigin")
-        let secret = field(document, "edgeSecret")
+        let api = AuthText::field(document, "apiHost")
+        let origin = AuthText::field(document, "websiteOrigin")
+        let secret = AuthText::field(document, "edgeSecret")
         if !OAuth::validOrigin("https://${api}") || !OAuth::validOrigin(origin) || origin == "https://${api}"
         || !validSecret(secret) {
             invalidConfig()
@@ -162,13 +159,12 @@ module HostedService {
         if token == "" { signedOut(cors) } else if cors == "" { problem(403, originRequired) } else { act(token) }
     }
 
+    /// A successful action's value as the JSON reply.
+    fn jsonOk(cors) = fn(value) => replyWith(200, jsonType, value, cors)
+
     /// A signed-in, same-origin read: `read(token)`'s JSON, or the session, origin, request or lookup refusal.
-    fn sessionRead(headers, cors, read) = signedIn(headers, cors, fn(token) => match read(token) {
-            Success { value } => replyWith(200, jsonType, value, cors)
-            Error { message } => if message == HostedReview::badRequest { problemWith(400, message, cors) }
-            else if message == HostedReview::missing { problemWith(404, message, cors) }
-            else if message == HostedLogin::sessionRequired { signedOut(cors) } else { repositoryFailure(message, cors) }
-    })
+    fn sessionRead(headers, cors, read) = signedIn(headers, cors, fn(token) =>
+        actionReply(read(token), cors, HostedReview::badRequest, HostedReview::missing, 404, jsonOk(cors)))
 
     fn repositoryFailure(message, cors) = if HostedRepositories::errorStatus(message) > 0 {
         problemWith(HostedRepositories::errorStatus(message), message, cors)
@@ -179,27 +175,27 @@ module HostedService {
         sessionRead(headers, cors, fn(token) => if Bytes::canonicalUuid(id) { receipt(token, id) } else { Error { message: HostedReview::badRequest } })
     }
 
-    /// A signed-in action's refusal: 400 for `bad`, 401 signed out, `status` for `refused`, else 503.
+    /// A signed-in action's refusal: 400 for `bad`, 401 signed out, `status` for `refused`, else the repository failure.
     fn refusal(message, cors, bad, refused, status) = if message == bad { problemWith(400, message, cors) }
     else if message == HostedLogin::sessionRequired { signedOut(cors) }
     else if message == refused { problemWith(status, message, cors) }
-    else if HostedRepositories::errorStatus(message) > 0 { problemWith(HostedRepositories::errorStatus(message), message, cors) }
-    else { unavailable(cors) }
+    else { repositoryFailure(message, cors) }
 
-    fn reviewRequest(headers, path, cors, approve) = signedIn(headers, cors, fn(token) => match HostedReview::route(path, token, approve) {
-            Success => replyWith(204, "text/plain", "", cors)
-            Error { message } => refusal(message, cors, HostedReview::badRequest, HostedReview::denied, 403)
-    })
+    /// A signed-in action: `reply(value)` for `Success { value }`, else its refusal.
+    fn actionReply(result, cors, bad, refused, status, reply) = match result {
+        Success { value } => reply(value)
+        Error { message } => refusal(message, cors, bad, refused, status)
+    }
 
-    fn ownershipRequest(headers, path, body, cors, reviews) = signedIn(headers, cors, fn(token) => match HostedOwnership::route(path, token, body, reviews) {
-            Success { value } => replyWith(201, jsonType, "{\"id\":\"${value}\"}", cors)
-            Error { message } => refusal(message, cors, HostedOwnership::badRequest, HostedOwnership::refused, 409)
-    })
+    fn reviewRequest(headers, path, cors, approve) = signedIn(headers, cors, fn(token) =>
+        actionReply(HostedReview::route(path, token, approve), cors, HostedReview::badRequest, HostedReview::denied, 403, fn(_receipt) => replyWith(204, "text/plain", "", cors)))
 
-    fn publisherRequest(headers, path, body, cors, publisher) = signedIn(headers, cors, fn(token) => match publisher(token, path, body) {
-            Success { value } => replyWith(200, jsonType, value, cors)
-            Error { message } => refusal(message, cors, PublisherSigning::badRequest, PublisherSigning::refused, 403)
-    })
+    fn ownershipRequest(headers, path, body, cors, reviews) = signedIn(headers, cors, fn(token) =>
+        actionReply(HostedOwnership::route(path, token, body, reviews), cors, HostedOwnership::badRequest, HostedOwnership::refused, 409,
+            fn(id) => replyWith(201, jsonType, "{\"id\":\"${id}\"}", cors)))
+
+    fn publisherRequest(headers, path, body, cors, publisher) = signedIn(headers, cors, fn(token) =>
+        actionReply(publisher(token, path, body), cors, PublisherSigning::badRequest, PublisherSigning::refused, 403, jsonOk(cors)))
 
     fn consoleStatus(method, path) = if method == "POST" && (endsWith(path, "/invitations") || endsWith(path, "/permissions")) { 201 } else { 200 }
 
@@ -312,7 +308,7 @@ module HostedService {
     } else if startsWith(path, publisherPrefix) {
         publisherDocument(headers, JsonRead::items(JsonRead::field(doc, "packages")), path, cors)
     } else {
-        match listGet(filterList(JsonRead::items(JsonRead::field(doc, "packages")), fn(item) => "/v1/packages/" + field(item, "key") == path), 0) {
+        match listGet(filterList(JsonRead::items(JsonRead::field(doc, "packages")), fn(item) => "/v1/packages/" + AuthText::field(item, "key") == path), 0) {
             Success { value } => cachedJsonReply(headers, value, cors)
             Error => problemWith(404, "catalog.unknown-package", cors)
         }
@@ -335,7 +331,7 @@ module HostedService {
         } else { cachedSerialized(headers, Catalog::releaseJson(value.release), immutableCache, cors) }
     }
 
-    fn credited(item, id) = filterList(JsonRead::items(JsonRead::field(item, "releases")), fn(release) => field(release, "publisherId") == id)
+    fn credited(item, id) = filterList(JsonRead::items(JsonRead::field(item, "releases")), fn(release) => AuthText::field(release, "publisherId") == id)
 
     fn publisherPackage(item, id) = Json::obj([
             Json::member("key", JsonRead::field(item, "key")),

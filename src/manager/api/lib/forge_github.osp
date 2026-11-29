@@ -51,6 +51,9 @@ module ForgeGithub {
 
     fn headers(token, accept) = "Authorization: Bearer ${token}\r\nAccept: ${accept}\r\nUser-Agent: osprey-registry\r\nX-GitHub-Api-Version: 2022-11-28"
 
+    /// One GitHub API read with `token`, asking for `accept`.
+    fn fetch(token, accept, path) = perform Supabase::Provider.request("GET", api, path, headers(token, accept), "")
+
     fn failure(status) = Error { message: if status >= 400 && status < 500 { refused } else { unavailable } }
 
     fn answered(result, status) = match result {
@@ -60,7 +63,7 @@ module ForgeGithub {
 
     fn parsed(body) = JsonRead::parsed(body, unavailable)
 
-    fn get(token, path) = andThen(answered(perform Supabase::Provider.request("GET", api, path, headers(token, json), ""), 200), parsed)
+    fn get(token, path) = andThen(answered(fetch(token, json, path), 200), parsed)
 
     fn tokenOf(doc) = {
         let token = AuthText::field(doc, "token")
@@ -79,14 +82,12 @@ module ForgeGithub {
     /// The picker alone needs the installation-wide list; it still has read-only contents and metadata.
     fn installationAccess(app, now) = tokenRequest(app, now, "{\"permissions\":{\"contents\":\"read\",\"metadata\":\"read\"}}")
 
-    fn numberText(doc, key) = toString(JsonRead::number(JsonRead::field(doc, key)))
-
     fn loginOf(doc, github) = {
         let login = AuthText::field(doc, "login")
-        if numberText(doc, "id") == github && AuthText::bounded(login, 39, [Bytes::hyphen]) { Success { value: login } } else { Error { message: refused } }
+        if AuthText::number(doc, "id") == github && AuthText::bounded(login, 39, [Bytes::hyphen]) { Success { value: login } } else { Error { message: refused } }
     }
 
-    fn administers(doc, github) = AuthText::field(doc, "permission") == "admin" && numberText(JsonRead::field(doc, "user"), "id") == github
+    fn administers(doc, github) = AuthText::field(doc, "permission") == "admin" && AuthText::number(JsonRead::field(doc, "user"), "id") == github
 
     fn adminWith(token, repository, github) = andThen(get(token, "/user/${github}"), fn(account) =>
         andThen(loginOf(account, github), fn(login) =>
@@ -132,7 +133,7 @@ module ForgeGithub {
     fn blob(token, repository, entry) = {
         let sha = AuthText::field(entry, "sha")
         let size = JsonRead::number(JsonRead::field(entry, "size"))
-        andThen(answered(perform Supabase::Provider.request("GET", api, "/repositories/${repository}/git/blobs/${sha}", headers(token, raw), ""), 200), fn(content) =>
+        andThen(answered(fetch(token, raw, "/repositories/${repository}/git/blobs/${sha}"), 200), fn(content) =>
             if byteLength(content) == size { Success { value: Release::File { relPath: AuthText::field(entry, "path"), content: content } } }
             else { Error { message: refused } })
     }
@@ -170,13 +171,13 @@ module ForgeGithub {
         else if value.status == 404 { Error { message: HostedRepositories::unknownSource } } else { failure(value.status) }
     }
 
-    fn sourceGet(token, path) = andThen(sourceReply(perform Supabase::Provider.request("GET", api, path, headers(token, json), "")), parsed)
+    fn sourceGet(token, path) = andThen(sourceReply(fetch(token, json, path)), parsed)
 
     fn printable(text, limit) = byteLength(text) >= 1 && byteLength(text) <= limit
     && Bytes::everyByte(text, fn(b) => b >= 32 && b != 127)
 
     fn candidateOf(doc) = {
-        let repository = numberText(doc, "id")
+        let repository = AuthText::number(doc, "id")
         let name = AuthText::field(doc, "full_name")
         let branch = AuthText::field(doc, "default_branch")
         match JsonRead::field(doc, "private") {

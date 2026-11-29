@@ -2,14 +2,14 @@
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
-import os
 from pathlib import Path
 import subprocess
 import tempfile
 from threading import Event, Thread
 import unittest
 
-ROOT = Path(__file__).resolve().parents[2]
+from client_fixture import assert_no_local_overlay, client, write_main
+
 MANIFEST = '[project]\nname="interruption-proof"\nsource_roots=["src"]\nentry="src/main.osp"\n'
 LISTING = json.dumps({"packages": [{"key": "@demo/one", "releases": [
     {"epoch": 1, "ordinal": 1, "digest": "sha256:" + "a" * 64}]}]}).encode()
@@ -51,16 +51,20 @@ def registry(listing=LISTING):
 
 
 def prepare(directory, content=MANIFEST):
-    (directory / "src").mkdir()
-    (directory / "src/main.osp").write_text('fn main() = print("ok")\n')
+    write_main(directory)
     manifest = directory / "osprey.toml"
     manifest.write_bytes(content.encode())
     return manifest
 
 
+def assert_manifest_kept(test, directory, content, message):
+    """The interrupted Add left the manifest's exact bytes and wrote no lock."""
+    test.assertEqual((directory / "osprey.toml").read_bytes(), content.encode(), message)
+    test.assertFalse((directory / "osprey.lock").exists())
+
+
 def interrupt_add(directory, port, relocking, dependency="@demo/one"):
-    binary = str(Path(os.environ.get("OSPREY_PACKAGE_CLIENT", ROOT / "target/osprey-pkg")).resolve())
-    with subprocess.Popen([binary], cwd=directory, stdin=subprocess.PIPE,
+    with subprocess.Popen([client()], cwd=directory, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as child:
         try:
             child.stdin.write(f"--json add {dependency} --registry http://127.0.0.1:{port} --project .\n")
@@ -77,27 +81,22 @@ class PackageInterruptionTests(unittest.TestCase):
         for content in [MANIFEST, "# Existing project — keep exact bytes\r\n" + MANIFEST.replace("\n", "\r\n")]:
             with self.subTest(manifest=content), tempfile.TemporaryDirectory(prefix="osprey-interruption-") as path:
                 directory = Path(path)
-                manifest = prepare(directory, content)
+                prepare(directory, content)
                 with registry() as (port, relocking):
                     interrupt_add(directory, port, relocking)
-                self.assertEqual(manifest.read_bytes(), content.encode(),
-                                 "Interrupted Add must not leave a dependency without a lock")
-                self.assertFalse((directory / "osprey.lock").exists())
+                assert_manifest_kept(self, directory, content, "Interrupted Add must not leave a dependency without a lock")
 
     def test_interrupted_unpublished_local_add_preserves_manifest(self):
         with tempfile.TemporaryDirectory(prefix="osprey-local-interruption-") as path:
             directory = Path(path)
-            manifest = prepare(directory)
+            prepare(directory)
             local = directory / "local"
             local.mkdir()
             prepare(local, MANIFEST + '[package]\nname="@demo/one"\nlicense="MIT"\nsummary="local"\nkeywords=["local"]\n')
             with registry(b'{"packages":[]}') as (port, relocking):
                 interrupt_add(directory, port, relocking, "./local")
-            self.assertEqual(manifest.read_bytes(), MANIFEST.encode(),
-                             "Interrupted unpublished local Add must preserve the manifest")
-            self.assertFalse((directory / "osprey.lock").exists())
-            self.assertFalse((directory / "osprey.local.toml").exists())
-            self.assertFalse((directory / "osprey.local.lock").exists())
+            assert_manifest_kept(self, directory, MANIFEST, "Interrupted unpublished local Add must preserve the manifest")
+            assert_no_local_overlay(self, directory)
 
 
 if __name__ == "__main__":

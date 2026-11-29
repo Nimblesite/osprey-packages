@@ -27,26 +27,24 @@ module PublisherTests {
     fn route(method, path, body) = HostedPublishers::route(method, path, token, body, call)
     fn code(method, path, body) = Fixture::code(route(method, path, body))
 
+    /// Whether routing every body in `bodies` to `path` with `method` answers `expected`.
+    fn routed(method, path, bodies, expected) = isEmpty(filterList(bodies, fn(body) => code(method, path, body) != expected))
+
     fn malformed() = {
         let patch = orgPath
         let invite = patch + invitationsPath
         let role = patch + "/memberships/" + member + "/role"
-        let grantBody = "{\"membershipId\":\"${member}\",\"permission\":\"publish-release\"}"
+        let bad = HostedPublishers::badRequest
         checkAll("publisher routes reject malformed identifiers and exact request bodies", [
-                code("GET", "/v1/organizations/not-a-uuid", "") == HostedPublishers::badRequest,
-                code("PATCH", patch, "{\"name\":\"Atlas\",\"handle\":\"other\"}") == HostedPublishers::badRequest,
-                code("PATCH", patch, "{\"name\":\"\"}") == HostedPublishers::badRequest,
-                code("PATCH", patch, "{\"description\":\"" + (repeat("x", 513) ?: "") + "\"}") == HostedPublishers::badRequest,
-                code("PATCH", patch, "{}") == HostedPublishers::badRequest,
-                code("POST", invite, "{\"githubLogin\":\"bad_login\"}") == HostedPublishers::badRequest,
-                code("POST", invite, "{\"githubLogin\":\"octocat\",\"role\":\"custodian\"}") == HostedPublishers::badRequest,
-                code("POST", "/v1/invitations/" + invitation + "/accept", "{}") == HostedPublishers::badRequest,
-                code("POST", role, "{\"role\":\"admin\"}") == HostedPublishers::badRequest,
-                code("POST", role, "{\"role\":\"member\",\"handle\":\"x\"}") == HostedPublishers::badRequest,
-                code("POST", permissions, grantBody + "") == "",
-                code("POST", permissions, "{\"membershipId\":\"${member}\",\"permission\":\"yank-release\"}") == HostedPublishers::badRequest,
-                code("POST", permissions, "{\"membershipId\":\"${member}\",\"permission\":\"publish-release\",\"expiresAt\":\"tomorrow\"}") == HostedPublishers::badRequest,
-                code("POST", permissions, "{\"membershipId\":\"${member}\",\"permission\":\"publish-release\",\"expiresAt\":null}") == HostedPublishers::badRequest
+                routed("GET", "/v1/organizations/not-a-uuid", [""], bad),
+                routed("PATCH", patch, ["{\"name\":\"Atlas\",\"handle\":\"other\"}", "{\"name\":\"\"}", "{\"description\":\"" + (repeat("x", 513) ?: "") + "\"}", "{}"], bad),
+                routed("POST", invite, ["{\"githubLogin\":\"bad_login\"}", "{\"githubLogin\":\"octocat\",\"role\":\"custodian\"}"], bad),
+                routed("POST", "/v1/invitations/" + invitation + "/accept", ["{}"], bad),
+                routed("POST", role, ["{\"role\":\"admin\"}", "{\"role\":\"member\",\"handle\":\"x\"}"], bad),
+                code("POST", permissions, "{\"membershipId\":\"${member}\",\"permission\":\"publish-release\"}") == "",
+                routed("POST", permissions, ["{\"membershipId\":\"${member}\",\"permission\":\"yank-release\"}",
+                        "{\"membershipId\":\"${member}\",\"permission\":\"publish-release\",\"expiresAt\":\"tomorrow\"}",
+                        "{\"membershipId\":\"${member}\",\"permission\":\"publish-release\",\"expiresAt\":null}"], bad)
         ])
     }
 
@@ -64,21 +62,17 @@ module PublisherTests {
         ])
     }
 
-    let edge = "Host: api.example.test\r\nX-Edge-Host: api.example.test\r\nX-Edge-Secret: test-only-secret-with-at-least-32-bytes"
-    let origin = "\r\nOrigin: https://packages.example.test"
-    let cookie = origin + "\r\nCookie: __Host-registry=" + token
+    let cookie = EdgeResponseTests::origin + "\r\nCookie: __Host-registry=" + token
     fn auth() = cookie + "\r\nX-Csrf-Token: " + HostedLogin::csrfToken(token)
 
-    fn exchange(policy, method, path, headers, body) = HostedService::publicRequest(policy, "", method, path, edge + headers, body,
-        HostedLogin::unavailable, fn(_pin) => HostedLogin::unavailable(), HostedLogin::unavailable, fn(_path, _headers) => HostedLogin::unavailable(),
-        fn(_method, _token) => HostedLogin::unavailable(), HostedLogin::noPasskeys(), ReviewHttpTests::operations())
+    fn exchange(policy, method, path, headers, body) = EdgeResponseTests::exchange(policy, method, path, headers, body, HostedLogin::unavailable)
 
     fn admission(policy) = {
         let body = "{\"githubLogin\":\"octocat\"}"
         let write = fn(headers) => exchange(policy, "POST", orgPath + invitationsPath, headers, body)
         let patched = exchange(policy, "PATCH", orgPath, auth() + "\r\nContent-Type: application/json", "{\"name\":\"Atlas\"}")
         let read = exchange(policy, "GET", orgPath, cookie, "")
-        check("publisher mutation without session", 401, write(origin).status)
+        check("publisher mutation without session", 401, write(EdgeResponseTests::origin).status)
         check("publisher mutation without CSRF", 403, write(cookie).status)
         check("publisher invitation", 201, write(auth() + "\r\nContent-Type: application/json").status)
         check("publisher edit", 200, patched.status)

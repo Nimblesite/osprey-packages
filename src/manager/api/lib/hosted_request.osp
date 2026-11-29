@@ -78,6 +78,12 @@ module HostedRequest {
     /// to the Cloud Run origin. Trusted only after the edge secret admits the request.
     export fn publicHost(headers) = HostedHeaders::find(headers, "x-edge-host")
 
+    /// The value of header `name`, or "" when it is absent.
+    fn presented(headers, name) = HostedHeaders::find(headers, name) ?: ""
+
+    /// `next()` once `parsed` is a success; its own typed rejection otherwise.
+    fn proceed(parsed, next) = if !HostedHeaders::isOk(parsed) { rejected(HostedHeaders::statusOf(parsed), HostedHeaders::codeOf(parsed)) } else { next() }
+
     fn hostStage(headers, policy) = match publicHost(headers) {
         Success { value } => {
             if toLowerCase(value) == toLowerCase(policy.allowedHost) { Pass } else { stop(misdirected, "req.host") }
@@ -126,14 +132,10 @@ module HostedRequest {
         }
     }
 
-    fn originChain(headers, policy, request) = {
-        let origin = HostedOrigin::check((HostedHeaders::find(headers, "origin") ?: ""), policy.allowedOrigin, request.method)
-        if !HostedHeaders::isOk(origin) { rejected(HostedHeaders::statusOf(origin), HostedHeaders::codeOf(origin)) }
-        else { csrfChain(headers, policy, request) }
-    }
+    fn originChain(headers, policy, request) = proceed(HostedOrigin::check(presented(headers, "origin"), policy.allowedOrigin, request.method), fn() => csrfChain(headers, policy, request))
 
     fn csrfChain(headers, policy, request) = {
-        let token = HostedOrigin::csrf((HostedHeaders::find(headers, "x-csrf-token") ?: ""), policy.csrfToken)
+        let token = HostedOrigin::csrf(presented(headers, "x-csrf-token"), policy.csrfToken)
         if !listContains(mutationMethods, toUpperCase(request.method)) || HostedHeaders::isOk(token) { admitted(request) }
         else { rejected(HostedHeaders::statusOf(token), HostedHeaders::codeOf(token)) }
     }
@@ -141,10 +143,7 @@ module HostedRequest {
     /// The full admission decision for one raw request against one policy.
     export fn admit(incoming, policy) = admitParsed(HostedHeaders::parse(incoming.headerBlock), incoming, policy)
 
-    export fn admitParsed(parsed, incoming, policy) = {
-        if !HostedHeaders::isOk(parsed) { rejected(HostedHeaders::statusOf(parsed), HostedHeaders::codeOf(parsed)) }
-        else { stages(HostedHeaders::headers(parsed), incoming, policy) }
-    }
+    export fn admitParsed(parsed, incoming, policy) = proceed(parsed, fn() => stages(HostedHeaders::headers(parsed), incoming, policy))
 
     fn stages(headers, incoming, policy) = match edgeStage(headers, policy) {
         Pass => match hostStage(headers, policy) {

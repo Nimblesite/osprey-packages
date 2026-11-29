@@ -25,8 +25,6 @@ module PasskeyTests {
 
     fn code(result) = Fixture::code(result)
 
-    fn reply(status, body) = Success { value: Supabase::Reply { status: status, body: body } }
-
     fn account(github, provider) = "{\"id\":\"${subject}\",\"identities\":[{\"user_id\":\"${subject}\",\"provider\":\"${provider}\",\"id\":\"${github}\"}],\"user_metadata\":{\"user_name\":\"octocat\"}}"
 
     fn tokens(access) = "{\"access_token\":\"${access}\",\"refresh_token\":\"refresh-fixture\",\"expires_in\":600}"
@@ -36,12 +34,12 @@ module PasskeyTests {
     let credentials = ["known", "stranger", "email"]
 
     fn verified(payload) = match Checked::firstMatch(credentials, fn(name) => payload == assertion(name), "") {
-        Success { value } => reply(200, tokens("access-${value}"))
-        Error => if payload == assertion("outage") { reply(500, "{}") } else { reply(400, "{\"error_code\":\"webauthn_verification_failed\"}") }
+        Success { value } => Fixture::reply(200, tokens("access-${value}"))
+        Error => if payload == assertion("outage") { Fixture::reply(500, "{}") } else { Fixture::reply(400, "{\"error_code\":\"webauthn_verification_failed\"}") }
     }
 
     fn user(headers) = match Checked::firstMatch(credentials, fn(name) => contains(headers, "Authorization: Bearer access-${name}"), "") {
-        Success { value } => reply(200, account(if value == "stranger" { "999" } else { "421" }, if value == "email" { "email" } else { "github" }))
+        Success { value } => Fixture::reply(200, account(if value == "stranger" { "999" } else { "421" }, if value == "email" { "email" } else { "github" }))
         Error => Error { message: "unexpected-provider-request" }
     }
 
@@ -50,7 +48,7 @@ module PasskeyTests {
     fn provider(method, base, path, headers, payload) = {
         let keyed = base == "https://project.supabase.co" && contains(headers, "apikey: sb_publishable_fixture")
         let posted = keyed && method == "POST" && contains(headers, "Content-Type: application/json")
-        if posted && path == optionsPath && payload == "{}" { reply(200, "{\"challenge_id\":\"${challenge}\",\"options\":${requestOptions},\"expires_at\":1}") }
+        if posted && path == optionsPath && payload == "{}" { Fixture::reply(200, "{\"challenge_id\":\"${challenge}\",\"options\":${requestOptions},\"expires_at\":1}") }
         else if posted && path == verifyPath { verified(payload) }
         else if keyed && method == "GET" && path == userPath { user(headers) }
         else { Error { message: "unexpected-provider-request" } }
@@ -65,7 +63,7 @@ module PasskeyTests {
 
     fn answering(status, body, action) = {
         handle Supabase::Provider {
-            request _method _base _path _headers _payload => reply(status, body)
+            request _method _base _path _headers _payload => Fixture::reply(status, body)
         }
         action()
     }
@@ -99,21 +97,19 @@ module PasskeyTests {
 
     fn signIn(id, body) = withProvider(fn() => HostedLogin::passkeyAssertion(config(), id, body))
 
+    /// The codes of verifying each `{ id, body }` assertion through the fixture, in order.
+    fn assertionCodes(assertions) = mapList(assertions, fn(a) => code(signIn(a.id, a.body)))
+
     fn assertions() = checkAll("only Supabase's session for one GitHub-bound account signs in", [
             match signIn(challenge, known) {
                 Success { value } => value.identity.authSubject == subject && value.identity.githubId == "421" && value.accessToken == knownAccess
                 Error => false
             },
-            code(signIn(challenge, "{\"id\":\"forged\"}")) == rejected,
-            code(signIn(challenge, "{\"id\":\"email\"}")) == "auth.github-identity",
-            code(signIn(challenge, "{\"id\":\"outage\"}")) == "auth.provider-rejected",
-            code(signIn("latest", known)) == rejected,
-            code(signIn("", known)) == rejected,
-            code(signIn(challenge, "{}")) == rejected,
-            code(signIn(challenge, "[]")) == rejected,
-            code(signIn(challenge, "\"known\"")) == rejected,
-            code(signIn(challenge, "{")) == rejected,
-            code(signIn(challenge, "")) == rejected,
+            assertionCodes([
+                    { id: challenge, body: "{\"id\":\"forged\"}" }, { id: challenge, body: "{\"id\":\"email\"}" }, { id: challenge, body: "{\"id\":\"outage\"}" },
+                    { id: "latest", body: known }, { id: "", body: known }, { id: challenge, body: "{}" }, { id: challenge, body: "[]" },
+                    { id: challenge, body: "\"known\"" }, { id: challenge, body: "{" }, { id: challenge, body: "" }
+            ]) |> structuralEquals([rejected, "auth.github-identity", "auth.provider-rejected", rejected, rejected, rejected, rejected, rejected, rejected, rejected]),
             code(offline(fn() => HostedLogin::passkeyAssertion(config(), challenge, known))) == "auth.provider-unavailable"
     ])
 
@@ -140,17 +136,10 @@ module PasskeyTests {
     export fn responseText(status, headers, body) = "${status}|${foldList(headers, "", fn(text, header) => "${text}${header}|")}${body}"
 
     /// `status|allowed origin|set-cookie|body` of one POST.
-    fn answer(client, path, headers, body) = match httpPostResponse(client, path, body, headers) {
-        Error => "-1|||"
-        Success { value } => {
-            let result = responseText(httpResponseStatus(value), [
-                    httpResponseHeader(value, "access-control-allow-origin") ?: "",
-                    httpResponseHeader(value, "set-cookie") ?: ""
-                ], httpResponseBody(value) ?: "")
-            let _released = httpResponseFree(value)
-            result
-        }
-    }
+    fn answer(client, path, headers, body) = Fixture::posted(client, path, headers, body, fn(r) => responseText(httpResponseStatus(r), [
+                httpResponseHeader(r, "access-control-allow-origin") ?: "",
+                httpResponseHeader(r, "set-cookie") ?: ""
+            ], httpResponseBody(r) ?: ""), "-1|||")
 
     fn requests(client, edge) = {
         let website = "https://packages.example.test"
@@ -181,14 +170,7 @@ module PasskeyTests {
     }
 
     /// Drive the passkey routes of the live listener on `port`.
-    export fn exercise(port, edge) = match httpCreateClient("http://127.0.0.1:${port}", 5000) {
-        Error { message } => check("passkey listener", "ready", message)
-        Success { value } => {
-            let checked = requests(value, edge)
-            let _closed = httpCloseClient(value)
-            checked
-        }
-    }
+    export fn exercise(port, edge) = Fixture::withClient(port, "passkey listener", fn(value) => requests(value, edge))
 
     export fn run() = {
         test("auth: passkey challenge relay", challenges)

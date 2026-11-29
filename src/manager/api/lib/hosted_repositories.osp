@@ -39,8 +39,6 @@ module HostedRepositories {
     export fn owns(path) = startsWith(path, prefix)
     && (contains(path, "/" + candidatesAction) || contains(path, "/source-resolutions"))
 
-    fn text(doc, key) = JsonRead::text(JsonRead::field(doc, key))
-
     fn candidateJson(c: Candidate) = Json::obj([
             Json::strMember("id", c.id), Json::strMember("fullName", c.fullName),
             Json::strMember("defaultBranch", c.defaultBranch), Json::member("private", Json::Bool { flag: c.private })
@@ -56,25 +54,32 @@ module HostedRepositories {
     ]))
 
     /// The fixed-width immutable IDs make a scoped path unambiguous even when a branch ref contains `/`.
+    /// `/` at byte `i` of `text`, whose end reads as no byte.
+    fn slashAt(text, i) = (byteAt(text, i) ?: -1) == Bytes::slash
+
     fn scoped(path) = {
         let rest = drop(path, byteLength(prefix))
         let owner = take(rest, 36)
         let tail = drop(rest, 37)
         let packageTail = drop(tail, 9)
         let package = take(packageTail, 36)
-        if startsWith(tail, "packages/") && (byteAt(rest, 36) ?: -1) == Bytes::slash && (byteAt(packageTail, 36) ?: -1) == Bytes::slash
+        if startsWith(tail, "packages/") && slashAt(rest, 36) && slashAt(packageTail, 36)
         && Bytes::canonicalUuid(owner) && Bytes::canonicalUuid(package) {
             Success { value: [owner, package, drop(packageTail, 37)] }
         } else { Error { message: badRequest } }
     }
 
-    fn refOf(text) = if startsWith(text, "commit:") && Forge::commitOk(drop(text, 7)) {
-        Success { value: Ref { kind: "commit", name: drop(text, 7) } }
-    } else if startsWith(text, "tag:") && HostedOwnership::branchOk(drop(text, 4)) {
-        Success { value: Ref { kind: "tag", name: drop(text, 4) } }
-    } else if startsWith(text, "branch:") && HostedOwnership::branchOk(drop(text, 7)) {
-        Success { value: Ref { kind: "branch", name: drop(text, 7) } }
-    } else { Error { message: badRequest } }
+    /// The `kind:name` release source: a full commit under `commit:`, or a Git ref under `tag:` or `branch:`.
+    fn refOf(text) = match indexOf(text, ":") {
+        Error => Error { message: badRequest }
+        Success { value } => {
+            let kind = take(text, value)
+            let name = drop(text, value + 1)
+            if (kind == "commit" && Forge::commitOk(name)) || ((kind == "tag" || kind == "branch") && HostedOwnership::branchOk(name)) {
+                Success { value: Ref { kind: kind, name: name } }
+            } else { Error { message: badRequest } }
+        }
+    }
 
     export fn refOk(text) = match refOf(text) {
         Success => true
@@ -82,7 +87,7 @@ module HostedRepositories {
     }
 
     export fn binding(document) = andThen(JsonRead::parsed(document, publishRequired), fn(doc) => {
-            let value = Binding { organizationId: text(doc, "organizationId"), repositoryId: text(doc, "repositoryId"), branch: text(doc, "branch") }
+            let value = Binding { organizationId: AuthText::field(doc, "organizationId"), repositoryId: AuthText::field(doc, "repositoryId"), branch: AuthText::field(doc, "branch") }
             if Bytes::canonicalUuid(value.organizationId) && Forge::repositoryOk(value.repositoryId) && HostedOwnership::branchOk(value.branch) {
                 Success { value: value }
             } else { Error { message: publishRequired } }

@@ -27,6 +27,15 @@ module ConsoleRequests {
         if Json::isNull(pkg) { invalid("You do not administer ${key}.") } else { build(pkg) }
     }
 
+    /// `GET` the scoped package's `suffix` route, with no body.
+    fn packageGet(pkg, suffix) = empty("GET", ConsoleData::scopedPackage(pkg) + suffix)
+    /// `POST /v1/organizations/{id}{suffix}` with trimmed field `i` as member `key`, once `accepts` admits it.
+    fn orgForm(account, path, fields, i, accepts, refusal, suffix, key) = {
+        let value = ConsoleData::field(fields, i)
+        if !accepts(value) { invalid(refusal) }
+        else { withOrg(account, path, fn(id) => body("POST", "/v1/organizations/${id}${suffix}", [member(key, fields, i)])) }
+    }
+
     fn createPublisher(fields) = {
         let orgHandle = ConsoleData::field(fields, 0)
         let name = ConsoleData::field(fields, 1)
@@ -42,17 +51,14 @@ module ConsoleRequests {
         else { withOrg(account, path, fn(id) => body("PATCH", "/v1/organizations/${id}", [member("name", fields, 0), member("description", fields, 1)])) }
     }
 
-    fn createPackage(account, path, fields) = {
-        let name = ConsoleData::field(fields, 0)
-        if Names::nameCode(name) != "" { invalid("Use a lowercase package name of letters, digits and interior hyphens.") }
-        else { withOrg(account, path, fn(id) => body("POST", "/v1/organizations/${id}/packages", [member("name", fields, 0)])) }
-    }
+    fn createPackage(account, path, fields) = orgForm(account, path, fields, 0, fn(name) => Names::nameCode(name) == "",
+        "Use a lowercase package name of letters, digits and interior hyphens.", "/packages", "name")
 
-    fn candidates(account, path) = withPackage(account, path, fn(pkg) => empty("GET", ConsoleData::scopedPackage(pkg) + "/repository-candidates"))
+    fn candidates(account, path) = withPackage(account, path, fn(pkg) => packageGet(pkg, "/repository-candidates"))
     fn branches(account, path, fields) = {
         let id = ConsoleData::field(fields, 0)
         if !ConsoleData::repositoryIdOk(id) { invalid("Choose a repository from the list.") }
-        else { withPackage(account, path, fn(pkg) => empty("GET", ConsoleData::scopedPackage(pkg) + "/repository-candidates/${id}/branches")) }
+        else { withPackage(account, path, fn(pkg) => packageGet(pkg, "/repository-candidates/${id}/branches")) }
     }
 
     fn link(account, path, fields) = {
@@ -62,7 +68,7 @@ module ConsoleRequests {
         else if !ConsoleData::gitRefOk(branch) { invalid("Enter a valid Git branch name.") }
         else if byteLength(ConsoleData::field(fields, 2)) > 255 { invalid("Use a subdirectory of at most 255 characters.") }
         else { withPackage(account, path, fn(pkg) => body("POST", "/v1/packages/${ConsoleData::text(pkg, "id")}/repository",
-            [member("repositoryId", fields, 0), member("branch", fields, 1), member("subdirectory", fields, 2)])) }
+                    [member("repositoryId", fields, 0), member("branch", fields, 1), member("subdirectory", fields, 2)])) }
     }
 
     fn sourceRef(kind, value) = if kind == "commit" {
@@ -87,15 +93,11 @@ module ConsoleRequests {
         if !ConsoleData::commitOk(commit) { invalid("Resolve a source to its exact commit first.") }
         else if !ConsoleData::versionOk(version) { invalid("Write the version as e<epoch>.r<release>, for example e1.r1.") }
         else { withPackage(account, path, fn(pkg) => body("POST", "/v1/packages/${ConsoleData::text(pkg, "id")}/releases", [
-            member("commit", fields, 0), Json::member("epoch", Json::num(ConsoleData::epoch(version))),
-            Json::member("ordinal", Json::num(ConsoleData::ordinal(version)))])) }
+                        member("commit", fields, 0), Json::member("epoch", Json::num(ConsoleData::epoch(version))),
+                        Json::member("ordinal", Json::num(ConsoleData::ordinal(version)))])) }
     }
 
-    fn invite(account, path, fields) = {
-        let login = ConsoleData::field(fields, 0)
-        if !ConsoleData::loginOk(login) { invalid("Enter a valid GitHub login.") }
-        else { withOrg(account, path, fn(id) => body("POST", "/v1/organizations/${id}/invitations", [member("githubLogin", fields, 0)])) }
-    }
+    fn invite(account, path, fields) = orgForm(account, path, fields, 0, ConsoleData::loginOk, "Enter a valid GitHub login.", "/invitations", "githubLogin")
 
     fn role(account, path, fields) = {
         let membership = ConsoleData::field(fields, 0)
@@ -117,7 +119,7 @@ module ConsoleRequests {
         if !ConsoleData::uuid(membership) { invalid("Choose a member for this grant.") }
         else if !ConsoleData::dateOk(ConsoleData::field(fields, 2)) { invalid("Write the expiry date as YYYY-MM-DD, or leave it blank.") }
         else { withNamedPackage(account, ConsoleData::field(fields, 0), fn(pkg) => body("POST", ConsoleData::scopedPackage(pkg) + "/permissions", [
-            Json::member("membershipId", text(fields, 1)), Json::member("permission", Json::str("publish-release")), Json::member("expiresAt", expiry(fields))])) }
+                        Json::member("membershipId", text(fields, 1)), Json::member("permission", Json::str("publish-release")), Json::member("expiresAt", expiry(fields))])) }
     }
 
     fn revoke(account, fields) = {
@@ -147,7 +149,7 @@ module ConsoleRequests {
         "invite" => invite(account, path, fields)
         "member-role" => role(account, path, fields)
         "member-remove" => remove(account, path, fields)
-        "permissions" => withNamedPackage(account, ConsoleData::field(fields, 0), fn(pkg) => empty("GET", ConsoleData::scopedPackage(pkg) + "/permissions"))
+        "permissions" => withNamedPackage(account, ConsoleData::field(fields, 0), fn(pkg) => packageGet(pkg, "/permissions"))
         "permission-grant" => grant(account, fields)
         "permission-revoke" => revoke(account, fields)
         "invitation-accept" => invitation(action, fields)

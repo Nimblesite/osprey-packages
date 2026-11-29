@@ -5,16 +5,20 @@ import registry_api::HostedService
 
 /// The hosted ingress contract for browser preflights and upstream outages [PACKAGE-HOSTED-EDGE].
 module EdgeResponseTests {
-    let edge = "Host: api.example.test\r\nX-Edge-Host: api.example.test\r\nX-Edge-Secret: test-only-secret-with-at-least-32-bytes"
-    let origin = "\r\nOrigin: https://packages.example.test"
+    /// The ingress headers of a request that passed the edge: the live host and edge secret.
+    export let edge = "Host: api.example.test\r\nX-Edge-Host: api.example.test\r\nX-Edge-Secret: test-only-secret-with-at-least-32-bytes"
+    /// The website origin line that follows them.
+    export let origin = "\r\nOrigin: https://packages.example.test"
     let catalogPath = "/v1/packages"
     let method = "\r\nAccess-Control-Request-Method: "
 
-    fn exchange(policy, verb, path, headers, catalog) = HostedRepositories::closed()(fn() => HostedService::publicRequest(policy, "", verb, path, edge + headers, "",
+    /// One request through the public ingress behind the fixture edge headers, `catalog` serving
+    /// the catalog and no identity configured; any repository read fails closed.
+    export fn exchange(policy, verb, path, headers, body, catalog) = HostedRepositories::closed()(fn() => HostedService::publicRequest(policy, "", verb, path, edge + headers, body,
             catalog, fn(_pin) => Error { message: "source unavailable" }, HostedLogin::unavailable, fn(_path, _headers) => HostedLogin::unavailable(),
             fn(_method, _token) => HostedLogin::unavailable(), HostedLogin::noPasskeys(), ReviewHttpTests::operations()))
 
-    fn preflight(policy, headers) = exchange(policy, "OPTIONS", catalogPath, headers, HostedLogin::unavailable)
+    fn preflight(policy, headers) = exchange(policy, "OPTIONS", catalogPath, headers, "", HostedLogin::unavailable)
 
     fn cors(policy) = {
         let plain = preflight(policy, origin + method + "GET")
@@ -29,20 +33,23 @@ module EdgeResponseTests {
     }
 
     fn failures(policy) = {
-        let broken = exchange(policy, "GET", catalogPath, origin, fn() => Success { value: "{}" })
-        let missing = exchange(policy, "GET", catalogPath, origin, HostedLogin::unavailable)
-        let passkey = exchange(policy, "POST", "/v1/auth/passkey/options", origin, HostedLogin::unavailable)
+        let broken = exchange(policy, "GET", catalogPath, origin, "", fn() => Success { value: "{}" })
+        let missing = exchange(policy, "GET", catalogPath, origin, "", HostedLogin::unavailable)
+        let passkey = exchange(policy, "POST", "/v1/auth/passkey/options", origin, "", HostedLogin::unavailable)
         checkAll("upstream failures keep catalog and identity responses private and uncached", [
                 broken.status == 503, missing.status == 503, contains(broken.headers, "no-store"),
                 contains(missing.partialBody, "registry.not-ready"), passkey.status == 503, contains(passkey.partialBody, "auth.passkey-unavailable")
         ])
     }
 
+    /// The code of configuring `host` as the download origin.
+    fn contentHostCode(host, policy) = Fixture::code(HostedService::contentHost("{\"contentHost\":\"${host}\"}", policy))
+
     fn hosts(policy) = checkAll("download origin must be distinct from the website and API", [
             (HostedService::contentHost("{}", policy) ?: "missing") == "",
             (HostedService::contentHost("{\"contentHost\":\"content.example.test\"}", policy) ?: "") == "content.example.test",
-            Fixture::code(HostedService::contentHost("{\"contentHost\":\"packages.example.test\"}", policy)) == "hosted.content-host-invalid",
-            Fixture::code(HostedService::contentHost("{\"contentHost\":\"api.example.test\"}", policy)) == "hosted.content-host-invalid"
+            contentHostCode("packages.example.test", policy) == "hosted.content-host-invalid",
+            contentHostCode("api.example.test", policy) == "hosted.content-host-invalid"
     ])
 
     export fn exercise(source) = constructed(HostedService::config(source), "ingress settings", fn(policy) => {

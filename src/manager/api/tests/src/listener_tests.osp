@@ -2,7 +2,6 @@ namespace registry_api_tests;
 import registry_api::HostedReview
 import registry_api::HostedService
 import registry_api::HostedLogin
-import registry_host::Host
 
 /// Drive both real listeners and check their distinct public contracts [PACKAGE-HOSTED-TOPOLOGY].
 module ListenerTests {
@@ -28,22 +27,25 @@ module ListenerTests {
     fn withOverlap(config, overlap) = take(config, byteLength(config) - 1) + ",\"edgeSecretOverlap\":" + overlap + "}"
     fn overlap(secret, deadline) = "{\"secret\":${secret},\"expiresAtUnixSeconds\":${deadline}}"
 
-    fn fetch(port, path, extra) = match httpCreateClient("http://127.0.0.1:${port}", 2000) {
-        Error { message } => message
+    /// One reply of the listener on `port` as `status|cache-control|content-type|allow-origin|body`.
+    fn line(response) = "${httpResponseStatus(response)}|${httpResponseHeader(response, "cache-control") ?: ""}|${httpResponseHeader(response, "content-type") ?: ""}|${httpResponseHeader(response, "access-control-allow-origin") ?: ""}|${httpResponseBody(response) ?: ""}"
+
+    /// `view` of one GET's response through a fresh client, released and closed afterwards; `failed` of the failure otherwise.
+    fn fetched(port, path, extra, view, failed) = match httpCreateClient("http://127.0.0.1:${port}", 2000) {
+        Error { message } => failed(message)
         Success { value } => {
             let client = value
             let observed = match httpGetResponse(client, path, extra) {
-                Error { message } => message
-                Success { value } => {
-                    let data = "${httpResponseStatus(value)}|${httpResponseHeader(value, "cache-control") ?: ""}|${httpResponseHeader(value, "content-type") ?: ""}|${httpResponseHeader(value, "access-control-allow-origin") ?: ""}|${httpResponseBody(value) ?: ""}"
-                    let _released = httpResponseFree(value)
-                    data
-                }
+                Error { message } => failed(message)
+                Success { value } => Fixture::released(value, view)
             }
             let _closed = httpCloseClient(client)
             observed
         }
     }
+
+    /// One reply of the listener on `port` behind `extra`, or the failure's message.
+    fn fetch(port, path, extra) = fetched(port, path, extra, line, fn(message) => message)
 
     export fn receiptChecks(port, edge, cookie, id) = {
         let base = HostedReview::receipts
@@ -91,22 +93,8 @@ module ListenerTests {
 
     let projection = "{\"packages\":[{\"key\":\"@atlas/net\",\"keywords\":[\"networking\",\"web\"],\"releases\":[{\"digest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"epoch\":1,\"licenseExpression\":\"MIT\",\"notices\":[{\"path\":\"NOTICE.md\",\"text\":\"Adapted from Atlas upstream.\\nCopyright Atlas.\"}],\"ordinal\":1,\"publisherId\":\"11111111-1111-4111-8111-111111111111\",\"publisherName\":\"Atlas Engineering\"}],\"summary\":\"HTTP tools\",\"warnings\":[\"Network access\"]}]}"
 
-    fn fetchEtag(port, path, extra) = match httpCreateClient("http://127.0.0.1:${port}", 2000) {
-        Error => ""
-        Success { value } => {
-            let client = value
-            let etag = match httpGetResponse(client, path, extra) {
-                Error => ""
-                Success { value } => {
-                    let tag = httpResponseHeader(value, "etag") ?: ""
-                    let _released = httpResponseFree(value)
-                    tag
-                }
-            }
-            let _closed = httpCloseClient(client)
-            etag
-        }
-    }
+    /// The `etag` of one reply of the listener on `port` behind `extra`, or "" without one.
+    fn fetchEtag(port, path, extra) = fetched(port, path, extra, fn(response) => httpResponseHeader(response, "etag") ?: "", fn(_message) => "")
 
     /// One fetch per request: each reply answers both its status and its body checks.
     fn replied(port, path, headers, status, fragment) = {
@@ -236,10 +224,6 @@ module ListenerTests {
             refused(replace(valid, "test-only-secret-with-at-least-32-bytes", "") ?: valid),
             refused(replace(valid, "api.example.test", "packages.example.test") ?: valid)
     ])
-    fn clock(seconds, status) = handler Host::Process {
-        run command => Host::Run { status: if command == "date -u +%s" { status } else { 1 }, stdout: toString(seconds), stderr: "" }
-    }
-
     fn overlapRequests(port, accepted) = {
         let host = "X-Edge-Host: 127.0.0.1\r\n"
         let edge = host + "X-Edge-Secret: ${oldSecret}"
@@ -254,7 +238,7 @@ module ListenerTests {
     }
 
     fn quoted(text) = "\"${text}\""
-    fn rotationAt(seconds, status, accepted) = clock(seconds, status)(fn() =>
+    fn rotationAt(seconds, status, accepted) = Fixture::clock(seconds, status)(fn() =>
         live(withOverlap(valid, overlap(quoted(oldSecret), "2000")), unavailableSession, fn(port) => overlapRequests(port, accepted)))
 
     fn rotating() = {

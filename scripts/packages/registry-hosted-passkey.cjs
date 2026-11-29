@@ -3,7 +3,7 @@
 // Chromium's virtual authenticator signs real WebAuthn assertions; the API is routed.
 const assert = require('node:assert/strict');
 const { generateKeyPairSync, randomBytes } = require('node:crypto');
-const { withHostedPage } = require('./registry-browser-fixture.cjs');
+const { withHostedPage, linksOf, fitsViewport } = require('./registry-browser-fixture.cjs');
 
 const checkHostedPasskey = browser => withHostedPage(browser, checkPasskeySignIn);
 const csrfToken = 'sha256:' + 'c'.repeat(64);
@@ -29,27 +29,28 @@ async function routeApi(page, website, api, state) {
   const headers = {'access-control-allow-origin':website, 'access-control-allow-credentials':'true'};
   const preflight = route => route.fulfill({status:204, headers:{...headers,
     'access-control-allow-methods':'POST', 'access-control-allow-headers':'Content-Type'}});
+  // A preflight gets its CORS answer; every other request on the path must be the POST `handle` answers.
+  const post = (path, handle) => page.route(api + path, route => {
+    if (route.request().method() === 'OPTIONS') return preflight(route);
+    assert.equal(route.request().method(), 'POST');
+    return handle(route);
+  });
+  const problem = (route, code, status) => route.fulfill({status, headers, contentType:'application/problem+json', body:JSON.stringify({code, status})});
   await page.route(api + '/v1/packages', route => route.fulfill({headers, json:{packages:[]}}));
   await page.route(api + '/v1/account', route => route.fulfill({headers, json:{organizations:[], packages:[]}}));
   await page.route(api + '/v1/auth/session', route => route.fulfill({headers,
     json:state.signedIn ? {authenticated:true, csrfToken} : {authenticated:false}}));
-  await page.route(api + '/v1/auth/passkey/options', route => {
-    if (route.request().method() === 'OPTIONS') return preflight(route);
-    assert.equal(route.request().method(), 'POST');
+  await post('/v1/auth/passkey/options', route => {
     state.options++;
-    if (state.optionsStatus !== 200) return route.fulfill({status:state.optionsStatus, headers,
-      contentType:'application/problem+json', body:JSON.stringify({code:'auth.passkey-unavailable', status:state.optionsStatus})});
+    if (state.optionsStatus !== 200) return problem(route, 'auth.passkey-unavailable', state.optionsStatus);
     state.challenge = base64url(randomBytes(32));
     return route.fulfill({headers, json:{publicKey:{challenge:state.challenge, rpId:state.rpId,
       timeout:60000, userVerification:'required', allowCredentials:[]}}});
   });
-  await page.route(api + '/v1/auth/passkey/verify', route => {
-    if (route.request().method() === 'OPTIONS') return preflight(route);
-    assert.equal(route.request().method(), 'POST');
+  await post('/v1/auth/passkey/verify', route => {
     state.verified.push({challenge:state.challenge, credential:JSON.parse(route.request().postData())});
     if (state.verifyStatus === 204) { state.signedIn = true; return route.fulfill({status:204, headers}); }
-    return route.fulfill({status:state.verifyStatus, headers, contentType:'application/problem+json',
-      body:JSON.stringify({code:'auth.passkey-rejected', status:state.verifyStatus})});
+    return problem(route, 'auth.passkey-rejected', state.verifyStatus);
   });
 }
 
@@ -123,14 +124,13 @@ async function checkPasskeySignIn({page, website, api, failures}) {
     assert.equal(await publishersLink.count(), 0, 'no Publishers link while signed out');
     assert.equal(await packagesLink.count(), 0, 'no Packages link while signed out');
     assert.equal(await navSignOut.count(), 0, 'no Sign out button while signed out');
-    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    assert.equal(await fitsViewport(page), true);
   }
   await page.goto(website + '/signin/');
   await page.getByRole('heading', {name:'Sign in', level:1}).waitFor();
   await assertHierarchy(page);
   const account = page.getByRole('navigation', {name:'Account'});
-  assert.deepEqual(await account.getByRole('link').evaluateAll(links => links.map(link => [link.textContent, link.getAttribute('href')])),
-    [['Create an account', '/register/'], ['Lost your passkey?', '/recover/']]);
+  assert.deepEqual(await linksOf(account), [['Create an account', '/register/'], ['Lost your passkey?', '/recover/']]);
   assert.equal(await signInLink.getAttribute('href'), '/signin/');
   assert.equal(await publishersLink.count(), 0, 'no Publishers link while signed out');
   await assertSignedIn(page, state, website, credentialId);

@@ -17,12 +17,13 @@ module HostedOwnership {
     export let refused = "ownership.refused"
 
     fn document(body, count) = Json::objectOfSize(body, count, badRequest)
-    fn displayName(name) = trim(name) == name && byteLength(name) >= 1 && byteLength(name) <= 128
+    /// An organization's display name: trimmed, 1-128 bytes.
+    export fn displayNameOk(name) = trim(name) == name && byteLength(name) >= 1 && byteLength(name) <= 128
 
     fn organize(token, doc, operations: HostedReview::Operations) = {
         let slug = JsonRead::textOf(doc, "handle")
         let name = JsonRead::textOf(doc, "name")
-        if Names::scopeCode(slug) != "" || !displayName(name) { Error { message: badRequest } } else { operations.organize(token, slug, name) }
+        if Names::scopeCode(slug) != "" || !displayNameOk(name) { Error { message: badRequest } } else { operations.organize(token, slug, name) }
     }
 
     fn createPackage(token, org, doc, operations: HostedReview::Operations) = {
@@ -52,33 +53,25 @@ module HostedOwnership {
             else { operations.bind(token, pkg, repository, branch, dir) })
     }
 
-    fn release(token, pkg, doc, operations: HostedReview::Operations) = {
-        let commit = JsonRead::textOf(doc, "commit")
+    /// `request(token, pkg, source, epoch, ordinal)` once the member `key` passes `sourceOk` and both numbers are positive.
+    fn versioned(token, pkg, doc, key, sourceOk, request) = {
+        let source = JsonRead::textOf(doc, key)
         let epoch = positive(doc, "epoch")
         let ordinal = positive(doc, "ordinal")
-        if !Forge::commitOk(commit) || epoch == "" || ordinal == "" { Error { message: badRequest } }
-        else { operations.release(token, pkg, commit, epoch, ordinal) }
+        if !sourceOk(source) || epoch == "" || ordinal == "" { Error { message: badRequest } }
+        else { request(token, pkg, source, epoch, ordinal) }
     }
 
-    fn releaseRef(token, pkg, doc, operations: HostedReview::Operations) = {
-        let ref = JsonRead::textOf(doc, "ref")
-        let epoch = positive(doc, "epoch")
-        let ordinal = positive(doc, "ordinal")
-        if !HostedRepositories::refOk(ref) || epoch == "" || ordinal == "" { Error { message: badRequest } }
-        else { operations.releaseRef(token, pkg, ref, epoch, ordinal) }
+    /// A `ref` names a Git ref; otherwise `commit` must be a full commit hash.
+    fn releaseSource(token, pkg, doc, operations: HostedReview::Operations) = match Json::get(doc, "ref") {
+        Success => versioned(token, pkg, doc, "ref", HostedRepositories::refOk, operations.releaseRef)
+        Error => versioned(token, pkg, doc, "commit", Forge::commitOk, operations.release)
     }
 
-    fn releaseSource(token, pkg, doc, operations) = match Json::get(doc, "ref") {
-        Success => releaseRef(token, pkg, doc, operations)
-        Error => release(token, pkg, doc, operations)
-    }
-
-    fn tail(rest) = match indexOf(rest, "/") {
-        Success { value } => drop(rest, value + 1)
-        Error => ""
-    }
-    fn packageAction(path) = tail(drop(path, byteLength(packages)))
-    fn packageId(path) = Bytes::before(drop(path, byteLength(packages)), "/")
+    /// `path` below `/v1/packages/`: the id segment, then any `/action`.
+    fn scoped(path) = drop(path, byteLength(packages))
+    fn packageId(path) = Bytes::before(scoped(path), "/")
+    fn packageAction(path) = drop(scoped(path), byteLength(packageId(path)) + 1)
 
     /// True for the ownership routes, which carry a JSON body and need the CSRF token.
     export fn owns(path) = path == organizations || (startsWith(path, organizations + "/") && endsWith(path, "/packages"))

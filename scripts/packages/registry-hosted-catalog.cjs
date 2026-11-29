@@ -1,7 +1,7 @@
 // What the packaged website shows for every hosted catalog reply [PACKAGE-HOSTED-ROUTES-CATALOG]: the
 // Osprey guest (CatalogReply) picks the API path and turns each status into the page's words.
 const assert = require('node:assert/strict');
-const { withHostedPage, routePages } = require('./registry-browser-fixture.cjs');
+const { withHostedPage, routePages, fitsViewport, clickAwaiting } = require('./registry-browser-fixture.cjs');
 
 const busy = 'The package catalog is temporarily busy.';
 const unavailable = 'The public catalog is unavailable.';
@@ -71,8 +71,7 @@ async function checkRetry(page, website, current) {
   const retry = page.getByRole('button', {name:'Retry', exact:true});
   await retry.waitFor();
   current.reply = {status:200, body:'{"packages":[]}'};
-  await retry.click();
-  await page.getByText('No packages published yet.', {exact:true}).waitFor();
+  await clickAwaiting(retry, page, 'No packages published yet.');
   assert.equal(await retry.isVisible(), false);
   assert.deepEqual(await page.locator('.prose-browse a').evaluateAll(nodes => nodes.map(node => node.getAttribute('href'))), ['/publishers/', '/tags/']);
 }
@@ -168,7 +167,7 @@ async function checkAccessibility(page, website) {
     await page.setViewportSize(size);
     for (const path of ['/', '/guide/', '/publishing/', '/packages/mine/']) {
       await page.goto(website + path);
-      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${path} has no horizontal scroll`);
+      assert.ok(await fitsViewport(page), `${path} has no horizontal scroll`);
       await checkCopies(page);
       await checkTargets(page);
       await checkDarkMode(page);

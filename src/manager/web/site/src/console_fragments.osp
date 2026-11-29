@@ -8,35 +8,39 @@ module ConsoleFragments {
     fn esc(text) = Html::escape(text)
     fn list(doc, primary, alternate) = if isEmpty(ConsoleData::items(doc, primary)) { ConsoleData::items(doc, alternate) } else { ConsoleData::items(doc, primary) }
     fn option(value, label, selected) = "<option value=\"${esc(value)}\"${if selected { " selected" } else { "" }}>${esc(label)}</option>"
-    fn hidden(name, value) = "<input type=\"hidden\" name=\"${name}\" value=\"${esc(value)}\">"
-
-    fn invitation(row) = {
+    /// The `<option>`s of `rows`, each rendered or "".
+    fn options(rows, render) = join(mapList(rows, render), "")
+    /// `render(id)` for a row whose `id` is a UUID; "" for a row without one.
+    fn identified(row, render) = {
         let id = ConsoleData::text(row, "id")
-        let publisher = if ConsoleData::text(row, "organizationHandle") == "" { ConsoleData::text(row, "handle") } else { ConsoleData::text(row, "organizationHandle")}
-        let label = if publisher == "" { "Publisher invitation" } else { "@${publisher}" }
-        if !ConsoleData::uuid(id) { "" } else { "<article class=\"console-card\"><h3>${esc(label)}</h3><p>${esc(ConsoleData::text(row, "organizationName"))}</p>" +
-            ConsolePages::form("invitation-accept", hidden("invitation", id), "Accept") +
-            ConsolePages::form("invitation-decline", hidden("invitation", id), "Decline") + "</article>" }
+        if !ConsoleData::uuid(id) { "" } else { render(id) }
     }
 
-    export fn invitations(doc) = {
-        let rows = list(doc, "invitations", "items")
-        if isEmpty(rows) { "<p>No pending invitations.</p>" } else { join(mapList(rows, invitation), "") }
-    }
+    /// The form that answers invitation `id` with `action`.
+    fn answer(id, action, button) = ConsolePages::form(action, ConsolePages::hidden("invitation", id), button)
+
+    fn invitation(row) = identified(row, fn(id) => {
+            let publisher = ConsoleData::orElse(row, "organizationHandle", "handle")
+            let label = if publisher == "" { "Publisher invitation" } else { "@${publisher}" }
+            "<article class=\"console-card\"><h3>${esc(label)}</h3><p>${ConsolePages::cell(row, "organizationName")}</p>" +
+            answer(id, "invitation-accept", "Accept") + answer(id, "invitation-decline", "Decline") + "</article>"
+    })
+
+    export fn invitations(doc) = ConsolePages::listed(list(doc, "invitations", "items"), "<p>No pending invitations.</p>", invitation)
 
     fn roleForm(row) = {
         let id = ConsoleData::text(row, "id")
         let role = ConsoleData::text(row, "role")
-        let options = option("member", "Member", role == "member") + option("custodian", "Custodian", role == "custodian")
-        ConsolePages::form("member-role", hidden("membership", id) + ConsolePages::select("role-${id}", "Role for ${ConsoleData::text(row, "githubLogin")}", "role", "Member or custodian.", options, ""), "Change role")
+        let choices = option("member", "Member", role == "member") + option("custodian", "Custodian", role == "custodian")
+        ConsolePages::form("member-role", ConsolePages::hidden("membership", id) + ConsolePages::select("role-${id}", "Role for ${ConsoleData::text(row, "githubLogin")}", "role", "Member or custodian.", choices, ""), "Change role")
     }
 
-    fn member(row) = {
-        let id = ConsoleData::text(row, "id")
-        let login = ConsoleData::text(row, "githubLogin")
-        if !ConsoleData::uuid(id) { "" } else { "<tr><th scope=\"row\">${esc(login)}</th><td>${esc(ConsoleData::text(row, "role"))}</td><td>${esc(ConsoleData::text(row, "state"))}</td><td>" +
-            roleForm(row) + ConsolePages::form("member-remove", hidden("membership", id), "Remove member") + "</td></tr>" }
-    }
+    /// A table cell and a definition pair holding the escaped member `key` of `doc`.
+    fn td(doc, key) = "<td>${ConsolePages::cell(doc, key)}</td>"
+    fn fact(label, doc, key) = "<dt>${label}</dt><dd>${ConsolePages::cell(doc, key)}</dd>"
+
+    fn member(row) = identified(row, fn(id) => "<tr><th scope=\"row\">${ConsolePages::cell(row, "githubLogin")}</th>${td(row, "role")}${td(row, "state")}<td>" +
+        roleForm(row) + ConsolePages::form("member-remove", ConsolePages::hidden("membership", id), "Remove member") + "</td></tr>")
 
     export fn members(doc) = {
         let rows = list(doc, "members", "memberships")
@@ -44,29 +48,23 @@ module ConsoleFragments {
         table + "<h3>Invite a member</h3>" + ConsolePages::form("invite", ConsolePages::field("invite-login", "GitHub login", "githubLogin", "", "1–39 letters, digits or hyphens.", "required maxlength=\"39\" autocomplete=\"off\""), "Invite member")
     }
 
-    fn memberOption(row) = {
-        let id = ConsoleData::text(row, "id")
-        if ConsoleData::uuid(id) { option(id, ConsoleData::text(row, "githubLogin"), false) } else { "" }
-    }
+    fn memberOption(row) = identified(row, fn(id) => option(id, ConsoleData::text(row, "githubLogin"), false))
 
     fn grantForm(doc, key) = {
-        let members = list(doc, "members", "memberships")
-        let options = join(mapList(members, memberOption), "")
+        let choices = options(list(doc, "members", "memberships"), memberOption)
         let id = Html::id(key)
-        if options == "" { "<p>No eligible members were returned for a new grant.</p>" } else {
-            ConsolePages::form("permission-grant", hidden("package", key) +
-                ConsolePages::select("grant-member-${id}", "Member", "membership", "Member who may publish releases.", options, "") +
+        if choices == "" { "<p>No eligible members were returned for a new grant.</p>" } else {
+            ConsolePages::form("permission-grant", ConsolePages::hidden("package", key) +
+                ConsolePages::select("grant-member-${id}", "Member", "membership", "Member who may publish releases.", choices, "") +
                 ConsolePages::field("grant-expiry-${id}", "Expiry date (optional)", "expiresAt", "", "YYYY-MM-DD, or blank for no expiry.", "type=\"date\""), "Grant publish-release")
         }
     }
 
-    fn grant(key, row) = {
-        let id = ConsoleData::text(row, "id")
-        let login = ConsoleData::text(row, "githubLogin")
-        let expiry = ConsoleData::text(row, "expiresAt")
-        if !ConsoleData::uuid(id) { "" } else { "<article class=\"console-grant\"><p><strong>${esc(login)}</strong> · ${esc(ConsoleData::text(row, "permission"))} · ${esc(ConsoleData::text(row, "state"))}${if expiry == "" { "" } else { " · expires ${esc(expiry)}" }}</p>" +
-            ConsolePages::form("permission-revoke", hidden("package", key) + hidden("grant", id), "Revoke publish-release") + "</article>" }
-    }
+    fn grant(key, row) = identified(row, fn(id) => {
+            let expiry = ConsoleData::text(row, "expiresAt")
+            "<article class=\"console-grant\"><p><strong>${ConsolePages::cell(row, "githubLogin")}</strong> · ${ConsolePages::cell(row, "permission")} · ${ConsolePages::cell(row, "state")}${if expiry == "" { "" } else { " · expires ${esc(expiry)}" }}</p>" +
+            ConsolePages::form("permission-revoke", ConsolePages::hidden("package", key) + ConsolePages::hidden("grant", id), "Revoke publish-release") + "</article>"
+    })
 
     export fn permissions(path, doc) = {
         let requested = ConsoleData::query(path, "package")
@@ -76,42 +74,41 @@ module ConsoleFragments {
     }
 
     fn candidate(row) = {
-        let id = if ConsoleData::text(row, repositoryId) == "" { ConsoleData::text(row, "id") } else { ConsoleData::text(row, repositoryId) }
+        let id = ConsoleData::orElse(row, repositoryId, "id")
         let name = ConsoleData::text(row, "fullName")
         if ConsoleData::repositoryIdOk(id) && name != "" { option(id, name, false) } else { "" }
     }
 
     export fn candidates(doc) = {
-        let rows = list(doc, "candidates", "repositories")
-        let options = join(mapList(rows, candidate), "")
-        if options == "" { "<p>Install the registry GitHub App on the repository, then reload this page. <a href=\"https://github.com/apps/osprey-packages/installations/new\">Install the Osprey Packages GitHub App</a>.</p>" }
-        else { ConsolePages::select("repository-candidate", "Repository", repositoryId, "Choose a repository by its GitHub owner/name.", "<option value=\"\">Choose a repository</option>${options}", "branches") }
+        let choices = options(list(doc, "candidates", "repositories"), candidate)
+        if choices == "" { "<p>Install the registry GitHub App on the repository, then reload this page. <a href=\"https://github.com/apps/osprey-packages/installations/new\">Install the Osprey Packages GitHub App</a>.</p>" }
+        else { ConsolePages::select("repository-candidate", "Repository", repositoryId, "Choose a repository by its GitHub owner/name.", "<option value=\"\">Choose a repository</option>${choices}", "branches") }
     }
 
     fn branch(defaultBranch, value) = {
         let name = if Json::isNull(value) { "" } else { match value {
-            Json::Str { text } => text
-            _ => ConsoleData::text(value, "name")
-        } }
+                Json::Str { text } => text
+                _ => ConsoleData::text(value, "name")
+            } }
         if ConsoleData::gitRefOk(name) { option(name, name, name == defaultBranch) } else { "" }
     }
 
     export fn branches(doc) = {
         let defaultBranch = ConsoleData::text(doc, "defaultBranch")
-        let options = join(mapList(ConsoleData::items(doc, "branches"), fn(value) => branch(defaultBranch, value)), "")
-        if options == "" { "<p>No branches were returned for this repository.</p>" }
-        else { ConsolePages::select("repository-branch", "Release branch", "branch", "Releases must be reachable from this branch.", options, "") }
+        let choices = options(ConsoleData::items(doc, "branches"), fn(value) => branch(defaultBranch, value))
+        if choices == "" { "<p>No branches were returned for this repository.</p>" }
+        else { ConsolePages::select("repository-branch", "Release branch", "branch", "Releases must be reachable from this branch.", choices, "") }
     }
 
     export fn resolved(path, doc) = {
-        let commit = if ConsoleData::text(doc, "commit") == "" { ConsoleData::text(doc, "hash") } else { ConsoleData::text(doc, "commit") }
+        let commit = ConsoleData::orElse(doc, "commit", "hash")
         if !ConsoleData::commitOk(commit) { "<p role=\"alert\">The registry returned an invalid commit. Resolve the source again.</p>" }
         else { resolvedCommit(path, commit, doc) }
     }
 
     fn resolvedCommit(path, commit, doc) = {
         let version = ConsoleData::query(path, "version")
-        "<article class=\"console-resolution\"><h2>Resolved commit</h2><p><code>${commit}</code></p><dl><dt>Message</dt><dd>${esc(ConsoleData::text(doc, "message"))}</dd><dt>Author</dt><dd>${esc(ConsoleData::text(doc, "author"))}</dd><dt>Date</dt><dd>${esc(ConsoleData::text(doc, "date"))}</dd></dl></article>" +
-            ConsolePages::form("release", hidden("commit", commit) + ConsolePages::field("release-version", "Version", "version", version, "e<epoch>.r<release>, for example e1.r1.", "required pattern=\"e[1-9][0-9]*[.]r[1-9][0-9]*\" maxlength=\"21\""), "Request release")
+        "<article class=\"console-resolution\"><h2>Resolved commit</h2><p><code>${commit}</code></p><dl>${fact("Message", doc, "message")}${fact("Author", doc, "author")}${fact("Date", doc, "date")}</dl></article>" +
+        ConsolePages::form("release", ConsolePages::hidden("commit", commit) + ConsolePages::field("release-version", "Version", "version", version, "e<epoch>.r<release>, for example e1.r1.", "required pattern=\"e[1-9][0-9]*[.]r[1-9][0-9]*\" maxlength=\"21\""), "Request release")
     }
 }

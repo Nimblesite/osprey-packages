@@ -3,7 +3,6 @@ import registry::Digests
 import registry::Bytes
 import registry::Checked
 import registry::Json
-import registry::JsonRead
 import registry::Sha256
 import registry_host::BrowserSessions
 import registry_host::Host
@@ -26,14 +25,12 @@ module HostedLogin {
     /// Passkey sign-in: `options()` starts a challenge, `verify(challenge, credential)` issues the browser session.
     export type Passkeys = { options: fn() -> Result<PasskeyStart, string>, verify: fn(string, string) -> Result<Redirect, string> }
 
-    fn field(doc, key) = JsonRead::text(JsonRead::field(doc, key))
-
     export fn configure(source, policy: HostedRequest::Policy) = {
         let doc = Json::parse(source) ?: Json::Null
-        let oauth = OAuth::Config { supabaseOrigin: field(doc, "supabaseOrigin"), callback: "https://${policy.allowedHost}" + OAuth::callbackPath,
-            websiteOrigin: policy.allowedOrigin, publishableKey: field(doc, "supabasePublishableKey") }
-        let key = field(doc, "loginKmsKey")
-        let sessionKey = field(doc, "sessionKmsKey")
+        let oauth = OAuth::Config { supabaseOrigin: AuthText::field(doc, "supabaseOrigin"), callback: "https://${policy.allowedHost}" + OAuth::callbackPath,
+            websiteOrigin: policy.allowedOrigin, publishableKey: AuthText::field(doc, "supabasePublishableKey") }
+        let key = AuthText::field(doc, "loginKmsKey")
+        let sessionKey = AuthText::field(doc, "sessionKmsKey")
         let disabled = key == "" && sessionKey == "" && oauth.supabaseOrigin == "" && oauth.publishableKey == ""
         let sessionReady = sessionKey == "" || (sessionKey != key && LoginKms::validKey(sessionKey))
         let forge = ForgeGithub::appOf(doc)
@@ -151,8 +148,11 @@ module HostedLogin {
                     save(digest, issuerOf(oauth), session.identity.authSubject, session.identity.githubId, session.identity.githubLogin, envelope), fn(id) => stored(oauth, token, id))) }
     }
 
+    /// The session key's KMS `operation` over a session-bound `context` and its tokens or envelope.
+    fn sessionKey(config: Settings, operation) = fn(context, value) => operation(config.sessionKey, context, value)
+
     fn issueNative(config, session) = if config.sessionKey == "" { Error { message: sessionUnavailable } }
-    else { issue(config.oauth, session, fn(context, tokens) => LoginKms::sealSession(config.sessionKey, context, tokens), BrowserSessions::save) }
+    else { issue(config.oauth, session, sessionKey(config, LoginKms::sealSession), BrowserSessions::save) }
 
     /// Bind the exchanged, signed identity to a durable registry browser session.
     export fn nativeCallback(config: Settings, path, headers) =
@@ -215,13 +215,12 @@ module HostedLogin {
         Success { value } => if sameIdentity(stored.identity, value) { Success { value: value } } else { Error { message: sessionRequired } }
         Error { message } => if message == Jwt::expired {
             refreshSession(config.oauth, digest, envelope, stored, BrowserSessions::claimRefresh, BrowserSessions::finishRefresh,
-                fn(context, fresh) => LoginKms::sealSession(config.sessionKey, context, fresh), fn(fresh) => verifyCurrent(config.oauth, fresh))
+                sessionKey(config, LoginKms::sealSession), fn(fresh) => verifyCurrent(config.oauth, fresh))
         } else { Error { message: message } }
     }
 
-    fn nativeAction(config: Settings, token, action) = if config.sessionKey == "" { unavailable() }
-    else { ProviderNative::transport()(fn() => verifiedAction(config.oauth, token, BrowserSessions::read,
-                fn(context, envelope) => LoginKms::openSession(config.sessionKey, context, envelope),
+    fn nativeAction(config, token, action) = if config.sessionKey == "" { unavailable() }
+    else { ProviderNative::transport()(fn() => verifiedAction(config.oauth, token, BrowserSessions::read, sessionKey(config, LoginKms::openSession),
                 fn(digest, envelope, credentials) => validCredentials(config, digest, envelope, credentials), action)) }
 
     fn nativeRead(config, token, revalidate) = nativeAction(config, token,
@@ -232,6 +231,10 @@ module HostedLogin {
 
     fn owned(config, token, create) = nativeAction(config, token, fn(cookie, identity: Supabase::Identity) =>
         create(cookie, issuerOf(config.oauth), identity.authSubject, identity.githubId))
+
+    /// `owned` for a session routine taking one or two further arguments.
+    fn owned1(config, token, routine, a) = owned(config, token, fn(cookie, issuer, subject, github) => routine(cookie, issuer, subject, github, a))
+    fn owned2(config, token, routine, a, b) = owned(config, token, fn(cookie, issuer, subject, github) => routine(cookie, issuer, subject, github, a, b))
 
     /// GitHub through the registry's App once it is provisioned; until then every forge call fails closed.
     fn forge(config: Settings) = if ForgeGithub::configured(config.forge) { ForgeGithub::github(config.forge, now) } else { Forge::closed() }
@@ -253,14 +256,14 @@ module HostedLogin {
 
     export fn reviewOperations(config) = HostedReview::Operations {
         approve: fn(token, id, digest) => approve(config, token, id, digest),
-        receipt: fn(token, id) => owned(config, token, fn(cookie, issuer, subject, github) => BrowserSessions::receipt(cookie, issuer, subject, github, id)),
-        organize: fn(token, slug, name) => owned(config, token, fn(cookie, issuer, subject, github) => BrowserSessions::createOrganization(cookie, issuer, subject, github, slug, name)),
-        createPackage: fn(token, org, name) => owned(config, token, fn(cookie, issuer, subject, github) => BrowserSessions::createPackage(cookie, issuer, subject, github, org, name)),
+        receipt: fn(token, id) => owned1(config, token, BrowserSessions::receipt, id),
+        organize: fn(token, slug, name) => owned2(config, token, BrowserSessions::createOrganization, slug, name),
+        createPackage: fn(token, org, name) => owned2(config, token, BrowserSessions::createPackage, org, name),
         bind: fn(token, pkg, repository, branch, dir) => ProviderNative::transport()(fn() => forge(config)(fn() => owned(config, token, fn(cookie, issuer, subject, github) =>
                     bound(cookie, issuer, subject, github, pkg, repository, branch, dir)))),
         release: fn(token, pkg, commit, epoch, ordinal) => owned(config, token, fn(cookie, issuer, subject, github) => BrowserSessions::requestRelease(cookie, issuer, subject, github, pkg, commit, epoch, ordinal)),
         releaseRef: fn(token, pkg, ref, epoch, ordinal) => releaseRef(config, token, pkg, ref, epoch, ordinal),
-        repositoryAdmin: fn(token, org, pkg) => owned(config, token, fn(cookie, issuer, subject, github) => BrowserSessions::repositoryAdmin(cookie, issuer, subject, github, org, pkg)),
+        repositoryAdmin: fn(token, org, pkg) => owned2(config, token, BrowserSessions::repositoryAdmin, org, pkg),
         releaseSource: fn(token, pkg) => releaseSource(config, token, pkg),
         account: fn(token) => owned(config, token, BrowserSessions::account),
         publishers: fn(token, routine, casts, values) => owned(config, token, fn(cookie, issuer, subject, github) =>
@@ -270,8 +273,7 @@ module HostedLogin {
             if endsWith(path, PublisherSigning::authorizationsSuffix) { collected(reply) } else { Success { value: reply } })
     }
 
-    fn releaseSource(config, token, pkg) = owned(config, token, fn(cookie, issuer, subject, github) =>
-        BrowserSessions::releaseSource(cookie, issuer, subject, github, pkg))
+    fn releaseSource(config, token, pkg) = owned1(config, token, BrowserSessions::releaseSource, pkg)
 
     fn requestedRef(config, token, pkg, resolved: HostedRepositories::Resolution, epoch, ordinal) =
     owned(config, token, fn(cookie, issuer, subject, github) =>
