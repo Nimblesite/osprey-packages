@@ -5,6 +5,7 @@ import registry::Dsse
 import registry::Json
 import registry::JsonRead
 import registry::Sha256
+import registry::WebAuthn
 import registry_api::OAuth
 import registry_api::PublisherSigning
 import registry_host::Host
@@ -12,7 +13,7 @@ import registry_host::Host
 /// A publisher enrols a real P-256 passkey and signs one release intent with it
 /// [PACKAGE-HOSTED-PUBLISH-FLOW] [PACKAGE-PUBLISH]: every routine runs as the session runtime in the
 /// publisher's verified scope and the API's own checks and host verifier decide. Refused: another
-/// person's challenge, a wrong origin, a missing user-verification flag, a forged signature, a key
+/// person's challenge, a key the authenticator did not attest, a wrong origin, a missing user-verification flag, a forged signature, a key
 /// nobody enrolled, a replayed challenge and a second authorization.
 module Passkeys {
     let origin = "https://packages.example.test"
@@ -35,27 +36,28 @@ module Passkeys {
     fn shell(script) = perform Host::Process.run("sh -c " + Host::shellWord(script))
 
     /// A fresh P-256 key in `keyDir`; its SubjectPublicKeyInfo as base64url.
-    fn newKey() = {
-        let made = shell("rm -rf ${keyDir} && mkdir -p ${keyDir} && openssl ecparam -name prime256v1 -genkey -noout -out ${keyDir}/key.pem"
-            + " && openssl pkey -in ${keyDir}/key.pem -pubout -outform DER | openssl base64 -A")
-        if made.status == 0 { url(trim(made.stdout)) } else { "" }
+    fn newKey() = shellUrl("rm -rf ${keyDir} && mkdir -p ${keyDir} && openssl ecparam -name prime256v1 -genkey -noout -out ${keyDir}/key.pem"
+        + " && openssl pkey -in ${keyDir}/key.pem -pubout -outform DER | openssl base64 -A")
+
+    /// The base64 `script` prints, as base64url; "" when it fails.
+    fn shellUrl(script) = {
+        let run = shell(script)
+        if run.status == 0 { url(trim(run.stdout)) } else { "" }
     }
 
     fn url(standard) = Bytes::replaceBoth(replace(standard, "=", "") ?: standard, "+", "-", "/", "_")
 
     /// The DER signature of `message` by the key in `keyDir`, as base64url.
-    fn signed(message) = {
-        let run = shell("printf %s " + Host::shellWord(Dsse::base64(message)) + " | openssl base64 -d -A | openssl dgst -sha256 -sign ${keyDir}/key.pem | openssl base64 -A")
-        if run.status == 0 { url(trim(run.stdout)) } else { "" }
-    }
+    fn signed(message) = shellUrl("printf %s " + Host::shellWord(Dsse::base64(message)) + " | openssl base64 -d -A | openssl dgst -sha256 -sign ${keyDir}/key.pem | openssl base64 -A")
 
     fn clientJson(kind, challenge, at) = "{\"type\":\"${kind}\",\"challenge\":\"${challenge}\",\"origin\":\"${at}\",\"crossOrigin\":false}"
 
     fn authenticator(flags, attested) = Bytes::concatAll([Sha256::digest(Bytes::ofString(rpId)), [flags], [0, 0, 0, 1], attested])
 
-    fn attestedCredential() = {
+    /// The attested credential data for `credential` and the COSE key of `spki`'s point.
+    fn attestedCredential(spki) = {
         let id = Dsse::decodeBase64Url(credential) ?: []
-        Bytes::concatAll([mapList(range(0, 16) |> toList, fn(_i) => 0), [0, length(id)], id, [165, 1, 2, 3, 38]])
+        Bytes::concatAll([mapList(range(0, 16) |> toList, fn(_i) => 0), [0, length(id)], id, WebAuthn::coseKeyOf(Dsse::decodeBase64Url(spki) ?: [])])
     }
 
     fn field(json, key) = match Json::parse(json) {
@@ -65,16 +67,17 @@ module Passkeys {
 
     fn route(who, at, path, body) = PublisherSigning::route(signer(who, at), path, body)
 
-    fn enrolment(challenge, spki, flags) = Canonical::serialize(Json::obj([Json::strMember("authenticatorData", Dsse::base64Url(authenticator(flags, attestedCredential()))),
-            Json::strMember("challenge", challenge), Json::strMember("clientDataJSON", Dsse::base64Url(Bytes::ofString(clientJson("webauthn.create", challenge, origin)))),
-            Json::strMember("credentialId", credential), Json::strMember("publicKey", spki)])) ?: ""
+    /// The enrolment of `spki`, attesting `attested`'s key.
+    fn enrolment(challenge, spki, attested, flags) = Canonical::serialize(Json::obj([Json::strMember("authenticatorData", Dsse::base64Url(authenticator(flags, attestedCredential(attested)))),
+                Json::strMember("challenge", challenge), Json::strMember("clientDataJSON", Dsse::base64Url(Bytes::ofString(clientJson("webauthn.create", challenge, origin)))),
+                Json::strMember("credentialId", credential), Json::strMember("publicKey", spki)])) ?: ""
 
     fn assertion(challenge, at, flags, forged) = {
         let client = Bytes::ofString(clientJson("webauthn.get", challenge, at))
         let data = authenticator(flags, [])
         let honest = signed(Bytes::concatAll([data, Sha256::digest(client)]))
         Canonical::serialize(Json::obj([Json::strMember("authenticatorData", Dsse::base64Url(data)), Json::strMember("clientDataJSON", Dsse::base64Url(client)),
-                Json::strMember("credentialId", credential), Json::strMember("signature", if forged { signed(Bytes::ofString("forged")) } else { honest })])) ?: ""
+                    Json::strMember("credentialId", credential), Json::strMember("signature", if forged { signed(Bytes::ofString("forged")) } else { honest })])) ?: ""
     }
 
     fn refusedBy(result) = match result {
@@ -87,30 +90,43 @@ module Passkeys {
         Error => ""
     }
 
+    fn enrolAs(who, challenge, key, attested, flags) = route(who, origin, PublisherSigning::enrollments, enrolment(challenge, key, attested, flags))
+
+    /// Ada enrols `spki` once every refusal is seen; the enrolment challenge she used.
+    fn enrols(ada, eve, spki) = {
+        let challenge = field(ok(route(ada, origin, PublisherSigning::enrollmentChallenges, "{}")), "challenge")
+        let other = take(spki, 121) + (if endsWith(spki, "A") { "B" } else { "A" })
+        let unverified = refusedBy(enrolAs(ada, challenge, spki, spki, 65))
+        let stranger = refusedBy(enrolAs(eve, challenge, spki, spki, 69))
+        let swapped = refusedBy(enrolAs(ada, challenge, other, spki, 69))
+        let unattested = refusedBy(enrolAs(ada, challenge, spki, other, 69))
+        let enrolled = Bytes::canonicalUuid(field(ok(enrolAs(ada, challenge, spki, spki, 69)), "id"))
+        let replayed = refusedBy(enrolAs(ada, challenge, spki, spki, 69))
+        checkAll("a publisher enrols only the passkey the authenticator attested", [spki != "", challenge != "", unverified, stranger, swapped, unattested, enrolled, replayed])
+        challenge
+    }
+
+    fn authorizeAs(who, job, challenge, at, flags, forged) = route(who, origin, PublisherSigning::releases + job + PublisherSigning::authorizationsSuffix, assertion(challenge, at, flags, forged))
+
     /// Enrol, then sign `job`; every refusal first. Only the honest signature authorizes it.
     export fn sign(ada, eve, job) = {
-        let spki = newKey()
-        let enrolChallenge = field(ok(route(ada, origin, PublisherSigning::enrollmentChallenges, "{}")), "challenge")
-        let unverifiedEnrol = refusedBy(route(ada, origin, PublisherSigning::enrollments, enrolment(enrolChallenge, spki, 65)))
-        let strangerEnrol = refusedBy(route(eve, origin, PublisherSigning::enrollments, enrolment(enrolChallenge, spki, 69)))
-        let enrolled = Bytes::canonicalUuid(field(ok(route(ada, origin, PublisherSigning::enrollments, enrolment(enrolChallenge, spki, 69))), "id"))
-        let replayedEnrol = refusedBy(route(ada, origin, PublisherSigning::enrollments, enrolment(enrolChallenge, spki, 69)))
+        let enrolChallenge = enrols(ada, eve, newKey())
         let challengePath = PublisherSigning::releases + job + PublisherSigning::challengesSuffix
-        let authorizePath = PublisherSigning::releases + job + PublisherSigning::authorizationsSuffix
         let strangerChallenge = refusedBy(route(eve, origin, challengePath, "{}"))
         let reply = ok(route(ada, origin, challengePath, "{}"))
         let challenge = field(reply, "challenge")
         let shown = contains(reply, "\"commit\":") && contains(reply, "\"package\":\"@atlas/net\"") && contains(reply, credential)
-        let wrongOrigin = refusedBy(route(ada, origin, authorizePath, assertion(challenge, "https://evil.example.test", 5, false)))
-        let unverified = refusedBy(route(ada, origin, authorizePath, assertion(challenge, origin, 1, false)))
-        let forged = refusedBy(route(ada, origin, authorizePath, assertion(challenge, origin, 5, true)))
-        let otherChallenge = refusedBy(route(ada, origin, authorizePath, assertion(enrolChallenge, origin, 5, false)))
+        let attempt = fn(at, from, flags, forged) => refusedBy(authorizeAs(ada, job, at, from, flags, forged))
+        let wrongOrigin = attempt(challenge, "https://evil.example.test", 5, false)
+        let unverified = attempt(challenge, origin, 1, false)
+        let forged = attempt(challenge, origin, 5, true)
+        let otherChallenge = attempt(enrolChallenge, origin, 5, false)
         let pending = Ownership::collector("registry.pending_release_intent()") == ""
-        let authorized = field(ok(route(ada, origin, authorizePath, assertion(challenge, origin, 5, false))), "id") == job
-        let replayed = refusedBy(route(ada, origin, authorizePath, assertion(challenge, origin, 5, false)))
+        let authorized = field(ok(authorizeAs(ada, job, challenge, origin, 5, false)), "id") == job
+        let replayed = attempt(challenge, origin, 5, false)
         let evidence = Ownership::answers("SELECT count(*) FROM registry.release_intents WHERE id='${job}' AND authorized_at IS NOT NULL AND signature IS NOT NULL", "1")
-        checkAll("a publisher signs the exact release intent with an enrolled passkey", [spki != "", enrolChallenge != "", unverifiedEnrol, strangerEnrol, enrolled,
-                replayedEnrol, strangerChallenge, challenge != "", shown, wrongOrigin, unverified, forged, otherChallenge, pending, authorized, replayed, evidence])
+        checkAll("a publisher signs the exact release intent with an enrolled passkey", [strangerChallenge, challenge != "", shown, wrongOrigin, unverified, forged,
+                otherChallenge, pending, authorized, replayed, evidence])
     }
 
     /// The live rows this module adds.

@@ -62,15 +62,17 @@ module PublisherSigning {
     fn enrollmentChecked(s: Signer, doc) = {
         use _client <- andThen(WebAuthn::clientData(text(doc, clientKey), WebAuthn::createType, text(doc, "challenge"), s.origin))
         use data <- andThen(WebAuthn::authenticatorData(text(doc, authenticatorKey), s.rpId, true))
-        if WebAuthn::attests(data, text(doc, credentialKey)) && WebAuthn::p256Key(text(doc, "publicKey")) { Success { value: doc } } else { no(refused) }
+        if WebAuthn::p256Key(text(doc, "publicKey")) && WebAuthn::attests(data, text(doc, credentialKey), text(doc, "publicKey")) { Success { value: doc } } else { no(refused) }
     }
+
+    /// `{"id"}` of the row routine `name` recorded, or the refusal.
+    fn recorded(s: Signer, name, casts, values) = andThen(s.call(name, casts, values), fn(row) =>
+        andThen(uuidOr(row, refused), fn(id) => reply([Json::strMember("id", id)])))
 
     fn enroll(s, body) = {
         use doc <- andThen(document(body, 5))
         use _checked <- andThen(enrollmentChecked(s, doc))
-        use row <- andThen(s.call("enroll_publisher_credential", ["", "", ""], [text(doc, "challenge"), text(doc, credentialKey), text(doc, "publicKey")]))
-        use id <- andThen(uuidOr(row, refused))
-        reply([Json::strMember("id", id)])
+        recorded(s, "enroll_publisher_credential", ["", "", ""], [text(doc, "challenge"), text(doc, credentialKey), text(doc, "publicKey")])
     }
 
     fn nonced(payload, nonce) = match Json::parse(payload) {
@@ -111,10 +113,8 @@ module PublisherSigning {
     fn authorize(s, intent, body) = {
         use doc <- andThen(document(body, 4))
         use challenge <- andThen(assertionChecked(s, doc))
-        use row <- andThen(s.call("authorize_release", ["uuid", "", "", "", "", ""],
-            [intent, challenge, text(doc, credentialKey), text(doc, authenticatorKey), text(doc, clientKey), text(doc, "signature")]))
-        use id <- andThen(uuidOr(row, refused))
-        reply([Json::strMember("id", id)])
+        recorded(s, "authorize_release", ["uuid", "", "", "", "", ""],
+            [intent, challenge, text(doc, credentialKey), text(doc, authenticatorKey), text(doc, clientKey), text(doc, "signature")])
     }
 
     /// The JSON reply for one passkey route, or its request or signature refusal.
