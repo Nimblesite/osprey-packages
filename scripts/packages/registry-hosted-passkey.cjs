@@ -108,17 +108,21 @@ async function checkPasskeySignIn({page, website, api, failures}) {
   page.api = api;
   await routeApi(page, website, api, state);
   const {cdp, authenticatorId, credentialId} = await virtualAuthenticator(page, rpId);
-  // The auth screens [PACKAGE-HOSTED-AUTH]: signed out, the header offers Sign in and no release action;
-  // register and recover go through GitHub; signing in swaps the header to Release a package everywhere.
+  // The auth screens [PACKAGE-HOSTED-ROUTES-CONSOLE-NAV]: signed out, the header offers only Sign in;
+  // signing in swaps the header to Publishers, Packages, identity and Sign out everywhere.
   const bar = page.locator('.prose-desktop-nav');
   const signInLink = bar.getByRole('link', {name:'Sign in'});
-  const releaseLink = bar.getByRole('link', {name:'Release a package'});
+  const publishersLink = bar.getByRole('link', {name:'Publishers'});
+  const packagesLink = bar.getByRole('link', {name:'Packages'});
+  const navSignOut = bar.getByRole('button', {name:'Sign out'});
   for (const [screen, heading, action] of [['register', 'Create your account', 'Continue with GitHub'], ['recover', 'Lost your passkey?', 'Sign in with GitHub']]) {
     await page.goto(website + '/' + screen + '/');
     await page.getByRole('heading', {name:heading, level:1}).waitFor();
     assert.equal(await page.getByRole('link', {name:action}).getAttribute('href'), api + '/v1/auth/github/start');
     assert.equal(await signInLink.isVisible(), true);
-    assert.equal(await releaseLink.count(), 0, 'no release action while signed out');
+    assert.equal(await publishersLink.count(), 0, 'no Publishers link while signed out');
+    assert.equal(await packagesLink.count(), 0, 'no Packages link while signed out');
+    assert.equal(await navSignOut.count(), 0, 'no Sign out button while signed out');
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   }
   await page.goto(website + '/signin/');
@@ -128,17 +132,23 @@ async function checkPasskeySignIn({page, website, api, failures}) {
   assert.deepEqual(await account.getByRole('link').evaluateAll(links => links.map(link => [link.textContent, link.getAttribute('href')])),
     [['Create an account', '/register/'], ['Lost your passkey?', '/recover/']]);
   assert.equal(await signInLink.getAttribute('href'), '/signin/');
-  assert.equal(await releaseLink.count(), 0, 'no release action while signed out');
+  assert.equal(await publishersLink.count(), 0, 'no Publishers link while signed out');
   await assertSignedIn(page, state, website, credentialId);
-  assert.equal(await releaseLink.isVisible(), true);
+  assert.equal(await publishersLink.isVisible(), true);
+  assert.equal(await publishersLink.getAttribute('href'), '/publishers/mine/');
+  assert.equal(await packagesLink.isVisible(), true);
+  assert.equal(await packagesLink.getAttribute('href'), '/packages/mine/');
+  assert.equal(await navSignOut.isVisible(), true);
   assert.equal(await signInLink.count(), 0);
   await page.goto(website + '/register/');
-  await releaseLink.waitFor();
-  assert.equal(await signInLink.count(), 0, 'a signed-in browser keeps the release action on every page');
+  await publishersLink.waitFor();
+  assert.equal(await packagesLink.isVisible(), true);
+  assert.equal(await navSignOut.isVisible(), true);
+  assert.equal(await signInLink.count(), 0, 'a signed-in browser keeps Publishers and Packages on every page');
   state.signedIn = false;
   await page.goto(website + '/recover/');
   await signInLink.waitFor();
-  assert.equal(await releaseLink.count(), 0, 'an expired session takes the release action away');
+  assert.equal(await publishersLink.count(), 0, 'an expired session takes Publishers and Packages away');
   await page.goto(website + '/release/');
   await assertHierarchy(page);
   for (const [optionsStatus, verifyStatus] of [[503, 204], [429, 204], [200, 400], [200, 401], [200, 503]]) {

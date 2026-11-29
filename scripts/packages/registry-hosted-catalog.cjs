@@ -52,8 +52,12 @@ async function checkGuides(page, website) {
   for (const text of [guide, publishing]) for (const stale of ['127.0.0.1', 'make registry-serve', './target/osprey-pkg', 'in development'])
     assert.ok(!text.includes(stale), `guides drop ${stale}`);
   const primary = page.locator('.prose-desktop-nav');
-  assert.equal(await primary.getByRole('link', {name:'Package guide'}).getAttribute('href'), '/guide/');
-  assert.equal(await primary.getByRole('link', {name:'Publishing guide'}).getAttribute('href'), '/publishing/');
+  assert.equal(await primary.getByRole('link', {name:'Package guide'}).count(), 0, 'header has no Package guide link');
+  assert.equal(await primary.getByRole('link', {name:'Publishing guide'}).count(), 0, 'header has no Publishing guide link');
+  assert.equal(await primary.getByRole('link', {name:'Sign in'}).getAttribute('href'), '/signin/');
+  const footer = page.locator('footer.prose-footer');
+  assert.equal(await footer.getByRole('link', {name:'Package guide'}).getAttribute('href'), '/guide/');
+  assert.equal(await footer.getByRole('link', {name:'Publishing guide'}).getAttribute('href'), '/publishing/');
 }
 
 // Retry reloads the page: once the catalog answers, the packages and the browse links come back.
@@ -86,15 +90,17 @@ async function checkWithoutScript(page, website) {
 // page is marked in it.
 async function checkMenu(page, website) {
   await page.setViewportSize({width:390, height:844});
-  await page.goto(website + '/guide/');
+  await page.goto(website + '/tags/');
   const menu = page.locator('.prose-mobile-menu');
   const toggle = menu.locator('summary');
   const isOpen = () => menu.evaluate(node => node.open);
   const toggleFocused = () => toggle.evaluate(node => node === document.activeElement);
   await toggle.click();
   assert.equal(await isOpen(), true);
-  assert.equal(await menu.getByRole('link', {name:'Package guide'}).getAttribute('aria-current'), 'page');
-  assert.equal(await menu.getByRole('link', {name:'Publishing guide'}).getAttribute('aria-current'), null);
+  assert.equal(await menu.getByRole('link', {name:'By tag'}).getAttribute('aria-current'), 'page');
+  assert.equal(await menu.getByRole('link', {name:'By publisher'}).getAttribute('aria-current'), null);
+  assert.equal(await menu.getByRole('link', {name:'Package guide'}).count(), 0, 'menu has no Package guide link');
+  assert.equal(await menu.getByRole('link', {name:'Publishing guide'}).count(), 0, 'menu has no Publishing guide link');
   for (const [how, close] of [['Escape', () => page.keyboard.press('Escape')], ['an outside click', () => page.mouse.click(8, 800)]]) {
     await menu.getByRole('link', {name:'By tag'}).focus();
     await close();

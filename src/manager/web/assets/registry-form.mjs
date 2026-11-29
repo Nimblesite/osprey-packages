@@ -9,11 +9,12 @@ function accountRequest(url, options) {
 const passkeySupported = () => typeof PublicKeyCredential === 'function'
   && typeof PublicKeyCredential.parseRequestOptionsFromJSON === 'function';
 
-// The header script shows Release a package only for a session this panel verified.
-function report(parts, signedIn) {
+// The header script shows Publishers, Packages, identity and Sign out only for a session this panel verified.
+function report(parts, signedIn, csrfToken = '', identity = '') {
   if (signedIn) localStorage.setItem('registry-session', parts.panel.dataset.sessionUrl);
   else localStorage.removeItem('registry-session');
-  document.dispatchEvent(new CustomEvent('registry-session', {detail: signedIn}));
+  const origin = new URL(parts.panel.dataset.sessionUrl).origin;
+  document.dispatchEvent(new CustomEvent('registry-session', {detail: {signedIn, csrfToken, origin, identity}}));
 }
 
 function signedOut(parts) {
@@ -26,8 +27,8 @@ function signedOut(parts) {
   parts.login.hidden = false;
 }
 
-function signedIn(parts, csrfToken) {
-  report(parts, true);
+function signedIn(parts, csrfToken, identity = '') {
+  report(parts, true, csrfToken, identity);
   parts.status.textContent = parts.panel.dataset.active;
   parts.passkey.hidden = true;
   parts.login.hidden = true;
@@ -100,7 +101,7 @@ async function showSession(parts) {
     if (response.status !== 200) throw Error('Session unavailable');
     const session = await response.json();
     if (session.authenticated !== true || !/^sha256:[0-9a-f]{64}$/.test(session.csrfToken)) throw Error('Invalid session');
-    signedIn(parts, session.csrfToken);
+    signedIn(parts, session.csrfToken, session.githubLogin ?? session.identity ?? '');
   } catch {
     parts.status.textContent = parts.panel.dataset.error;
   }
