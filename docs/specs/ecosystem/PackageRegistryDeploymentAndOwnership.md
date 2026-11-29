@@ -212,6 +212,16 @@ RLS protects a trusted API's verified identity context, not a fully compromised 
 
 ### Publisher console `[PACKAGE-HOSTED-ROUTES-CONSOLE]`
 
+**The site has exactly five workflows**, and the console is built around the last three:
+
+1. **Register**: Continue with GitHub creates the account (`[PACKAGE-HOSTED-AUTH]`).
+2. **Sign in**: passkey, then GitHub (`[PACKAGE-HOSTED-AUTH]`).
+3. **Edit publishers**: create a publisher, edit it, manage its members (`[PACKAGE-HOSTED-ROUTES-CONSOLE-PUBLISHERS]`).
+4. **Edit packages**: create a package, link its GitHub repository and release branch, edit it (`[PACKAGE-HOSTED-ROUTES-CONSOLE-PACKAGES]`).
+5. **Release a package from a commit**: pick the commit, sign with the passkey, watch it publish (`[PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE]`).
+
+Everything else (browsing the catalog, reviewing) supports these five. No page asks a person to type an internal ID.
+
 The signed-in publishing journey is a console of editors, not a single form. A **publisher** here is the organization that owns packages under [Organization Package Governance](OrganizationPackageGovernance.md); people credited on releases keep their own profiles under `[PACKAGE-HOSTED-ROUTES-CATALOG]`. Every console action calls the control routes below; the browser decides nothing the API does not recheck. The four-step `/release/` form (found an organization, create a package, link a repository, release a commit on one page) is replaced by these editors.
 
 #### Publishers `[PACKAGE-HOSTED-ROUTES-CONSOLE-PUBLISHERS]`
@@ -236,7 +246,7 @@ The signed-in publishing journey is a console of editors, not a single form. A *
 - When the package has a release branch, the page offers a one-tap **Release latest from `{branch}`**. It still shows the resolved commit inside the signing prompt.
 - The version defaults to the next ordinal in the current epoch; a new epoch is an explicit choice.
 - The first release and every later one use the same page. Once the package is bound, a later release asks only for the source and the signature.
-- After signing, the page shows the submission and follows it through fetch, scan, review and publication. A receipt link stays valid for the publisher.
+- After signing, the **package's own page** shows the release and follows it through fetch, scan, review and publication. Each pending or refused version is listed there with its state and findings. A reviewer approves from that same page. There is no separate submission-status page and no Submission ID form: to see a release, open the package.
 
 #### Controls `[PACKAGE-HOSTED-ROUTES-CONSOLE-CONTROLS]`
 
