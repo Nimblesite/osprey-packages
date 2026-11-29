@@ -1,0 +1,80 @@
+namespace registry;
+
+/// The WebAuthn evidence a registry verifier checks before it trusts a passkey signature
+/// [PACKAGE-PUBLISH] [PACKAGE-HOSTED-PUBLISH-FLOW]: the client data's type, one-use challenge and
+/// origin; the authenticator data's RP ID hash and user-present and user-verified flags; an enrolled
+/// P-256 public key; and the challenge over the exact canonical release intent. The P-256 signature
+/// itself is checked by the host over `signedBytes`.
+module WebAuthn {
+    /// The PAE payload type of the hosted release intent a publisher signs.
+    export let intentType = "application/vnd.osprey.hosted-release-intent.v1+json"
+    export let refused = "webauthn.refused"
+    export let createType = "webauthn.create"
+    export let getType = "webauthn.get"
+    /// base64url of the 27 fixed bytes that open every uncompressed P-256 SubjectPublicKeyInfo.
+    let spkiPrefix = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE"
+    let spkiLength = 122
+    let userPresent = 1
+    let userVerified = 4
+    let attestedData = 64
+    let flagsAt = 32
+    let credentialAt = 55
+    let fixedLength = 37
+
+    fn no() = Error { message: refused }
+
+    fn decoded(text) = Checked::mapError(Dsse::decodeBase64Url(text), fn(_reason) => refused)
+
+    fn byteText(bytes) = if foldList(bytes, true, fn(ok, b) => ok && b > 0 && b < 128) {
+        Success { value: join(mapList(bytes, fn(b) => fromCodePoint(b) ?: ""), "") }
+    } else { no() }
+
+    fn sameOrigin(doc) = match JsonRead::field(doc, "crossOrigin") {
+        Json::Bool { flag } => !flag
+        Json::Null => true
+        _ => false
+    }
+
+    fn clientChecked(doc, kind, challenge, origin) = if JsonRead::textOf(doc, "type") == kind
+    && Bytes::equalToken(challenge, JsonRead::textOf(doc, "challenge")) && JsonRead::textOf(doc, "origin") == origin && sameOrigin(doc) {
+        Success { value: true }
+    } else { no() }
+
+    /// The decoded client data once it is a `kind` ceremony for `challenge` at `origin`.
+    export fn clientData(encoded, kind, challenge, origin) = andThen(decoded(encoded), fn(bytes) =>
+        andThen(byteText(bytes), fn(text) => match Json::parse(text) {
+                Success { value } => andThen(clientChecked(value, kind, challenge, origin), fn(_) => Success { value: bytes })
+                Error => no()
+        }))
+
+    fn bit(b, mask) = intDiv(b, mask) % 2 == 1
+
+    fn flagged(bytes, enrolling) = {
+        let flags = listGet(bytes, flagsAt) ?: 0
+        bit(flags, userPresent) && bit(flags, userVerified) && (!enrolling || bit(flags, attestedData))
+    }
+
+    /// The decoded authenticator data once it names `rpId` and the person was present and verified.
+    export fn authenticatorData(encoded, rpId, enrolling) = andThen(decoded(encoded), fn(bytes) =>
+        if length(bytes) >= fixedLength && take(Bytes::hex(bytes), 64) == Sha256::ofString(rpId) && flagged(bytes, enrolling) {
+            Success { value: bytes }
+        } else { no() })
+
+    fn slice(bytes, from, count) = range(from, from + count) |> map(fn(i) => listGet(bytes, i) ?: 0) |> toList
+
+    /// True when the attested credential data carries exactly `credentialId`.
+    export fn attests(bytes, credentialId) = {
+        let size = (listGet(bytes, credentialAt - 2) ?: 0) * 256 + (listGet(bytes, credentialAt - 1) ?: 0)
+        size > 0 && length(bytes) >= credentialAt + size && Dsse::base64Url(slice(bytes, credentialAt, size)) == credentialId
+    }
+
+    /// True for a base64url uncompressed P-256 SubjectPublicKeyInfo.
+    export fn p256Key(spki) = byteLength(spki) == spkiLength && startsWith(spki, spkiPrefix) && Dsse::decodeBase64Url(spki) != Error { message: "base64url.invalid" }
+
+    /// The bytes an assertion signs: authenticator data, then SHA-256 of the client data.
+    export fn signedBytes(authenticator, client) = listConcat(authenticator, Sha256::digest(client))
+
+    /// The one-use challenge over the exact intent: base64url(SHA-256("osprey.webauthn.v1\0" || PAE)).
+    export fn intentChallenge(payloadJson) = andThen(Canonical::canonicalize(payloadJson), fn(canonical) =>
+        Success { value: Dsse::webAuthnChallenge(Dsse::pae(intentType, Bytes::ofString(canonical))) })
+}

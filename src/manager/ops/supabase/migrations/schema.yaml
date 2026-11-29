@@ -270,16 +270,34 @@ tables:
       - { name: epoch, type: BigInt, isNullable: false, checkConstraint: "epoch > 0" }
       - { name: ordinal, type: BigInt, isNullable: false, checkConstraint: "ordinal > 0" }
       - { name: requested_at, type: DateTimeOffset, isNullable: false }
+      # [PACKAGE-HOSTED-PUBLISH-FLOW] The publisher's WebAuthn assertion over the exact intent, kept as
+      # evidence anyone can re-verify; the collector takes only an authorized intent.
+      - { name: authorized_at, type: DateTimeOffset, isNullable: true }
+      - { name: credential_id, type: Uuid, isNullable: true }
+      - { name: authenticator_data, type: Text, isNullable: true, checkConstraint: "authenticator_data ~ '^[A-Za-z0-9_-]{50,1400}$'" }
+      - { name: client_data_json, type: Text, isNullable: true, checkConstraint: "client_data_json ~ '^[A-Za-z0-9_-]{20,2800}$'" }
+      - { name: signature, type: Text, isNullable: true, checkConstraint: "signature ~ '^[A-Za-z0-9_-]{8,200}$'" }
     primaryKey: { columns: [id] }
     uniqueConstraints:
       - { name: uq_release_intent_version, columns: [package_id, epoch, ordinal] }
     foreignKeys:
       - { columns: [package_id], referencedSchema: registry, referencedTable: packages, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
       - { columns: [publisher_id], referencedSchema: registry, referencedTable: principals, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
+      - { columns: [credential_id], referencedSchema: registry, referencedTable: publisher_credentials, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
     rowLevelSecurity:
       enabled: true
       forced: true
       policies:
+        - name: publisher_authorizes_release
+          permissive: true
+          operations: [Update]
+          roles: [registry_session_runtime]
+          using: "current_setting('session_authorization') = 'registry_session_runtime' AND publisher_id = registry.review_session_principal() AND authorized_at IS NULL"
+          withCheck: >-
+            current_setting('session_authorization') = 'registry_session_runtime' AND publisher_id = registry.review_session_principal()
+            AND authorized_at = statement_timestamp() AND authenticator_data IS NOT NULL AND client_data_json IS NOT NULL AND signature IS NOT NULL
+            AND EXISTS (SELECT 1 FROM registry.publisher_credentials c WHERE c.id = release_intents.credential_id
+            AND c.principal_id = release_intents.publisher_id AND c.revoked_at IS NULL)
         - name: publisher_requests_release
           permissive: true
           operations: [Insert]
@@ -287,7 +305,7 @@ tables:
           withCheck: >-
             current_setting('session_authorization') = 'registry_session_runtime' AND requested_at = statement_timestamp()
             AND publisher_id = registry.review_session_principal()
-            AND registry.can_submit_version(publisher_id,package_id)
+            AND registry.can_submit_version(publisher_id,package_id) AND authorized_at IS NULL AND credential_id IS NULL
             AND EXISTS (SELECT 1 FROM registry.package_repositories r WHERE r.package_id = release_intents.package_id AND r.repository_id = release_intents.repository_id)
         - { name: member_sees_intent, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = release_intents.package_id)" }
         - { name: collector_intents, permissive: true, operations: [Select], roles: [registry_publication_collector], using: "current_setting('session_authorization') = 'registry_publication_collector'" }
@@ -828,6 +846,73 @@ tables:
 # Implements [PACKAGE-OWNERSHIP-RLS]: one restricted login per workload, none with BYPASSRLS or a role
 # membership. Deploy sets each password; the migration owns existence and every privilege, and revokes
 # any grant not declared here. registry_catalog_writer is the API's one catalog writer, admitted to row 1 alone.
+  # [PACKAGE-HOSTED-PUBLISH-FLOW] Each person's enrolled WebAuthn publication keys: P-256 SPKI, base64url.
+  - name: publisher_credentials
+    schema: registry
+    columns:
+      - { name: id, type: Uuid, isNullable: false }
+      - { name: principal_id, type: Uuid, isNullable: false }
+      - { name: credential_id, type: Text, isNullable: false, checkConstraint: "credential_id ~ '^[A-Za-z0-9_-]{16,1366}$'" }
+      - { name: public_key, type: Text, isNullable: false, checkConstraint: "public_key ~ '^MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE[A-Za-z0-9_-]{86}$'" }
+      - { name: enrolled_at, type: DateTimeOffset, isNullable: false }
+      - { name: revoked_at, type: DateTimeOffset, isNullable: true }
+    primaryKey: { columns: [id] }
+    uniqueConstraints:
+      - { name: uq_publisher_credential, columns: [credential_id] }
+    foreignKeys:
+      - { columns: [principal_id], referencedSchema: registry, referencedTable: principals, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
+    rowLevelSecurity:
+      enabled: true
+      forced: true
+      policies:
+        - { name: owner_sees_credentials, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND principal_id = registry.review_session_principal()" }
+        - name: owner_enrolls_credential
+          permissive: true
+          operations: [Insert]
+          roles: [registry_session_runtime]
+          withCheck: >-
+            current_setting('session_authorization') = 'registry_session_runtime' AND principal_id = registry.review_session_principal()
+            AND enrolled_at = statement_timestamp() AND revoked_at IS NULL
+
+  # [PACKAGE-HOSTED-PUBLISH-FLOW] One-use WebAuthn challenges: enrolment, or the signature over one release intent.
+  - name: webauthn_challenges
+    schema: registry
+    columns:
+      - { name: id, type: Uuid, isNullable: false }
+      - { name: principal_id, type: Uuid, isNullable: false }
+      - { name: purpose, type: Text, isNullable: false, checkConstraint: "purpose IN ('enroll','release')" }
+      - { name: intent_id, type: Uuid, isNullable: true }
+      - { name: challenge, type: Text, isNullable: false, checkConstraint: "challenge ~ '^[A-Za-z0-9_-]{43}$'" }
+      - { name: expires_at, type: DateTimeOffset, isNullable: false }
+      - { name: consumed_at, type: DateTimeOffset, isNullable: true }
+    primaryKey: { columns: [id] }
+    uniqueConstraints:
+      - { name: uq_webauthn_challenge, columns: [challenge] }
+    foreignKeys:
+      - { columns: [principal_id], referencedSchema: registry, referencedTable: principals, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
+      - { columns: [intent_id], referencedSchema: registry, referencedTable: release_intents, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
+    rowLevelSecurity:
+      enabled: true
+      forced: true
+      policies:
+        - { name: owner_sees_challenges, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND principal_id = registry.review_session_principal()" }
+        - name: owner_issues_challenge
+          permissive: true
+          operations: [Insert]
+          roles: [registry_session_runtime]
+          withCheck: >-
+            current_setting('session_authorization') = 'registry_session_runtime' AND principal_id = registry.review_session_principal()
+            AND consumed_at IS NULL AND expires_at = statement_timestamp() + interval '5 minutes'
+            AND (purpose = 'enroll') = (intent_id IS NULL)
+            AND (intent_id IS NULL OR EXISTS (SELECT 1 FROM registry.release_intents i WHERE i.id = webauthn_challenges.intent_id
+            AND i.publisher_id = webauthn_challenges.principal_id AND i.authorized_at IS NULL))
+        - name: owner_consumes_challenge
+          permissive: true
+          operations: [Update]
+          roles: [registry_session_runtime]
+          using: "current_setting('session_authorization') = 'registry_session_runtime' AND principal_id = registry.review_session_principal() AND consumed_at IS NULL AND expires_at > statement_timestamp()"
+          withCheck: "current_setting('session_authorization') = 'registry_session_runtime' AND principal_id = registry.review_session_principal() AND consumed_at = statement_timestamp()"
+
 roles:
   - { name: registry_catalog_reader, login: true }
   - { name: registry_login_runtime, login: true }
@@ -853,7 +938,9 @@ grants:
   - { schema: registry, target: Table, objectName: repository_binding_accounts, privileges: [SELECT, INSERT], roles: [registry_session_runtime] }
   - { schema: registry, target: Table, objectName: repository_binding_accounts, privileges: [SELECT], roles: [registry_publication_collector] }
   - { schema: registry, target: Table, objectName: package_repositories, privileges: [SELECT, INSERT], roles: [registry_session_runtime] }
-  - { schema: registry, target: Table, objectName: release_intents, privileges: [SELECT, INSERT], roles: [registry_session_runtime] }
+  - { schema: registry, target: Table, objectName: release_intents, privileges: [SELECT, INSERT, UPDATE], roles: [registry_session_runtime] }
+  - { schema: registry, target: Table, objectName: publisher_credentials, privileges: [SELECT, INSERT], roles: [registry_session_runtime] }
+  - { schema: registry, target: Table, objectName: webauthn_challenges, privileges: [SELECT, INSERT, UPDATE], roles: [registry_session_runtime] }
   - { schema: registry, target: Table, objectName: package_repositories, privileges: [SELECT], roles: [registry_publication_collector] }
   - { schema: registry, target: Table, objectName: release_intents, privileges: [SELECT], roles: [registry_publication_collector] }
   - { schema: registry, target: Table, objectName: browser_sessions, privileges: [INSERT], roles: [registry_session_issuer] }
@@ -1314,7 +1401,7 @@ functions:
       FROM registry.release_intents i JOIN registry.package_repositories r ON r.package_id=i.package_id AND r.repository_id=i.repository_id
       JOIN registry.repository_binding_accounts b ON b.package_id=r.package_id
       JOIN registry.packages p ON p.id=i.package_id JOIN registry.organizations o ON o.id=p.organization_id
-      WHERE registry.can_submit_version(i.publisher_id,i.package_id) AND NOT registry.intent_is_frozen(i.id,i.publisher_id)
+      WHERE i.authorized_at IS NOT NULL AND registry.can_submit_version(i.publisher_id,i.package_id) AND NOT registry.intent_is_frozen(i.id,i.publisher_id)
       ORDER BY i.requested_at,i.id LIMIT 1
 
   # [PACKAGE-OWNERSHIP-RLS] The live session's organizations and their packages, each with its bound repository
@@ -1335,3 +1422,96 @@ functions:
       CROSS JOIN LATERAL (SELECT COALESCE(max(i.epoch),1) AS epoch FROM registry.release_intents i WHERE i.package_id=p.id) v
       WHERE p.state='active' AND o.state='active'),'[]'::json))::text
       WHERE registry.review_session_principal() IS NOT NULL
+
+  # [PACKAGE-HOSTED-PUBLISH-FLOW] A one-use WebAuthn challenge for the live session's person: enrolment
+  # (no intent) or the signature over one of their unauthorized release intents. NULL when refused.
+  - schema: registry
+    name: issue_webauthn_challenge
+    arguments: [{name: challenge_purpose, type: text}, {name: intent, type: uuid}, {name: value, type: text}]
+    returns: uuid
+    language: plpgsql
+    volatility: volatile
+    executeRoles: [registry_session_runtime]
+    body: >-
+      DECLARE me uuid := registry.review_session_principal(); made uuid;
+      BEGIN
+        IF me IS NULL THEN RETURN NULL; END IF;
+        INSERT INTO registry.webauthn_challenges(id,principal_id,purpose,intent_id,challenge,expires_at)
+        VALUES (gen_random_uuid(),me,challenge_purpose,intent,value,statement_timestamp()+interval '5 minutes') RETURNING id INTO made;
+        RETURN made;
+      EXCEPTION WHEN unique_violation THEN RETURN NULL;
+      END
+
+  # Consume the enrolment challenge and record the verified key, or NULL.
+  - schema: registry
+    name: enroll_publisher_credential
+    arguments: [{name: value, type: text}, {name: credential, type: text}, {name: spki, type: text}]
+    returns: uuid
+    language: plpgsql
+    volatility: volatile
+    executeRoles: [registry_session_runtime]
+    body: >-
+      DECLARE me uuid := registry.review_session_principal(); used uuid; made uuid;
+      BEGIN
+        IF me IS NULL THEN RETURN NULL; END IF;
+        UPDATE registry.webauthn_challenges SET consumed_at=statement_timestamp()
+        WHERE challenge=value AND purpose='enroll' AND principal_id=me AND consumed_at IS NULL AND expires_at>statement_timestamp() RETURNING id INTO used;
+        IF used IS NULL THEN RETURN NULL; END IF;
+        INSERT INTO registry.publisher_credentials(id,principal_id,credential_id,public_key,enrolled_at)
+        VALUES (gen_random_uuid(),me,credential,spki,statement_timestamp()) RETURNING id INTO made;
+        RETURN made;
+      EXCEPTION WHEN unique_violation THEN RETURN NULL;
+      END
+
+  # The live session's enrolled credential IDs, as a JSON array.
+  - schema: registry
+    name: publisher_credential_ids
+    returns: text
+    executeRoles: [registry_session_runtime]
+    body: >-
+      SELECT COALESCE(json_agg(c.credential_id ORDER BY c.enrolled_at),'[]'::json)::text
+      FROM registry.publisher_credentials c WHERE c.revoked_at IS NULL
+
+  # The SPKI of one of the live session's unrevoked credentials, or NULL.
+  - schema: registry
+    name: publisher_credential_key
+    arguments: [{name: credential, type: text}]
+    returns: text
+    executeRoles: [registry_session_runtime]
+    body: >-
+      SELECT c.public_key FROM registry.publisher_credentials c WHERE c.credential_id=credential AND c.revoked_at IS NULL
+
+  # The exact fields the publisher signs for one of their unauthorized intents, or NULL.
+  - schema: registry
+    name: release_intent_payload
+    arguments: [{name: intent, type: uuid}]
+    returns: text
+    executeRoles: [registry_session_runtime]
+    body: >-
+      SELECT json_build_object('intent',i.id,'package','@'||o.handle||'/'||p.name,'packageId',i.package_id,
+      'repositoryId',i.repository_id::text,'branch',r.branch,'subdirectory',r.subdirectory,'commit',i.commit_sha,
+      'epoch',i.epoch,'ordinal',i.ordinal)::text
+      FROM registry.release_intents i JOIN registry.package_repositories r ON r.package_id=i.package_id AND r.repository_id=i.repository_id
+      JOIN registry.packages p ON p.id=i.package_id JOIN registry.organizations o ON o.id=p.organization_id
+      WHERE i.id=intent AND i.publisher_id=registry.review_session_principal() AND i.authorized_at IS NULL
+
+  # Consume the intent's challenge and record the verified assertion as evidence; NULL when refused.
+  - schema: registry
+    name: authorize_release
+    arguments: [{name: intent, type: uuid}, {name: value, type: text}, {name: credential, type: text}, {name: auth_data, type: text}, {name: client_data, type: text}, {name: sig, type: text}]
+    returns: uuid
+    language: plpgsql
+    volatility: volatile
+    executeRoles: [registry_session_runtime]
+    body: >-
+      DECLARE me uuid := registry.review_session_principal(); used uuid; done uuid;
+      BEGIN
+        IF me IS NULL THEN RETURN NULL; END IF;
+        UPDATE registry.webauthn_challenges SET consumed_at=statement_timestamp()
+        WHERE challenge=value AND purpose='release' AND intent_id=intent AND principal_id=me AND consumed_at IS NULL AND expires_at>statement_timestamp() RETURNING id INTO used;
+        IF used IS NULL THEN RETURN NULL; END IF;
+        UPDATE registry.release_intents SET authorized_at=statement_timestamp(), authenticator_data=auth_data, client_data_json=client_data, signature=sig,
+        credential_id=(SELECT c.id FROM registry.publisher_credentials c WHERE c.credential_id=credential AND c.revoked_at IS NULL)
+        WHERE id=intent AND publisher_id=me AND authorized_at IS NULL RETURNING id INTO done;
+        RETURN done;
+      END
