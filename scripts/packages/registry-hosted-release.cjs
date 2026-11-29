@@ -85,6 +85,7 @@ function packageReply(state, call) {
     return [201, {}];
   }
   if (call.method === 'POST' && call.path === `/v1/packages/${pkg}/releases`) return [201, {id:intent}];
+  if (call.method === 'POST' && call.path === `/v1/releases/${intent}/challenges`) return [200, {publicKey:{allowCredentials:[], challenge:'Y2hhbGxlbmdl'}}];
   if (call.method === 'POST' && call.path === `${scope}/permissions`) {
     state.grants.push({id:grant, githubLogin:'octocat', permission:'publish-release', state:'active', expiresAt:'2027-01-02'});
     return [201, {}];
@@ -168,6 +169,7 @@ async function linkRepository(page, state, website) {
 
 async function releaseLatest(page, state, website) {
   await page.getByRole('button', {name:'Release latest from main', exact:true}).waitFor();
+  await checkControls(page);
   assert.equal(await page.getByRole('button', {name:'Request release', exact:true}).isDisabled(), true);
   assert.equal(await page.getByText('Resolve a source to enable release.').isVisible(), true);
   await follow(page, 'button', 'Release latest from main', 'Resolved commit');
@@ -175,13 +177,24 @@ async function releaseLatest(page, state, website) {
   assert.match(await page.locator('.console-resolution').innerText(), /Network tools <ready>/);
   assert.equal(await page.getByLabel('Version', {exact:true}).inputValue(), 'e1.r1');
   await submit(page, 'release', 'Request release');
-  // A requested release stays on the page until its publisher signs it [PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE].
   await page.getByText('Release requested. Sign it with your passkey to send it for review.', {exact:true}).waitFor();
   lastCall(state, 'POST', `/v1/packages/${pkg}/releases`, `{"commit":"${commit}","epoch":1,"ordinal":1}`);
-  const sign = page.locator('form[data-console-action="sign"]');
-  assert.equal(await sign.getByRole('button', {name:'Sign with your passkey', exact:true}).isVisible(), true);
-  assert.equal(await sign.locator('input[name="intent"]').inputValue(), intent);
+  assert.equal(await page.locator('form[data-console-action="sign"] input[name="intent"]').inputValue(), intent);
   assert.equal(page.url(), website + packagePath + '/release/');
+  await signRefusals(page, state);
+}
+
+// Signing without the permission is refused in words; with no passkey on file the page offers enrolment.
+async function signRefusals(page, state) {
+  state.override = {status:403, body:{code:'forbidden'}};
+  await submit(page, 'sign', 'Sign with your passkey');
+  await page.getByText('You need the publish-release permission for this package.', {exact:true}).waitFor();
+  await submit(page, 'sign', 'Sign with your passkey');
+  await page.getByText('Enrol a passkey to sign releases. It stays on your device.', {exact:true}).waitFor();
+  lastCall(state, 'POST', `/v1/releases/${intent}/challenges`, '{}');
+  assert.equal(await page.locator('form[data-console-action="sign"]').count(), 0, await page.locator('main').innerHTML());
+  assert.equal(await page.locator('form[data-console-action="enrol"] input[name="intent"]').inputValue(), intent);
+  await checkControls(page);
 }
 
 async function outsideBranch(page, state, website) {
@@ -199,6 +212,7 @@ async function publisherSwitcher(page, state, website) {
   await open(page, website, '/publishers/mine/', '@atlas');
   const headings = await page.locator('.console-card h2').allTextContents();
   assert.deepEqual(headings.slice(0, 2), ['@acme', '@atlas']);
+  await checkControls(page);
   await page.locator('nav[aria-label="@atlas actions"]').getByRole('link', {name:'Settings'}).click();
   await page.getByRole('heading', {name:'@atlas settings', exact:true}).waitFor();
   await open(page, website, '/publishers/mine/', '@atlas');
@@ -209,6 +223,8 @@ async function publisherControls(page, state, website) {
   state.members = [{id:member, githubLogin:'ada', role:'custodian', state:'active'},
     {id:otherMember, githubLogin:'octocat', role:'member', state:'active'}];
   await open(page, website, '/publishers/acme/settings/', '@acme settings');
+  await page.getByRole('rowheader', {name:'octocat', exact:true}).waitFor();
+  await checkControls(page);
   await fill(page, 'Display name', 'Acme Labs');
   await fill(page, 'Description', 'Networking tools');
   await submit(page, 'publisher-edit', 'Save publisher');
@@ -261,16 +277,55 @@ async function invitationControls(page, state, website) {
   lastCall(state, 'POST', `/v1/invitations/${invitation}/decline`);
 }
 
+// Every visible console control, as [PACKAGE-HOSTED-ROUTES-CONSOLE-CONTROLS] words it: 44 px targets, a
+// visible label, hint and error ids that exist, disabled states that say why, the site's faces.
+function controlFaults() {
+  const faults = [];
+  const shown = node => node.getClientRects().length > 0;
+  const body = getComputedStyle(document.body).fontFamily;
+  const workspace = document.querySelector('[data-console-workspace]');
+  for (const node of workspace.querySelectorAll('input:not([type=hidden]), select, textarea, button, .console-card nav a')) {
+    if (!shown(node)) continue;
+    const name = node.id || node.textContent.trim() || node.name;
+    const face = node.type === 'radio' ? node.closest('label') : node;
+    if (face.getBoundingClientRect().height < 44) faults.push(`${name}: ${face.getBoundingClientRect().height}px tall`);
+    if (getComputedStyle(face).fontFamily !== body) faults.push(`${name}: font ${getComputedStyle(face).fontFamily}`);
+    if (node.localName === 'select' && getComputedStyle(node).appearance !== 'none') faults.push(`${name}: native select chrome`);
+    const described = (node.getAttribute('aria-describedby') ?? node.closest('fieldset')?.getAttribute('aria-describedby') ?? '').split(' ').filter(Boolean);
+    if (['input', 'select', 'textarea'].includes(node.localName) && node.type !== 'radio') {
+      if (!document.querySelector(`label[for="${node.id}"]`)?.textContent.trim()) faults.push(`${name}: no visible label`);
+      if (described.length < 2 || described.some(id => !document.getElementById(id))) faults.push(`${name}: hint or error missing`);
+    }
+    if (node.disabled && !described.some(id => shown(document.getElementById(id) ?? document.body) && document.getElementById(id)?.textContent.trim())) faults.push(`${name}: disabled without a reason`);
+  }
+  for (const heading of workspace.querySelectorAll('h1, h2, h3')) {
+    if (/mono/i.test(getComputedStyle(heading).fontFamily) || !/Georgia/.test(getComputedStyle(heading).fontFamily)) faults.push(`${heading.textContent}: code face`);
+  }
+  return faults;
+}
+
+// The keyboard focus ring on the first field and the first button or switcher link the page has.
+async function focusRing(page) {
+  const kinds = ['.console-field :is(input, select)', ':is(.console-button, .console-card nav a)'];
+  const present = (await Promise.all(kinds.map(async selector => await page.locator(selector).count() ? selector : ''))).filter(Boolean);
+  assert.ok(present.length > 0, 'a focusable console control');
+  for (const selector of present) {
+    await page.locator(selector).first().focus();
+    await page.keyboard.press('Shift+Tab');
+    await page.keyboard.press('Tab');
+    const ring = await page.evaluate(() => { const style = getComputedStyle(document.activeElement); return `${style.outlineStyle} ${style.outlineWidth}`; });
+    assert.equal(ring, 'solid 3px', selector);
+  }
+}
+
 async function checkControls(page) {
   const size = await page.viewportSize();
   for (const width of [390, 768, 1440]) {
     await page.setViewportSize({width, height:900});
-    const select = page.getByLabel('Repository', {exact:true});
-    assert.equal(await select.evaluate(node => getComputedStyle(node).appearance), 'none');
-    assert.ok((await select.boundingBox()).height >= 44);
-    assert.match(await page.locator('h1').evaluate(node => getComputedStyle(node).fontFamily), /Georgia/);
-    assert.equal(await fitsViewport(page), true);
+    assert.deepEqual(await page.evaluate(controlFaults), [], `controls at ${width}px`);
+    assert.equal(await fitsViewport(page), true, `fits ${width}px`);
   }
+  await focusRing(page);
   await page.setViewportSize(size);
 }
 
