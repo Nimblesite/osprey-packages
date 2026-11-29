@@ -106,6 +106,13 @@ module Passkeys {
 
     fn authorizeAs(who, job, challenge, at, flags, forged) = route(who, origin, PublisherSigning::releases + job + PublisherSigning::authorizationsSuffix, assertion(challenge, at, flags, forged))
 
+    /// The session runtime writing `job`'s authorization columns itself, beside an issued but unconsumed
+    /// challenge: no verified assertion, so the row policy refuses it ("error") [PACKAGE-OWNERSHIP-RLS].
+    fn written(ada, job) = {
+        let key = Ownership::answer(Ownership::owner("SELECT id FROM registry.publisher_credentials WHERE revoked_at IS NULL LIMIT 1"))
+        Ownership::asSession(ada, "1; UPDATE registry.release_intents SET authorized_at = statement_timestamp(), credential_id = '${key}', authenticator_data = repeat('A', 50), client_data_json = repeat('A', 20), signature = repeat('A', 8) WHERE id = '${job}'")
+    }
+
     /// Enrol, then sign `job`; every refusal first. Only the honest signature authorizes it.
     export fn sign(ada, eve, job) = {
         let enrolChallenge = enrols(ada, eve, newKey())
@@ -120,11 +127,12 @@ module Passkeys {
         let forged = attempt(challenge, origin, 5, true)
         let otherChallenge = attempt(enrolChallenge, origin, 5, false)
         let pending = Ownership::collector("registry.pending_release_intent()") == ""
+        let runtimeOnly = written(ada, job) == "error" && Ownership::collector("registry.pending_release_intent()") == ""
         let authorized = Ownership::textAt(ok(authorizeAs(ada, job, challenge, origin, 5, false)), "id") == job
         let replayed = attempt(challenge, origin, 5, false)
         let evidence = Ownership::answers("SELECT count(*) FROM registry.release_intents WHERE id='${job}' AND authorized_at IS NOT NULL AND signature IS NOT NULL", "1")
         checkAll("a publisher signs the exact release intent with an enrolled passkey", [strangerChallenge, challenge != "", shown, wrongOrigin, unverified, forged,
-                otherChallenge, pending, authorized, replayed, evidence])
+                otherChallenge, pending, runtimeOnly, authorized, replayed, evidence])
     }
 
     /// The live rows this module adds.
