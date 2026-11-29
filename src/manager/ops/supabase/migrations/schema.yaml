@@ -75,7 +75,7 @@ tables:
           withCheck: >-
             provider = 'github' AND state = 'active' AND verified_at = statement_timestamp()
             AND issuer = current_setting('registry.session_issuer')
-            AND auth_subject::text = current_setting('registry.session_subject')
+            AND auth_subject = registry.uuid_setting('registry.session_subject')
             AND provider_subject = current_setting('registry.session_provider')
             AND EXISTS (SELECT 1 FROM registry.principals p WHERE p.id = principal_id AND p.created_at = statement_timestamp())
 
@@ -617,8 +617,8 @@ tables:
           roles: [registry_publication_collector]
           using: >-
             current_setting('session_authorization') = 'registry_publication_collector'
-            AND id::text = current_setting('registry.frozen_job')
-            AND publisher_id::text = current_setting('registry.frozen_publisher')
+            AND id = registry.uuid_setting('registry.frozen_job')
+            AND publisher_id = registry.uuid_setting('registry.frozen_publisher')
             AND registry.can_submit_version(publisher_id,package_id)
         - name: collector_submit
           permissive: true
@@ -885,6 +885,16 @@ grants:
   - { schema: registry, target: Table, objectName: memberships, privileges: [SELECT], roles: [registry_publication_collector, registry_scan_worker] }
   - { schema: registry, target: Table, objectName: package_permissions, privileges: [SELECT], roles: [registry_publication_collector, registry_scan_worker] }
 functions:
+  # A transaction setting as a uuid, NULL when unset or empty. Policies compare uuid columns through
+  # this function: the migrator strips casts from a policy it re-creates on an existing database.
+  - schema: registry
+    name: uuid_setting
+    arguments: [{name: setting, type: text}]
+    returns: uuid
+    volatility: stable
+    executeRoles: [registry_session_issuer, registry_session_runtime, registry_session_revoker, registry_publication_collector, registry_scan_worker]
+    body: SELECT NULLIF(current_setting(setting, true), '')::uuid
+
   # The live catalog row as `<expires_at unix seconds> <body>`, or NULL [PACKAGE-HOSTED-ROUTES-CATALOG].
   # Register an unseen GitHub identity, then mint its session [PACKAGE-HOSTED-AUTH]. Only the identity the
   # issuer scope verified registers; a known, revoked or conflicting one rolls the savepoint back, and a
