@@ -32,12 +32,13 @@ const cases = [
 // GitHub Pages answers a path it has no file for with 404.html and status 404; the index pages are 200.
 const pagesStatuses = [['/', 200, 'Osprey Packages'], ['/publishers/', 200, 'Publishers · Osprey Packages'], ['/tags/', 200, 'Tags · Osprey Packages'],
   ['/packages/@demo/one/', 404, 'Package · Osprey Packages'], ['/no-such-page/', 404, 'Package · Osprey Packages'],
-  ['/guide/', 200, 'Package guide · Osprey Packages'], ['/publishing/', 200, 'Publishing guide · Osprey Packages'], ['/release/', 200, 'Release a package · Osprey Packages'],
+  ['/guide/', 200, 'Package guide · Osprey Packages'], ['/publishing/', 200, 'Publishing guide · Osprey Packages'],
+  ['/packages/mine/', 200, 'Your packages · Osprey Packages'], ['/publishers/mine/', 200, 'Your publishers · Osprey Packages'], ['/publishers/new/', 200, 'Create a publisher · Osprey Packages'],
   ['/signin/', 200, 'Sign in · Osprey Packages'], ['/register/', 200, 'Create your account · Osprey Packages'], ['/recover/', 200, 'Lost your passkey? · Osprey Packages']];
 const site = 'https://packages.ospreylang.dev';
-const canonical = Object.fromEntries(['/', '/publishers/', '/tags/', '/guide/', '/publishing/', '/release/', '/signin/', '/register/', '/recover/'].map(path => [path, site + path]));
+const canonical = Object.fromEntries(['/', '/publishers/', '/tags/', '/guide/', '/publishing/', '/packages/mine/', '/publishers/mine/', '/publishers/new/', '/signin/', '/register/', '/recover/'].map(path => [path, site + path]));
 
-// The guides are for hosted-registry visitors: the installed client against this registry, releases through /release/.
+// The guides are for hosted-registry visitors: the installed client against this registry, releases through the console.
 async function checkGuides(page, website) {
   await page.goto(website + '/guide/');
   const guide = await page.locator('main').innerText();
@@ -45,7 +46,10 @@ async function checkGuides(page, website) {
     assert.ok(guide.includes(text), `guide names ${text}`);
   await page.goto(website + '/publishing/');
   const publishing = await page.locator('main').innerText();
-  assert.equal(await page.locator('main').getByRole('link', {name:'Release a package', exact:true}).getAttribute('href'), '/release/');
+  assert.equal(await page.locator('main').getByRole('link', {name:'Release a package', exact:true}).getAttribute('href'), '/packages/mine/');
+  // [PACKAGE-HOSTED-ROUTES-CONSOLE-NAV] The retired four-step form redirects into the console.
+  await page.goto(website + '/release/');
+  await page.waitForURL(website + '/packages/mine/');
   for (const text of ['40-character commit hash', 'license = "MIT"', 'summary =', 'keywords =', 'up to twelve tags'])
     assert.ok(publishing.includes(text), `publishing guide names ${text}`);
   assert.ok(guide.includes('audit status unverified') && guide.includes('nobody has vouched for it'), 'guide explains audit unverified');
@@ -162,7 +166,7 @@ async function checkAccessibility(page, website) {
   await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], {origin:website});
   for (const size of [{width:390, height:844}, {width:640, height:360}]) {
     await page.setViewportSize(size);
-    for (const path of ['/', '/guide/', '/publishing/', '/release/']) {
+    for (const path of ['/', '/guide/', '/publishing/', '/packages/mine/']) {
       await page.goto(website + path);
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${path} has no horizontal scroll`);
       await checkCopies(page);

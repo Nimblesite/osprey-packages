@@ -149,26 +149,26 @@ async function checkPasskeySignIn({page, website, api, failures}) {
   await page.goto(website + '/recover/');
   await signInLink.waitFor();
   assert.equal(await publishersLink.count(), 0, 'an expired session takes Publishers and Packages away');
-  await page.goto(website + '/release/');
+  await page.goto(website + '/packages/mine/');
   await assertHierarchy(page);
   for (const [optionsStatus, verifyStatus] of [[503, 204], [429, 204], [200, 400], [200, 401], [200, 503]]) {
     Object.assign(state, {optionsStatus, verifyStatus});
-    await page.goto(website + '/release/');
+    await page.goto(website + '/packages/mine/');
     await assertHierarchy(page);
     await assertFailsClosed(page, state, {...state});
   }
   Object.assign(state, {optionsStatus:200, verifyStatus:204});
   await cdp.send('WebAuthn.setUserVerified', {authenticatorId, isUserVerified:false});
   const verifiedBefore = state.verified.length;
-  await page.goto(website + '/release/');
+  await page.goto(website + '/packages/mine/');
   await assertFailsClosed(page, state, {...state});
   assert.equal(state.verified.length, verifiedBefore, 'a refused ceremony never reaches verify');
   await cdp.send('WebAuthn.setUserVerified', {authenticatorId, isUserVerified:true});
-  await page.goto(website + '/release/');
+  await page.goto(website + '/packages/mine/');
   await assertSignedIn(page, state, website, credentialId);
   state.signedIn = false;
   await page.addInitScript(() => { delete window.PublicKeyCredential; });
-  await page.goto(website + '/release/');
+  await page.goto(website + '/packages/mine/');
   const {passkey, github} = actions(page);
   await github.waitFor();
   assert.equal(await passkey.isVisible(), false, 'without WebAuthn the screen offers GitHub only');

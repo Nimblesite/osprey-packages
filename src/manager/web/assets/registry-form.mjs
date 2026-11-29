@@ -191,12 +191,14 @@ function bindConsole(parts) {
     const [outcome, message = '', next = '', ...html] = reply.split('\n');
     if (outcome !== 'ok') { showError(element, message); return; }
     const target = targetOf(element);
+    const fragment = html.join('\n').trim();
+    // The words first: when the form has no status line they share the target, and the fragment wins.
     if (message) showError(element, message);
-    if (html.length) target.innerHTML = html.join('\n');
+    if (fragment) target.innerHTML = fragment;
     const marker = target.querySelector('[data-console-publisher]');
     if (marker) localStorage.setItem('registry-publisher', marker.dataset.consolePublisher);
     if (next) { location.assign(next); return; }
-    if (html.length) loadWithin(target);
+    if (fragment) loadWithin(target);
   }
   function loadWithin(root) {
     for (const loader of root.querySelectorAll('[data-console-load]')) {

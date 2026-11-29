@@ -134,7 +134,7 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
     const code = answer === 401 || answer === 'out' ? 401 : answer;
     const json = answer === 'out' ? {authenticated:false} : {authenticated:code === 200,csrfToken};
     await page.route(api + '/v1/auth/session', route => route.fulfill({status:answer === 'out' ? 200 : code,headers,json}));
-    await page.goto(website + '/release/');
+    await page.goto(website + '/packages/mine/');
     const osprey = page.locator('footer.prose-footer').getByRole('link', { name: 'A package registry for the Osprey language' });
     assert.equal(await osprey.getAttribute('href'), 'https://www.ospreylang.dev/');
     const mark = await osprey.locator('img').getAttribute('src');
@@ -152,30 +152,10 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
       assert.equal(await login.isVisible(), false);
     }
     if (code === 200) {
-      const id = '11111111-1111-4111-8111-111111111111';
-      const digest = 'sha256:' + 'b'.repeat(64);
-      const receipt = {submissionId:id, packageId:"22222222-2222-4222-8222-222222222222", digest, epoch:1, ordinal:2, status:'rejected', messages:['Fix <img src=x>'], canApprove:false};
-      await page.route(api + '/v1/publications/' + id, route => route.fulfill({headers,json:receipt}));
-      await page.route(api + '/v1/reviews/' + id + '/' + digest + '/approve', route => {
-        const answered = preflight(route);
-        if (answered) return answered;
-        receipt.status = 'approved';
-        return route.fulfill({status:204,headers});
-      });
-      const lookup = page.locator('[data-receipt-panel]');
-      await lookup.getByLabel('Submission ID').fill(id);
-      const check = lookup.getByRole('button', {name:'Check status'});
-      const approve = lookup.getByRole('button', {name:'Approve this version', includeHidden:true});
-      await check.click();
-      await lookup.getByText('Fix <img src=x>', {exact:true}).waitFor();
-      assert.match(await lookup.getByRole('status').innerText(), new RegExp(receipt.packageId));
-      assert.equal(await lookup.locator('img').count(), 0);
-      assert.equal(await approve.isVisible(), false);
-      Object.assign(receipt, {status:'awaiting-admin',messages:[],canApprove:true});
-      await check.click();
-      await approve.click();
-      await lookup.getByText(/Administrator approval recorded/).waitFor();
-      assert.equal(await approve.isVisible(), false);
+      // [PACKAGE-HOSTED-ROUTES-CONSOLE-PACKAGES] With no publisher, Publish a package starts at publisher creation.
+      const workspace = page.locator('[data-console-workspace]');
+      await workspace.getByRole('heading', {name:'Your packages', level:1}).waitFor();
+      assert.equal(await workspace.getByRole('link', {name:'Publish a package'}).getAttribute('href'), '/publishers/new/?next=package');
       const logout = panel.getByRole('button', {name:'Sign out'});
       await logout.click();
       await panel.getByText('Could not sign out. Try again.').waitFor();
@@ -185,7 +165,7 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
       await login.waitFor();
       assert.equal(await logout.count(), 0);
       assert.equal(signOutRequests, 2);
-      assert.equal(await lookup.isVisible(), false);
+      assert.equal(await workspace.isVisible(), false, 'signing out closes the console');
     }
     if (answer === 'out') {
       // A page without an account panel drops a remembered session the probe reports as ended.
@@ -264,7 +244,7 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
     await page.goto(website + '/' + query);
     await page.getByText('No packages published yet.', {exact:true}).waitFor();
     assert.equal(await page.getByText('No packages match').count(), 0);
-    for (const [name, href] of [['release your first package', '/release/'], ['publishing guide', '/publishing/']])
+    for (const [name, href] of [['release your first package', '/packages/mine/'], ['publishing guide', '/publishing/']])
       assert.equal(await page.locator('#results').getByRole('link', {name, exact:true}).getAttribute('href'), href);
     assert.equal(await page.getByText('The public catalog is unavailable.').count(), 0);
   }
@@ -294,7 +274,7 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
 }
 
 const footerColumns = {
-  Packages: [['Browse packages', '/'], ['By publisher', '/publishers/'], ['By tag', '/tags/'], ['Release a package', '/release/']],
+  Packages: [['Browse packages', '/'], ['By publisher', '/publishers/'], ['By tag', '/tags/'], ['Release a package', '/packages/mine/']],
   Publish: [['Publishing guide', '/publishing/'], ['Package guide', '/guide/'], ['Package manager docs', 'https://www.ospreylang.dev/docs/package-manager/']],
   Osprey: [['Website', 'https://www.ospreylang.dev/'], ['Install', 'https://www.ospreylang.dev/docs/installation/'], ['Documentation', 'https://www.ospreylang.dev/docs/'], ['Specification', 'https://www.ospreylang.dev/spec/']],
   Community: [['Discord', 'https://discord.gg/EGk3XhcGyy'], ['GitHub', 'https://github.com/Nimblesite/osprey-packages'], ['Issues', 'https://github.com/Nimblesite/osprey-packages/issues']],
