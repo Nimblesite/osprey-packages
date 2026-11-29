@@ -16,12 +16,13 @@ chmod +x "$scratch/gcloud"
 export ROLLOUT_LOG="$scratch/calls" PATH="$scratch:$PATH"
 image="region-docker.pkg.dev/project/registry/api@sha256:$(printf '%064d' 1)"
 roll() { : > "$ROLLOUT_LOG"; SCANNER_STATUS="$1" bash "$root/scripts/packages/roll-registry-image.sh" registry region project "$2"; }
-describe="run jobs describe registry-scan --region=region --project=project"
+describe() { echo "run jobs describe registry-$1 --region=region --project=project"; }
+update() { echo "run jobs update registry-$1 --region=region --project=project --image=$image --quiet"; }
 service="run services update registry --region=region --project=project --image=$image --quiet"
 roll ok "$image"
-printf '%s\n' "$describe" "run jobs update registry-scan --region=region --project=project --image=$image --quiet" "$service" | diff - "$ROLLOUT_LOG"
+printf '%s\n' "$(describe scan)" "$(update scan)" "$(describe collect)" "$(update collect)" "$service" | diff - "$ROLLOUT_LOG"
 roll absent "$image"
-printf '%s\n' "$describe" "$service" | diff - "$ROLLOUT_LOG"
+printf '%s\n' "$(describe scan)" "$(describe collect)" "$service" | diff - "$ROLLOUT_LOG"
 if roll failed "$image"; then exit 1; fi
 [[ $(wc -l < "$ROLLOUT_LOG") -eq 2 ]]
 if roll ok registry.example/repo/api:latest; then exit 1; fi
