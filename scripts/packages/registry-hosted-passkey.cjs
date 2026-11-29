@@ -31,8 +31,8 @@ async function routeApi(page, website, api, state) {
     'access-control-allow-methods':'POST', 'access-control-allow-headers':'Content-Type'}});
   await page.route(api + '/v1/packages', route => route.fulfill({headers, json:{packages:[]}}));
   await page.route(api + '/v1/account', route => route.fulfill({headers, json:{organizations:[], packages:[]}}));
-  await page.route(api + '/v1/auth/session', route => route.fulfill({status:state.signedIn ? 200 : 401, headers,
-    json:{authenticated:state.signedIn, csrfToken}}));
+  await page.route(api + '/v1/auth/session', route => route.fulfill({headers,
+    json:state.signedIn ? {authenticated:true, csrfToken} : {authenticated:false}}));
   await page.route(api + '/v1/auth/passkey/options', route => {
     if (route.request().method() === 'OPTIONS') return preflight(route);
     assert.equal(route.request().method(), 'POST');

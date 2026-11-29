@@ -203,11 +203,16 @@ module HostedService {
 
     fn signedOut(cors) = problemWith(401, "auth.session-required", cors)
 
-    fn sessionReply(token, session, cors) = if token == "" { signedOut(cors) } else { match session("GET", token) {
+    /// The probe's answer to a visitor without a live session: 200, because a status check that finds no
+    /// session is a normal answer, and a browser logs every 401 as a failed request [PACKAGE-HOSTED-AUTH].
+    fn noSession(cors) = jsonReply(Json::obj([Json::member("authenticated", Json::Bool { flag: false })]), cors)
+
+    /// `GET /v1/auth/session` is a status probe, not a challenge: only an unverifiable session is an outage.
+    fn sessionReply(token, session, cors) = if token == "" { noSession(cors) } else { match session("GET", token) {
             Success { value } => jsonReply(Json::obj([
                         Json::member("authenticated", Json::Bool { flag: true }), Json::member("csrfToken", Json::str(value))
                 ]), cors)
-            Error { message } => if message == HostedLogin::sessionRequired { signedOut(cors) } else { unavailable(cors) }
+            Error { message } => if message == HostedLogin::sessionRequired { noSession(cors) } else { unavailable(cors) }
         } }
 
     fn loggedOut(cors) = replyWith(204, "text/plain", "", cors + "Set-Cookie: ${HostedLogin::expiredSessionCookie}\r\n")

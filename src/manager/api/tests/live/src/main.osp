@@ -412,7 +412,7 @@ fn sessionExists(cookie) = {
     && endsWith(cookie, "; Path=/; Max-Age=43200; Secure; HttpOnly; SameSite=Lax") && succeeded(found, sessionCiphertext)
 }
 
-fn sessionReply(client, headers, status, marker) = match httpGetResponse(client, "/v1/auth/session", headers) {
+fn readReply(client, path, headers, status, marker) = match httpGetResponse(client, path, headers) {
     Error => false
     Success { value } => {
         let body = httpResponseBody(value) ?: ""
@@ -423,18 +423,27 @@ fn sessionReply(client, headers, status, marker) = match httpGetResponse(client,
     }
 }
 
+/// The session probe: a 200 whose body says whether a session is live [PACKAGE-HOSTED-AUTH].
+fn sessionReply(client, headers, status, marker) = readReply(client, "/v1/auth/session", headers, status, marker)
+let signedOutMarker = "\"authenticated\":false"
+
+/// A private read stays a 401 challenge for a revoked or absent session; only the probe answers 200.
+fn privateReadRefused(client, headers) = readReply(client, "/v1/account", headers, 401, HostedLogin::sessionRequired)
+
 fn sessionJourney(client, browser, cookie) = {
     let edge = Bytes::before(browser, "\r\nCookie:")
     let origin = "\r\nOrigin: " + fixtureOAuth.websiteOrigin
-    let request = edge + origin + "\r\nCookie: "
+    let visitor = edge + origin
+    let request = visitor + "\r\nCookie: "
     let signed = request + Bytes::before(cookie, ";")
     let active = sessionReply(client, signed, 200, "\"authenticated\":true") && sessionReply(client, signed, 200, "\"authenticated\":true")
-    let unknown = sessionReply(client, request + "${HostedLogin::sessionCookieName}=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", 401, HostedLogin::sessionRequired)
+    let unknown = sessionReply(client, request + "${HostedLogin::sessionCookieName}=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", 200, signedOutMarker)
     let suspended = setFixturePrincipal("suspended")
-    let denied = sessionReply(client, signed, 401, HostedLogin::sessionRequired)
+    let denied = sessionReply(client, signed, 200, signedOutMarker) && privateReadRefused(client, signed)
     let revoked = logoutJourney(client, signed, cookie)
     let restored = setFixturePrincipal("active")
-    active && unknown && suspended && denied && revoked && restored && sessionReply(client, signed, 401, HostedLogin::sessionRequired)
+    active && unknown && suspended && denied && revoked && restored && sessionReply(client, signed, 200, signedOutMarker)
+    && privateReadRefused(client, signed) && privateReadRefused(client, visitor)
 }
 
 fn logoutStatus(client, headers, status) = match httpPostResponse(client, "/v1/auth/logout", "", headers) {

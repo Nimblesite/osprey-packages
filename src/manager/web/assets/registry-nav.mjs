@@ -80,7 +80,7 @@ if (url && !document.querySelector('[data-session-url]')) {
         activeCsrf = session.csrfToken ?? '';
         activeOrigin = parsed.origin;
         show(true, session.githubLogin ?? session.identity ?? '');
-      }
+      } else localStorage.removeItem(key);
     } else if (response.status === 401) localStorage.removeItem(key);
   } catch {
     localStorage.removeItem(key);

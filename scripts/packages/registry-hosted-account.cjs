@@ -129,8 +129,11 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
     return route.fulfill({status:204,headers});
   });
   await page.route(api + '/v1/account', route => route.fulfill({status:200,headers,json:{organizations:[],packages:[]}}));
-  for (const code of [401, 503, 200]) {
-    await page.route(api + '/v1/auth/session', route => route.fulfill({status:code,headers,json:{authenticated:code === 200,csrfToken}}));
+  // 'out' is today's signed-out probe (200 {"authenticated":false}); 401 is an older API's answer.
+  for (const answer of ['out', 401, 503, 200]) {
+    const code = answer === 401 || answer === 'out' ? 401 : answer;
+    const json = answer === 'out' ? {authenticated:false} : {authenticated:code === 200,csrfToken};
+    await page.route(api + '/v1/auth/session', route => route.fulfill({status:answer === 'out' ? 200 : code,headers,json}));
     await page.goto(website + '/release/');
     const osprey = page.locator('footer.prose-footer').getByRole('link', { name: 'A package registry for the Osprey language' });
     assert.equal(await osprey.getAttribute('href'), 'https://www.ospreylang.dev/');
@@ -183,6 +186,13 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
       assert.equal(await logout.count(), 0);
       assert.equal(signOutRequests, 2);
       assert.equal(await lookup.isVisible(), false);
+    }
+    if (answer === 'out') {
+      // A page without an account panel drops a remembered session the probe reports as ended.
+      await page.evaluate(url => localStorage.setItem('registry-session', url), api + '/v1/auth/session');
+      await page.goto(website + '/');
+      await page.waitForFunction(() => localStorage.getItem('registry-session') === null);
+      assert.equal(await page.locator('.prose-desktop-nav [data-session="in"]:visible').count(), 0);
     }
     await page.unroute(api + '/v1/auth/session');
   }

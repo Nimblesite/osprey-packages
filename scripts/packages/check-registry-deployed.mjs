@@ -94,8 +94,17 @@ await check('api: CORS preflight refuses an unlisted request header', async () =
   assert.equal(await problemCode(response), 'req.preflight');
 });
 
-await check('api: a signed-out session read is 401 auth.session-required', async () => {
+await check('api: a signed-out session probe is 200 {"authenticated":false}, never cached', async () => {
   const response = await get(`${api}/v1/auth/session`, { headers: { Origin: website } });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('content-type'), 'application/json');
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  assert.equal(response.headers.get('access-control-allow-origin'), website);
+  assert.deepEqual(await response.json(), { authenticated: false });
+});
+
+await check('api: a private read without a session is still 401 auth.session-required', async () => {
+  const response = await get(`${api}/v1/account`, { headers: { Origin: website } });
   assert.equal(response.status, 401);
   assert.equal(await problemCode(response), 'auth.session-required');
 });
