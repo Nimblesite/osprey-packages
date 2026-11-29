@@ -33,7 +33,7 @@ module HostedOwnership {
     fn pathPunctuation(b) = b == Bytes::dot || b == Bytes::underscore || b == Bytes::hyphen || b == Bytes::slash
     fn branchByte(b) = Bytes::isAlnum(b) || pathPunctuation(b)
     fn directoryByte(b) = Bytes::isLowerDigit(b) || pathPunctuation(b)
-    fn branchOk(branch) = byteLength(branch) >= 1 && byteLength(branch) <= 255 && branch != "HEAD" && !startsWith(branch, "-")
+    export fn branchOk(branch) = byteLength(branch) >= 1 && byteLength(branch) <= 255 && branch != "HEAD" && !startsWith(branch, "-")
     && !endsWith(branch, ".") && !contains(branch, "..") && Bytes::everyByte(branch, branchByte)
     && foldList(split(branch, "/") ?: [], true, fn(ok, part) => ok && part != "" && !startsWith(part, ".") && !endsWith(part, ".lock"))
     fn subdirectoryOk(dir) = dir == "" || (byteLength(dir) <= 255 && !startsWith(dir, "/") && !endsWith(dir, "/") && !contains(dir, "//")
@@ -60,6 +60,19 @@ module HostedOwnership {
         else { operations.release(token, pkg, commit, epoch, ordinal) }
     }
 
+    fn releaseRef(token, pkg, doc, operations: HostedReview::Operations) = {
+        let ref = JsonRead::textOf(doc, "ref")
+        let epoch = positive(doc, "epoch")
+        let ordinal = positive(doc, "ordinal")
+        if !HostedRepositories::refOk(ref) || epoch == "" || ordinal == "" { Error { message: badRequest } }
+        else { operations.releaseRef(token, pkg, ref, epoch, ordinal) }
+    }
+
+    fn releaseSource(token, pkg, doc, operations: HostedReview::Operations) = match Json::get(doc, "ref") {
+        Success => releaseRef(token, pkg, doc, operations)
+        Error => release(token, pkg, doc, operations)
+    }
+
     fn tail(rest) = match indexOf(rest, "/") {
         Success { value } => drop(rest, value + 1)
         Error => ""
@@ -74,7 +87,7 @@ module HostedOwnership {
     fn packageRoute(path, token, doc, operations) = {
         let pkg = packageId(path)
         if !Bytes::canonicalUuid(pkg) { Error { message: badRequest } }
-        else if packageAction(path) == "repository" { bind(token, pkg, doc, operations) } else { release(token, pkg, doc, operations) }
+        else if packageAction(path) == "repository" { bind(token, pkg, doc, operations) } else { releaseSource(token, pkg, doc, operations) }
     }
 
     /// The created id for `path` and `body`, or the request or ownership refusal.

@@ -1,0 +1,143 @@
+namespace registry_api;
+import registry::Bytes
+import registry::Canonical
+import registry::Checked
+import registry::Json
+import registry::JsonRead
+
+/// The package editor's installation-scoped repository picker and the release page's exact source
+/// resolution [PACKAGE-HOSTED-ROUTES-CONSOLE-PACKAGES] [PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE].
+/// Authorization and binding facts come from session database routines; the gateway exposes no secrets.
+module HostedRepositories {
+    export type Candidate = { id: string, fullName: string, defaultBranch: string, private: bool }
+    export type Resolution = { commit: string, message: string, author: string, date: string }
+    export type Binding = { organizationId: string, repositoryId: string, branch: string }
+    export type Ref = { kind: string, name: string }
+
+    export effect Gateway {
+        candidates: fn() -> Result<List<Candidate>, string>
+        branches: fn(string) -> Result<List<string>, string>
+        resolve: fn(string, string, string, string) -> Result<Resolution, string>
+    }
+
+    let prefix = "/v1/organizations/"
+    let candidatesAction = "repository-candidates"
+    let resolutionsAction = "source-resolutions?ref="
+    export let badRequest = "repository.request"
+    export let adminRequired = "repository.admin-required"
+    export let publishRequired = "source.publish-required"
+    export let unknownRepository = "repository.unknown"
+    export let unknownSource = "source.unknown-ref"
+    export let outsideBranch = "source.outside-branch"
+
+    export fn closed() = handler Gateway {
+        candidates => Error { message: Forge::unconfigured }
+        branches _repository => Error { message: Forge::unconfigured }
+        resolve _repository _branch _kind _name => Error { message: Forge::unconfigured }
+    }
+
+    export fn owns(path) = startsWith(path, prefix)
+    && (contains(path, "/" + candidatesAction) || contains(path, "/source-resolutions"))
+
+    fn text(doc, key) = JsonRead::text(JsonRead::field(doc, key))
+
+    fn candidateJson(c: Candidate) = Json::obj([
+            Json::strMember("id", c.id), Json::strMember("fullName", c.fullName),
+            Json::strMember("defaultBranch", c.defaultBranch), Json::member("private", Json::Bool { flag: c.private })
+    ])
+
+    fn serialized(doc) = Checked::mapError(Canonical::serialize(doc), fn(_reason) => ForgeGithub::unavailable)
+    fn candidateList(items) = serialized(Json::obj([Json::member("repositories", Json::arr(mapList(items, candidateJson)))]))
+    fn branchList(items) = serialized(Json::obj([Json::member("branches", Json::arr(mapList(items, Json::str)))]))
+
+    fn resolutionJson(r: Resolution) = serialized(Json::obj([
+                Json::strMember("commit", r.commit), Json::strMember("message", r.message),
+                Json::strMember("author", r.author), Json::strMember("date", r.date)
+    ]))
+
+    /// The fixed-width immutable IDs make a scoped path unambiguous even when a branch ref contains `/`.
+    fn scoped(path) = {
+        let rest = drop(path, byteLength(prefix))
+        let owner = take(rest, 36)
+        let tail = drop(rest, 37)
+        let packageTail = drop(tail, 9)
+        let package = take(packageTail, 36)
+        if startsWith(tail, "packages/") && (byteAt(rest, 36) ?: -1) == Bytes::slash && (byteAt(packageTail, 36) ?: -1) == Bytes::slash
+        && Bytes::canonicalUuid(owner) && Bytes::canonicalUuid(package) {
+            Success { value: [owner, package, drop(packageTail, 37)] }
+        } else { Error { message: badRequest } }
+    }
+
+    fn refOf(text) = if startsWith(text, "commit:") && Forge::commitOk(drop(text, 7)) {
+        Success { value: Ref { kind: "commit", name: drop(text, 7) } }
+    } else if startsWith(text, "tag:") && HostedOwnership::branchOk(drop(text, 4)) {
+        Success { value: Ref { kind: "tag", name: drop(text, 4) } }
+    } else if startsWith(text, "branch:") && HostedOwnership::branchOk(drop(text, 7)) {
+        Success { value: Ref { kind: "branch", name: drop(text, 7) } }
+    } else { Error { message: badRequest } }
+
+    export fn refOk(text) = match refOf(text) {
+        Success => true
+        Error => false
+    }
+
+    export fn binding(document) = andThen(JsonRead::parsed(document, publishRequired), fn(doc) => {
+            let value = Binding { organizationId: text(doc, "organizationId"), repositoryId: text(doc, "repositoryId"), branch: text(doc, "branch") }
+            if Bytes::canonicalUuid(value.organizationId) && Forge::repositoryOk(value.repositoryId) && HostedOwnership::branchOk(value.branch) {
+                Success { value: value }
+            } else { Error { message: publishRequired } }
+    })
+
+    fn resolved(binding: Binding, ref) = andThen(refOf(ref), fn(source: Ref) =>
+        perform Gateway.resolve(binding.repositoryId, binding.branch, source.kind, source.name))
+
+    export fn exact(document, ref) = andThen(binding(document), fn(value) => resolved(value, ref))
+
+    /// Resolve a release request's ref on its bound repository; no caller-supplied repository is accepted.
+    export fn resolve(document, ref) = andThen(exact(document, ref), resolutionJson)
+
+    fn resolveScoped(owner, document, ref) = andThen(binding(document), fn(value) =>
+        if value.organizationId != owner { Error { message: publishRequired } } else { andThen(resolved(value, ref), resolutionJson) })
+
+    fn candidatesFor(token, owner, package, operations: HostedReview::Operations) =
+    andThen(operations.repositoryAdmin(token, owner, package), fn(_package) =>
+        andThen(perform Gateway.candidates(), candidateList))
+
+    fn branchesFor(token, owner, package, repository, operations: HostedReview::Operations) =
+    andThen(operations.repositoryAdmin(token, owner, package), fn(_package) =>
+        andThen(perform Gateway.candidates(), fn(items) => branchesAllowed(repository, items)))
+
+    fn branchesAllowed(repository, items) = if listContains(mapList(items, fn(c: Candidate) => c.id), repository) {
+        andThen(perform Gateway.branches(repository), branchList)
+    } else { Error { message: unknownRepository } }
+
+    fn sourceFor(token, package, owner, action, operations: HostedReview::Operations) = {
+        let ref = drop(action, byteLength(resolutionsAction))
+        if refOk(ref) { andThen(operations.releaseSource(token, package), fn(document) => resolveScoped(owner, document, ref)) }
+        else { Error { message: badRequest } }
+    }
+
+    fn branchRoute(action, token, owner, package, operations: HostedReview::Operations) = {
+        let repository = take(drop(action, byteLength(candidatesAction) + 1), byteLength(action) - byteLength(candidatesAction) - 10)
+        if Forge::repositoryOk(repository) { branchesFor(token, owner, package, repository, operations) } else { Error { message: badRequest } }
+    }
+
+    fn scopedRoute(parts, token, operations: HostedReview::Operations) = {
+        let owner = listGet(parts, 0) ?: ""
+        let package = listGet(parts, 1) ?: ""
+        let action = listGet(parts, 2) ?: ""
+        if action == candidatesAction { candidatesFor(token, owner, package, operations) }
+        else if startsWith(action, candidatesAction + "/") && endsWith(action, "/branches") {
+            branchRoute(action, token, owner, package, operations)
+        } else if startsWith(action, resolutionsAction) { sourceFor(token, package, owner, action, operations) }
+        else { Error { message: badRequest } }
+    }
+
+    export fn route(path, token, operations: HostedReview::Operations) = andThen(scoped(path), fn(parts) => scopedRoute(parts, token, operations))
+
+    export fn errorStatus(message) = if message == badRequest { 400 }
+    else if message == adminRequired || message == publishRequired { 403 }
+    else if message == unknownRepository || message == unknownSource { 404 }
+    else if message == outsideBranch || message == ForgeGithub::refused { 409 }
+    else if message == ForgeGithub::unavailable || message == Forge::unconfigured { 503 } else { 0 }
+}

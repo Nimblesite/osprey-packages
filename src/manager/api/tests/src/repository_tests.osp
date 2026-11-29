@@ -1,0 +1,193 @@
+namespace registry_api_tests;
+import registry_api::ForgeGithub
+import registry_api::HostedLogin
+import registry_api::HostedRepositories
+import registry_api::HostedReview
+import registry_api::Supabase
+import registry::Kms
+
+/// Repository picking and exact source resolution [PACKAGE-HOSTED-ROUTES-CONSOLE-PACKAGES]
+/// [PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE], against GitHub's wire contract and a scoped gateway.
+module RepositoryTests {
+    let key = "projects/fixture/locations/global/keyRings/registry/cryptoKeys/forge/cryptoKeyVersions/1"
+    let api = "https://api.github.com"
+    let jwt = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJleHAiOjE1NDAsImlhdCI6OTQwLCJpc3MiOiI3NyJ9.c2ln-_8"
+    let signBody = "{\"digest\":{\"sha256\":\"BHFG/WvWPZvRglpanEwrDjN+wJ0tz8bZkHW0TgNKmMg=\"}}"
+    let common = "\r\nUser-Agent: osprey-registry\r\nX-GitHub-Api-Version: 2022-11-28"
+    let appHeaders = "Authorization: Bearer ${jwt}\r\nAccept: application/vnd.github+json${common}\r\nContent-Type: application/json"
+    let readHeaders = "Authorization: Bearer ghs_fixture\r\nAccept: application/vnd.github+json${common}"
+    let installationGrant = "{\"permissions\":{\"contents\":\"read\",\"metadata\":\"read\"}}"
+    let commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let outside = "cccccccccccccccccccccccccccccccccccccccc"
+    /// A commit the release branch has not reached: compare `{newer}...main` is "behind".
+    let newer = "dddddddddddddddddddddddddddddddddddddddd"
+    let org = "22222222-2222-4222-8222-222222222222"
+    let pkg = "33333333-3333-4333-8333-333333333333"
+    let token = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    let root = "/v1/organizations/${org}/packages/${pkg}"
+
+    fn app() = ForgeGithub::App { id: "77", installation: "88", key: key }
+    fn ok(body) = Success { value: Supabase::Reply { status: 200, body: body } }
+    fn status(code) = Success { value: Supabase::Reply { status: code, body: "{}" } }
+    fn repo(id, name) = "{\"id\":${id},\"full_name\":\"atlas/${name}\",\"default_branch\":\"main\",\"private\":false}"
+    fn commitDoc(sha) = "{\"sha\":\"${sha}\",\"commit\":{\"message\":\"Release source\",\"author\":{\"name\":\"Ada\",\"date\":\"2026-11-29T10:00:00Z\"}}}"
+
+    fn sourceRead(path, variant) = if path == "/repositories/4242/commits/${commit}" { ok(commitDoc(commit)) }
+    else if path == "/repositories/4242/commits/v1" { ok(commitDoc(commit)) }
+    else if path == "/repositories/4242/commits/main" { ok(commitDoc(head)) }
+    else if path == "/repositories/4242/commits/v2" { ok(commitDoc(outside)) }
+    else if path == "/repositories/4242/commits/v3" { ok(commitDoc(newer)) }
+    else if path == "/repositories/4242/compare/${newer}...main" { ok("{\"status\":\"behind\"}") }
+    else if path == "/repositories/4242/compare/${commit}...main" { ok(if variant == "identical" { "{\"status\":\"identical\"}" } else { "{\"status\":\"ahead\"}" }) }
+    else if path == "/repositories/4242/compare/${head}...main" { ok("{\"status\":\"identical\"}") }
+    else if path == "/repositories/4242/compare/${outside}...main" { ok("{\"status\":\"diverged\"}") }
+    else { status(if variant == "server" { 500 } else { 404 }) }
+
+    fn fullRepositories(page) = "{\"total_count\":1001,\"repositories\":["
+    + join(mapList(range(0, 100) |> toList, fn(i) => repo((page - 1) * 100 + i + 1, "r${page}-${i}")), ",") + "]}"
+
+    fn repositoryPages(path, page) = if page > 10 { status(500) }
+    else if path == "/installation/repositories?per_page=100&page=${page}" { ok(fullRepositories(page)) }
+    else { repositoryPages(path, page + 1) }
+
+    fn fullBranches(page) = "[" + join(mapList(range(0, 100) |> toList, fn(i) => "{\"name\":\"release/${page}-${i}\"}"), ",") + "]"
+
+    fn branchPages(path, page) = if page > 10 { status(500) }
+    else if path == "/repositories/4242/branches?per_page=100&page=${page}" { ok(fullBranches(page)) }
+    else { branchPages(path, page + 1) }
+
+    fn githubRead(path, variant) = if variant == "paged" { repositoryPages(path, 1) }
+    else if variant == "paged-branches" { branchPages(path, 1) }
+    else if path == "/installation/repositories?per_page=100&page=1" {
+        if variant == "candidate-missing" { status(404) } else if variant == "candidate-server" { status(500) }
+        else { ok("{\"total_count\":2,\"repositories\":[" + repo(4242, "net") + "," + repo(5252, "web") + "]}") }
+    } else if path == "/repositories/4242/branches?per_page=100&page=1" { ok("[{\"name\":\"main\"},{\"name\":\"release/v1\"}]") }
+    else { sourceRead(path, variant) }
+
+    fn github(variant) = handler Supabase::Provider {
+        request method base path headers body =>
+        if Kms::isMetadataRequest(method, base, path, headers) { ok("{\"access_token\":\"fixture-token\",\"token_type\":\"Bearer\"}") }
+        else if base == "https://cloudkms.googleapis.com" && method == "POST" && path == "/v1/${key}:asymmetricSign" && body == signBody { ok("{\"signature\":\"c2ln+/8=\"}") }
+        else if base != api || variant == "outage" { Error { message: "fixture.unexpected-request" } }
+        else if method == "POST" && path == "/app/installations/88/access_tokens" && headers == appHeaders
+        && listContains([installationGrant, "{\"permissions\":{\"contents\":\"read\",\"metadata\":\"read\"},\"repository_ids\":[4242]}"], body) { Success { value: Supabase::Reply { status: 201, body: "{\"token\":\"ghs_fixture\"}" } } }
+        else if method == "GET" && headers == readHeaders && body == "" { githubRead(path, variant) }
+        else { status(401) }
+    }
+
+    fn clock() = Success { value: 1000 }
+    fn withGateway(variant, action) = github(variant)(fn() => ForgeGithub::console(app(), clock)(action))
+    fn code(result) = match result {
+        Success => ""
+        Error { message } => message
+    }
+    fn candidates(variant) = withGateway(variant, fn() => perform HostedRepositories::Gateway.candidates())
+    fn branches(variant, repository) = withGateway(variant, fn() => perform HostedRepositories::Gateway.branches(repository))
+    fn resolve(variant, kind, name) = withGateway(variant, fn() => perform HostedRepositories::Gateway.resolve("4242", "main", kind, name))
+
+    fn wireSources() = {
+        let picked = candidates("") ?: []
+        let resolved = resolve("", "tag", "v1") ?: HostedRepositories::Resolution { commit: "", message: "", author: "", date: "" }
+        checkAll("GitHub installation reads are bounded and resolve exact commits", [
+                length(picked) == 2, (listGet(picked, 0) ?: HostedRepositories::Candidate { id: "", fullName: "", defaultBranch: "", private: true }).fullName == "atlas/net",
+                structuralEquals(branches("", "4242") ?: [], ["main", "release/v1"]),
+                (resolve("", "commit", commit) ?: resolved).commit == commit,
+                resolved.commit == commit && resolved.author == "Ada" && resolved.date == "2026-11-29T10:00:00Z",
+                (resolve("", "branch", "main") ?: resolved).commit == head,
+                code(resolve("identical", "commit", commit)) == "",
+                code(resolve("", "tag", "v2")) == HostedRepositories::outsideBranch,
+                code(resolve("", "tag", "v3")) == HostedRepositories::outsideBranch,
+                code(resolve("", "tag", "missing")) == HostedRepositories::unknownSource,
+                code(resolve("server", "tag", "missing")) == ForgeGithub::unavailable,
+                code(resolve("outage", "tag", "v1")) == ForgeGithub::unavailable
+        ])
+    }
+
+    fn pagination() = {
+        let repositories = candidates("paged") ?: []
+        let branchNames = branches("paged-branches", "4242") ?: []
+        check("repository pagination count", 1000, length(repositories))
+        check("branch pagination count", 1000, length(branchNames))
+        check("last bounded repository", "1000", (listGet(repositories, 999) ?: HostedRepositories::Candidate { id: "", fullName: "", defaultBranch: "", private: false }).id)
+        check("last bounded branch", "release/10-99", listGet(branchNames, 999) ?: "")
+        check("missing installation mapping", ForgeGithub::refused, code(candidates("candidate-missing")))
+        check("failed installation mapping", ForgeGithub::unavailable, code(candidates("candidate-server")))
+        checkAll("installation and branch pagination stop at ten pages without an eleventh request", [
+                length(repositories) == 1000, (listGet(repositories, 999) ?: HostedRepositories::Candidate { id: "", fullName: "", defaultBranch: "", private: false }).id == "1000",
+                length(branchNames) == 1000, (listGet(branchNames, 999) ?: "") == "release/10-99",
+                code(candidates("candidate-missing")) == ForgeGithub::refused,
+                code(candidates("candidate-server")) == ForgeGithub::unavailable,
+                HostedRepositories::errorStatus(ForgeGithub::refused) == 409
+        ])
+    }
+
+    export fn fakeGateway(variant) = handler HostedRepositories::Gateway {
+        candidates => if variant == "empty" { Success { value: [] } } else { Success { value: [
+                    HostedRepositories::Candidate { id: "4242", fullName: "atlas/net", defaultBranch: "main", private: false },
+                    HostedRepositories::Candidate { id: "5252", fullName: "atlas/web", defaultBranch: "main", private: false }
+                ] } }
+        branches repository => if repository == "4242" { Success { value: ["main", "release/v1"] } } else { Error { message: HostedRepositories::unknownRepository } }
+        resolve repository branch kind name => if variant == "denied" { Error { message: HostedRepositories::publishRequired } }
+        else if name == "v2" { Error { message: HostedRepositories::outsideBranch } }
+        else if name == "missing" { Error { message: HostedRepositories::unknownSource } }
+        else { Success { value: HostedRepositories::Resolution { commit: if kind == "branch" { head } else { commit }, message: "Release source", author: "Ada", date: "2026-11-29T10:00:00Z" } } }
+    }
+
+    fn operations(variant) = HostedReview::Operations {
+        approve: fn(_token, _id, _digest) => HostedLogin::unavailable(), receipt: fn(_token, _id) => HostedLogin::unavailable(),
+        organize: fn(_token, _slug, _name) => HostedLogin::unavailable(), createPackage: fn(_token, _org, _name) => HostedLogin::unavailable(),
+        bind: fn(_token, _pkg, _repo, _branch, _dir) => HostedLogin::unavailable(), release: fn(_token, _pkg, _sha, _epoch, _ordinal) => HostedLogin::unavailable(),
+        releaseRef: fn(_token, _pkg, _ref, _epoch, _ordinal) => HostedLogin::unavailable(),
+        repositoryAdmin: fn(cookie, owner, package) => if cookie == token && owner == org && package == pkg && variant != "non-admin" { Success { value: pkg } } else { Error { message: HostedRepositories::adminRequired } },
+        releaseSource: fn(cookie, package) => if cookie == token && package == pkg && variant != "no-grant" { Success { value: "{\"organizationId\":\"${org}\",\"repositoryId\":\"4242\",\"branch\":\"main\"}" } } else { Error { message: HostedRepositories::publishRequired } },
+        account: fn(_token) => HostedLogin::unavailable(), publisher: fn(_token, _path, _body) => HostedLogin::unavailable()
+    }
+
+    fn route(variant, path) = fakeGateway(variant)(fn() => HostedRepositories::route(path, token, operations(variant)))
+    fn body(result: Result<string, string>) = match result {
+        Success { value } => value
+        Error => ""
+    }
+
+    fn routes() = {
+        let listed = body(route("", root + "/repository-candidates"))
+        let resolved = body(route("", root + "/source-resolutions?ref=tag:v1"))
+        check("scoped candidate response", "{\"repositories\":[{\"defaultBranch\":\"main\",\"fullName\":\"atlas/net\",\"id\":\"4242\",\"private\":false},{\"defaultBranch\":\"main\",\"fullName\":\"atlas/web\",\"id\":\"5252\",\"private\":false}]}", listed)
+        check("scoped source response", "{\"author\":\"Ada\",\"commit\":\"${commit}\",\"date\":\"2026-11-29T10:00:00Z\",\"message\":\"Release source\"}", resolved)
+        checkAll("routes expose only scoped installation data and exact source fields", [
+                listed == "{\"repositories\":[{\"defaultBranch\":\"main\",\"fullName\":\"atlas/net\",\"id\":\"4242\",\"private\":false},{\"defaultBranch\":\"main\",\"fullName\":\"atlas/web\",\"id\":\"5252\",\"private\":false}]}",
+                body(route("", root + "/repository-candidates/4242/branches")) == "{\"branches\":[\"main\",\"release/v1\"]}",
+                code(route("", root + "/repository-candidates/9999/branches")) == HostedRepositories::unknownRepository,
+                code(route("empty", root + "/repository-candidates/4242/branches")) == HostedRepositories::unknownRepository,
+                resolved == "{\"author\":\"Ada\",\"commit\":\"${commit}\",\"date\":\"2026-11-29T10:00:00Z\",\"message\":\"Release source\"}",
+                body(route("", root + "/source-resolutions?ref=branch:main")) == (replace(resolved, commit, head) ?: ""),
+                code(route("", root + "/source-resolutions?ref=tag:v2")) == HostedRepositories::outsideBranch,
+                code(route("", root + "/source-resolutions?ref=tag:missing")) == HostedRepositories::unknownSource,
+                !contains(listed + resolved, "ghs_fixture") && !contains(listed + resolved, key)
+        ])
+    }
+
+    fn denials() = {
+        let malformed = ["", "commit:abc", "commit:${repeat("A", 40) ?: ""}", "tag:", "tag:HEAD", "tag:-bad", "branch:a..b", "branch:.hidden", "branch:end.", "branch:a.lock", "branch:a b", "other:main"]
+        check("non-admin refusal", HostedRepositories::adminRequired, code(route("non-admin", root + "/repository-candidates")))
+        checkAll("authorization and ref grammar fail before a source can escape", [
+                code(route("non-admin", root + "/repository-candidates")) == HostedRepositories::adminRequired,
+                code(route("no-grant", root + "/source-resolutions?ref=commit:${commit}")) == HostedRepositories::publishRequired,
+                isEmpty(filterList(malformed, fn(ref) => code(route("", root + "/source-resolutions?ref=${ref}")) != HostedRepositories::badRequest)),
+                HostedRepositories::errorStatus(HostedRepositories::badRequest) == 400,
+                HostedRepositories::errorStatus(HostedRepositories::adminRequired) == 403,
+                HostedRepositories::errorStatus(HostedRepositories::publishRequired) == 403,
+                HostedRepositories::errorStatus(HostedRepositories::unknownSource) == 404,
+                HostedRepositories::errorStatus(HostedRepositories::outsideBranch) == 409,
+                HostedRepositories::errorStatus(ForgeGithub::unavailable) == 503
+        ])
+    }
+
+    export fn run() = {
+        test("repositories: GitHub candidates, branches and resolutions", wireSources)
+        test("repositories: pagination bounds and GitHub failures", pagination)
+        test("repositories: scoped console routes", routes)
+        test("repositories: authorization and malformed refs", denials)
+    }
+}

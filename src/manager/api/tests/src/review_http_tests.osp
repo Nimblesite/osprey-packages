@@ -2,6 +2,7 @@ namespace registry_api_tests;
 import registry_api::HostedLogin
 import registry_api::HostedReview
 import registry_api::HostedOwnership
+import registry_api::HostedRepositories
 
 module ReviewHttpTests {
     export let token = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
@@ -34,10 +35,22 @@ module ReviewHttpTests {
     export fn release(cookie, owner, sha, epoch, ordinal) = if cookie != token { Error { message: HostedLogin::sessionRequired } }
     else if owner == pkg && sha == commit && epoch == "1" && ordinal == "2" { Success { value: intent } } else { Error { message: HostedOwnership::refused } }
 
+    export fn releaseRef(cookie, owner, ref, epoch, ordinal) = if ref == "tag:v1" { release(cookie, owner, commit, epoch, ordinal) }
+    else { Error { message: HostedOwnership::refused } }
+
     let listing = "{\"organizations\":[],\"packages\":[]}"
     export fn account(cookie) = if cookie == token { Success { value: listing } } else { Error { message: HostedLogin::sessionRequired } }
 
-    export fn operations() = HostedReview::Operations { approve: decide, receipt: receipt, organize: organize, createPackage: createPackage, bind: bind, release: release, account: account, publisher: fn(_token, _path, _body) => HostedLogin::unavailable() }
+    export fn repositoryAdmin(cookie, owner, package) = if cookie == token && owner == org && package == pkg { Success { value: pkg } }
+    else { Error { message: HostedRepositories::adminRequired } }
+
+    export fn releaseSource(cookie, package) = if cookie == token && package == pkg {
+        Success { value: "{\"organizationId\":\"${org}\",\"repositoryId\":\"4242\",\"branch\":\"main\"}" }
+    } else { Error { message: HostedRepositories::publishRequired } }
+
+    export fn operations() = HostedReview::Operations { approve: decide, receipt: receipt, organize: organize, createPackage: createPackage, bind: bind, release: release,
+        releaseRef: releaseRef, repositoryAdmin: repositoryAdmin, releaseSource: releaseSource,
+        account: account, publisher: fn(_token, _path, _body) => HostedLogin::unavailable() }
 
     fn commitBody(sha) = "{\"commit\":\"${sha}\",\"epoch\":1,\"ordinal\":2}"
 
@@ -97,6 +110,8 @@ module ReviewHttpTests {
                 startsWith(answer(client, repository, json(cookie), bound), "403|"),
                 startsWith(answer(client, repository, json(auth), "{\"repositoryId\":\"9999\",\"branch\":\"main\",\"subdirectory\":\"packages/net\"}"), "409|"),
                 answer(client, releasing, json(auth), named) == "201|{\"id\":\"${intent}\"}",
+                answer(client, releasing, json(auth), "{\"ref\":\"tag:v1\",\"epoch\":1,\"ordinal\":2}") == "201|{\"id\":\"${intent}\"}",
+                startsWith(answer(client, releasing, json(auth), "{\"ref\":\"tag:outside\",\"epoch\":1,\"ordinal\":2}"), "409|"),
                 startsWith(answer(client, releasing, json(cookie), named), "403|"),
                 startsWith(answer(client, releasing, json(auth), "{\"commit\":\"${commit}\",\"epoch\":1,\"ordinal\":3}"), "409|"),
                 startsWith(answer(client, HostedOwnership::packages + "not-a-uuid/releases", json(auth), named), "400|"),
@@ -114,6 +129,7 @@ module ReviewHttpTests {
         check("release requests that were not refused", "", refused(releasing, [
                     "{\"commit\":\"${commit}\",\"epoch\":1,\"ordinal\":2,\"archive\":\"fixture\"}",
                     "{\"commit\":\"main\",\"epoch\":1,\"ordinal\":2}",
+                    "{\"commit\":\"${commit}\",\"ref\":\"tag:v1\",\"epoch\":1,\"ordinal\":2}",
                     "{\"commit\":\"${commit}\",\"epoch\":0,\"ordinal\":2}",
                     "{\"commit\":\"${commit}\",\"epoch\":\"1\",\"ordinal\":2}",
                     "{\"commit\":\"${repeat("A", 40) ?: ""}\",\"epoch\":1,\"ordinal\":2}"

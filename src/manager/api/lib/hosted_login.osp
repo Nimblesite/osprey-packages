@@ -235,6 +235,10 @@ module HostedLogin {
 
     /// GitHub through the registry's App once it is provisioned; until then every forge call fails closed.
     fn forge(config: Settings) = if ForgeGithub::configured(config.forge) { ForgeGithub::github(config.forge, now) } else { Forge::closed() }
+    fn consoleForge(config: Settings) = if ForgeGithub::configured(config.forge) { ForgeGithub::console(config.forge, now) } else { HostedRepositories::closed() }
+
+    /// Install the read-only console gateway for the lifetime of the hosted listener.
+    export fn withRepositories(config: Settings, action) = ProviderNative::transport()(fn() => consoleForge(config)(action))
 
     /// One signed-in person's passkey context: the RP ID is the website's host.
     fn signer(config: Settings, cookie, issuer, subject, github) = PublisherSigning::Signer { origin: config.oauth.websiteOrigin,
@@ -255,11 +259,26 @@ module HostedLogin {
         bind: fn(token, pkg, repository, branch, dir) => ProviderNative::transport()(fn() => forge(config)(fn() => owned(config, token, fn(cookie, issuer, subject, github) =>
                     bound(cookie, issuer, subject, github, pkg, repository, branch, dir)))),
         release: fn(token, pkg, commit, epoch, ordinal) => owned(config, token, fn(cookie, issuer, subject, github) => BrowserSessions::requestRelease(cookie, issuer, subject, github, pkg, commit, epoch, ordinal)),
+        releaseRef: fn(token, pkg, ref, epoch, ordinal) => releaseRef(config, token, pkg, ref, epoch, ordinal),
+        repositoryAdmin: fn(token, org, pkg) => owned(config, token, fn(cookie, issuer, subject, github) => BrowserSessions::repositoryAdmin(cookie, issuer, subject, github, org, pkg)),
+        releaseSource: fn(token, pkg) => releaseSource(config, token, pkg),
         account: fn(token) => owned(config, token, BrowserSessions::account),
         publisher: fn(token, path, body) => andThen(owned(config, token, fn(cookie, issuer, subject, github) =>
                 PublisherSigning::route(signer(config, cookie, issuer, subject, github), path, body)), fn(reply) =>
             if endsWith(path, PublisherSigning::authorizationsSuffix) { collected(reply) } else { Success { value: reply } })
     }
+
+    fn releaseSource(config: Settings, token, pkg) = owned(config, token, fn(cookie, issuer, subject, github) =>
+        BrowserSessions::releaseSource(cookie, issuer, subject, github, pkg))
+
+    fn requestedRef(config: Settings, token, pkg, resolved: HostedRepositories::Resolution, epoch, ordinal) =
+    owned(config, token, fn(cookie, issuer, subject, github) =>
+        BrowserSessions::requestRelease(cookie, issuer, subject, github, pkg, resolved.commit, epoch, ordinal))
+
+    /// Resolve before reservation, then let `request_release` recheck the live grant on the exact commit.
+    fn releaseRef(config: Settings, token, pkg, ref, epoch, ordinal) = withRepositories(config, fn() =>
+        andThen(releaseSource(config, token, pkg), fn(document) =>
+            andThen(HostedRepositories::exact(document, ref), fn(resolved) => requestedRef(config, token, pkg, resolved, epoch, ordinal))))
 
     /// Bind only a repository the forge says this GitHub account administers [PACKAGE-HOSTED-PUBLISH-FLOW].
     export fn bound(cookie, issuer, subject, github, pkg, repository, branch, dir) = andThen(perform Forge::Repository.admin(repository, github), fn(admin) =>
