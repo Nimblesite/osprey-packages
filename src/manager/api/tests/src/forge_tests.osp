@@ -18,7 +18,13 @@ module ForgeTests {
     let jsonAccept = "\r\nAccept: application/vnd.github+json"
     export let appHeaders = "Authorization: Bearer ${jwt}${jsonAccept}${common}\r\nContent-Type: application/json"
     export let readHeaders = "Authorization: Bearer ghs_fixture${jsonAccept}${common}"
+    /// The App's own reads, before any installation token: which installation holds a repository, and every installation.
+    let jwtHeaders = "Authorization: Bearer ${jwt}${jsonAccept}${common}"
+    /// Installation 89 belongs to another GitHub account; its token reads only what that account installed the App on.
+    let secondHeaders = "Authorization: Bearer ghs_second${jsonAccept}${common}"
+    export let installationWide = "{\"permissions\":{\"contents\":\"read\",\"metadata\":\"read\"}}"
     export let rawHeaders = "Authorization: Bearer ghs_fixture\r\nAccept: application/vnd.github.raw+json${common}"
+    export fn grantFor(repository) = "{\"permissions\":{\"contents\":\"read\",\"metadata\":\"read\"},\"repository_ids\":[${repository}]}"
     export let grant = "{\"permissions\":{\"contents\":\"read\",\"metadata\":\"read\"},\"repository_ids\":[4242]}"
     export let commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     export let head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -33,7 +39,7 @@ module ForgeTests {
     let dir = "packages/net"
     let refusal = ForgeGithub::refused
 
-    export fn app() = ForgeGithub::App { id: "77", installation: "88", key: key, slug: "osprey-packages" }
+    export fn app() = ForgeGithub::App { id: "77", key: key, slug: "osprey-packages" }
     export fn clock() = Success { value: 1000 }
     fn tree(path, sha) = "{\"path\":\"${path}\",\"mode\":\"040000\",\"type\":\"tree\",\"sha\":\"${sha}\"}"
     fn file(path, mode, sha, size) = "{\"path\":\"${path}\",\"mode\":\"${mode}\",\"type\":\"blob\",\"sha\":\"${sha}\",\"size\":${size}}"
@@ -67,6 +73,33 @@ module ForgeTests {
 
     fn blobs(path) = if path == repo + "/git/blobs/${manifestBlob}" { Fixture::ok(manifest) } else if path == repo + "/git/blobs/${mainBlob}" { Fixture::ok(program) } else { Fixture::status(404) }
 
+    /// Which installation holds each repository: 4242 and the paged ones are in 88, 6161 and 7171 in 89; any other is uninstalled.
+    fn installationOf(path, variant) = if path == "/app/installations?per_page=100&page=1" { installations(variant) }
+    else if variant == "uninstalled" || path == "/repositories/9999/installation" { Fixture::status(404) }
+    else if path == "/repositories/6161/installation" || path == "/repositories/7171/installation" { Fixture::ok("{\"id\":89}") }
+    else if variant == "installation-shape" { Fixture::ok("{\"id\":\"88\"}") }
+    else if startsWith(path, "/repositories/") && endsWith(path, "/installation") { Fixture::ok("{\"id\":88}") }
+    else { Fixture::status(404) }
+
+    /// The App's installations: 88 (atlas) and 89 (beacon), or one malformed or failing page.
+    fn installations(variant) = if variant == "installations-server" { Fixture::status(500) }
+    else if variant == "installations-shape" { Fixture::ok("{\"installations\":[]}") }
+    else if variant == "paged" { Fixture::ok("[{\"id\":88}]") }
+    else { Fixture::ok("[{\"id\":88},{\"id\":89}]") }
+
+    /// Installation 89: account beacon's repositories, of which ada administers only `beacon/lamp`.
+    fn secondReads(path) = if path == "/user/7201" { person("ada", 7201) }
+    else if path == "/repositories/6161/collaborators/ada/permission" { permission("admin", 7201) }
+    else if path == "/repositories/7171/collaborators/ada/permission" { permission("write", 7201) }
+    else if path == "/installation/repositories?per_page=100&page=1" { Fixture::ok("{\"total_count\":2,\"repositories\":["
+            + "{\"id\":6161,\"full_name\":\"beacon/lamp\",\"default_branch\":\"main\",\"private\":true},"
+            + "{\"id\":7171,\"full_name\":\"beacon/secret\",\"default_branch\":\"main\",\"private\":true}]}") }
+    else { Fixture::status(404) }
+
+    /// The installation token GitHub issues for `body` on `installation`: 88 answers `ghs_fixture`, 89 `ghs_second`.
+    fn issued(installation, grants, body) = if !listContains(grants, body) { Fixture::status(422) }
+    else { Fixture::reply(201, "{\"token\":\"${if installation == "89" { "ghs_second" } else { "ghs_fixture" }}\"}") }
+
     /// GitHub's wire answers for one fixture `variant`: the metadata server, the KMS signature
     /// (`kms` withholds it), one installation token for a grant in `grants`, `reads` for the
     /// authenticated GETs, and `rest` for whatever else reaches GitHub.
@@ -75,13 +108,16 @@ module ForgeTests {
         if Kms::isMetadataRequest(method, base, path, headers) { Fixture::ok("{\"access_token\":\"fixture-token\",\"token_type\":\"Bearer\"}") }
         else if base == "https://cloudkms.googleapis.com" && method == "POST" && path == "/v1/${key}:asymmetricSign" && body == signBody && variant != "kms" { Fixture::ok("{\"signature\":\"c2ln+/8=\"}") }
         else if base != api || variant == "outage" { Error { message: "fixture.unexpected-request" } }
-        else if method == "POST" && path == "/app/installations/88/access_tokens" && headers == appHeaders { if listContains(grants, body) { Fixture::reply(201, "{\"token\":\"ghs_fixture\"}") } else { Fixture::status(422) } }
+        else if method == "POST" && path == "/app/installations/88/access_tokens" && headers == appHeaders { issued("88", grants, body) }
+        else if method == "POST" && path == "/app/installations/89/access_tokens" && headers == appHeaders { issued("89", grants, body) }
+        else if method == "GET" && headers == jwtHeaders && body == "" { installationOf(path, variant) }
+        else if method == "GET" && headers == secondHeaders && body == "" { secondReads(path) }
         else if method == "GET" && headers == readHeaders && body == "" { reads(path, variant) }
         else { rest(method, path, headers, body) }
     }
 
     /// Raw file reads answer the blobs, or 503 for the oversize variant; anything else is unauthorized.
-    fn github(variant) = wire(variant, [grant], reads, fn(method, path, headers, body) =>
+    fn github(variant) = wire(variant, [grant, grantFor(6161), grantFor(7171)], reads, fn(method, path, headers, body) =>
         if method == "GET" && headers == rawHeaders && body == "" { if variant == "oversize" { Fixture::status(503) } else { blobs(path) } } else { Fixture::status(401) })
 
     fn with(variant, action) = github(variant)(fn() => ForgeGithub::github(app(), clock)(action))
@@ -96,6 +132,10 @@ module ForgeTests {
             Fixture::clock(1000, 0)(fn() => Forge::closed()(fn() => Fixture::code(HostedLogin::bound("cookie", "issuer", "subject", "7201", "package", "4242", "main", dir)))) == Forge::unconfigured,
             Forge::closed()(fn() => Fixture::code(perform Forge::Repository.files("4242", "main", commit, dir))) == Forge::unconfigured,
             (admin("", "4242", "7201") ?: false) == true,
+            (admin("", "6161", "7201") ?: false) == true,
+            (admin("", "7171", "7201") ?: true) == false,
+            Fixture::code(admin("uninstalled", "4242", "7201")) == refusal,
+            Fixture::code(admin("installation-shape", "4242", "7201")) == ForgeGithub::unavailable,
             (admin("", "4242", "7202") ?: true) == false,
             (admin("impostor", "4242", "7201") ?: true) == false,
             refused([{ repository: "4242", account: "7204" }, { repository: "4242", account: "7203" }, { repository: "9999", account: "7201" }]),
@@ -130,7 +170,7 @@ module ForgeTests {
         let closed = github("")(fn() => ForgeGithub::github(base { key: "" }, clock)(fn() => perform Forge::Repository.admin("4242", "7201")))
         checkAll("a malformed App leaves the forge closed", [
                 ForgeGithub::configured(base),
-                !ForgeGithub::configured(base { id: "" }), !ForgeGithub::configured(base { installation: "08" }),
+                !ForgeGithub::configured(base { id: "" }), !ForgeGithub::configured(base { id: "08" }),
                 !ForgeGithub::configured(base { key: "projects/fixture/locations/global/keyRings/registry/cryptoKeys/forge" }),
                 !ForgeGithub::configured(base { key: key + "/x" }),
                 Fixture::code(closed) == Forge::unconfigured, Fixture::code(failing) == ForgeGithub::unavailable
@@ -142,7 +182,7 @@ module ForgeTests {
     fn settings(extra) = andThen(HostedService::config(runtime(extra)), fn(policy) => HostedLogin::configure(runtime(extra), policy))
 
     fn runtimeConfiguration() = {
-        let installed = member("forgeAppId", "77") + member("forgeInstallationId", "88")
+        let installed = member("forgeAppId", "77")
         let misconfigured = "auth.configuration"
         checkAll("the API starts with a whole App or none", [
                 Fixture::code(settings("")) == "",

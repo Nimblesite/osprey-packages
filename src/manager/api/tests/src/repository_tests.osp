@@ -76,7 +76,15 @@ module RepositoryTests {
     fn branchRead(variant) = if variant == "branch-shape" { Fixture::ok("{\"branches\":[\"main\"]}") }
     else { Fixture::ok("[{\"name\":\"main\"},{\"name\":\"release/v1\"}]") }
 
-    fn githubRead(path, variant) = if variant == "paged" { pages(path, 1, "/installation/repositories", fullRepositories) }
+    /// Ada (7201) administers 4242 and every paged repository; she is no collaborator on 5252, and GitHub knows no account 7203.
+    fn adminRead(path, variant) = if path == "/user/7201" { Fixture::ok("{\"login\":\"ada\",\"id\":7201}") }
+    else if path == "/user/7203" { Fixture::status(404) }
+    else if variant == "permission-server" { Fixture::status(500) }
+    else if path == "${repoPath}/collaborators/ada/permission" || variant == "paged" { Fixture::ok("{\"permission\":\"admin\",\"user\":{\"id\":7201}}") }
+    else { Fixture::status(404) }
+
+    fn githubRead(path, variant) = if endsWith(path, "/collaborators/ada/permission") || startsWith(path, "/user/") { adminRead(path, variant) }
+    else if variant == "paged" { pages(path, 1, "/installation/repositories", fullRepositories) }
     else if variant == "paged-branches" { pages(path, 1, "${repoPath}/branches", fullBranches) }
     else if variant == sourceOutage && startsWith(path, repoPath + "/") { Error { message: "fixture.outage" } }
     else if path == "/installation/repositories?per_page=100&page=1" { candidateRead(variant) }
@@ -87,12 +95,14 @@ module RepositoryTests {
 
     /// The console accepts either installation grant the forge fixture knows.
     /// Only raw-accept reads of the contents API answer file text; anything else is unauthorized.
-    fn github(variant) = ForgeTests::wire(variant, ["{\"permissions\":{\"contents\":\"read\",\"metadata\":\"read\"}}", ForgeTests::grant], githubRead,
+    fn github(variant) = ForgeTests::wire(variant, [ForgeTests::installationWide, ForgeTests::grant], githubRead,
         fn(method, path, headers, body) => if method == "GET" && headers == ForgeTests::rawHeaders && body == "" && startsWith(path, contentsPath) { sourceRead(path, variant) }
         else { Fixture::status(401) })
 
     fn withGateway(variant, action) = github(variant)(fn() => ForgeGithub::console(ForgeTests::app(), ForgeTests::clock)(action))
-    fn candidates(variant) = withGateway(variant, fn() => perform HostedRepositories::Gateway.candidates())
+    fn candidatesOf(variant, account) = withGateway(variant, fn() => perform HostedRepositories::Gateway.candidates(account))
+    fn candidates(variant) = candidatesOf(variant, ReviewHttpTests::github)
+    fn names(result) = mapList(result ?: [], fn(c: HostedRepositories::Candidate) => c.fullName)
     fn branches(variant, repository) = withGateway(variant, fn() => perform HostedRepositories::Gateway.branches(repository))
     fn resolve(variant, kind, name) = withGateway(variant, fn() => perform HostedRepositories::Gateway.resolve("4242", "main", kind, name))
 
@@ -107,6 +117,8 @@ module RepositoryTests {
         let resolved = resolve("", "tag", "v1") ?: HostedRepositories::Resolution { commit: "", message: "", author: "", date: "" }
         checkAll("GitHub installation reads are bounded and resolve exact commits", [
                 length(picked) == 2, (listGet(picked, 0) ?: absent()).fullName == "atlas/net",
+                structuralEquals(names(candidates("")), ["atlas/net", "beacon/lamp"]),
+                (listGet(picked, 1) ?: absent()).private && (listGet(picked, 1) ?: absent()).id == "6161",
                 structuralEquals(branches("", "4242") ?: [], ["main", "release/v1"]),
                 (resolve("", "commit", ForgeTests::commit) ?: resolved).commit == ForgeTests::commit,
                 resolved.commit == ForgeTests::commit && resolved.author == "Ada" && resolved.date == stamp,
@@ -119,6 +131,18 @@ module RepositoryTests {
                         ForgeGithub::unavailable, ForgeGithub::unavailable])
         ])
     }
+
+    /// Every installation the App has is listed, but only repositories the session's account administers on GitHub:
+    /// another account's private repository never reaches the picker, and anything GitHub does not confirm fails closed.
+    fn installationScope() = checkAll("candidates span installations and keep only what the caller administers", [
+            !contains(join(names(candidates("")), ","), "atlas/web") && !contains(join(names(candidates("")), ","), "beacon/secret"),
+            Fixture::code(candidatesOf("", "7203")) == ForgeGithub::refused,
+            Fixture::code(candidatesOf("", "x")) == ForgeGithub::refused,
+            isEmpty(filterList(["installations-server", "installations-shape", "permission-server"], fn(variant) => Fixture::code(candidates(variant)) != ForgeGithub::unavailable)),
+            structuralEquals(names(candidates("uninstalled")), ["atlas/net", "beacon/lamp"]),
+            Fixture::code(branches("uninstalled", "4242")) == ForgeGithub::refused,
+            Fixture::code(resolve("uninstalled", "tag", "v1")) == ForgeGithub::refused
+    ])
 
     fn pagination() = {
         let repositories = candidates("paged") ?: []
@@ -139,7 +163,7 @@ module RepositoryTests {
     }
 
     export fn fakeGateway(variant) = handler HostedRepositories::Gateway {
-        candidates => if variant == "empty" { Success { value: [] } } else { Success { value: [
+        candidates account => if variant == "empty" || account != ReviewHttpTests::github { Success { value: [] } } else { Success { value: [
                     HostedRepositories::Candidate { id: "4242", fullName: "atlas/net", defaultBranch: "main", private: false },
                     HostedRepositories::Candidate { id: "5252", fullName: "atlas/web", defaultBranch: "main", private: false }
                 ] } }
@@ -194,7 +218,7 @@ module RepositoryTests {
 
     /// Without a provisioned App every gateway read fails closed, and nothing reaches GitHub.
     fn closedCodes() = [
-        Fixture::code(perform HostedRepositories::Gateway.candidates()),
+        Fixture::code(perform HostedRepositories::Gateway.candidates("7201")),
         Fixture::code(perform HostedRepositories::Gateway.branches("4242")),
         Fixture::code(perform HostedRepositories::Gateway.resolve("4242", "main", "tag", "v1")),
         Fixture::code(perform HostedRepositories::Gateway.manifest("4242", "main", ""))
@@ -314,6 +338,7 @@ module RepositoryTests {
         test("repositories: release branch manifest reads and the editor preview", manifests)
         test("repositories: GitHub candidates, branches and resolutions", wireSources)
         test("repositories: pagination bounds and GitHub failures", pagination)
+        test("repositories: candidates span installations, scoped to the caller", installationScope)
         test("repositories: scoped console routes", routes)
         test("repositories: exact source resolution of the bound repository", exactResolutions)
         test("repositories: malformed GitHub listings fail closed", malformedReads)

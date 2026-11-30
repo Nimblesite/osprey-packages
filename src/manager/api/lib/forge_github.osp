@@ -10,13 +10,14 @@ import registry::Source
 import registry::Sha256
 
 /// GitHub through the registry's own GitHub App [PACKAGE-HOSTED-PUBLISH-FLOW]: a Cloud KMS key signs the
-/// App's ten-minute JWT, GitHub exchanges it for an installation token narrowed to the one repository,
+/// App's ten-minute JWT, GitHub names the installation holding the repository (whichever account installed
+/// the App on it) and exchanges the JWT for that installation's token narrowed to the one repository,
 /// read-only, and every read names the stable numeric repository ID. `admin` asks GitHub whether an
 /// account administers the repository now; `files` reads exactly one commit the bound branch reaches.
 /// Anything GitHub does not confirm fails closed.
 module ForgeGithub {
-    /// The App's ID, its installation, the KMS key version holding its private key and its public slug.
-    export type App = { id: string, installation: string, key: string, slug: string }
+    /// The App's ID, the KMS key version holding its private key and its public slug.
+    export type App = { id: string, key: string, slug: string }
     export let unavailable = "forge.unavailable"
     export let refused = "forge.refused"
     let api = "https://api.github.com"
@@ -25,6 +26,7 @@ module ForgeGithub {
     let versions = "/cryptoKeyVersions/"
     let jwtHeader = "{\"alg\":\"RS256\",\"typ\":\"JWT\"}"
     let fileLimit = 2000
+    let readOnly = "{\"contents\":\"read\",\"metadata\":\"read\"}"
 
     fn keyOk(key) = match indexOf(key, versions) {
         Success { value } => LoginKms::validKey(take(key, value)) && Forge::repositoryOk(drop(key, value + byteLength(versions)))
@@ -34,8 +36,7 @@ module ForgeGithub {
     /// A GitHub App slug: 1 to 34 lowercase letters, digits and interior hyphens; anything else is no slug.
     fn slugOf(text) = if byteLength(text) <= 34 && Names::scopeCode(text) == "" { text } else { "" }
 
-    export fn appOf(doc) = App { id: AuthText::field(doc, "forgeAppId"), installation: AuthText::field(doc, "forgeInstallationId"),
-        key: AuthText::field(doc, "forgeKmsKey"), slug: slugOf(AuthText::field(doc, "forgeAppSlug")) }
+    export fn appOf(doc) = App { id: AuthText::field(doc, "forgeAppId"), key: AuthText::field(doc, "forgeKmsKey"), slug: slugOf(AuthText::field(doc, "forgeAppSlug")) }
 
     /// Where a repository administrator installs the App or gives it access to another repository; empty without a slug.
     export fn installUrl(app: App) = if app.slug == "" { "" } else { "https://github.com/apps/${app.slug}/installations/new" }
@@ -47,7 +48,7 @@ module ForgeGithub {
     })
 
     /// True when every part of `app` is well formed; an empty App leaves the forge closed.
-    export fn configured(app: App) = Forge::repositoryOk(app.id) && Forge::repositoryOk(app.installation) && keyOk(app.key)
+    export fn configured(app: App) = Forge::repositoryOk(app.id) && keyOk(app.key)
 
     fn encoded(text) = Dsse::base64Url(Bytes::ofString(text))
 
@@ -78,17 +79,19 @@ module ForgeGithub {
         if AuthText::bounded(token, 512, [Bytes::underscore]) { Success { value: token } } else { Error { message: unavailable } }
     }
 
-    fn tokenRequest(app, now, body) = andThen(appToken(app, now), fn(jwt) =>
-        andThen(answered(perform Supabase::Provider.request("POST", api, "/app/installations/${app.installation}/access_tokens",
-                    headers(jwt, json) + "\r\nContent-Type: application/json", body), 201), fn(body) =>
-            andThen(parsed(body), tokenOf)))
+    fn tokenRequest(jwt, installation, body) =
+    andThen(answered(perform Supabase::Provider.request("POST", api, "/app/installations/${installation}/access_tokens",
+                headers(jwt, json) + "\r\nContent-Type: application/json", body), 201), fn(reply) =>
+        andThen(parsed(reply), tokenOf))
 
-    /// An installation token that can read `repository` and nothing else.
-    fn access(app, now, repository) = tokenRequest(app, now,
-        "{\"permissions\":{\"contents\":\"read\",\"metadata\":\"read\"},\"repository_ids\":[${repository}]}")
+    fn installationIdOf(doc) = {
+        let id = AuthText::number(doc, "id")
+        if Forge::repositoryOk(id) { Success { value: id } } else { Error { message: unavailable } }
+    }
 
-    /// The picker alone needs the installation-wide list; it still has read-only contents and metadata.
-    fn installationAccess(app, now) = tokenRequest(app, now, "{\"permissions\":{\"contents\":\"read\",\"metadata\":\"read\"}}")
+    /// An installation token that can read `repository` and nothing else, from whichever installation holds it.
+    fn access(jwt, repository) = andThen(andThen(get(jwt, "/repositories/${repository}/installation"), installationIdOf), fn(installation) =>
+        tokenRequest(jwt, installation, "{\"permissions\":${readOnly},\"repository_ids\":[${repository}]}"))
 
     fn loginOf(doc, github) = {
         let login = AuthText::field(doc, "login")
@@ -97,10 +100,12 @@ module ForgeGithub {
 
     fn administers(doc, github) = AuthText::field(doc, "permission") == "admin" && AuthText::number(JsonRead::field(doc, "user"), "id") == github
 
-    fn adminWith(token, repository, github) = andThen(get(token, "/user/${github}"), fn(account) =>
-        andThen(loginOf(account, github), fn(login) =>
-            andThen(get(token, "/repositories/${repository}/collaborators/${login}/permission"), fn(doc) =>
-                Success { value: administers(doc, github) })))
+    fn loginFor(token, github) = andThen(get(token, "/user/${github}"), fn(account) => loginOf(account, github))
+
+    fn permitted(token, repository, login, github) = andThen(get(token, "/repositories/${repository}/collaborators/${login}/permission"), fn(doc) =>
+        Success { value: administers(doc, github) })
+
+    fn adminWith(token, repository, github) = andThen(loginFor(token, github), fn(login) => permitted(token, repository, login, github))
 
     fn tip(token, repository, branch) = andThen(get(token, "/repositories/${repository}/git/ref/heads/${branch}"), fn(doc) => {
             let sha = AuthText::field(JsonRead::field(doc, "object"), "sha")
@@ -158,8 +163,12 @@ module ForgeGithub {
         andThen(subtree(token, repository, sha, JsonRead::tokens(subdirectory), 0), fn(tree) =>
             andThen(entries(token, repository, tree, "?recursive=1"), fn(listed) => fetched(token, repository, listed))))
 
-    fn token(app, repository, clock: fn() -> Result<int, string>) = if !configured(app) || !Forge::repositoryOk(repository) { Error { message: Forge::unconfigured } }
-    else { andThen(Checked::mapError(clock(), fn(_reason) => unavailable), fn(now) => access(app, now, repository)) }
+    /// The App's own ten-minute JWT; an unconfigured App never reaches GitHub.
+    fn jwtFor(app, clock: fn() -> Result<int, string>) = if !configured(app) { Error { message: Forge::unconfigured } }
+    else { andThen(Checked::mapError(clock(), fn(_reason) => unavailable), fn(now) => appToken(app, now)) }
+
+    fn token(app, repository, clock) = if !Forge::repositoryOk(repository) { Error { message: Forge::unconfigured } }
+    else { andThen(jwtFor(app, clock), fn(jwt) => access(jwt, repository)) }
 
     /// The production forge. Install inside a `Supabase::Provider` transport.
     export fn github(app: App, clock) = handler Forge::Repository {
@@ -215,20 +224,20 @@ module ForgeGithub {
         if HostedOwnership::branchOk(name) { Success { value: name } } else { Error { message: unavailable } }
     }
 
-    fn branchPage(doc) = match doc {
-        Json::Arr { items } => if length(items) > pageSize { Error { message: unavailable } } else { Checked::collectAll(items, branchOf) }
+    fn arrayPage(doc, item) = match doc {
+        Json::Arr { items } => if length(items) > pageSize { Error { message: unavailable } } else { Checked::collectAll(items, item) }
         _ => Error { message: unavailable }
     }
 
-    fn branchNext(token, repository, page, accumulated, doc) = andThen(branchPage(doc), fn(items) => {
+    fn arrayNext(token, path, item, page, accumulated, doc) = andThen(arrayPage(doc, item), fn(items) => {
             let all = listConcat(accumulated, items)
             if length(items) < pageSize || page >= pageLimit { Success { value: all } }
-            else { branchPages(token, repository, page + 1, all) }
+            else { arrayPages(token, path, item, page + 1, all) }
     })
 
-    fn branchPages(token, repository, page, accumulated) = if page > pageLimit { Success { value: accumulated } }
-    else { andThen(get(token, "/repositories/${repository}/branches?per_page=${pageSize}&page=${page}"), fn(doc) =>
-            branchNext(token, repository, page, accumulated, doc)) }
+    /// A GitHub list answered as a bare JSON array, page by page, each entry read by `item`, at most ten pages.
+    fn arrayPages(token, path, item, page, accumulated) = if page > pageLimit { Success { value: accumulated } }
+    else { andThen(get(token, "${path}?per_page=${pageSize}&page=${page}"), fn(doc) => arrayNext(token, path, item, page, accumulated, doc)) }
 
     fn resolutionOf(doc, kind, name) = {
         let sha = AuthText::field(doc, "sha")
@@ -266,8 +275,23 @@ module ForgeGithub {
                     if byteLength(content) <= manifestLimit { Success { value: HostedRepositories::Head { commit: sha, content: content } } } else { Error { message: refused } }) }
     })
 
-    fn consoleToken(app, clock) = if !configured(app) { Error { message: Forge::unconfigured } }
-    else { andThen(Checked::mapError(clock(), fn(_reason) => unavailable), fn(now) => installationAccess(app, now)) }
+    /// The candidates `github` administers: GitHub refusing to describe a repository for the account means it does not.
+    fn administered(token, items, github) = andThen(loginFor(token, github), fn(login) =>
+        andThen(Checked::collectAll(items, fn(c: HostedRepositories::Candidate) => match permitted(token, c.id, login, github) {
+                    Success { value } => Success { value: if value { [c] } else { [] } }
+                    Error { message } => if message == refused { Success { value: [] } } else { Error { message: message } }
+            }), fn(kept) => Success { value: flattened(kept) }))
+
+    fn flattened(lists) = foldList(lists, [], fn(all, items) => listConcat(all, items))
+
+    fn installationCandidates(jwt, installation, github) = andThen(tokenRequest(jwt, installation, "{\"permissions\":${readOnly}}"), fn(granted) =>
+        andThen(candidatePages(granted, 1, []), fn(items) => administered(granted, items, github)))
+
+    /// Every installation of the App, each listing only what `github` administers, so no account sees another's repositories.
+    fn consoleCandidates(app, clock, github) = andThen(jwtFor(app, clock), fn(jwt) =>
+        andThen(arrayPages(jwt, "/app/installations", installationIdOf, 1, []), fn(installations) =>
+            andThen(Checked::collectAll(installations, fn(installation) => installationCandidates(jwt, installation, github)), fn(lists) =>
+                Success { value: flattened(lists) })))
 
     fn consoleResolve(app, clock, repository, branch, kind, name) =
     if !Forge::repositoryOk(repository) || !HostedOwnership::branchOk(branch) || !listContains(["commit", "tag", "branch"], kind)
@@ -276,8 +300,8 @@ module ForgeGithub {
 
     /// Installation reads for the package and release editors. Tokens stay inside this handler.
     export fn console(app: App, clock) = handler HostedRepositories::Gateway {
-        candidates => andThen(consoleToken(app, clock), fn(granted) => candidatePages(granted, 1, []))
-        branches repository => andThen(token(app, repository, clock), fn(granted) => branchPages(granted, repository, 1, []))
+        candidates github => consoleCandidates(app, clock, github)
+        branches repository => andThen(token(app, repository, clock), fn(granted) => arrayPages(granted, "/repositories/${repository}/branches", branchOf, 1, []))
         resolve repository branch kind name => consoleResolve(app, clock, repository, branch, kind, name)
         install => installUrl(app)
         manifest repository branch subdirectory => if !HostedOwnership::branchOk(branch) || !HostedOwnership::subdirectoryOk(subdirectory) { Error { message: refused } }

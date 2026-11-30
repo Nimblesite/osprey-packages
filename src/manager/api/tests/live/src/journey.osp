@@ -37,7 +37,7 @@ module Journey {
                 call(verify, run, token, "bind_repository", ["::uuid", "::bigint", "", ""], [pkg, repository, branch, dir])
             } else { Error { message: HostedOwnership::refused } },
             release: fn(token, pkg, commit, epoch, ordinal) => call(verify, run, token, "request_release", ["::uuid", "", "::bigint", "::bigint"], [pkg, commit, epoch, ordinal]),
-            repositoryAdmin: fn(token, org, pkg) => call(verify, run, token, "repository_admin", ["::uuid", "::uuid"], [org, pkg]),
+            repositoryAdmin: fn(token, org, pkg) => andThen(call(verify, run, token, "repository_admin", ["::uuid", "::uuid"], [org, pkg]), fn(_package) => Success { value: github }),
             releaseSource: fn(token, pkg) => row(verify, run, token, "release_source", ["::uuid"], [pkg]),
             account: fn(token) => row(verify, run, token, "account_listing", [], []),
             publishers: fn(token, routine, casts, values) => row(verify, run, token, routine, mapList(casts, fn(c) => if c == "" { "" } else { "::" + c }), values),
@@ -45,13 +45,13 @@ module Journey {
         }
     }
 
-    /// The registry GitHub App as the fixture: its installation reads repositories 4242 (`atlas/net`, administered
-    /// by account 421) and 777 (`atlas/other`); `main` of 4242 is the one release commit.
+    /// The registry GitHub App as the fixture: account 421, the session's, sees repositories 4242 (`atlas/net`) and 777
+    /// (`atlas/other`); any other account sees none; `main` of 4242 is the one release commit.
     export fn gateway() = handler HostedRepositories::Gateway {
-        candidates => Success { value: [
-                HostedRepositories::Candidate { id: "4242", fullName: "atlas/net", defaultBranch: "main", private: false },
-                HostedRepositories::Candidate { id: "777", fullName: "atlas/other", defaultBranch: "main", private: true }
-            ] }
+        candidates account => if account != github { Success { value: [] } } else { Success { value: [
+                    HostedRepositories::Candidate { id: "4242", fullName: "atlas/net", defaultBranch: "main", private: false },
+                    HostedRepositories::Candidate { id: "777", fullName: "atlas/other", defaultBranch: "main", private: true }
+                ] } }
         branches _repository => Success { value: ["main"] }
         resolve repository branch kind name => if repository == "4242" && branch == "main" && kind == "branch" && name == "main" {
             Success { value: HostedRepositories::Resolution { commit: releaseCommit, message: "Release net", author: "Ada", date: "2026-11-29T10:00:00Z" } }
