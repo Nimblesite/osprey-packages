@@ -1,0 +1,145 @@
+name: Release
+
+# [PACKAGE-CLIENT-RELEASE] The package client ships from here ([REPO-SPLIT]: ospreylang's VSIX carries no
+# package manager). A `v*` tag on main builds osprey-pkg on each platform the pinned toolchain supports
+# and package-workspace.wasm once, then publishes one GitHub Release: per-platform archives, the WASM,
+# a SHA256SUMS over every asset signed with cosign (keyless), and SLSA build provenance per asset
+# [SWR-REL-GITHUB] [SWR-SEC-CHECKSUM] [SWR-SEC-PROVENANCE]. Tags only, so no runner minutes otherwise.
+on:
+  push:
+    tags: ['v*']
+
+# [SWR-SEC-TOKEN-PRIVILEGE] Read-only by default; each job opts up to exactly what it needs.
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # A tag that main does not contain never ships.
+  main-only:
+    name: The tag is on main
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+
+  client:
+    name: osprey-pkg (${{ matrix.platform }})
+    needs: main-only
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { platform: linux-x64, os: ubuntu-24.04, exe: "" }
+          - { platform: darwin-arm64, os: macos-15, exe: "" }
+          - { platform: win32-x64, os: windows-2025, exe: ".exe" }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/osprey
+          key: osprey-${{ runner.os }}-${{ hashFiles('scripts/osprey-toolchain.sh') }}
+      - name: The pinned Osprey toolchain
+        run: make _toolchain
+      - name: Build the package client
+        run: make target/osprey-pkg
+      - name: The client answers its own help
+        run: |
+          echo help | "./target/osprey-pkg${{ matrix.exe }}" | grep -q '^commands: '
+      - name: Archive
+        id: archive
+        run: |
+          set -euo pipefail
+          name="osprey-pkg-${GITHUB_REF_NAME}-${{ matrix.platform }}"
+          mkdir -p "dist/$name"
+          cp "target/osprey-pkg${{ matrix.exe }}" LICENSE "dist/$name/"
+          if [ "${{ runner.os }}" = Windows ]; then (cd dist && 7z a "$name.zip" "$name" >/dev/null); echo "file=dist/$name.zip" >> "$GITHUB_OUTPUT"
+          else tar -czf "dist/$name.tar.gz" -C dist "$name"; echo "file=dist/$name.tar.gz" >> "$GITHUB_OUTPUT"; fi
+      - uses: actions/attest-build-provenance@96b4a1ef7235a096b17240c259729fdd70c83d45 # v2
+        with:
+          subject-path: ${{ steps.archive.outputs.file }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: client-${{ matrix.platform }}
+          path: ${{ steps.archive.outputs.file }}
+          if-no-files-found: error
+
+  workspace:
+    name: package-workspace.wasm
+    needs: main-only
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/osprey
+          key: osprey-${{ runner.os }}-${{ hashFiles('scripts/osprey-toolchain.sh') }}
+      - name: The pinned Osprey toolchain
+        run: make _toolchain
+      - uses: ./.github/actions/setup-wasm
+      - name: Build the package workspace
+        run: |
+          make target/package-workspace.wasm
+          mkdir -p dist && cp target/package-workspace.wasm "dist/package-workspace-${GITHUB_REF_NAME}.wasm"
+      - uses: actions/attest-build-provenance@96b4a1ef7235a096b17240c259729fdd70c83d45 # v2
+        with:
+          subject-path: dist/package-workspace-${{ github.ref_name }}.wasm
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: workspace
+          path: dist/package-workspace-${{ github.ref_name }}.wasm
+          if-no-files-found: error
+
+  publish:
+    name: GitHub Release
+    needs: [client, workspace]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: SHA256SUMS over every asset
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          sha256sum -- * > SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" -eq 4
+      - uses: sigstore/cosign-installer@f713795cb21599bc4e5c4b58cbad1da852d7eeb9 # v3
+      - name: Sign SHA256SUMS (cosign keyless)
+        run: cosign sign-blob --yes --bundle dist/SHA256SUMS.sigstore.json dist/SHA256SUMS
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "osprey-pkg $GITHUB_REF_NAME" --verify-tag \
+            --notes "Download the archive for your platform and check it against SHA256SUMS (cosign bundle: SHA256SUMS.sigstore.json). In VS Code, set osprey.packages.frontendPath to osprey-pkg, osprey.packages.appPath to the .wasm and osprey.packages.registry to https://packages-api.ospreylang.dev."
