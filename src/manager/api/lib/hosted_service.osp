@@ -448,8 +448,20 @@ module HostedService {
             }
         }
     }
+    /// Before listening, the catalog database and the metadata server answer, up to 30 tries a second
+    /// apart (`Warmup`); the outcome is logged as calls taken or a refusal code, never a secret.
+    fn warmed() = print("warmup: " + match Warmup::all([Database::timedPublicCatalog, fn() => ProviderNative::transport()(LoginKms::credentials)], 30, 1000) {
+            Success { value } => "${value} calls"
+            Error { message } => message
+    })
+
     /// Production: catalog reads go through one in-process memo of the verified row [PLAN-ROLLOUT-EDGE].
-    export fn serve(policy, contentHost, login, callback, session, passkeys, reviews) = match CatalogMemo::create() {
+    export fn serve(policy, contentHost, login, callback, session, passkeys, reviews) = {
+        warmed()
+        served(policy, contentHost, login, callback, session, passkeys, reviews)
+    }
+
+    fn served(policy, contentHost, login, callback, session, passkeys, reviews) = match CatalogMemo::create() {
         Error { message } => Error { message: message }
         Success { value } => withListeners(policy, contentHost, "0.0.0.0", 8080, 8081, fn() => CatalogMemo::read(value, Database::timedPublicCatalog, Database::refreshPublicCatalog, Host::utcSeconds),
             fn(digest) => HostedSource::mounted("/run/registry-source", digest), login, callback, session, passkeys, reviews, waitForRequests)
