@@ -22,20 +22,12 @@ wire2 () =
     expect (reportFailed (Reports::process ""), true)
     expect (reportFailed (Reports::process (success + "\n" + success)), true)
 
-wire3 () =
-    expect (Packages::isLoopback "http://localhost.attacker.test", false)
-    expect (Packages::isLoopback "http://127.0.0.1.attacker.test", false)
-    expect (Packages::isLoopback registryHome, true)
-
-catalogHasEvidence catalog = match Packages::validCatalog catalog
-    Success items => match listGet items 0
-        Success item => item.catalogEvidence
-        Error _ => true
-    Error _ => true
-
 wire4 () =
     catalog = Doc::parse "{\"packages\":[{\"key\":\"@demo/report\",\"releases\":[{\"epoch\":1,\"ordinal\":1}],\"findings\":[]}]}"
-    expect (exactArithmetic (\() => catalogHasEvidence catalog), false)
+    keys = match Packages::validCatalog catalog
+        Success items => join (mapList (items, \item => item.catalogKey)) ","
+        Error _ => ""
+    expect (keys, "@demo/report")
 
 unitContext () = ui::Context(now = 1, offset = 0, platform = "vscode", home = "/work", arguments = [], hostDark = false)
 
@@ -45,7 +37,7 @@ stepFor (current, action) = Update::apply (unitContext (), current, ui::Act(act 
 noRequests (step) = expect (isEmpty step.requests, true)
 
 catalogState (registry, findings) =
-    entry = CatalogEntry(catalogKey = reportKey, catalogVersions = ["e1.r1"], catalogFindings = findings, catalogEvidence = false)
+    entry = CatalogEntry(catalogKey = reportKey, catalogVersions = ["e1.r1"], catalogFindings = findings)
     current = Store::withCatalog (Store::create (projectUri, registry), [entry], 0)
     Store::edit (current, "", reportKey, "browse")
 
@@ -65,8 +57,10 @@ transitiveState registry =
 wire6 () =
     hosted = stepFor (transitiveState "https://registry.example.test", Add)
     local = stepFor (transitiveState registryHome, Add)
+    // Promoting a transitive dependency asks for the same confirmation as adding from the catalog, on either registry.
     noRequests (hosted)
-    expect (hosted.stepStore.packageFault, true)
+    expect (hosted.stepStore.packageFault, false)
+    expect (hosted.stepStore.packageConfirming, "add")
     noRequests (local)
     expect (local.stepStore.packageConfirming, "add")
 
@@ -125,8 +119,7 @@ wire11 () =
     expect (readAll (graphProblem, graphs), "not a key is not a canonical package key | Package keys must be strings | Package keys must be strings | Package data has a non-string entry | Package graph repeats a package key | Package graph has a non-list packages")
     catalogs = ["", "\"packages\":[{\"key\":\"@demo/a\",\"releases\":[]}]", "\"packages\":[{\"key\":\"@demo/a\",\"releases\":[{\"epoch\":1,\"ordinal\":2}]}]"]
     expect (readAll (catalogProblem, catalogs), "Registry catalog is missing packages | Catalog package has no releases | ")
-    expect (Packages::newest (CatalogEntry(catalogKey = reportKey, catalogVersions = [], catalogFindings = [], catalogEvidence = false)), "No release")
-    expect (readAll (\registry => "${Packages::isLoopback registry}", ["http://localhost:port", "https://[::1]:8443"]), "false | true")
+    expect (Packages::newest (CatalogEntry(catalogKey = reportKey, catalogVersions = [], catalogFindings = [])), "No release")
 
 tapped (current, action) = (stepFor (current, action)).stepStore
 

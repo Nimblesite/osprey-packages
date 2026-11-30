@@ -738,6 +738,7 @@ A dependency with neither a local `path` nor an installed release under `.osprey
 - `[PACKAGE-EDITOR-WORKSPACE]` The workspace is a screen, not a picker: every value shown comes from the canonical graph or the catalog, and an empty findings list is never presented as an audit.
 - `[PACKAGE-EDITOR-GRAPH]` The editor consumes the canonical `osprey-pkg tree --graph` semantic report; it never scans TOML, a lock or package sources itself.
 - `[PACKAGE-EDITOR-USAGE-GRAPH]` Source requirements come from the compiler's resolved dependencies, including erased constant reads; no source text is scanned.
+- `[PACKAGE-EDITOR-ADD]` Adding a package, from a local or the hosted registry, waits for an explicit confirmation that names the registry and states that the audit status is unverified; recorded findings block the add. The hosted catalog lists only scanned, approved releases, and `osprey-pkg add` verifies what it installs.
 - `[PACKAGE-EDITOR-COMPLETIONS]` Host envelopes carry bounded raw CLI output; semantic success comes only from the CLI report, never from exit code 0.
 
 Verification: `target/release/osprey src/manager/web/editor/tests --run --quiet`, and the VSIX host through `OSPREY_TEST_GREP='package workspace|compiled SDK renderer E2E' npm test --prefix src/toolchain/vscode-extension`.

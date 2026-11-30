@@ -90,6 +90,11 @@ regionNode (d, key) = match Lists::find (regionsOf d, \region => region.snapshot
 // Every child list is rebuilt through `below`.
 below (d, children) = mapList (children, \child => resolvedNode (d, child))
 
+// Whether package work is pending and whether the store holds a fault.
+expectFlags (d, pending, fault) =
+    expect (pendingOf d, pending)
+    expect (faultOf d, fault)
+
 // The pages of `tabs`, each rebuilt the way the frame is drawn.
 resolvedPages (d, tabs) = mapList (tabs, \tab => tab(page = resolvedNode (d, tab.page)))
 
@@ -302,7 +307,7 @@ unverifiedAdd () =
     catalogued = cataloguedIn (first)
     // While the graph is still outstanding the frame offers no add control at all, so pending work blocks the add.
     expect (Views::shows (catalogued.drivenSeen, addLabel), false)
-    expect (pendingOf catalogued, true)
+    expectFlags (catalogued, true, false)
     expect (confirmingOf catalogued, "")
     expectNoRequest catalogued
     expect (problemsOf catalogued, "")
@@ -312,11 +317,19 @@ unverifiedAdd () =
     showsIn (asked, "details", confirmAddLabel)
     expectDetailButton (asked, confirmAddLabel, true)
 
-confirmedAdd () =
-    first = started loopback
+// A local or hosted registry installs only after an explicit confirmation that names the registry; stale completions are ignored.
+addFrom registry =
+    first = started registry
     chosen = chosenIn (completeBoth (first, []), "@demo/new")
-    confirmed = press (askAdd chosen, confirmAddLabel)
-    oneRequest (confirmed, "add @demo/new")
+    expectDetailButton (chosen, addLabel, true)
+    asked = awaitingConfirmation (chosen, addLabel, "add")
+    expectNoRequest asked
+    expect (faultOf asked, false)
+    message = titledText (asked, "details", "alert", "Confirm add @demo/new", "message")
+    expectContains (message, registry, true)
+    expectContains (message, "Audit status unverified", true)
+    confirmed = press (asked, confirmAddLabel)
+    oneRequest (confirmed, "add @demo/new --registry ${registry}")
     expect (contains (ticketAt (confirmed, 0)) "package/add:2", true)
     before = storeOf confirmed
     stale = completedWith (confirmed, ticketAt (first, 0), true, "{\"packages\":[]}")
@@ -324,15 +337,9 @@ confirmedAdd () =
     expect (problemsOf stale, "")
     expectNotice (stale, "add @demo/new")
 
-hostedAdd () =
-    chosen = catalogDetail (hosted, "@demo/new")
-    expectDetailButton (chosen, addLabel, false)
-    refused = askAdd chosen
-    expectNoRequest refused
-    expect (faultOf refused, true)
-    expectNotice (refused, "installation is disabled")
-    expectContains (unavailableDetail refused, "installation is disabled", true)
-    expect (confirmingOf refused, "")
+confirmedAdd () = addFrom loopback
+
+hostedAdd () = addFrom hosted
 
 removeDirect () =
     chosen = pick (completeBoth (started loopback, []), reportKey)
@@ -371,8 +378,7 @@ verifiedFetch () =
     expect (requestCount fetched, 2)
     failed = settle (added, 0, true, "{\"lines\":[\"Digest mismatch\"],\"status\":1}")
     expectNoRequest failed
-    expect (pendingOf failed, false)
-    expect (faultOf failed, true)
+    expectFlags (failed, false, true)
     expectContains (unavailableDetail failed, "Digest mismatch", true)
     expect (pairValue (regionWalk (failed, "root"), "Installed"), "")
 
@@ -384,15 +390,14 @@ exactTests [
 { name = "recorded findings are visible danger warnings that block adding", work = recordedFindings },
 { name = "a local unverified add needs explicit confirmation and pending work blocks it", work = unverifiedAdd },
 { name = "confirming a local add issues one change request and stale completions are ignored", work = confirmedAdd },
-{ name = "hosted unverified installs are blocked with a visible warning", work = hostedAdd },
+{ name = "confirming a hosted add issues one change request against that registry", work = hostedAdd },
 { name = "removing a direct dependency warns and names the project before confirming", work = removeDirect },
 { name = "installed and workspace security findings stay visible", work = securityFindings },
 { name = "unavailable package data hides counts and keeps the selected project", work = unavailableData },
 { name = "add waits for verified fetch before refreshing installed packages", work = verifiedFetch },
 { name = "editor accepts canonical report followed by native status line", work = wire1 },
 { name = "editor rejects crashed and ambiguous subprocess reports", work = wire2 },
-{ name = "editor rejects loopback hostname prefix spoofs", work = wire3 },
-{ name = "editor never interprets empty findings as audit evidence", work = wire4 },
+{ name = "editor reads a catalog's packages by key", work = wire4 },
 { name = "editor blocks recorded findings even in a local registry", work = wire5 },
 { name = "editor cannot bypass audit safeguards by promoting a transitive dependency", work = wire6 },
 { name = "changing package selection cancels the previous confirmation", work = wire7 },
