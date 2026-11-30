@@ -1,0 +1,25 @@
+namespace registry_api;
+
+/// A fresh hosted instance proves its outbound dependencies answer before it listens
+/// [PACKAGE-HOSTED-TOPOLOGY]. The first database and metadata calls after a cold start failed
+/// visitors' sign-in and catalog requests with 503; retrying here keeps that before readiness.
+module Warmup {
+    /// `check()` until it succeeds, at most `attempts` times (at least once), `pauseMs` apart:
+    /// the calls it took, or the last refusal.
+    export fn until(check: fn() -> Result<string, string>, attempts: int, pauseMs: int) -> Result<int, string> = tried(check, attempts, pauseMs, 1)
+
+    fn tried(check: fn() -> Result<string, string>, attempts, pauseMs, n) = match check() {
+        Success => Success { value: n }
+        Error { message } => if n >= attempts { Error { message: message } } else { paused(pauseMs, fn() => tried(check, attempts, pauseMs, n + 1)) }
+    }
+
+    fn paused(ms, next) = {
+        sleep(ms)
+        next()
+    }
+
+    /// Every check in order, each within `attempts`: the total calls, or the first that never answered.
+    export fn all(checks: List<fn() -> Result<string, string>>, attempts: int, pauseMs: int) -> Result<int, string> =
+    foldList(checks, Success { value: 0 }, fn(sum, check) => andThen(sum, fn(total) =>
+            andThen(until(check, attempts, pauseMs), fn(calls) => Success { value: total + calls })))
+}
