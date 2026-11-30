@@ -552,16 +552,15 @@ endpoints in [PLAN-REGISTRY] without changing the layout, the bundle, or the pat
 
 ### Local registry `[PACKAGE-LOCAL-REGISTRY]`
 
-Until the hosted registry exists, the local registry is how anyone gets
-packages. It is this folder registry, run on loopback over the repository's
-own packages:
+The local registry is the development alternative to the hosted one: this
+folder registry, run on loopback over the released `@osprey` packages:
 
-- **Staging.** Every `src/osprey/packages/<dir>/osprey.toml` that declares a `[package]`
+- **Staging.** Every `target/osprey/packages/<dir>/osprey.toml` that declares a `[package]`
   name is placed into one registry root with `publish --folder`, so each release
   passes the same source, capability and digest checks the server applies. A
   package that fails them, such as one with a raw `extern` declaration under
   `[PACKAGE-CAPABILITY-CONFINEMENT]`, is reported and not staged.
-  `scripts/packages/stage-local-registry.sh` does this and osprey-packages' `make -f scripts/make/osprey-packages.mk registry-serve` serves
+  `scripts/packages/stage-local-registry.sh` does this and `make registry-serve` serves
   the result on `http://127.0.0.1:8787`; name it with `--registry http://127.0.0.1:8787`.
   The client's default registry is the hosted one, `https://packages-api.ospreylang.dev`.
 - **Editor.** The VS Code extension bundles the server (`osprey-registry`) and

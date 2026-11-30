@@ -37,10 +37,12 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          - { platform: linux-x64, os: ubuntu-24.04, exe: "" }
-          - { platform: darwin-arm64, os: macos-15, exe: "" }
-          - { platform: win32-x64, os: windows-2025, exe: ".exe" }
+          - { platform: linux-x64, os: ubuntu-24.04, exe: "", shell: bash }
+          - { platform: darwin-arm64, os: macos-15, exe: "", shell: bash }
+          - { platform: win32-x64, os: windows-2025, exe: ".exe", shell: "msys2 {0}" }
     runs-on: ${{ matrix.os }}
+    env:
+      OSPREY_PLATFORM: ${{ matrix.platform }}
     timeout-minutes: 30
     permissions:
       contents: read
@@ -48,7 +50,7 @@ jobs:
       attestations: write
     defaults:
       run:
-        shell: bash
+        shell: ${{ matrix.shell }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -57,23 +59,36 @@ jobs:
         with:
           path: target/osprey
           key: osprey-${{ runner.os }}-${{ hashFiles('scripts/osprey-toolchain.sh') }}
+      # osprey.exe links Windows programs with the MinGW UCRT64 clang, never the runner's MSVC clang
+      # (ospreylang's setup-windows-msys2): OSPREY_CC names it by a Windows path native CreateProcess finds.
+      - if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
+        with:
+          msystem: UCRT64
+          path-type: inherit
+          install: make mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-clang mingw-w64-ucrt-x86_64-llvm
+      - if: runner.os == 'Windows'
+        run: echo "OSPREY_CC=$(cygpath -m /ucrt64/bin/clang.exe)" >> "$GITHUB_ENV"
       - name: The pinned Osprey toolchain
         run: make _toolchain
       - name: Build the package client
         run: make target/osprey-pkg
+      # The compiler may or may not append .exe on Windows; the archive always carries osprey-pkg${{ matrix.exe }}.
       - name: The client answers its own help
         run: |
-          echo help | "./target/osprey-pkg${{ matrix.exe }}" | grep -q '^commands: '
+          set -euo pipefail
+          mkdir -p stage && cp "$(ls target/osprey-pkg.exe 2>/dev/null || echo target/osprey-pkg)" "stage/osprey-pkg${{ matrix.exe }}"
+          echo help | "./stage/osprey-pkg${{ matrix.exe }}" | grep -q '^commands: '
       - name: Archive
         id: archive
         run: |
           set -euo pipefail
           name="osprey-pkg-${GITHUB_REF_NAME}-${{ matrix.platform }}"
           mkdir -p "dist/$name"
-          cp "target/osprey-pkg${{ matrix.exe }}" LICENSE "dist/$name/"
+          cp "stage/osprey-pkg${{ matrix.exe }}" LICENSE "dist/$name/"
           if [ "${{ runner.os }}" = Windows ]; then (cd dist && 7z a "$name.zip" "$name" >/dev/null); echo "file=dist/$name.zip" >> "$GITHUB_OUTPUT"
           else tar -czf "dist/$name.tar.gz" -C dist "$name"; echo "file=dist/$name.tar.gz" >> "$GITHUB_OUTPUT"; fi
-      - uses: actions/attest-build-provenance@96b4a1ef7235a096b17240c259729fdd70c83d45 # v2
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: ${{ steps.archive.outputs.file }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -106,7 +121,7 @@ jobs:
         run: |
           make target/package-workspace.wasm
           mkdir -p dist && cp target/package-workspace.wasm "dist/package-workspace-${GITHUB_REF_NAME}.wasm"
-      - uses: actions/attest-build-provenance@96b4a1ef7235a096b17240c259729fdd70c83d45 # v2
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/package-workspace-${{ github.ref_name }}.wasm
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -134,9 +149,14 @@ jobs:
           set -euo pipefail
           sha256sum -- * > SHA256SUMS
           test "$(wc -l < SHA256SUMS)" -eq 4
-      - uses: sigstore/cosign-installer@f713795cb21599bc4e5c4b58cbad1da852d7eeb9 # v3
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Sign SHA256SUMS (cosign keyless)
         run: cosign sign-blob --yes --bundle dist/SHA256SUMS.sigstore.json dist/SHA256SUMS
+      # A re-run after the tag moved would publish one commit's assets under another's tag.
+      - name: The tag still names the built commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}

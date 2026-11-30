@@ -9,7 +9,7 @@ How to set up the organization and the person that release the core `@osprey` pa
 ## 1. The user
 
 - [ ] ✅ Open `/register/` and choose **Continue with GitHub**, using the GitHub account that will keep `@osprey`. The first sign-in creates the registry account.
-- [ ] ✅ Enrol a passkey on that account: `/publishers/` → **Sign-in passkey** → **Add a passkey for sign-in**. It becomes the default sign-in; the publisher console enrols the separate signing passkey that signs every release.
+- [ ] ✅ Enrol a passkey on that account: `/publishers/mine/` → **Sign-in passkey** → **Add a passkey for sign-in**. It becomes the default sign-in; the publisher console enrols the separate signing passkey that signs every release.
 
 ## 2. The organization
 
