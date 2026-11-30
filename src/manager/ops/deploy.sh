@@ -197,10 +197,10 @@ bootstrap_image() {
   build_image
 }
 
-# Cloud Build from a `git archive` of HEAD: the exact committed tree, never uncommitted edits.
+# Cloud Build from a `git archive` of the pinned release commit: the exact committed tree, never uncommitted edits.
 build_image() (
   local sha context ref receipt digest paths scratch
-  sha="$(git -C "$ROOT" rev-parse --verify "${2:-HEAD}^{commit}")" || die "missing source revision"
+  sha="$(git -C "$ROOT" rev-parse --verify "${2:-${RELEASE_SHA:?deploys pin their commit in require_main}}^{commit}")" || die "missing source revision"
   scratch=$(mktemp -d "$WORK/image-build.XXXXXX") || die "image build directory unavailable"
   trap 'rm -rf -- "$scratch"' EXIT
   context="$scratch/context.tar.gz"
@@ -257,7 +257,7 @@ step_github() {
 
 dispatch() {
   local url run sha
-  sha="$(git -C "$ROOT" rev-parse HEAD)"
+  sha="${RELEASE_SHA:?deploys pin their commit in require_main}"
   url="$(gh workflow run pages.yml --repo "$REPO" --ref main -f expected_sha="$sha")" || die "workflow dispatch failed"
   run="${url##*/}"
   [[ "$run" =~ ^[1-9][0-9]*$ && "$url" == "https://github.com/$REPO/actions/runs/$run" ]] || die "GitHub did not identify the dispatched run"
@@ -335,7 +335,7 @@ step_database() (
   scratch=$(mktemp -d "$WORK/migration-build.XXXXXX")
   trap 'rm -rf -- "$scratch"' EXIT
   context="$scratch/migrate.tar.gz"
-  sha="$(git -C "$ROOT" rev-parse HEAD)"
+  sha="${RELEASE_SHA:?deploys pin their commit in require_main}"
   migrator="$(build_image migrator "$sha")" || die "migration executable build failed"
   version="$(owner_version)"
   git -C "$ROOT" archive --format=tar.gz --output="$context" "$sha" src/manager/ops/supabase/migrations/schema.yaml \
@@ -425,6 +425,8 @@ require_main() {
   git fetch -q origin main || die "cannot fetch origin/main"
   [[ "$(git rev-parse HEAD)" == "$(git rev-parse origin/main)" ]] || die "deploys run from origin/main's head only; HEAD is $(git rev-parse --short HEAD)"
   [[ -z "$(git status --porcelain)" ]] || die "deploys run from a clean main checkout only"
+  # The one commit this deploy ships: later steps never re-read HEAD, so a checkout that moves mid-deploy changes nothing.
+  RELEASE_SHA="$(git rev-parse HEAD)"; readonly RELEASE_SHA
 }
 
 main() {
