@@ -383,7 +383,7 @@ async function focusRing(page) {
 
 async function checkControls(page) {
   const size = await page.viewportSize();
-  for (const width of [390, 768, 1440]) {
+  for (const width of [320, 390, 768, 1440]) {
     await page.setViewportSize({width, height:900});
     assert.deepEqual(await page.evaluate(controlFaults), [], `controls at ${width}px`);
     assert.equal(await fitsViewport(page), true, `fits ${width}px: ${page.url()} ${JSON.stringify(await overflowing(page))}`);
