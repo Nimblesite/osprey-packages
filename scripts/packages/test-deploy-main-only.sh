@@ -189,9 +189,10 @@ done
 # The dispatch response identifies the only run this operator may accept.
 verify_dispatch() (
   source "$root/src/manager/ops/deploy.sh" production release
+  RELEASE_SHA="$(git rev-parse HEAD)"
   gh() {
     if [[ "$1 $2" == "workflow run" ]]; then
-      [[ "$*" == *"expected_sha=$(git rev-parse HEAD)"* ]] || return 91
+      [[ "$*" == *"expected_sha=$RELEASE_SHA"* ]] || return 91
       echo "$1" >> "$work/dispatched"
       echo "$DISPATCH_URL"
     elif [[ "$1 $2 $3" == "run watch 123" ]]; then
