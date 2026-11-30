@@ -1,0 +1,327 @@
+namespace registry_web;
+
+/// Guest contract for the publisher, package and release console. The browser adapter has no route,
+/// validation or wording policy of its own [PACKAGE-HOSTED-ROUTES-CONSOLE].
+module ConsoleTests {
+    let org = "22222222-2222-4222-8222-222222222222"
+    let otherOrg = "55555555-5555-4555-8555-555555555555"
+    let pkg = "33333333-3333-4333-8333-333333333333"
+    let member = "44444444-4444-4444-8444-444444444444"
+    let grant = "66666666-6666-4666-8666-666666666666"
+    let commit = "0123456789abcdef0123456789abcdef01234567"
+    let publisherPath = "/publishers/acme/settings/"
+    let packagePath = "/packages/@acme/net/settings/"
+    let ghostPackagePath = "/packages/@ghost/nope/settings/"
+    let releasePath = "/packages/@acme/net/release/"
+    let account = "{\"organizations\":[{\"id\":\"${org}\",\"handle\":\"acme\",\"name\":\"Acme\"},{\"id\":\"${otherOrg}\",\"handle\":\"atlas\",\"name\":\"Atlas\"}],\"packages\":[{\"id\":\"${pkg}\",\"key\":\"@acme/net\",\"organizationId\":\"${org}\",\"epoch\":2,\"nextOrdinal\":7,\"bound\":true,\"repositoryId\":\"4242\",\"branch\":\"main\",\"subdirectory\":\"\"}]}"
+
+    let publisherCreate = "publisher-create"
+    let newPublisherPath = "/publishers/new/"
+    let publisherEdit = "publisher-edit"
+    let packageCreate = "package-create"
+    let newPackagePath = "/publishers/acme/packages/new/"
+    let repositoryLink = "repository-link"
+    let permissionGrant = "permission-grant"
+    let permissionRenew = "permission-renew"
+    let grants = "/v1/organizations/${org}/packages/${pkg}/permissions"
+
+    let unavailable = "error\nThe registry is unavailable. Try again shortly."
+    let noCredential = "Your passkey returned no credential. Try again."
+
+    let minePath = "/publishers/mine/"
+    let packagesMinePath = "/packages/mine/"
+    let versionHint = "Write the version as e<epoch>.r<release>, for example e1.r1."
+    let sessionEnded = "error\nYour session has ended. Sign in again."
+    let passkeySaved = "passkey-saved"
+
+    fn request(action, path, fields) = Console::request(action, path, account, fields)
+    fn invalid(action, path, fields, message) = request(action, path, fields) == "invalid\n${message}"
+    fn requests() = checkAll("console: guest builds every request", [
+            request("account", minePath, []) == "GET\n/v1/account\n",
+            request(publisherCreate, newPublisherPath, ["acme", "Acme"]) == "POST\n/v1/organizations\n{\"handle\":\"acme\",\"name\":\"Acme\"}",
+            request(publisherEdit, publisherPath, ["Acme Labs", "Tools"]) == "PATCH\n/v1/organizations/${org}\n{\"description\":\"Tools\",\"name\":\"Acme Labs\"}",
+            request(packageCreate, newPackagePath, ["net"]) == "POST\n/v1/organizations/${org}/packages\n{\"name\":\"net\"}",
+            request("candidates", packagePath, []) == "GET\n/v1/organizations/${org}/packages/${pkg}/repository-candidates\n",
+            request("branches", packagePath, ["4242"]) == "GET\n/v1/organizations/${org}/packages/${pkg}/repository-candidates/4242/branches\n",
+            request(repositoryLink, packagePath, ["4242", "main", "src"]) == "POST\n/v1/packages/${pkg}/repository\n{\"branch\":\"main\",\"repositoryId\":\"4242\",\"subdirectory\":\"src\"}",
+            request("resolve", releasePath, ["commit", commit]) == "GET\n/v1/organizations/${org}/packages/${pkg}/source-resolutions?ref=commit:${commit}\n",
+            request("resolve", releasePath, ["branch", "main"]) == "GET\n/v1/organizations/${org}/packages/${pkg}/source-resolutions?ref=branch:main\n",
+            request("release", releasePath, [commit, "e2.r7"]) == "POST\n/v1/packages/${pkg}/releases\n{\"commit\":\"${commit}\",\"epoch\":2,\"ordinal\":7}",
+            request("invite", publisherPath, ["octocat"]) == "POST\n/v1/organizations/${org}/invitations\n{\"githubLogin\":\"octocat\"}",
+            request("member-role", publisherPath, [member, "custodian"]) == "POST\n/v1/organizations/${org}/memberships/${member}/role\n{\"role\":\"custodian\"}",
+            request("member-remove", publisherPath, [member]) == "POST\n/v1/organizations/${org}/memberships/${member}/revoke\n",
+            request("permissions", publisherPath, ["@acme/net"]) == "GET\n/v1/organizations/${org}/packages/${pkg}/permissions\n",
+            request(permissionGrant, publisherPath, ["@acme/net", member, "2027-01-02"]) == "POST\n${grants}\n{\"expiresAt\":\"2027-01-02T23:59:59Z\",\"membershipId\":\"${member}\",\"permission\":\"publish-release\"}",
+            request(permissionGrant, publisherPath, ["@acme/net", member, ""]) == "POST\n${grants}\n{\"membershipId\":\"${member}\",\"permission\":\"publish-release\"}",
+            request(permissionRenew, publisherPath, ["@acme/net", grant, "2028-03-04"]) == "POST\n${grants}/${grant}/renew\n{\"expiresAt\":\"2028-03-04T23:59:59Z\"}",
+            request(permissionRenew, publisherPath, ["@acme/net", grant, ""]) == "POST\n${grants}/${grant}/renew\n{}",
+            request("permission-revoke", publisherPath, ["@acme/net", grant]) == "POST\n/v1/organizations/${org}/packages/${pkg}/permissions/${grant}/revoke\n",
+            request("invitation-accept", minePath, [member]) == "POST\n/v1/invitations/${member}/accept\n"
+    ])
+
+    fn malformed() = checkAll("console: malformed and unknown input never reaches fetch", [
+            invalid(publisherCreate, newPublisherPath, ["Bad", "Acme"], "Use a lowercase handle of letters, digits and interior hyphens."),
+            invalid(publisherCreate, newPublisherPath, ["acme", ""], "Enter a display name of 1 to 128 characters."),
+            invalid(packageCreate, newPackagePath, ["Bad"], "Use a lowercase package name of letters, digits and interior hyphens."),
+            invalid(repositoryLink, packagePath, ["4242", "HEAD", ""], "Enter a valid Git branch name."),
+            invalid(repositoryLink, packagePath, ["x", "main", ""], "Choose a repository from the list."),
+            invalid("resolve", releasePath, ["commit", "abc"], "Enter the full 40-character lowercase commit hash."),
+            invalid("resolve", releasePath, ["tag", "../bad"], "Enter a valid Git tag name."),
+            invalid("resolve", releasePath, ["branch", "release..one"], "Enter a valid Git branch name."),
+            invalid("release", releasePath, ["abc", "e2.r7"], "Resolve a source to its exact commit first."),
+            invalid("release", releasePath, [commit, "2.7"], versionHint),
+            invalid(publisherEdit, "/publishers/ghost/settings/", ["Ghost", ""], "You have no publisher @ghost."),
+            invalid(repositoryLink, ghostPackagePath, ["4242", "main", ""], "You do not administer @ghost/nope."),
+            invalid("member-role", publisherPath, [member, "owner"], "Choose member or custodian."),
+            invalid(permissionGrant, publisherPath, ["@acme/net", member, "01-02-2027"], "Write the expiry date as YYYY-MM-DD, or leave it blank."),
+            invalid(permissionRenew, publisherPath, ["@acme/net", grant, "2028-3-4"], "Write the expiry date as YYYY-MM-DD, or leave it blank."),
+            invalid(permissionRenew, publisherPath, ["@acme/net", "not-a-grant", ""], "Choose a grant to renew."),
+            invalid(permissionRenew, publisherPath, ["@ghost/nope", grant, ""], "You do not administer @ghost/nope.")
+    ])
+
+    fn replies() = checkAll("console: replies name success and each refusal", [
+            Console::reply(publisherCreate, 201, "{\"id\":\"${org}\",\"handle\":\"acme\"}", newPublisherPath + "?next=package") == "ok\nPublisher created. Create its first package.\n/publishers/acme/packages/new/\n",
+            Console::reply(packageCreate, 201, "{\"id\":\"${pkg}\",\"name\":\"net\"}", newPackagePath) == "ok\nPackage created. Link its GitHub repository.\n/packages/@acme/net/settings/\n",
+            Console::reply("release", 201, "{}", releasePath) == unavailable,
+            Console::reply(publisherEdit, 204, "", publisherPath) == "ok\nPublisher settings saved.\n\n",
+            Console::reply("resolve", 409, "{\"code\":\"source.outside-branch\"}", releasePath + "?branch=main") == "error\nThat tag/commit is not on the release branch main.",
+            Console::reply("repository-link", 409, "{\"code\":\"ownership.refused\"}", "/packages/@acme/net/settings/") == "error\nOnly an admin of that GitHub repository can link it.",
+            Console::reply("member-remove", 409, "{\"code\":\"organization.last-custodian\"}", publisherPath) == "error\nA publisher must keep at least one custodian. Hand over custodianship first.",
+            Console::reply(publisherEdit, 400, "", publisherPath) == "error\nCheck the display name and description.",
+            Console::reply(publisherEdit, 401, "", publisherPath) == sessionEnded,
+            Console::reply("invite", 403, "", publisherPath) == "error\nOnly a publisher custodian can manage members.",
+            Console::reply(permissionGrant, 403, "", publisherPath) == "error\nOnly the package administrator can manage package permissions.",
+            Console::reply("members", 404, "", publisherPath) == "error\nThe registry could not find this publisher, package or member.",
+            Console::reply(permissionRenew, 200, "{\"id\":\"${grant}\"}", publisherPath) == "ok\nPublish-release permission renewed.\n\n",
+            Console::reply(permissionRenew, 400, "", publisherPath) == "error\nCheck the expiry date.",
+            Console::reply(permissionRenew, 403, "", publisherPath) == "error\nOnly the package administrator can manage package permissions.",
+            Console::reply(permissionRenew, 409, "{\"code\":\"publisher.conflict\"}", publisherPath) == "error\nChoose an expiry date after today.",
+            Console::reply(permissionGrant, 409, "{\"code\":\"publisher.conflict\"}", publisherPath) == "error\nThat member already holds publish-release. Renew it instead.",
+            Console::reply("release", 503, "", releasePath) == unavailable
+    ])
+
+    /// Active grants offer renew and revoke; retired grants stay listed without actions.
+    /// Pending invitations read the API's `pending_invitations` shape: publisher handle, name and offered role.
+    fn invitationList() = {
+        let listed = Console::reply("invitations", 200, "{\"invitations\":[{\"id\":\"${member}\",\"organizationId\":\"${org}\",\"handle\":\"atlas\",\"name\":\"Atlas <Labs>\",\"role\":\"member\",\"expiresAt\":\"2026-12-07T00:00:00Z\"}]}", minePath)
+        checkAll("console: pending invitations name the publisher and role", [
+                contains(listed, "<h3>@atlas</h3><p>Atlas &lt;Labs&gt;, as member</p>"),
+                contains(listed, "data-console-action=\"invitation-accept\""), contains(listed, "data-console-action=\"invitation-decline\""),
+                contains(listed, "value=\"${member}\""),
+                contains(Console::reply("invitations", 200, "{\"invitations\":[]}", minePath), "No pending invitations.")
+        ])
+    }
+
+    fn grantList() = {
+        let listed = Console::reply("permissions", 200, "{\"permissions\":[{\"id\":\"${grant}\",\"githubLogin\":\"octocat\",\"permission\":\"publish-release\",\"state\":\"active\",\"expiresAt\":\"2027-01-02T23:59:59Z\"},{\"id\":\"${member}\",\"githubLogin\":\"ada\",\"permission\":\"publish-release\",\"state\":\"revoked\",\"expiresAt\":null}],\"members\":[]}", publisherPath + "?package=@acme/net")
+        checkAll("console: grants list renews and revokes only active grants", [
+                contains(listed, "data-console-action=\"permission-renew\""), contains(listed, "value=\"${grant}\""),
+                contains(listed, "<label for=\"renew-expiry-${grant}\">New expiry date (optional)</label>"),
+                contains(listed, "octocat</strong> · publish-release · active · expires 2027-01-02T23:59:59Z"),
+                contains(listed, "ada</strong> · publish-release · revoked</p></article>"), !contains(listed, "value=\"${member}\"")
+        ])
+    }
+
+    fn pages() = {
+        let mine = Console::reply("account", 200, account, "/publishers/mine/?publisher=atlas")
+        let packages = Console::reply("account", 200, account, "/packages/mine/?publisher=atlas")
+        let release = Console::reply("account", 200, account, releasePath)
+        checkAll("console: account pages and release defaults", [
+                Console::page("/packages/@acme/net/release/") != "none",
+                Console::page("/packages/@acme/net/") == "none",
+                contains(mine, "<h1 class=\"console-heading\">Your publishers</h1>"),
+                before(mine, "@atlas", "@acme"),
+                contains(mine, "href=\"/publishers/new/\""),
+                contains(packages, "<h1 class=\"console-heading\">Your packages</h1>"),
+                contains(packages, "href=\"/packages/@acme/net/settings/\""),
+                contains(packages, "href=\"/packages/@acme/net/release/\""),
+                contains(packages, "href=\"/publishers/atlas/packages/new/\""),
+                contains(release, "value=\"e2.r7\""),
+                contains(release, "Release latest from main"),
+                contains(Console::reply("account", 200, account, "/publishers/ghost/settings/"), "You have no publisher @ghost"),
+                contains(Console::reply("account", 200, account, ghostPackagePath), "You do not administer @ghost/nope")
+        ])
+    }
+
+    fn before(html, first, second) = match indexOf(html, first) {
+        Success { value: a } => match indexOf(html, second) {
+            Success { value: b } => a < b
+            Error => false
+        }
+        Error => false
+    }
+
+    let intent = "77777777-7777-4777-8777-777777777777"
+    let signPath = releasePath + "?intent=" + intent
+    let credential = "{\"id\":\"cred\",\"response\":{\"clientDataJSON\":\"x\"},\"type\":\"public-key\"}"
+    let options = "{\"challenge\":\"abc\",\"rpId\":\"packages.example.test\"}"
+
+    fn signRequests() = checkAll("console: signing requests name the intent's routes and carry only a credential", [
+            request("sign", releasePath, [intent]) == "POST\n/v1/releases/${intent}/challenges\n{}",
+            request("enrol", releasePath, [intent]) == "POST\n/v1/auth/webauthn/enrollment-challenges\n{}",
+            request("authorize", releasePath, [intent, credential]) == "POST\n/v1/releases/${intent}/authorizations\n${credential}",
+            request("enrolled", releasePath, [intent, credential]) == "POST\n/v1/auth/webauthn/enrollments\n${credential}",
+            invalid("sign", releasePath, ["not-a-uuid"], "Request the release again; its intent is missing."),
+            invalid("authorize", releasePath, [intent], noCredential),
+            invalid("authorize", releasePath, [intent, "{\"id\":\"x\"}"], noCredential),
+            invalid("enrolled", releasePath, [intent, "not json"], noCredential)
+    ])
+
+    fn signReplies() = {
+        let requested = Console::reply("release", 201, "{\"id\":\"${intent}\"}", releasePath)
+        let enrolFirst = Console::reply("sign", 200, "{\"publicKey\":{\"allowCredentials\":[],\"challenge\":\"abc\"}}", signPath)
+        let enrolled = Console::reply("enrolled", 200, "{\"id\":\"k\"}", signPath)
+        checkAll("console: a requested release is signed with a passkey, enrolling one first when needed", [
+                startsWith(requested, "ok\nRelease requested. Sign it with your passkey to send it for review.\n\n"),
+                contains(requested, "data-console-action=\"sign\" data-console-target=\"resolved-source\""), contains(requested, "value=\"${intent}\""), contains(requested, "Sign with your passkey"),
+                startsWith(enrolFirst, "ok\nEnrol a passkey to sign releases. It stays on your device.\n\n"), contains(enrolFirst, "data-console-action=\"enrol\" data-console-target=\"resolved-source\""),
+                Console::reply("sign", 200, "{\"publicKey\":{\"allowCredentials\":[{\"id\":\"k\",\"type\":\"public-key\"}],\"challenge\":\"abc\"}}", signPath)
+                == "webauthn\nget\n{\"allowCredentials\":[{\"id\":\"k\",\"type\":\"public-key\"}],\"challenge\":\"abc\"}\nauthorize\n${intent}\nThe passkey step was cancelled or failed. Try again.",
+                Console::reply("enrol", 200, "{\"publicKey\":${options}}", signPath) == "webauthn\ncreate\n${options}\nenrolled\n${intent}\nThe passkey step was cancelled or failed. Try again.",
+                startsWith(enrolled, "ok\nPasskey enrolled. Sign the release with it.\n\n"), contains(enrolled, "data-console-action=\"sign\""),
+                Console::reply("authorize", 200, "{\"id\":\"${intent}\"}", signPath) == "ok\nRelease signed. The registry now fetches, scans and reviews it.\n/packages/@acme/net/\n",
+                Console::reply("authorize", 403, "{\"code\":\"publication.signature-refused\"}", signPath) == "error\nThe registry refused this passkey. Use the passkey you enrolled, and try again.",
+                Console::reply("enrolled", 400, "", signPath) == "error\nYour passkey could not be enrolled. Try again.",
+                Console::reply("authorize", 400, "", signPath) == "error\nYour passkey could not sign this release. Try again.",
+                Console::reply("sign", 403, "", signPath) == "error\nYou need the publish-release permission for this package.",
+                Console::reply("sign", 401, "", signPath) == sessionEnded,
+                Console::reply("sign", 200, "not json", signPath) == unavailable,
+                Console::reply("sign", 503, "", signPath) == unavailable
+        ])
+    }
+
+    fn signInPasskey() = {
+        let page = Console::reply("account", 200, account, minePath)
+        let enrolling = "/v1/auth/passkey/enrollment/"
+        checkAll("console: a signed-in person adds a passkey for sign-in from their publishers page", [
+                contains(page, "<h2>Sign-in passkey</h2>"), contains(page, "data-console-action=\"passkey\""), contains(page, "Add a passkey for sign-in"),
+                request("passkey", minePath, []) == "POST\n${enrolling}options\n{}",
+                request(passkeySaved, minePath, ["", credential]) == "POST\n${enrolling}verify\n${credential}",
+                invalid(passkeySaved, minePath, [""], noCredential),
+                invalid(passkeySaved, minePath, ["", "{\"id\":\"x\"}"], noCredential),
+                invalid(passkeySaved, minePath, ["", "not json"], noCredential),
+                Console::reply("passkey", 200, "{\"publicKey\":${options}}", minePath) == "webauthn\ncreate\n${options}\npasskey-saved\n\nThe passkey step was cancelled or failed. Try again.",
+                Console::reply(passkeySaved, 204, "", minePath) == "ok\nPasskey added. Next time, sign in with it.\n\n",
+                Console::reply(passkeySaved, 400, "", minePath) == "error\nYour passkey could not be added, or it is already added. Try again.",
+                Console::reply("passkey", 401, "", minePath) == sessionEnded,
+                Console::reply("passkey", 200, "not json", minePath) == unavailable,
+                Console::reply("passkey", 503, "", minePath) == unavailable,
+                Console::reply(passkeySaved, 503, "", minePath) == unavailable
+        ])
+    }
+
+    /// Sign-in returns only to console pages on this site.
+    fn returns() = {
+        let kept = [packagesMinePath, newPublisherPath + "?next=package", publisherPath, newPackagePath, releasePath, packagePath]
+        let dropped = ["//evil.example/", "https://evil.example/packages/mine/", "/\\evil.example/", newPublisherPath + "?next=//evil.example/",
+            "/packages/mine/?next=package&to=x", "/signin/", "/packages/@acme/net/", "/publishers/Bad Handle/settings/", ""]
+        checkAll("console: sign-in returns only to a console page", [
+                isEmpty(filterList(kept, fn(path) => Console::returnTo(path) != path)),
+                isEmpty(filterList(dropped, fn(path) => Console::returnTo(path) != "none"))
+        ])
+    }
+
+    /// The repository picker links to the App the API names, and to nothing it cannot vouch for.
+    fn installLinks() = {
+        let app = "https://github.com/apps/osprey-packages/installations/new"
+        let repos = "\"repositories\":[{\"id\":\"4242\",\"fullName\":\"acme/net\",\"defaultBranch\":\"main\"}]"
+        let none = Console::reply("candidates", 200, "{\"installUrl\":\"${app}\",\"repositories\":[]}", packagePath)
+        let some = Console::reply("candidates", 200, "{\"installUrl\":\"${app}\",${repos}}", packagePath)
+        let unnamed = Console::reply("candidates", 200, "{${repos}}", packagePath)
+        let empty = Console::reply("candidates", 200, "{\"repositories\":[]}", packagePath)
+        let hostile = mapList(["https://evil.example/apps/x/installations/new", "https://github.com/apps/x/installations/new?next=evil", "https://github.com/apps/Bad/installations/new",
+                "javascript:alert(1)", "https://github.com/apps/x\\\"onclick/installations/new"], fn(url) => Console::reply("candidates", 200, "{\"installUrl\":\"${url}\",\"repositories\":[]}", packagePath))
+        checkAll("console: the App install link comes only from the API's App", [
+                contains(none, "The registry cannot read any of your GitHub repositories yet. <a href=\"${app}\">Install the registry GitHub App on your repository</a>, then reload this page."),
+                contains(some, ">acme/net</option>"), contains(some, "Repository not listed? <a href=\"${app}\">Give the registry GitHub App access to it</a>, then reload this page."),
+                contains(unnamed, "Repository not listed? Ask the registry operators to give its GitHub App access to your repository."), !contains(unnamed, "href="),
+                contains(empty, "The registry cannot read any of your GitHub repositories yet. Ask the registry operators"),
+                isEmpty(filterList(hostile, fn(page) => contains(page, "href=") || !contains(page, "Ask the registry operators")))
+        ])
+    }
+
+    /// The package editor reads the release branch's `[package]` fields and shows any refusal a release would meet.
+    fn manifestPreview() = {
+        let page = Console::reply("account", 200, account, packagePath)
+        let fields = "\"keywords\":[\"http\",\"<b>\",7],\"license\":\"MIT\",\"name\":\"@acme/net\",\"summary\":\"HTTP <tools>\""
+        let accepted = Console::reply("manifest", 200, "{\"commit\":\"${commit}\",${fields}}", packagePath)
+        let other = Console::reply("manifest", 200, "{\"commit\":\"${commit}\",${fields},\"problem\":\"osprey.toml names @acme/web, not @acme/net, so a release would be refused.\"}", packagePath)
+        let bare = Console::reply("manifest", 200, "{\"commit\":\"${commit}\",\"problem\":\"osprey.toml has no [package] table, so a release would be refused.\"}", packagePath)
+        checkAll("console: the release branch manifest preview", [
+                contains(page, "<h2>Release branch manifest</h2>"), contains(page, "data-console-load=\"manifest\" data-console-target=\"manifest-preview\""),
+                !contains(Console::reply("account", 200, replace(account, "\"bound\":true", "\"bound\":false") ?: "", packagePath), "manifest-preview"),
+                request("manifest", packagePath, []) == "GET\n/v1/organizations/${org}/packages/${pkg}/manifest-preview\n",
+                request("manifest", ghostPackagePath, []) == "invalid\nYou do not administer @ghost/nope.",
+                contains(accepted, "Read from commit <code>${commit}</code>."), contains(accepted, "<dt>Name</dt><dd>@acme/net</dd>"),
+                contains(accepted, "<dt>License</dt><dd>MIT</dd>"), contains(accepted, "<dd>HTTP &lt;tools&gt;</dd>"),
+                contains(accepted, "<dt>Keywords</dt><dd>http, &lt;b&gt;</dd>"), contains(accepted, "A release from this branch would accept these fields."),
+                !contains(accepted, "role=\"alert\""),
+                contains(other, "<p role=\"alert\">osprey.toml names @acme/web, not @acme/net, so a release would be refused.</p>"), !contains(other, "would accept"),
+                contains(bare, "no [package] table"), !contains(bare, "<dl>"),
+                contains(Console::reply("manifest", 200, "{\"commit\":\"abc\",${fields}}", packagePath), "invalid commit"),
+                Console::reply("manifest", 404, "{\"code\":\"source.unknown-ref\"}", packagePath) == "error\nThe release branch has no osprey.toml in the package subdirectory.",
+                Console::reply("manifest", 403, "{\"code\":\"source.publish-required\"}", packagePath) == "error\nYou need the publish-release permission for this package.",
+                Console::reply("manifest", 503, "{}", packagePath) == unavailable
+        ])
+    }
+
+    /// A custodian walks the publisher editor, member and branch loaders, a resolution and every refusal wording.
+    fn editorWalk() = {
+        let membersDoc = "{\"members\":[{\"id\":\"${member}\",\"githubLogin\":\"ada\",\"role\":\"custodian\",\"state\":\"active\"},{\"id\":\"bad\",\"githubLogin\":\"eve\"}]}"
+        let membersReply = Console::reply("members", 200, membersDoc, publisherPath)
+        let branchesReply = Console::reply("branches", 200, "{\"defaultBranch\":\"release/v1\",\"branches\":[\"main\",{\"name\":\"release/v1\"},\"..bad\",null]}", packagePath)
+        let resolvedReply = Console::reply("resolve", 200, "{\"commit\":\"${commit}\",\"message\":\"Ship <it>\",\"author\":\"Ada\",\"date\":\"2026-11-30\"}", releasePath + "?version=e2%2Er7&x=%zz")
+        let editor = Console::reply("account", 200, account, publisherPath)
+        let orphan = "{\"organizations\":[],\"packages\":[{\"id\":\"${pkg}\",\"key\":\"not a key\",\"organizationId\":\"${org}\",\"bound\":\"yes\"}]}"
+        checkAll("console: publisher editor, loaders and refusals", [
+                contains(membersReply, "<th scope=\"row\">ada</th>"), contains(membersReply, "<option value=\"custodian\" selected>"), !contains(membersReply, "eve"),
+                contains(Console::reply("members", 200, "{\"members\":[]}", publisherPath), "No members found."),
+                contains(branchesReply, "<option value=\"main\""), contains(branchesReply, "<option value=\"release/v1\" selected>"), !contains(branchesReply, "..bad"),
+                contains(Console::reply("branches", 200, "{\"branches\":[]}", packagePath), "No branches were returned for this repository."),
+                contains(resolvedReply, "Source resolved. Review the exact commit and version."), contains(resolvedReply, "<code>${commit}</code>"),
+                contains(resolvedReply, "Ship &lt;it&gt;"), contains(resolvedReply, "value=\"e2.r7\""),
+                contains(Console::reply("resolve", 200, "{\"commit\":\"abc\"}", releasePath), "The registry returned an invalid commit."),
+                contains(editor, "data-console-publisher=\"acme\""), contains(editor, "<textarea"), contains(editor, "data-console-load=\"members\""),
+                contains(editor, "data-console-load=\"permissions\""),
+                contains(Console::reply("account", 200, account, "/publishers/new/"), "Create a publisher"),
+                contains(Console::reply("account", 200, account, newPackagePath), "Create a package under @acme"),
+                contains(Console::reply("account", 200, orphan, packagesMinePath), "/publishers/new/?next=package"),
+                !contains(Console::reply("account", 200, orphan, packagesMinePath), "not a key"),
+                request("invitations", minePath, []) == "GET\n/v1/invitations\n",
+                request("members", publisherPath, []) == "GET\n/v1/organizations/${org}\n",
+                request("invitation-decline", minePath, [grant]) == "POST\n/v1/invitations/${grant}/decline\n",
+                Console::request("members", publisherPath, "not json", []) == "invalid\nYour publishers and packages could not be loaded. Reload to retry.",
+                invalid("release", releasePath, [commit, "e1"], versionHint),
+                invalid("release", releasePath, [commit, "e0.r1"], versionHint),
+                mapList([publisherCreate, packageCreate, repositoryLink, "resolve", "release", "invite", permissionGrant, "members"], fn(action) => Console::reply(action, 400, "", publisherPath))
+                |> structuralEquals(mapList(["Check the handle and display name.", "Check the package name.", "Check the repository, release branch and subdirectory.",
+                            "Check the release source.", "Check the resolved commit and version.", "Check the GitHub login.", "Check the member and expiry date.",
+                            "The registry refused these details. Check them and try again."], fn(m) => "error\n${m}")),
+                mapList([[publisherCreate, "201"], [packageCreate, "201"], ["release", "201"], ["members", "200"], ["resolve", "200"]],
+                    fn(c) => Console::reply(listGet(c, 0) ?: "", parseInt(listGet(c, 1) ?: "") ?: 0, "not json", newPackagePath)) |> structuralEquals([unavailable, unavailable, unavailable, unavailable, unavailable]),
+                Console::reply(packageCreate, 201, "{\"name\":\"Bad Name\"}", newPackagePath) == unavailable,
+                Console::reply("account", 200, "not json", minePath) == "error\nYour publishers and packages could not be loaded. Reload to retry.",
+                Console::reply(publisherEdit, 409, "not json", publisherPath) == "error\nThe publisher or package changed. Reload and try again."
+        ])
+    }
+
+    fn editors() = {
+        manifestPreview()
+        editorWalk()
+    }
+
+    export fn run() = {
+        test("console: package and publisher editors", editors)
+        test("console: App install links", installLinks)
+        test("console: sign-in returns", returns)
+        test("console: grants list", grantList)
+        test("console: invitations", invitationList)
+        test("console: sign-in passkey", signInPasskey)
+        test("console: signing requests", signRequests)
+        test("console: signing replies", signReplies)
+        test("console: requests", requests)
+        test("console: malformed requests", malformed)
+        test("console: replies", replies)
+        test("console: pages", pages)
+    }
+}

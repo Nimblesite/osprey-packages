@@ -5,10 +5,10 @@ SET LOCAL search_path = registry, pg_catalog;
 -- Deliberately excessive DML grants prove the row boundary independently.
 GRANT INSERT, UPDATE, DELETE, SELECT ON review_submissions, review_scans, release_approvals, release_reviewers TO registry_session_runtime;
 INSERT INTO principals VALUES (md5('alice')::uuid,'human','active',1,now());
-INSERT INTO auth_bindings VALUES (md5('binding')::uuid,md5('alice')::uuid,'issuer','github','123',md5('subject')::uuid,'active',now());
+INSERT INTO auth_bindings (id,principal_id,issuer,provider,provider_subject,auth_subject,state,verified_at) VALUES (md5('binding')::uuid,md5('alice')::uuid,'issuer','github','123',md5('subject')::uuid,'active',now());
 INSERT INTO browser_sessions (id,cookie_digest,binding_id,principal_id,credential_epoch,token_envelope,started_at,last_used_at)
 VALUES (md5('session')::uuid,'sha256:'||repeat('c',64),md5('binding')::uuid,md5('alice')::uuid,1,'sealed',now(),now());
-INSERT INTO organizations VALUES (md5('org')::uuid,'team','Team','active',1,now());
+INSERT INTO organizations (id,handle,display_name,state,governance_epoch,created_at) VALUES (md5('org')::uuid,'team','Team','active',1,now());
 INSERT INTO memberships VALUES (md5('member')::uuid,md5('org')::uuid,md5('alice')::uuid,'member','human','active',1,now());
 INSERT INTO packages VALUES (md5('pkg')::uuid,md5('org')::uuid,'one',md5('member')::uuid,'active','human',1,'active',now());
 CREATE FUNCTION pg_temp.approve(version int) RETURNS void LANGUAGE sql AS $$
@@ -36,7 +36,8 @@ DO $$ BEGIN
     IF SQLERRM <> 'package identity is immutable' THEN RAISE; END IF;
   END;
 END $$;
-INSERT INTO release_intents SELECT md5(n::text)::uuid,md5('pkg')::uuid,md5('alice')::uuid,42,repeat('a',40),1,n,now() FROM generate_series(1,3) n;
+INSERT INTO publisher_credentials VALUES (md5('alice-key')::uuid,md5('alice')::uuid,'YWxpY2Uta2V5LWZpeHR1cmU','MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE'||repeat('A',86),now(),NULL);
+INSERT INTO release_intents SELECT md5(n::text)::uuid,md5('pkg')::uuid,md5('alice')::uuid,42,repeat('a',40),1,n,now(),now(),md5('alice-key')::uuid,repeat('A',50),repeat('A',20),repeat('A',8) FROM generate_series(1,3) n;
 SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
 SELECT pg_temp.require_denied('SELECT registry.submit_frozen_version(md5(''1'')::uuid,md5(''pkg'')::uuid,1,1,''sha256:''||repeat(''1'',64),md5(''alice'')::uuid,''MIT'',''Test package'',''[]'',''[]'')');
 RESET SESSION AUTHORIZATION;
@@ -226,6 +227,10 @@ DO $$ BEGIN
 END $$;
 -- Existing bindings have no account until their original administrator confirms the exact tuple.
 RESET SESSION AUTHORIZATION;
+UPDATE registry.release_intents SET authorized_at=now(),credential_id=md5('alice-key')::uuid,authenticator_data=repeat('A',50),client_data_json=repeat('A',20),signature=repeat('A',8) WHERE ordinal=4;
+-- The passkey ceremony that authorized it: a consumed release challenge over the signed payload.
+INSERT INTO registry.webauthn_challenges (id,principal_id,purpose,intent_id,challenge,expires_at,consumed_at,payload)
+SELECT md5('release-4')::uuid,md5('alice')::uuid,'release',id,repeat('C',43),now()+interval '5 minutes',now(),'{}' FROM registry.release_intents WHERE ordinal=4;
 DELETE FROM registry.repository_binding_accounts WHERE package_id=md5('pkg')::uuid;
 SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
 DO $$ BEGIN

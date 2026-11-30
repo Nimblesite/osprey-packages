@@ -27,18 +27,21 @@ function port(container, number) {
   return Number(match[1]);
 }
 
-function get(portNumber, path, headers = {}) {
+// One request's status, Cache-Control and body [PACKAGE-HOSTED-AUTH].
+function read(portNumber, path, headers = {}) {
   return new Promise((resolve, reject) => {
     const http = request({ hostname: '127.0.0.1', port: portNumber, path, headers, timeout: 2000 }, response => {
-      response.resume();
+      const chunks = [];
+      response.on('data', chunk => chunks.push(chunk));
       response.once('error', reject);
-      response.once('end', () => resolve(response.statusCode));
+      response.once('end', () => resolve({ status: response.statusCode, cacheControl: response.headers['cache-control'], body: Buffer.concat(chunks).toString('utf8') }));
     });
     http.on('error', reject);
     http.on('timeout', () => http.destroy(Error('Registry image request timed out')));
     http.end();
   });
 }
+const get = async (portNumber, path, headers) => (await read(portNumber, path, headers)).status;
 
 async function ready(container, management) {
   for (let attempt = 0; attempt < 40; attempt++) {
@@ -84,7 +87,11 @@ try {
   assert.equal(await get(management, '/v1/packages', trusted), 404);
   assert.equal(await get(ingress, '/v1/ready'), 403);
   assert.equal(await get(ingress, '/v1/ready', trusted), 404);
-  assert.equal(await get(ingress, '/v1/auth/session', trusted), 401);
+  // The session probe is a status check: a signed-out visitor is a normal 200 [PACKAGE-HOSTED-AUTH] ...
+  const signedOut = await read(ingress, '/v1/auth/session', trusted);
+  assert.deepEqual([signedOut.status, signedOut.cacheControl, signedOut.body], [200, 'no-store', '{"authenticated":false}']);
+  // ... while every other session route still answers 401.
+  assert.equal(await get(ingress, '/v1/account', trusted), 401);
   assert.equal(await get(ingress, '/v1/packages', trusted), 503);
   assert.equal(docker(['exec', container, 'sh', '-ec', 'find /tmp/.osprey/scratch -type f -print']), '');
   assert.ok(!docker(['logs', container]).includes(edge));

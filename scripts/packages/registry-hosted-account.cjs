@@ -1,6 +1,6 @@
 // Browser acceptance for the packaged hosted account page [PACKAGE-HOSTED-ROUTES-CATALOG].
 const assert = require('node:assert/strict');
-const { withHostedPage } = require('./registry-browser-fixture.cjs');
+const { withHostedPage, open, follow, browseFrom, clickAwaiting, linkCount, linksOf, downloadedJson, fitsViewport, versionOf } = require('./registry-browser-fixture.cjs');
 const { checkHostedPasskey } = require('./registry-hosted-passkey.cjs');
 const { checkHostedCatalog } = require('./registry-hosted-catalog.cjs');
 const { checkHostedRelease } = require('./registry-hosted-release.cjs');
@@ -34,23 +34,20 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
       assert.equal(upstream.headers()['access-control-allow-origin'], website);
       await route.fulfill({response:upstream});
     });
-    await page.goto(website);
-    await page.getByRole('navigation', {name:'Browse packages'}).getByRole('link', {name:'By tag'}).click();
+    await browseFrom(page, website, 'By tag');
     await page.getByRole('heading', {name:'Tags', exact:true}).waitFor();
     await page.getByText('No tags have five packages yet.').waitFor();
-    assert.equal(await page.getByRole('link', {name:'graphics', exact:true}).count(), 0);
+    assert.equal(await linkCount(page, 'graphics'), 0);
     assert.equal(await page.title(), 'Tags · Osprey Packages');
     assert.deepEqual(await page.locator('link[rel=canonical]').evaluateAll(nodes => nodes.map(node => node.href)), ['https://packages.ospreylang.dev/tags/']);
-    await page.goto(website + '/tags/graphics/');
-    await page.getByRole('heading', {name:'Tag not found'}).waitFor();
+    await open(page, website, '/tags/graphics/', 'Tag not found');
     assert.equal(await page.title(), 'Tag not found · Osprey Packages');
     assert.equal(await page.locator('meta[name=robots]').getAttribute('content'), 'noindex');
-    assert.equal(await page.getByRole('link', {name:'Search packages', exact:true}).getAttribute('href'), '/');
-    assert.equal(await page.getByRole('link', {name:'package guide', exact:true}).getAttribute('href'), '/guide/');
-    await page.goto(website);
-    await page.getByRole('navigation', {name:'Browse packages'}).getByRole('link', {name:'By publisher'}).click();
+    for (const [label, href] of [['Search packages', '/'], ['package guide', '/guide/']])
+      assert.equal(await page.getByRole('link', {name:label, exact:true}).getAttribute('href'), href);
+    await browseFrom(page, website, 'By publisher');
     await page.getByRole('heading', {name:'Publishers'}).waitFor();
-    assert.equal(await page.getByRole('link', {name:'Atlas Engineering', exact:true}).count(), 1);
+    assert.equal(await linkCount(page, 'Atlas Engineering'), 1);
     await page.goto(website + '/?q=http');
     await page.getByRole('link', {name:'@atlas/net'}).click();
     await waitForFirstRelease();
@@ -86,7 +83,7 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
     await downloadLink.click();
     const file = await downloaded;
     assert.equal(file.suggestedFilename(), 'osprey-source.json');
-    const source = JSON.parse(await require('node:fs/promises').readFile(await file.path(), 'utf8'));
+    const source = await downloadedJson(file);
     assert.equal(source.key, '@atlas/net');
     assert.equal(source.digest, href.pathname.split('/')[3]);
     assert.equal(source.files.find(item => item.path === 'src/main.osp').text, 'fn main() = 0\n');
@@ -96,7 +93,7 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
     assert.equal((await atContent(corrupted.pathname)).status(), 503);
     await page.getByText('Network access', {exact:true}).waitFor();
     await page.getByRole('link', {name:'Atlas Labs'}).waitFor();
-    assert.equal(await page.getByRole('link', {name:'networking', exact:true}).count(), 0);
+    assert.equal(await linkCount(page, 'networking'), 0);
 
     await page.getByRole('link', {name:'Atlas Engineering'}).click();
     await page.getByRole('heading', {name:'Atlas Engineering'}).waitFor();
@@ -112,26 +109,34 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
   }
   await page.route(api + '/v1/packages', route => route.fulfill({headers,json:{packages:[]}}));
   const csrfToken = 'sha256:' + 'a'.repeat(64);
-  let signOutRequests = 0;
-  await page.route(api + '/v1/auth/logout', route => {
+  // A CSRF-guarded POST: returns the CORS preflight's answer, otherwise asserts the method and token.
+  const preflight = route => {
     if (route.request().method() === 'OPTIONS') return route.fulfill({status:204,headers:{...headers,
       'access-control-allow-methods':'POST','access-control-allow-headers':'X-CSRF-Token'}});
     assert.equal(route.request().method(), 'POST');
     assert.equal(route.request().headers()['x-csrf-token'], csrfToken);
+  };
+  let signOutRequests = 0;
+  await page.route(api + '/v1/auth/logout', route => {
+    const answered = preflight(route);
+    if (answered) return answered;
     assert.equal(route.request().postData(), null);
     signOutRequests++;
     if (signOutRequests === 1) return route.fulfill({status:503,headers,json:{code:'registry.not-ready',status:503}});
     return route.fulfill({status:204,headers});
   });
   await page.route(api + '/v1/account', route => route.fulfill({status:200,headers,json:{organizations:[],packages:[]}}));
-  for (const code of [401, 503, 200]) {
-    await page.route(api + '/v1/auth/session', route => route.fulfill({status:code,headers,json:{authenticated:code === 200,csrfToken}}));
-    await page.goto(website + '/release/');
+  // 'out' is today's signed-out probe (200 {"authenticated":false}); 401 is an older API's answer.
+  for (const answer of ['out', 401, 503, 200]) {
+    const code = answer === 401 || answer === 'out' ? 401 : answer;
+    const json = answer === 'out' ? {authenticated:false} : {authenticated:code === 200,csrfToken};
+    await page.route(api + '/v1/auth/session', route => route.fulfill({status:answer === 'out' ? 200 : code,headers,json}));
+    await page.goto(website + '/packages/mine/');
     const osprey = page.locator('footer.prose-footer').getByRole('link', { name: 'A package registry for the Osprey language' });
     assert.equal(await osprey.getAttribute('href'), 'https://www.ospreylang.dev/');
     const mark = await osprey.locator('img').getAttribute('src');
     const markHash = require('node:crypto').createHash('sha256').update(require('node:fs').readFileSync('src/manager/web/assets/osprey-mark.svg')).digest('hex');
-    assert.equal(new URL(mark, page.url()).searchParams.get('v'), markHash.slice(0, 12));
+    assert.equal(versionOf(page, mark), markHash.slice(0, 12));
     assert.equal(await osprey.locator('img').evaluate(img => img.naturalWidth > 0 && getComputedStyle(img).opacity < 1), true);
     if (code === 401) await checkFooter(page);
     const panel = page.locator('[data-session-url]');
@@ -144,42 +149,26 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
       assert.equal(await login.isVisible(), false);
     }
     if (code === 200) {
-      const id = '11111111-1111-4111-8111-111111111111';
-      const digest = 'sha256:' + 'b'.repeat(64);
-      const receipt = {submissionId:id, packageId:"22222222-2222-4222-8222-222222222222", digest, epoch:1, ordinal:2, status:'rejected', messages:['Fix <img src=x>'], canApprove:false};
-      await page.route(api + '/v1/publications/' + id, route => route.fulfill({headers,json:receipt}));
-      await page.route(api + '/v1/reviews/' + id + '/' + digest + '/approve', route => {
-        if (route.request().method() === 'OPTIONS') return route.fulfill({status:204,headers:{...headers,
-          'access-control-allow-methods':'POST','access-control-allow-headers':'X-CSRF-Token'}});
-        assert.equal(route.request().method(), 'POST');
-        assert.equal(route.request().headers()['x-csrf-token'], csrfToken);
-        receipt.status = 'approved';
-        return route.fulfill({status:204,headers});
-      });
-      const lookup = page.locator('[data-receipt-panel]');
-      await lookup.getByLabel('Submission ID').fill(id);
-      const check = lookup.getByRole('button', {name:'Check status'});
-      const approve = lookup.getByRole('button', {name:'Approve this version', includeHidden:true});
-      await check.click();
-      await lookup.getByText('Fix <img src=x>', {exact:true}).waitFor();
-      assert.match(await lookup.getByRole('status').innerText(), new RegExp(receipt.packageId));
-      assert.equal(await lookup.locator('img').count(), 0);
-      assert.equal(await approve.isVisible(), false);
-      Object.assign(receipt, {status:'awaiting-admin',messages:[],canApprove:true});
-      await check.click();
-      await approve.click();
-      await lookup.getByText(/Administrator approval recorded/).waitFor();
-      assert.equal(await approve.isVisible(), false);
+      // [PACKAGE-HOSTED-ROUTES-CONSOLE-PACKAGES] With no publisher, Publish a package starts at publisher creation.
+      const workspace = page.locator('[data-console-workspace]');
+      await workspace.getByRole('heading', {name:'Your packages', level:1}).waitFor();
+      assert.equal(await workspace.getByRole('link', {name:'Publish a package'}).getAttribute('href'), '/publishers/new/?next=package');
       const logout = panel.getByRole('button', {name:'Sign out'});
       await logout.click();
       await panel.getByText('Could not sign out. Try again.').waitFor();
       assert.equal(await login.isVisible(), false);
-      await logout.click();
-      await panel.getByText('Signed out.', {exact:true}).waitFor();
+      await clickAwaiting(logout, panel, 'Signed out.');
       await login.waitFor();
       assert.equal(await logout.count(), 0);
       assert.equal(signOutRequests, 2);
-      assert.equal(await lookup.isVisible(), false);
+      assert.equal(await workspace.isVisible(), false, 'signing out closes the console');
+    }
+    if (answer === 'out') {
+      // A page without an account panel drops a remembered session the probe reports as ended.
+      await page.evaluate(url => localStorage.setItem('registry-session', url), api + '/v1/auth/session');
+      await page.goto(website + '/');
+      await page.waitForFunction(() => localStorage.getItem('registry-session') === null);
+      assert.equal(await page.locator('.prose-desktop-nav [data-session="in"]:visible').count(), 0);
     }
     await page.unroute(api + '/v1/auth/session');
   }
@@ -213,30 +202,61 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
   await page.goBack();
   await page.goBack();
   assert.equal(await page.locator('#q').inputValue(), 'http');
-  await page.goto(website + '/?q=unknown');
-  await page.getByText('No matching packages.').waitFor();
+  // Search [PLAN-DISCOVERY-SITE-FIXES]: a trimmed query, an echoed heading with the count, a distinct
+  // no-match state that clears the search, and the field following the URL on Back and Forward.
+  const results = page.locator('#results');
+  for (const [query, heading, count] of [['http', 'Results for “http”', '1 package'], ['%20%20HTTP%20', 'Results for “HTTP”', '1 package']]) {
+    await page.goto(website + '/?q=' + query);
+    await results.getByRole('heading', {name:heading, exact:true}).waitFor();
+    assert.equal(await results.locator('[role=status]').textContent(), count);
+    assert.equal(await results.locator('.prose-package').count(), 1);
+  }
+  await page.goto(website + '/?q=%3Cb%3Eunknown');
+  await results.getByRole('heading', {name:'No packages match “<b>unknown”', exact:true}).waitFor();
+  assert.equal(await results.locator('b').count(), 0);
+  assert.equal(await results.locator('[role=status]').textContent(), '0 packages');
+  await results.getByRole('link', {name:'Clear search', exact:true}).click();
+  await page.waitForURL(website + '/');
+  const browsesEverything = async why => {
+    await results.locator('.prose-package').first().waitFor();
+    assert.equal(await results.getByRole('heading', {name:/^(Results for|No packages match)/}).count(), 0, why);
+  };
+  await browsesEverything('browsing all packages shows no results heading');
+  await page.goto(website + '/?q=%20%20');
+  await browsesEverything('a blank query browses everything');
+  await page.fill('#q', '   ');
+  await page.press('#q', 'Enter');
+  assert.equal(await page.locator('#q').evaluate(input => input.validity.valid), false, 'a blank search is refused');
+  assert.equal(page.url(), website + '/?q=%20%20');
+  await page.fill('#q', 'net');
+  await page.press('#q', 'Enter');
+  await page.waitForURL(website + '/?q=net');
+  for (const [step, query, value] of [['goBack', '%20%20', '  '], ['goForward', 'net', 'net']]) {
+    await page[step]();
+    await page.waitForURL(website + '/?q=' + query);
+    assert.equal(await page.locator('#q').inputValue(), value);
+  }
   payload = {packages:[]};
   for (const query of ['', '?q=http']) {
     await page.goto(website + '/' + query);
     await page.getByText('No packages published yet.', {exact:true}).waitFor();
-    assert.equal(await page.getByText('No matching packages.').count(), 0);
+    assert.equal(await page.getByText('No packages match').count(), 0);
+    for (const [name, href] of [['release your first package', '/packages/mine/'], ['publishing guide', '/publishing/']])
+      assert.equal(await page.locator('#results').getByRole('link', {name, exact:true}).getAttribute('href'), href);
     assert.equal(await page.getByText('The public catalog is unavailable.').count(), 0);
   }
   const tagged = Array.from({length:4}, (_, i) => ({
     ...entry, key: '@atlas/fixture-' + i, keywords: i === 3 ? ['networking'] : entry.keywords,
   }));
   payload = {packages:[entry, ...tagged, tagged[0]]};
-  await page.goto(website + '/tags/');
-  await page.getByRole('heading', {name:'Tags', exact:true}).waitFor();
+  await open(page, website, '/tags/', 'Tags');
   assert.deepEqual(await page.locator('#package-details .prose-cover').boundingBox(), homePanel);
-  await page.getByRole('link', {name:'networking', exact:true}).click();
-  await page.getByRole('heading', {name:'networking', exact:true}).waitFor();
+  await follow(page, 'link', 'networking', 'networking');
   assert.equal(await page.locator('.prose-package').count(), 5);
   await page.getByRole('link', {name:entry.key, exact:true}).click();
   await page.getByRole('link', {name:'networking', exact:true}).waitFor();
-  assert.equal(await page.getByRole('link', {name:'web', exact:true}).count(), 0);
-  await page.goto(website + '/tags/web/');
-  await page.getByRole('heading', {name:'Tag not found'}).waitFor();
+  assert.equal(await linkCount(page, 'web'), 0);
+  await open(page, website, '/tags/web/', 'Tag not found');
   for (const keywords of [null, ['../escape'], ['web', 'networking'], ['web', 'web']]) {
     payload = {packages:[{...entry,keywords}]};
     await assertPublicCatalogUnavailable();
@@ -248,7 +268,7 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
 }
 
 const footerColumns = {
-  Packages: [['Browse packages', '/'], ['By publisher', '/publishers/'], ['By tag', '/tags/'], ['Release a package', '/release/']],
+  Packages: [['Browse packages', '/'], ['By publisher', '/publishers/'], ['By tag', '/tags/'], ['Release a package', '/packages/mine/']],
   Publish: [['Publishing guide', '/publishing/'], ['Package guide', '/guide/'], ['Package manager docs', 'https://www.ospreylang.dev/docs/package-manager/']],
   Osprey: [['Website', 'https://www.ospreylang.dev/'], ['Install', 'https://www.ospreylang.dev/docs/installation/'], ['Documentation', 'https://www.ospreylang.dev/docs/'], ['Specification', 'https://www.ospreylang.dev/spec/']],
   Community: [['Discord', 'https://discord.gg/EGk3XhcGyy'], ['GitHub', 'https://github.com/Nimblesite/osprey-packages'], ['Issues', 'https://github.com/Nimblesite/osprey-packages/issues']],
@@ -261,7 +281,7 @@ async function checkFooter(page) {
   assert.deepEqual(headings, Object.keys(footerColumns));
   for (const [heading, links] of Object.entries(footerColumns)) {
     const column = footer.getByRole('navigation', { name: heading });
-    const found = await column.getByRole('link').evaluateAll(as => as.map(a => [a.textContent, a.getAttribute('href')]));
+    const found = await linksOf(column);
     assert.deepEqual(found, links);
   }
   const tops = async () => footer.locator('nav').evaluateAll(navs => navs.map(n => Math.round(n.getBoundingClientRect().top)));
@@ -270,7 +290,7 @@ async function checkFooter(page) {
   const size = page.viewportSize();
   await page.setViewportSize({ width: 390, height: 844 });
   assert.equal(new Set(await tops()).size, 4);
-  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  assert.equal(await fitsViewport(page), true);
   await page.setViewportSize(size);
 }
 

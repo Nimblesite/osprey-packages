@@ -32,6 +32,12 @@ const env = {
 };
 const ctx = { waitUntil(p) { return p; } };
 const req = (url, headers = {}, tls = 'TLSv1.3') => Object.assign(new Request(url, { headers }), { cf: { tlsVersion: tls } });
+// A read the website makes with its Origin; the worker must answer it 200.
+const websiteRead = async path => {
+  const res = await worker.fetch(req('https://packages-api.ospreylang.dev' + path, { Origin: env.WEBSITE_ORIGIN }), env, ctx);
+  assert.equal(res.status, 200);
+  return res;
+};
 
 // 1. HTTP redirect and TLS floor
 assert.equal((await worker.fetch(req('http://packages-api.ospreylang.dev/v1/packages'), env, ctx)).status, 308);
@@ -73,8 +79,7 @@ assert.equal(originHits, limitedHits, 'a rate-limited request never reaches the 
 allowLimit = true;
 
 // 3. Website Origin uses a separate cache key from non-Origin
-const corsHit = await worker.fetch(req('https://packages-api.ospreylang.dev/v1/packages', { Origin: env.WEBSITE_ORIGIN }), env, ctx);
-assert.equal(corsHit.status, 200);
+const corsHit = await websiteRead('/v1/packages');
 assert.equal(originHits, 2);
 
 // 4. Requests with Cookie or Authorization never read from or write to cache
@@ -94,5 +99,17 @@ nextOriginResponse = () => new Response('err', {
 });
 await worker.fetch(req('https://packages-api.ospreylang.dev/v1/unavailable-test'), env, ctx);
 assert.equal(store.size, 2, '503/no-store response must never enter cache');
+
+// 6. A signed-out session probe passes through as its origin's 200 {"authenticated":false}: never a 401 the
+// browser logs as a failed request, and never cached although it is an anonymous 200 [PACKAGE-HOSTED-AUTH].
+const before = originHits;
+nextOriginResponse = () => new Response('{"authenticated":false}', {
+  status: 200, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+});
+const probe = await websiteRead('/v1/auth/session');
+assert.equal(probe.headers.get('cache-control'), 'no-store');
+assert.deepEqual(await probe.json(), { authenticated: false });
+assert.equal(originHits, before + 1);
+assert.equal(store.size, 2, 'a signed-out session probe must never enter cache');
 
 console.log('edge.js cache and security tests passed');

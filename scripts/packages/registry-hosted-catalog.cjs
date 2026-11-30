@@ -1,7 +1,7 @@
 // What the packaged website shows for every hosted catalog reply [PACKAGE-HOSTED-ROUTES-CATALOG]: the
 // Osprey guest (CatalogReply) picks the API path and turns each status into the page's words.
 const assert = require('node:assert/strict');
-const { withHostedPage } = require('./registry-browser-fixture.cjs');
+const { withHostedPage, routePages, fitsViewport, clickAwaiting } = require('./registry-browser-fixture.cjs');
 
 const busy = 'The package catalog is temporarily busy.';
 const unavailable = 'The public catalog is unavailable.';
@@ -32,12 +32,13 @@ const cases = [
 // GitHub Pages answers a path it has no file for with 404.html and status 404; the index pages are 200.
 const pagesStatuses = [['/', 200, 'Osprey Packages'], ['/publishers/', 200, 'Publishers · Osprey Packages'], ['/tags/', 200, 'Tags · Osprey Packages'],
   ['/packages/@demo/one/', 404, 'Package · Osprey Packages'], ['/no-such-page/', 404, 'Package · Osprey Packages'],
-  ['/guide/', 200, 'Package guide · Osprey Packages'], ['/publishing/', 200, 'Publishing guide · Osprey Packages'], ['/release/', 200, 'Release a package · Osprey Packages'],
+  ['/guide/', 200, 'Package guide · Osprey Packages'], ['/publishing/', 200, 'Publishing guide · Osprey Packages'],
+  ['/packages/mine/', 200, 'Your packages · Osprey Packages'], ['/publishers/mine/', 200, 'Your publishers · Osprey Packages'], ['/publishers/new/', 200, 'Create a publisher · Osprey Packages'],
   ['/signin/', 200, 'Sign in · Osprey Packages'], ['/register/', 200, 'Create your account · Osprey Packages'], ['/recover/', 200, 'Lost your passkey? · Osprey Packages']];
 const site = 'https://packages.ospreylang.dev';
-const canonical = Object.fromEntries(['/', '/publishers/', '/tags/', '/guide/', '/publishing/', '/release/', '/signin/', '/register/', '/recover/'].map(path => [path, site + path]));
+const canonical = Object.fromEntries(['/', '/publishers/', '/tags/', '/guide/', '/publishing/', '/packages/mine/', '/publishers/mine/', '/publishers/new/', '/signin/', '/register/', '/recover/'].map(path => [path, site + path]));
 
-// The guides are for hosted-registry visitors: the installed client against this registry, releases through /release/.
+// The guides are for hosted-registry visitors: the installed client against this registry, releases through the console.
 async function checkGuides(page, website) {
   await page.goto(website + '/guide/');
   const guide = await page.locator('main').innerText();
@@ -45,15 +46,135 @@ async function checkGuides(page, website) {
     assert.ok(guide.includes(text), `guide names ${text}`);
   await page.goto(website + '/publishing/');
   const publishing = await page.locator('main').innerText();
-  assert.equal(await page.locator('main').getByRole('link', {name:'Release a package', exact:true}).getAttribute('href'), '/release/');
+  assert.equal(await page.locator('main').getByRole('link', {name:'Release a package', exact:true}).getAttribute('href'), '/packages/mine/');
+  // [PACKAGE-HOSTED-ROUTES-CONSOLE-NAV] The retired four-step form redirects into the console.
+  await page.goto(website + '/release/');
+  await page.waitForURL(website + '/packages/mine/');
   for (const text of ['40-character commit hash', 'license = "MIT"', 'summary =', 'keywords =', 'up to twelve tags'])
     assert.ok(publishing.includes(text), `publishing guide names ${text}`);
   assert.ok(guide.includes('audit status unverified') && guide.includes('nobody has vouched for it'), 'guide explains audit unverified');
   for (const text of [guide, publishing]) for (const stale of ['127.0.0.1', 'make registry-serve', './target/osprey-pkg', 'in development'])
     assert.ok(!text.includes(stale), `guides drop ${stale}`);
   const primary = page.locator('.prose-desktop-nav');
-  assert.equal(await primary.getByRole('link', {name:'Package guide'}).getAttribute('href'), '/guide/');
-  assert.equal(await primary.getByRole('link', {name:'Publishing guide'}).getAttribute('href'), '/publishing/');
+  assert.equal(await primary.getByRole('link', {name:'Package guide'}).count(), 0, 'header has no Package guide link');
+  assert.equal(await primary.getByRole('link', {name:'Publishing guide'}).count(), 0, 'header has no Publishing guide link');
+  assert.equal(await primary.getByRole('link', {name:'Sign in'}).getAttribute('href'), '/signin/');
+  const footer = page.locator('footer.prose-footer');
+  assert.equal(await footer.getByRole('link', {name:'Package guide'}).getAttribute('href'), '/guide/');
+  assert.equal(await footer.getByRole('link', {name:'Publishing guide'}).getAttribute('href'), '/publishing/');
+}
+
+// Retry reloads the page: once the catalog answers, the packages and the browse links come back.
+async function checkRetry(page, website, current) {
+  current.reply = {status:503};
+  await page.goto(website + '/');
+  const retry = page.getByRole('button', {name:'Retry', exact:true});
+  await retry.waitFor();
+  current.reply = {status:200, body:'{"packages":[]}'};
+  await clickAwaiting(retry, page, 'No packages published yet.');
+  assert.equal(await retry.isVisible(), false);
+  assert.deepEqual(await page.locator('.prose-browse a').evaluateAll(nodes => nodes.map(node => node.getAttribute('href'))), ['/publishers/', '/tags/']);
+}
+
+// Without JavaScript the catalog pages explain why nothing loads instead of promising packages forever.
+async function checkWithoutScript(page, website) {
+  const context = await page.context().browser().newContext({javaScriptEnabled:false});
+  await routePages(context, website);
+  const plain = await context.newPage();
+  for (const path of ['/', '/tags/', '/packages/@demo/one/']) {
+    await plain.goto(website + path);
+    assert.equal(await plain.getByText('Loading packages…').count(), 0, `${path} promises nothing without JavaScript`);
+    assert.ok(await plain.getByText('Turn on JavaScript and WebAssembly to browse packages.', {exact:true}).isVisible(), `${path} explains itself`);
+  }
+  await context.close();
+}
+
+// The phone menu closes on Escape and on a click outside, handing focus back to its toggle; the current
+// page is marked in it.
+async function checkMenu(page, website) {
+  await page.setViewportSize({width:390, height:844});
+  await page.goto(website + '/tags/');
+  const menu = page.locator('.prose-mobile-menu');
+  const toggle = menu.locator('summary');
+  const isOpen = () => menu.evaluate(node => node.open);
+  const toggleFocused = () => toggle.evaluate(node => node === document.activeElement);
+  await toggle.click();
+  assert.equal(await isOpen(), true);
+  assert.equal(await menu.getByRole('link', {name:'By tag'}).getAttribute('aria-current'), 'page');
+  assert.equal(await menu.getByRole('link', {name:'By publisher'}).getAttribute('aria-current'), null);
+  assert.equal(await menu.getByRole('link', {name:'Package guide'}).count(), 0, 'menu has no Package guide link');
+  assert.equal(await menu.getByRole('link', {name:'Publishing guide'}).count(), 0, 'menu has no Publishing guide link');
+  for (const [how, close] of [['Escape', () => page.keyboard.press('Escape')], ['an outside click', () => page.mouse.click(8, 800)]]) {
+    await menu.getByRole('link', {name:'By tag'}).focus();
+    await close();
+    assert.equal(await isOpen(), false, `${how} closes the menu`);
+    assert.equal(await toggleFocused(), true, `${how} returns focus to the toggle`);
+    await toggle.click();
+  }
+  await menu.locator('nav').click({position:{x:4, y:4}});
+  assert.equal(await isOpen(), true, 'a click inside keeps the menu open');
+  await page.keyboard.press('Escape');
+  await page.setViewportSize({width:1280, height:720});
+}
+
+async function checkCopies(page) {
+  const blocks = page.locator('main pre');
+  for (let index = 0; index < await blocks.count(); index++) {
+    const block = blocks.nth(index);
+    const copy = block.locator('xpath=preceding-sibling::button[1]');
+    assert.equal(await copy.textContent(), 'Copy');
+    const expected = await block.textContent();
+    await copy.click();
+    await copy.filter({hasText:'Copied'}).waitFor();
+    assert.equal(await copy.textContent(), 'Copied');
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), expected);
+  }
+}
+
+async function checkTargets(page) {
+  const targets = page.locator('.prose-brand, .prose-chip, .prose-browse a, .prose-bar nav a, button, .prose-download, a[href*="/v1/auth/github/start"]');
+  for (let index = 0; index < await targets.count(); index++) {
+    const target = targets.nth(index);
+    if (!await target.isVisible()) continue;
+    const box = await target.boundingBox();
+    assert.ok(box.width >= 44 && box.height >= 44, `${await target.textContent()} is at least 44×44`);
+  }
+}
+
+async function checkDarkMode(page) {
+  const read = () => page.evaluate(() => {
+    const style = getComputedStyle(document.body);
+    const luminance = value => {
+      const rgb = value.match(/[\d.]+/g).slice(0, 3).map(channel => { const c = Number(channel) / 255; return c <= .04045 ? c / 12.92 : ((c + .055) / 1.055) ** 2.4; });
+      return .2126 * rgb[0] + .7152 * rgb[1] + .0722 * rgb[2];
+    };
+    const text = luminance(style.color), background = luminance(style.backgroundColor);
+    return {background:style.backgroundColor, contrast:(Math.max(text, background) + .05) / (Math.min(text, background) + .05)};
+  });
+  await page.emulateMedia({colorScheme:'light'});
+  const light = await read();
+  await page.emulateMedia({colorScheme:'dark'});
+  const dark = await read();
+  assert.notEqual(dark.background, light.background, 'dark mode changes the body background');
+  assert.ok(light.contrast >= 4.5, `light body contrast is ${light.contrast}`);
+  assert.ok(dark.contrast >= 4.5, `dark body contrast is ${dark.contrast}`);
+}
+
+// Narrow and 200%-zoom layouts keep every control reachable and both color schemes readable.
+async function checkAccessibility(page, website) {
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], {origin:website});
+  for (const size of [{width:390, height:844}, {width:640, height:360}]) {
+    await page.setViewportSize(size);
+    for (const path of ['/', '/guide/', '/publishing/', '/packages/mine/']) {
+      await page.goto(website + path);
+      assert.ok(await fitsViewport(page), `${path} has no horizontal scroll`);
+      await checkCopies(page);
+      await checkTargets(page);
+      await checkDarkMode(page);
+    }
+  }
+  await page.emulateMedia({colorScheme:'light'});
+  await page.setViewportSize({width:1280, height:720});
 }
 
 // One API route serves every case; `current` holds the reply the case under test wants.
@@ -62,11 +183,19 @@ async function checkCase({page, website}, current, [visit, read, reply, expected
   current.requested = [];
   await page.goto(website + visit);
   const status = page.locator('#catalog-status');
-  await page.waitForFunction(() => document.getElementById('catalog-status').textContent !== 'Loading packages…');
+  await page.waitForFunction(() => !['', 'Loading packages…'].includes(document.getElementById('catalog-status').textContent));
   assert.equal((await status.textContent()).trim(), expected, `${visit} ${JSON.stringify(reply)}`);
   assert.deepEqual(current.requested, [read], `${visit} reads ${read}`);
   const results = page.locator('#package-details, #results').first();
   assert.equal(await results.evaluate(node => node.childElementCount), 0, `${visit} shows no stale results`);
+  // A failed or busy read offers Retry and disables the browse links that would fail too; a missing page does not.
+  const retryable = expected !== 'Page not found.';
+  assert.equal(await page.getByRole('button', {name:'Retry', exact:true}).isVisible(), retryable, `${visit} ${JSON.stringify(reply)} retry`);
+  if (visit === '/') {
+    const links = page.locator('.prose-browse a');
+    assert.deepEqual(await links.evaluateAll(nodes => nodes.map(node => [node.getAttribute('aria-disabled'), node.hasAttribute('href')])),
+      [['true', false], ['true', false]], 'dead browse links are disabled');
+  }
   // Only a missing page leaves the search index; a busy or failed read stays indexable.
   const robots = await page.locator('meta[name=robots]').evaluateAll(nodes => nodes.map(node => node.content));
   assert.deepEqual(robots, expected === 'Page not found.' ? ['noindex'] : [], `${visit} ${JSON.stringify(reply)} robots`);
@@ -91,6 +220,10 @@ const checkHostedCatalog = browser => withHostedPage(browser, async fixture => {
     assert.equal(await page.locator('meta[name=description]').count(), 1, `${visit} description`);
   }
   await checkGuides(page, website);
+  await checkRetry(page, website, current);
+  await checkWithoutScript(page, website);
+  await checkMenu(page, website);
+  await checkAccessibility(page, website);
   for (const testCase of cases) await checkCase(fixture, current, testCase);
 });
 

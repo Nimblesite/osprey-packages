@@ -74,6 +74,7 @@ module LoginKms {
                 textMember("authSubject", session.identity.authSubject),
                 Json::member("expiresIn", Json::num(session.expiresIn)),
                 textMember("githubId", session.identity.githubId),
+                textMember("githubLogin", session.identity.githubLogin),
                 textMember("refreshToken", session.refreshToken)
     ]))
 
@@ -95,9 +96,7 @@ module LoginKms {
         else { verifierOf(encoded) }
     }
 
-    fn ascii(bytes, encoded) = if Dsse::base64(bytes) == encoded && foldList(bytes, true, fn(ok, b) => ok && b > 0 && b < 128) {
-        Success { value: join(mapList(bytes, fn(b) => fromCodePoint(b) ?: ""), "") }
-    } else { unavailableError() }
+    fn ascii(bytes, encoded) = if Dsse::base64(bytes) == encoded && Bytes::ascii(bytes) != "" { Success { value: Bytes::ascii(bytes) } } else { unavailableError() }
 
     fn unpadded(encoded) = {
         let text = Bytes::before(encoded, "=")
@@ -121,19 +120,18 @@ module LoginKms {
     /// KMS authenticates the callback and both browser-bound digests before disclosing the verifier.
     export fn unseal(key, aad, envelope) = decrypting(key, aad, envelope, 4096, 8192, plaintext)
 
-    fn graphic(b) = b > 32 && b < 127
-
-    fn tokenText(token) = token != "" && byteLength(token) <= 16384 && Bytes::everyByte(token, graphic)
+    fn tokenText(token) = token != "" && byteLength(token) <= 16384 && Bytes::everyByte(token, AuthText::graphic)
 
     fn storedTokens(doc) = {
         let access = AuthText::field(doc, "accessToken")
         let refresh = AuthText::field(doc, "refreshToken")
         let subject = AuthText::field(doc, "authSubject")
         let provider = AuthText::field(doc, "githubId")
+        let login = AuthText::field(doc, "githubLogin")
         let expires = JsonRead::number(JsonRead::field(doc, "expiresIn"))
         if tokenText(access) && tokenText(refresh) && Bytes::canonicalUuid(subject) && provider != "" && expires > 0 {
             Success { value: Supabase::Session { accessToken: access, refreshToken: refresh, expiresIn: expires,
-                    identity: Supabase::Identity { authSubject: subject, githubId: provider } } }
+                    identity: Supabase::Identity { authSubject: subject, githubId: provider, githubLogin: login } } }
         } else { Error { message: "auth.session-required" } }
     }
 

@@ -1,23 +1,25 @@
 namespace registry_api_tests;
 import registry_api::HostedLogin
 import registry_api::HostedService
+import registry_host::Host
 
 /// Read-only deployments serve the catalog with every unconfigured identity operation closed [PACKAGE-HOSTED-AUTH].
 module DisabledLoginTests {
     let unavailable = "auth.unavailable"
     let session = "browser-cookie"
     let id = "11111111-1111-4111-8111-111111111111"
+    let sessionKey = "projects/fixture/locations/global/keyRings/registry/cryptoKeys/login"
+
+    /// The codes of `session`'s review operations in `attempts`, each asked of `operations`.
+    fn codes(operations, attempts) = mapList(attempts, fn(attempt) => Fixture::code(attempt(operations, session)))
 
     fn operations(config) = {
         let review = HostedLogin::reviewOperations(config)
+        let attempts = [fn(r, s) => r.account(s), fn(r, s) => r.organize(s, "demo", "Demo"), fn(r, s) => r.createPackage(s, id, "maths"),
+            fn(r, s) => r.bind(s, id, "42", "main", "src"), fn(r, s) => r.release(s, id, repeat("a", 40) ?: "", "1", "1"),
+            fn(r, s) => r.releaseRef(s, id, "tag:v1", "1", "1"), fn(r, s) => r.receipt(s, id), fn(r, s) => r.approve(s, id, "digest")]
         checkAll("unconfigured sessions cannot read private state, bind a repository, request or approve releases", [
-                Fixture::code(review.account(session)) == unavailable,
-                Fixture::code(review.organize(session, "demo", "Demo")) == unavailable,
-                Fixture::code(review.createPackage(session, id, "maths")) == unavailable,
-                Fixture::code(review.bind(session, id, "42", "main", "src")) == unavailable,
-                Fixture::code(review.release(session, id, repeat("a", 40) ?: "", "1", "1")) == unavailable,
-                Fixture::code(review.receipt(session, id)) == unavailable,
-                Fixture::code(review.approve(session, id, "digest")) == unavailable
+                structuralEquals(codes(review, attempts), [unavailable, unavailable, unavailable, unavailable, unavailable, unavailable, unavailable, unavailable])
         ])
     }
 
@@ -29,15 +31,45 @@ module DisabledLoginTests {
                 Fixture::code(HostedLogin::nativeCallback(config, "/v1/auth/github/callback", [])) == unavailable,
                 Fixture::code(HostedLogin::nativeSession(config, "GET", session)) == unavailable,
                 Fixture::code(passkeys.options()) == unavailable,
-                Fixture::code(passkeys.verify(id, "{}")) == unavailable
+                Fixture::code(passkeys.verify(id, "{}")) == unavailable,
+                Fixture::code(passkeys.enroll(session)) == unavailable,
+                Fixture::code(passkeys.enrolled(session, id, "{}")) == unavailable
         ])
         let configured = config { key: "configured-test-key" }
         let configuredPasskeys = HostedLogin::nativePasskeys(configured)
         checkAll("malformed callbacks and assertions fail before contacting identity providers", [
                 Fixture::code(HostedLogin::nativeCallback(configured, "/v1/auth/github/callback", [])) == HostedLogin::refused,
-                Fixture::code(configuredPasskeys.verify(id, "[]")) == "auth.passkey-rejected"
+                Fixture::code(configuredPasskeys.verify(id, "[]")) == "auth.passkey-rejected",
+                Fixture::code(configuredPasskeys.enroll(session)) == unavailable,
+                Fixture::code(configuredPasskeys.enrolled(session, id, "{}")) == unavailable
         ])
         operations(config)
+        sealed(config)
+    }
+
+    /// A session key without a verifier key: the native session store is asked before anything else, and its
+    /// refusal is reported as is; an empty envelope is no session.
+    fn sealed(config) = {
+        let settings = config { sessionKey: sessionKey }
+        let review = HostedLogin::reviewOperations(settings)
+        let storeFailed = "database.transaction-failed"
+        let asked = fn(run) => [
+            Fixture::code(run(fn() => HostedLogin::nativeSession(settings, "GET", session))),
+            Fixture::code(run(fn() => review.account(session))),
+            Fixture::code(run(fn() => review.releaseRef(session, id, "tag:v1", "1", "1"))),
+            Fixture::code(run(fn() => review.bind(session, id, "42", "main", "src")))
+        ]
+        let empty = handler Host::Process {
+            run _command => Host::Run { status: 0, stdout: "", stderr: "" }
+        }
+        checkAll("a session key alone reaches the session store and reports its refusal unchanged", [
+                structuralEquals(asked(Fixture::clock(0, 1)), [storeFailed, storeFailed, storeFailed, storeFailed]),
+                structuralEquals(asked(fn(work) => empty(work)), [HostedLogin::sessionRequired, HostedLogin::sessionRequired,
+                        HostedLogin::sessionRequired, HostedLogin::sessionRequired]),
+                Fixture::code(Fixture::clock(0, 1)(fn() => HostedLogin::nativePasskeys(settings).enroll(session))) == unavailable,
+                Fixture::code(empty(fn() => HostedLogin::nativePasskeys(settings).enrolled(session, id, "{}"))) == unavailable,
+                Fixture::code(empty(fn() => HostedLogin::nativeSession(settings, "POST", session))) == ""
+        ])
     }
 
     export fn exercise(source) = constructed(andThen(HostedService::config(source), fn(policy) => HostedLogin::configure(source, policy)),

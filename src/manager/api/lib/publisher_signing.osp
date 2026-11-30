@@ -1,0 +1,192 @@
+namespace registry_api;
+import registry::Bytes
+import registry::Canonical
+import registry::Dsse
+import registry::Json
+import registry::JsonRead
+import registry::WebAuthn
+import registry_host::Host
+
+/// A publisher enrols a passkey, then signs each release intent with it before the collector may
+/// fetch the commit [PACKAGE-HOSTED-PUBLISH-FLOW] [PACKAGE-PUBLISH]. A session cookie never signs a
+/// release: the API checks the assertion, and the database consumes the one-use challenge it issued
+/// for that intent and keeps the assertion as evidence.
+module PublisherSigning {
+    export let enrollmentChallenges = "/v1/auth/webauthn/enrollment-challenges"
+    export let enrollments = "/v1/auth/webauthn/enrollments"
+    export let releases = "/v1/releases/"
+    export let challengesSuffix = "/challenges"
+    export let authorizationsSuffix = "/authorizations"
+    export let badRequest = "publication.signature-request"
+    export let refused = WebAuthn::refused
+
+    /// One signed-in person's passkey context: the website origin and RP ID, a session routine call
+    /// `call(name, casts, values)` answering "" when refused, a fresh challenge, and a P-256 verifier.
+    export type Signer = { origin: string, rpId: string, person: string, call: fn(string, List<string>, List<string>) -> Result<string, string>,
+        nonce: fn() -> string, verify: fn(string, List<int>, string) -> bool }
+
+    fn intentOf(path) = Bytes::before(drop(path, byteLength(releases)), "/")
+
+    fn releaseAction(path, suffix) = startsWith(path, releases) && endsWith(path, suffix)
+    && path == releases + intentOf(path) + suffix && Bytes::canonicalUuid(intentOf(path))
+
+    /// True for the passkey routes, which carry a JSON body and need the CSRF token.
+    export fn owns(path) = path == enrollmentChallenges || path == enrollments
+    || releaseAction(path, challengesSuffix) || releaseAction(path, authorizationsSuffix)
+
+    fn no(code) = Error { message: code }
+
+    fn document(body, count) = Json::objectOfSize(body, count, badRequest)
+
+    fn uuidOr(row, code) = if Bytes::canonicalUuid(row) { Success { value: row } } else { no(code) }
+
+    fn reply(members) = Canonical::serialize(Json::obj(members))
+
+    fn options(challenge, publicKey) = Json::member("publicKey", Json::obj(listPrepend(publicKey, Json::strMember("challenge", challenge))))
+
+    fn issued(s: Signer, purpose, intent, challenge, signed, publicKey, members) = {
+        use row <- andThen(s.call("issue_webauthn_challenge", ["", "", "", ""], [purpose, intent, challenge, signed]))
+        use _id <- andThen(uuidOr(row, refused))
+        reply(listPrepend(members, options(challenge, publicKey)))
+    }
+
+    fn allowed(id) = Json::obj([Json::strMember("id", JsonRead::text(id)), Json::strMember("type", publicKeyType)])
+
+    fn credentialList(s: Signer) = {
+        use ids <- andThen(s.call("publisher_credential_ids", [], []))
+        use list <- andThen(parsed(ids))
+        Success { value: Json::arr(mapList(JsonRead::items(list), allowed)) }
+    }
+
+    let publicKeyType = "public-key"
+    fn required() = Json::strMember("userVerification", "required")
+    fn timeout() = Json::member("timeout", Json::num(300000))
+
+    /// WebAuthn creation options for a P-256 passkey on this site, excluding the person's enrolled ones.
+    fn enrollmentChallenge(s, body) = {
+        use _empty <- andThen(document(body, 0))
+        use enrolled <- andThen(credentialList(s))
+        issued(s, "enroll", "", s.nonce(), "", [Json::member("rp", Json::obj([Json::strMember("id", s.rpId), Json::strMember("name", "Osprey packages")])),
+                Json::member("user", Json::obj([Json::strMember("id", Dsse::base64Url(Bytes::ofString("github:" + s.person))), Json::strMember("name", s.person), Json::strMember("displayName", s.person)])),
+                Json::member("pubKeyCredParams", Json::arr([Json::obj([Json::strMember("type", publicKeyType), Json::member("alg", Json::num(-7))])])),
+                Json::member("authenticatorSelection", Json::obj([Json::strMember("residentKey", "preferred"), required()])), Json::strMember("attestation", "none"),
+                Json::member("excludeCredentials", enrolled), timeout()], [])
+    }
+
+    /// One WebAuthn credential as the browser's `PublicKeyCredential.toJSON()` sends it.
+    type Credential = { id: string, client: string, auth: string, key: string, sig: string }
+
+    fn credentialOf(body) = andThen(parsed(body), fn(doc) => {
+            let answer = JsonRead::field(doc, "response")
+            let id = text(doc, "id")
+            if text(doc, "type") == publicKeyType && id != "" && text(doc, "rawId") == id {
+                Success { value: Credential { id: id, client: text(answer, "clientDataJSON"), auth: text(answer, "authenticatorData"), key: text(answer, "publicKey"),
+                        sig: text(answer, "signature") } }
+            } else { no(badRequest) }
+    })
+
+    fn text(doc, key) = JsonRead::textOf(doc, key)
+
+    /// The verified challenge, client data and authenticator data of one ceremony.
+    type Ceremony = { challenge: string, client: List<int>, data: List<int> }
+
+    /// The ceremony of `kind` (creation or get) whose authenticator data is checked for `up` user presence.
+    fn ceremony(s: Signer, c: Credential, kind, up) = andThen(WebAuthn::challengeOf(c.client), fn(challenge) =>
+        andThen(WebAuthn::clientData(c.client, kind, challenge, s.origin), fn(client) =>
+            andThen(WebAuthn::authenticatorData(c.auth, s.rpId, up), fn(data) => Success { value: Ceremony { challenge: challenge, client: client, data: data } })))
+
+    fn enrollmentChecked(s, c) = andThen(ceremony(s, c, WebAuthn::createType, true), fn(checked) =>
+        if WebAuthn::p256Key(c.key) && WebAuthn::attests(checked.data, c.id, c.key) { Success { value: checked.challenge } } else { no(refused) })
+
+    /// `{"id"}` of the row routine `name` recorded, or the refusal.
+    fn recorded(s: Signer, name, casts, values) = andThen(s.call(name, casts, values), fn(row) =>
+        andThen(uuidOr(row, refused), fn(id) => reply([Json::strMember("id", id)])))
+
+    fn enroll(s, body) = {
+        use c <- andThen(credentialOf(body))
+        use challenge <- andThen(enrollmentChecked(s, c))
+        recorded(s, "enroll_publisher_credential", ["", "", ""], [challenge, c.id, c.key])
+    }
+
+    fn nonced(payload, nonce) = match Json::parse(payload) {
+        Success { value } => match value {
+            Json::Obj { members } => Canonical::serialize(Json::obj(listAppend(members, Json::strMember("nonce", nonce))))
+            _ => no(refused)
+        }
+        Error => no(refused)
+    }
+
+    fn intentPayload(s: Signer, intent) = andThen(s.call("release_intent_payload", ["uuid"], [intent]), fn(payload) =>
+        if payload == "" { no(refused) } else { nonced(payload, s.nonce()) })
+
+    fn parsed(json) = match Json::parse(json) {
+        Success { value } => Success { value: value }
+        Error => no(refused)
+    }
+
+    /// WebAuthn request options whose challenge commits to the exact intent, which is shown beside them.
+    fn releaseChallenge(s, intent, body) = {
+        use _empty <- andThen(document(body, 0))
+        use payload <- andThen(intentPayload(s, intent))
+        use challenge <- andThen(WebAuthn::intentChallenge(payload))
+        use allowed <- andThen(credentialList(s))
+        use signed <- andThen(parsed(payload))
+        issued(s, "release", intent, challenge, payload, [Json::strMember("rpId", s.rpId), Json::member("allowCredentials", allowed), required(), timeout()], [Json::member("intent", signed)])
+    }
+
+    /// The challenge an assertion signed once its client data, authenticator data and signature by `key` verify.
+    fn assertionChecked(s, c, key) = andThen(ceremony(s, c, WebAuthn::getType, false), fn(checked) =>
+        if key != "" && s.verify(key, WebAuthn::signedBytes(checked.data, checked.client), c.sig) { Success { value: checked.challenge } } else { no(refused) })
+
+    fn authorize(s, intent, body) = {
+        use c <- andThen(credentialOf(body))
+        use key <- andThen(s.call("publisher_credential_key", [""], [c.id]))
+        use challenge <- andThen(assertionChecked(s, c, key))
+        recorded(s, "authorize_release", ["uuid", "", "", "", "", ""], [intent, challenge, c.id, c.auth, c.client, c.sig])
+    }
+
+    /// The JSON reply for one passkey route, or its request or signature refusal.
+    export fn route(s: Signer, path, body) = if path == enrollmentChallenges { enrollmentChallenge(s, body) }
+    else if path == enrollments { enroll(s, body) }
+    else if releaseAction(path, challengesSuffix) { releaseChallenge(s, intentOf(path), body) }
+    else if releaseAction(path, authorizationsSuffix) { authorize(s, intentOf(path), body) }
+    else { no(badRequest) }
+
+    /// The signed payload names exactly this intent: every text member agrees, and so do its two numbers as text.
+    fn names(signed, doc) = text(signed, "intent") == text(doc, "id")
+    && foldList(["packageId", "repositoryId", "branch", "subdirectory", "commit"], true, fn(ok, key) => ok && text(signed, key) == text(doc, key))
+    && foldList(["epoch", "ordinal"], true, fn(ok, key) => ok && AuthText::number(signed, key) == text(doc, key))
+
+    /// The collector's own check of a recorded release signature [PACKAGE-HOSTED-PUBLISH-FLOW], independent of
+    /// the API that stored it: the signed payload names exactly this intent, the recorded challenge commits to
+    /// it, and the stored assertion verifies at `origin` with the enrolled key.
+    export fn signedIntent(origin, verify, doc) = {
+        let s = Signer { origin: origin, rpId: rpIdOf(origin), person: "", nonce: fn() => "", verify: verify, call: fn(_name, _casts, _values) => no(refused) }
+        let c = Credential { id: "", client: text(doc, "clientDataJSON"), auth: text(doc, "authenticatorData"), key: "", sig: text(doc, "signature") }
+        use expected <- andThen(WebAuthn::intentChallenge(text(doc, "signed")))
+        use signed <- andThen(parsed(text(doc, "signed")))
+        use challenge <- andThen(assertionChecked(s, c, text(doc, "publicKey")))
+        if Bytes::equalToken(expected, challenge) && Bytes::equalToken(challenge, text(doc, "challenge")) && names(signed, doc) { Success { value: doc } } else { no(refused) }
+    }
+
+    /// The relying-party ID of an `https://` website origin: its host.
+    export fn rpIdOf(origin) = drop(origin, byteLength("https://"))
+
+    fn standard(encoded) = match Dsse::decodeBase64Url(encoded) {
+        Success { value } => Dsse::base64(value)
+        Error => ""
+    }
+
+    fn decodeTo(encoded, file) = "printf %s " + Host::shellWord(encoded) + " | openssl base64 -d -A > \"$d/" + file + "\""
+
+    fn verifyScript(key, sig, data) = join(["d=$(mktemp -d)", "trap 'rm -rf \"$d\"' EXIT", decodeTo(key, "k"), decodeTo(sig, "s"), decodeTo(data, "m"),
+            "openssl pkey -pubin -inform DER -in \"$d/k\" -out \"$d/p\"", "openssl dgst -sha256 -verify \"$d/p\" -signature \"$d/s\" \"$d/m\" >/dev/null"], " && ")
+
+    /// The host's P-256 check of `der` (the DER signature, base64url) by `spki` (base64url) over `message`.
+    export fn openssl(spki, message, der) = {
+        let key = standard(spki)
+        let sig = standard(der)
+        if key == "" || sig == "" { false }
+        else { (perform Host::Process.run("sh -c " + Host::shellWord(verifyScript(key, sig, Dsse::base64(message))))).status == 0 }
+    }
+}

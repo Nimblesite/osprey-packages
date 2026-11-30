@@ -14,10 +14,13 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def sources(root):
+    """The three registry sources whose compiled rotation this suite reads, under `root`."""
+    return [str(root / "src/manager/core/src" / name) for name in ("bytes.osp", "sha256.osp", "policy.osp")]
+
+
 def emit_ir(directory):
-    sources = [str(ROOT / "src/manager/core/src" / name)
-               for name in ("bytes.osp", "sha256.osp", "policy.osp")]
-    roots = json.dumps(["main.osp", *sources], ensure_ascii=False)
+    roots = json.dumps(["main.osp", *sources(ROOT)], ensure_ascii=False)
     (directory / "osprey.toml").write_text(
         '[project]\nname="sha-proof"\nsource_roots=' + roots +
         '\ndefault_namespace="sha_proof"\nentry="main.osp"\n', encoding="utf-8")
@@ -40,8 +43,7 @@ class ManifestRootEncodingTests(unittest.TestCase):
             fake_root = Path(directory) / "hostile" / self.HOSTILE
             fixture = Path(directory) / "fixture"
             fixture.mkdir()
-            declared = [str(fake_root / "src/manager/core/src" / name)
-                        for name in ("bytes.osp", "sha256.osp", "policy.osp")]
+            declared = sources(fake_root)
             with patch.object(sys.modules[__name__], "ROOT", fake_root), \
                     patch.object(subprocess, "run", return_value=SimpleNamespace(stdout="")):
                 emit_ir(fixture)

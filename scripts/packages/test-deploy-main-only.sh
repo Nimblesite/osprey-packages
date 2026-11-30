@@ -13,7 +13,7 @@ GIT_LFS_SKIP_SMUDGE=1 git clone -q --no-hardlinks "$root" "$work/repo"
 cp "$root/src/manager/ops/"deploy{,-supabase}.sh "$work/repo/src/manager/ops/"
 cp "$root/scripts/packages/check-website-release.sh" "$work/repo/scripts/packages/"
 git -C "$work/repo" checkout -q -b not-main
-for step in all local supabase infra github database reviewer release ship; do
+for step in all local supabase infra github database reviewer release ship forge; do
   if out="$(cd "$work/repo" && src/manager/ops/deploy.sh production "$step" 2>&1)"; then
     echo "deploy.sh production $step ran on a branch other than main" >&2; exit 1
   fi
@@ -214,4 +214,4 @@ need .github/workflows/pages.yml 'branches: [main]'
 need .github/workflows/pages.yml 'needs: database'
 need src/manager/ops/terraform/identity.tf "assertion.ref == 'refs/heads/main'"
 need src/manager/ops/deploy.sh '--ref main'
-echo "deploys run from main only: 10 deploy.sh steps refused, 5 guards present"
+echo "deploys run from main only: 11 deploy.sh steps refused, 5 guards present"

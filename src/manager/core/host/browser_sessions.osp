@@ -14,18 +14,19 @@ module BrowserSessions {
     let principal = "registry.auth_bindings b JOIN registry.principals p ON p.id=b.principal_id"
     fn claims(cookie) = "s.cookie_digest=${cookie} AND b.id=s.binding_id AND " + samePrincipal + " AND " + eligibility + " AND " + live
 
-    fn insert(cookie, issuer, subject, github, envelope) = "SELECT id FROM registry.issue_browser_session(${cookie},${issuer},${subject},${github},${envelope}) AS id WHERE id IS NOT NULL"
+    fn insert(cookie, issuer, subject, github, login, envelope) = "SELECT id FROM registry.issue_browser_session(${cookie},${issuer},${subject},${github},${login},${envelope}) AS id WHERE id IS NOT NULL"
 
     /// Issue only for an approved and active binding, never by email or provider username.
-    export fn issue() = insert("$1", "$2", "$3", "$4", "$5")
+    export fn issue() = insert("$1", "$2", "$3", "$4", "$5", "$6")
 
     fn validIdentity(issuer, subject, github) = startsWith(issuer, "https://") && endsWith(issuer, "/auth/v1")
     && byteLength(issuer) <= 320 && Bytes::canonicalUuid(subject)
     && byteLength(github) > 0 && byteLength(github) <= 32 && !startsWith(github, "0") && Bytes::everyByte(github, Bytes::isDigit)
 
-    fn boundInsert(values, envelope) = {
-        let query = decodedIdentity(fn(cookie, issuer, subject, github) => insert(cookie, issuer, subject, github, Database::decoded(5)))
-        Success { value: Database::sessionIssueScript(values, query, listAppend(values, envelope)) }
+    fn boundInsert(cookie, issuer, subject, github, login, envelope) = {
+        let scope = [cookie, issuer, subject, github]
+        let query = insert(Database::decoded(1), Database::decoded(2), Database::decoded(3) + "::uuid", Database::decoded(4), Database::decoded(5), Database::decoded(6))
+        Success { value: Database::sessionIssueScript(scope, query, listConcat(scope, [login, envelope])) }
     }
 
     /// `work()` once `cookie` parses as a digest; the parse refusal otherwise.
@@ -39,19 +40,27 @@ module BrowserSessions {
     /// `work` on the session scope once `cookie` parses as a digest; the parse refusal, else the identity refusal.
     fn identifiedScript(cookie, issuer, subject, github, work) = parsed(cookie, fn() => identified(cookie, issuer, subject, github, work))
 
+    /// The routine's single text result, or `code` when it is "".
+    fn present(code) = fn(body) => if body == "" { Error { message: code } } else { Success { value: body } }
+    /// The routine's single text result once it is exactly `expected`, or `code`.
+    fn echoed(expected, code) = fn(row: string) => if row == expected { Success { value: row } } else { Error { message: code } }
+
     /// A script run by the session runtime role, or the script's refusal.
     fn runtime(script) = andThen(script, Database::sessionRuntime)
 
     /// Bind values through the extended protocol before an authenticated session exists.
-    export fn issueScript(cookie, issuer, subject, github, envelope) = match Digests::parse(cookie) {
+    fn loginOk(login) = byteLength(login) >= 1 && byteLength(login) <= 39 && !startsWith(login, "-") && !endsWith(login, "-")
+    && Bytes::everyByte(login, fn(b) => Bytes::isAlnum(b) || b == Bytes::hyphen)
+
+    export fn issueScript(cookie, issuer, subject, github, login, envelope) = match Digests::parse(cookie) {
         Error { message } => Error { message: message }
-        Success => if !validIdentity(issuer, subject, github) || byteLength(envelope) < 1 || byteLength(envelope) > 65536 {
+        Success => if !validIdentity(issuer, subject, github) || !loginOk(login) || byteLength(envelope) < 1 || byteLength(envelope) > 65536 {
             Error { message: invalidIdentity }
-        } else { boundInsert([cookie, issuer, subject, github], envelope) }
+        } else { boundInsert(cookie, issuer, subject, github, login, envelope) }
     }
 
-    export fn save(cookie, issuer, subject, github, envelope) =
-    andThen(issueScript(cookie, issuer, subject, github, envelope), Database::issueSession)
+    export fn save(cookie, issuer, subject, github, login, envelope) =
+    andThen(issueScript(cookie, issuer, subject, github, login, envelope), Database::issueSession)
 
     /// Get the envelope for provider verification. A lookup never extends inactivity.
     export fn lookup() = "SELECT s.token_envelope FROM registry.browser_sessions s," + principal + " WHERE " + claims("$1")
@@ -84,8 +93,7 @@ module BrowserSessions {
     fn approvalStatement() = Database::routine("approve_submission", ["uuid", ""])
 
     export fn approve(cookie, issuer, subject, github, id, digest) =
-    asSession(cookie, issuer, subject, github, approvalStatement(), [id, digest], fn(row) =>
-        if row == id { Success { value: row } } else { Error { message: "publication.review-denied" } })
+    asSession(cookie, issuer, subject, github, approvalStatement(), [id, digest], echoed(id, "publication.review-denied"))
 
     /// `statement` on `values` as the live session; the id it creates, or the ownership refusal [PACKAGE-OWNERSHIP-RLS].
     fn created(cookie, issuer, subject, github, statement, values) = asSession(cookie, issuer, subject, github, statement, values, fn(row) =>
@@ -98,8 +106,7 @@ module BrowserSessions {
         Database::routine("create_package", ["uuid", ""]), [org, name])
 
     /// The live session's organizations and packages [PACKAGE-OWNERSHIP-RLS], or the session refusal.
-    export fn account(cookie, issuer, subject, github) = asSession(cookie, issuer, subject, github, Database::routine("account_listing", []), [], fn(body) =>
-        if body == "" { Error { message: "auth.session-required" } } else { Success { value: body } })
+    export fn account(cookie, issuer, subject, github) = asSession(cookie, issuer, subject, github, Database::routine("account_listing", []), [], present("auth.session-required"))
 
     export fn bindRepository(cookie, issuer, subject, github, pkg, repository, branch, dir) = created(cookie, issuer, subject, github,
         Database::routine("bind_repository", ["uuid", "bigint", "", ""]),
@@ -109,8 +116,20 @@ module BrowserSessions {
         Database::routine("request_release", ["uuid", "", "bigint", "bigint"]),
         [pkg, commit, epoch, ordinal])
 
-    export fn receipt(cookie, issuer, subject, github, id) = asSession(cookie, issuer, subject, github, Database::routine("publication_receipt", ["uuid"]), [id], fn(body) =>
-        if body == "" { Error { message: "publication.unknown-submission" } } else { Success { value: body } })
+    /// Current package administration for the exact scoped org/package pair, without exposing other bindings.
+    export fn repositoryAdmin(cookie, issuer, subject, github, org, pkg) = asSession(cookie, issuer, subject, github,
+        Database::routine("repository_admin", ["uuid", "uuid"]), [org, pkg], echoed(pkg, "repository.admin-required"))
+
+    /// The bound source only while the caller holds the same live publish grant as `request_release`.
+    export fn releaseSource(cookie, issuer, subject, github, pkg) = asSession(cookie, issuer, subject, github,
+        Database::routine("release_source", ["uuid"]), [pkg], present("source.publish-required"))
+
+    /// One of the live session's passkey routines [PACKAGE-HOSTED-PUBLISH-FLOW]: its single text result, "" when refused.
+    export fn publisherRoutine(cookie, issuer, subject, github, name, casts, values) = asSession(cookie, issuer, subject, github,
+        Database::routine(name, casts), values, fn(body) => Success { value: body })
+
+    export fn receipt(cookie, issuer, subject, github, id) = asSession(cookie, issuer, subject, github, Database::routine("publication_receipt", ["uuid"]), [id],
+        present("publication.unknown-submission"))
 
     fn refreshPredicate() = decodedIdentity(fn(cookie, issuer, subject, github) => claims(cookie)
         + " AND " + binding(issuer, subject, github))

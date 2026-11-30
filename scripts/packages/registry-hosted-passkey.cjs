@@ -3,18 +3,24 @@
 // Chromium's virtual authenticator signs real WebAuthn assertions; the API is routed.
 const assert = require('node:assert/strict');
 const { generateKeyPairSync, randomBytes } = require('node:crypto');
-const { withHostedPage } = require('./registry-browser-fixture.cjs');
+const { withHostedPage, linksOf, fitsViewport } = require('./registry-browser-fixture.cjs');
 
 const checkHostedPasskey = browser => withHostedPage(browser, checkPasskeySignIn);
 const csrfToken = 'sha256:' + 'c'.repeat(64);
 const base64url = bytes => Buffer.from(bytes).toString('base64url');
 
-async function virtualAuthenticator(page, rpId) {
+// A user-verifying platform authenticator that holds no credential until one is created or added.
+async function authenticator(page) {
   const cdp = await page.context().newCDPSession(page);
   await cdp.send('WebAuthn.enable');
   const {authenticatorId} = await cdp.send('WebAuthn.addVirtualAuthenticator', {options:{
     protocol:'ctap2', transport:'internal', hasResidentKey:true, hasUserVerification:true,
     isUserVerified:true, automaticPresenceSimulation:true}});
+  return {cdp, authenticatorId};
+}
+
+async function virtualAuthenticator(page, rpId) {
+  const {cdp, authenticatorId} = await authenticator(page);
   const privateKey = generateKeyPairSync('ec', {namedCurve:'P-256'}).privateKey.export({format:'der', type:'pkcs8'});
   const credentialId = randomBytes(16);
   await cdp.send('WebAuthn.addCredential', {authenticatorId, credential:{credentialId:credentialId.toString('base64'),
@@ -29,28 +35,74 @@ async function routeApi(page, website, api, state) {
   const headers = {'access-control-allow-origin':website, 'access-control-allow-credentials':'true'};
   const preflight = route => route.fulfill({status:204, headers:{...headers,
     'access-control-allow-methods':'POST', 'access-control-allow-headers':'Content-Type'}});
-  await page.route(api + '/v1/packages', route => route.fulfill({headers, json:{packages:[]}}));
-  await page.route(api + '/v1/account', route => route.fulfill({headers, json:{organizations:[], packages:[]}}));
-  await page.route(api + '/v1/auth/session', route => route.fulfill({status:state.signedIn ? 200 : 401, headers,
-    json:{authenticated:state.signedIn, csrfToken}}));
-  await page.route(api + '/v1/auth/passkey/options', route => {
+  // A preflight gets its CORS answer; every other request on the path must be the POST `handle` answers.
+  const post = (path, handle) => page.route(api + path, route => {
     if (route.request().method() === 'OPTIONS') return preflight(route);
     assert.equal(route.request().method(), 'POST');
+    return handle(route);
+  });
+  const problem = (route, code, status) => route.fulfill({status, headers, contentType:'application/problem+json', body:JSON.stringify({code, status})});
+  await page.route(api + '/v1/packages', route => route.fulfill({headers, json:{packages:[]}}));
+  await page.route(api + '/v1/account', route => route.fulfill({headers, json:{organizations:[], packages:[]}}));
+  await page.route(api + '/v1/invitations', route => route.fulfill({headers, json:{invitations:[]}}));
+  await page.route(api + '/v1/auth/session', route => route.fulfill({headers,
+    json:state.signedIn ? {authenticated:true, csrfToken} : {authenticated:false}}));
+  await post('/v1/auth/passkey/options', route => {
     state.options++;
-    if (state.optionsStatus !== 200) return route.fulfill({status:state.optionsStatus, headers,
-      contentType:'application/problem+json', body:JSON.stringify({code:'auth.passkey-unavailable', status:state.optionsStatus})});
+    if (state.optionsStatus !== 200) return problem(route, 'auth.passkey-unavailable', state.optionsStatus);
     state.challenge = base64url(randomBytes(32));
     return route.fulfill({headers, json:{publicKey:{challenge:state.challenge, rpId:state.rpId,
       timeout:60000, userVerification:'required', allowCredentials:[]}}});
   });
-  await page.route(api + '/v1/auth/passkey/verify', route => {
-    if (route.request().method() === 'OPTIONS') return preflight(route);
-    assert.equal(route.request().method(), 'POST');
+  await post('/v1/auth/passkey/verify', route => {
     state.verified.push({challenge:state.challenge, credential:JSON.parse(route.request().postData())});
     if (state.verifyStatus === 204) { state.signedIn = true; return route.fulfill({status:204, headers}); }
-    return route.fulfill({status:state.verifyStatus, headers, contentType:'application/problem+json',
-      body:JSON.stringify({code:'auth.passkey-rejected', status:state.verifyStatus})});
+    return problem(route, 'auth.passkey-rejected', state.verifyStatus);
   });
+  // Enrolment for sign-in [PACKAGE-HOSTED-AUTH]: creation options, then the attestation to keep.
+  await post('/v1/auth/passkey/enrollment/options', route => {
+    state.enrolChallenge = base64url(randomBytes(32));
+    state.enrolHeaders.push(route.request().headers());
+    return route.fulfill({headers, json:{publicKey:{challenge:state.enrolChallenge, rp:{id:state.rpId, name:'Osprey packages'},
+      user:{id:base64url(Buffer.from('octocat')), name:'octocat', displayName:'octocat'}, pubKeyCredParams:[{type:'public-key', alg:-7}],
+      authenticatorSelection:{residentKey:'required', userVerification:'required'}, excludeCredentials:[], timeout:60000}}});
+  });
+  await post('/v1/auth/passkey/enrollment/verify', route => {
+    state.enrolled.push({challenge:state.enrolChallenge, credential:JSON.parse(route.request().postData())});
+    return state.enrolStatus === 204 ? route.fulfill({status:204, headers}) : problem(route, 'auth.passkey-rejected', state.enrolStatus);
+  });
+}
+
+// A signed-in person adds a sign-in passkey from their publishers page; the API receives Chromium's
+// attestation over its own challenge from the website origin, and a refusal or cancel says so.
+async function assertEnrols(page, state, website, cdp, authenticatorId) {
+  const add = page.getByRole('button', {name:'Add a passkey for sign-in'});
+  const section = page.locator('section', {has:page.getByRole('heading', {name:'Sign-in passkey'})});
+  await page.goto(website + '/publishers/mine/');
+  await add.click();
+  await section.getByText('Passkey added. Next time, sign in with it.', {exact:true}).waitFor();
+  assert.equal(state.enrolled.length, 1);
+  const {challenge, credential} = state.enrolled[0];
+  assert.equal(credential.type, 'public-key');
+  assert.equal(credential.id, credential.rawId);
+  for (const field of ['attestationObject', 'clientDataJSON']) assert.match(credential.response[field], /^[A-Za-z0-9_-]+$/u, field);
+  const client = JSON.parse(Buffer.from(credential.response.clientDataJSON, 'base64url').toString('utf8'));
+  assert.deepEqual([client.type, client.challenge, client.origin], ['webauthn.create', challenge, website]);
+  assert.equal(state.enrolHeaders.at(-1)['x-csrf-token'], csrfToken, 'enrolment is a CSRF-guarded mutation');
+  const {credentials} = await cdp.send('WebAuthn.getCredentials', {authenticatorId});
+  assert.ok(credentials.some(c => Buffer.from(c.credentialId, 'base64').toString('base64url') === credential.id), 'the authenticator holds the new passkey');
+  state.enrolStatus = 400;
+  await page.goto(website + '/publishers/mine/');
+  await add.click();
+  await section.getByText('Your passkey could not be added, or it is already added. Try again.', {exact:true}).waitFor();
+  await cdp.send('WebAuthn.setUserVerified', {authenticatorId, isUserVerified:false});
+  const before = state.enrolled.length;
+  await page.goto(website + '/publishers/mine/');
+  await add.click();
+  await section.getByText('The passkey step was cancelled or failed. Try again.', {exact:true}).waitFor();
+  assert.equal(state.enrolled.length, before, 'a refused ceremony never reaches the API');
+  await cdp.send('WebAuthn.setUserVerified', {authenticatorId, isUserVerified:true});
+  state.enrolStatus = 204;
 }
 
 function actions(page) {
@@ -104,61 +156,72 @@ async function assertSignedIn(page, state, website, credentialId) {
 
 async function checkPasskeySignIn({page, website, api, failures}) {
   const rpId = new URL(website).hostname;
-  const state = {rpId, signedIn:false, options:0, optionsStatus:200, verifyStatus:204, verified:[], challenge:''};
+  const state = {rpId, signedIn:false, options:0, optionsStatus:200, verifyStatus:204, verified:[], challenge:'',
+    enrolChallenge:'', enrolStatus:204, enrolled:[], enrolHeaders:[]};
   page.api = api;
   await routeApi(page, website, api, state);
   const {cdp, authenticatorId, credentialId} = await virtualAuthenticator(page, rpId);
-  // The auth screens [PACKAGE-HOSTED-AUTH]: signed out, the header offers Sign in and no release action;
-  // register and recover go through GitHub; signing in swaps the header to Release a package everywhere.
+  // The auth screens [PACKAGE-HOSTED-ROUTES-CONSOLE-NAV]: signed out, the header offers only Sign in;
+  // signing in swaps the header to Publishers, Packages, identity and Sign out everywhere.
   const bar = page.locator('.prose-desktop-nav');
   const signInLink = bar.getByRole('link', {name:'Sign in'});
-  const releaseLink = bar.getByRole('link', {name:'Release a package'});
+  const publishersLink = bar.getByRole('link', {name:'Publishers'});
+  const packagesLink = bar.getByRole('link', {name:'Packages'});
+  const navSignOut = bar.getByRole('button', {name:'Sign out'});
   for (const [screen, heading, action] of [['register', 'Create your account', 'Continue with GitHub'], ['recover', 'Lost your passkey?', 'Sign in with GitHub']]) {
     await page.goto(website + '/' + screen + '/');
     await page.getByRole('heading', {name:heading, level:1}).waitFor();
     assert.equal(await page.getByRole('link', {name:action}).getAttribute('href'), api + '/v1/auth/github/start');
     assert.equal(await signInLink.isVisible(), true);
-    assert.equal(await releaseLink.count(), 0, 'no release action while signed out');
-    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    assert.equal(await publishersLink.count(), 0, 'no Publishers link while signed out');
+    assert.equal(await packagesLink.count(), 0, 'no Packages link while signed out');
+    assert.equal(await navSignOut.count(), 0, 'no Sign out button while signed out');
+    assert.equal(await fitsViewport(page), true);
   }
   await page.goto(website + '/signin/');
   await page.getByRole('heading', {name:'Sign in', level:1}).waitFor();
   await assertHierarchy(page);
   const account = page.getByRole('navigation', {name:'Account'});
-  assert.deepEqual(await account.getByRole('link').evaluateAll(links => links.map(link => [link.textContent, link.getAttribute('href')])),
-    [['Create an account', '/register/'], ['Lost your passkey?', '/recover/']]);
+  assert.deepEqual(await linksOf(account), [['Create an account', '/register/'], ['Lost your passkey?', '/recover/']]);
   assert.equal(await signInLink.getAttribute('href'), '/signin/');
-  assert.equal(await releaseLink.count(), 0, 'no release action while signed out');
+  assert.equal(await publishersLink.count(), 0, 'no Publishers link while signed out');
   await assertSignedIn(page, state, website, credentialId);
-  assert.equal(await releaseLink.isVisible(), true);
+  assert.equal(await publishersLink.isVisible(), true);
+  assert.equal(await publishersLink.getAttribute('href'), '/publishers/mine/');
+  assert.equal(await packagesLink.isVisible(), true);
+  assert.equal(await packagesLink.getAttribute('href'), '/packages/mine/');
+  assert.equal(await navSignOut.isVisible(), true);
   assert.equal(await signInLink.count(), 0);
   await page.goto(website + '/register/');
-  await releaseLink.waitFor();
-  assert.equal(await signInLink.count(), 0, 'a signed-in browser keeps the release action on every page');
+  await publishersLink.waitFor();
+  assert.equal(await packagesLink.isVisible(), true);
+  assert.equal(await navSignOut.isVisible(), true);
+  assert.equal(await signInLink.count(), 0, 'a signed-in browser keeps Publishers and Packages on every page');
   state.signedIn = false;
   await page.goto(website + '/recover/');
   await signInLink.waitFor();
-  assert.equal(await releaseLink.count(), 0, 'an expired session takes the release action away');
-  await page.goto(website + '/release/');
+  assert.equal(await publishersLink.count(), 0, 'an expired session takes Publishers and Packages away');
+  await page.goto(website + '/packages/mine/');
   await assertHierarchy(page);
   for (const [optionsStatus, verifyStatus] of [[503, 204], [429, 204], [200, 400], [200, 401], [200, 503]]) {
     Object.assign(state, {optionsStatus, verifyStatus});
-    await page.goto(website + '/release/');
+    await page.goto(website + '/packages/mine/');
     await assertHierarchy(page);
     await assertFailsClosed(page, state, {...state});
   }
   Object.assign(state, {optionsStatus:200, verifyStatus:204});
   await cdp.send('WebAuthn.setUserVerified', {authenticatorId, isUserVerified:false});
   const verifiedBefore = state.verified.length;
-  await page.goto(website + '/release/');
+  await page.goto(website + '/packages/mine/');
   await assertFailsClosed(page, state, {...state});
   assert.equal(state.verified.length, verifiedBefore, 'a refused ceremony never reaches verify');
   await cdp.send('WebAuthn.setUserVerified', {authenticatorId, isUserVerified:true});
-  await page.goto(website + '/release/');
+  await page.goto(website + '/packages/mine/');
   await assertSignedIn(page, state, website, credentialId);
+  await assertEnrols(page, state, website, cdp, authenticatorId);
   state.signedIn = false;
   await page.addInitScript(() => { delete window.PublicKeyCredential; });
-  await page.goto(website + '/release/');
+  await page.goto(website + '/packages/mine/');
   const {passkey, github} = actions(page);
   await github.waitFor();
   assert.equal(await passkey.isVisible(), false, 'without WebAuthn the screen offers GitHub only');
@@ -166,4 +229,4 @@ async function checkPasskeySignIn({page, website, api, failures}) {
   await page.close();
 }
 
-module.exports = { checkHostedPasskey };
+module.exports = { checkHostedPasskey, authenticator };

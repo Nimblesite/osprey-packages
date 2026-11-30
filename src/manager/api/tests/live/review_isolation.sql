@@ -3,10 +3,10 @@
 SAVEPOINT two_publishers;
 RESET SESSION AUTHORIZATION;
 INSERT INTO principals VALUES (md5('bob')::uuid,'human','active',1,now());
-INSERT INTO auth_bindings VALUES (md5('bob-binding')::uuid,md5('bob')::uuid,'issuer','github','456',md5('bob-subject')::uuid,'active',now());
+INSERT INTO auth_bindings (id,principal_id,issuer,provider,provider_subject,auth_subject,state,verified_at) VALUES (md5('bob-binding')::uuid,md5('bob')::uuid,'issuer','github','456',md5('bob-subject')::uuid,'active',now());
 INSERT INTO browser_sessions (id,cookie_digest,binding_id,principal_id,credential_epoch,token_envelope,started_at,last_used_at)
 VALUES (md5('bob-session')::uuid,'sha256:'||repeat('b',64),md5('bob-binding')::uuid,md5('bob')::uuid,1,'sealed',now(),now());
-INSERT INTO organizations VALUES (md5('other')::uuid,'other','Other','active',1,now());
+INSERT INTO organizations (id,handle,display_name,state,governance_epoch,created_at) VALUES (md5('other')::uuid,'other','Other','active',1,now());
 INSERT INTO memberships VALUES (md5('other-member')::uuid,md5('other')::uuid,md5('bob')::uuid,'member','human','active',1,now());
 INSERT INTO packages VALUES (md5('other-pkg')::uuid,md5('other')::uuid,'one',md5('other-member')::uuid,'active','human',1,'active',now());
 INSERT INTO package_permissions VALUES (md5('other-grant')::uuid,md5('other')::uuid,md5('other-pkg')::uuid,md5('other-member')::uuid,

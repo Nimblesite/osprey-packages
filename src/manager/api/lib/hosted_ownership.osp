@@ -16,19 +16,14 @@ module HostedOwnership {
     export let badRequest = "ownership.request"
     export let refused = "ownership.refused"
 
-    fn document(body, count) = match Json::parse(body) {
-        Success { value } => match value {
-            Json::Obj { members } => if length(members) == count { Success { value: value } } else { Error { message: badRequest } }
-            _ => Error { message: badRequest }
-        }
-        Error => Error { message: badRequest }
-    }
-    fn displayName(name) = trim(name) == name && byteLength(name) >= 1 && byteLength(name) <= 128
+    fn document(body, count) = Json::objectOfSize(body, count, badRequest)
+    /// An organization's display name: trimmed, 1-128 bytes.
+    export fn displayNameOk(name) = trim(name) == name && byteLength(name) >= 1 && byteLength(name) <= 128
 
     fn organize(token, doc, operations: HostedReview::Operations) = {
         let slug = JsonRead::textOf(doc, "handle")
         let name = JsonRead::textOf(doc, "name")
-        if Names::scopeCode(slug) != "" || !displayName(name) { Error { message: badRequest } } else { operations.organize(token, slug, name) }
+        if Names::scopeCode(slug) != "" || !displayNameOk(name) { Error { message: badRequest } } else { operations.organize(token, slug, name) }
     }
 
     fn createPackage(token, org, doc, operations: HostedReview::Operations) = {
@@ -39,10 +34,10 @@ module HostedOwnership {
     fn pathPunctuation(b) = b == Bytes::dot || b == Bytes::underscore || b == Bytes::hyphen || b == Bytes::slash
     fn branchByte(b) = Bytes::isAlnum(b) || pathPunctuation(b)
     fn directoryByte(b) = Bytes::isLowerDigit(b) || pathPunctuation(b)
-    fn branchOk(branch) = byteLength(branch) >= 1 && byteLength(branch) <= 255 && branch != "HEAD" && !startsWith(branch, "-")
+    export fn branchOk(branch) = byteLength(branch) >= 1 && byteLength(branch) <= 255 && branch != "HEAD" && !startsWith(branch, "-")
     && !endsWith(branch, ".") && !contains(branch, "..") && Bytes::everyByte(branch, branchByte)
     && foldList(split(branch, "/") ?: [], true, fn(ok, part) => ok && part != "" && !startsWith(part, ".") && !endsWith(part, ".lock"))
-    fn subdirectoryOk(dir) = dir == "" || (byteLength(dir) <= 255 && !startsWith(dir, "/") && !endsWith(dir, "/") && !contains(dir, "//")
+    export fn subdirectoryOk(dir) = dir == "" || (byteLength(dir) <= 255 && !startsWith(dir, "/") && !endsWith(dir, "/") && !contains(dir, "//")
         && foldList(split(dir, "/") ?: [], true, fn(ok, part) => ok && part != "." && part != "..")
         && Bytes::everyByte(dir, directoryByte))
     fn positive(doc, key) = match JsonRead::field(doc, key) {
@@ -58,20 +53,25 @@ module HostedOwnership {
             else { operations.bind(token, pkg, repository, branch, dir) })
     }
 
-    fn release(token, pkg, doc, operations: HostedReview::Operations) = {
-        let commit = JsonRead::textOf(doc, "commit")
+    /// `request(token, pkg, source, epoch, ordinal)` once the member `key` passes `sourceOk` and both numbers are positive.
+    fn versioned(token, pkg, doc, key, sourceOk, request) = {
+        let source = JsonRead::textOf(doc, key)
         let epoch = positive(doc, "epoch")
         let ordinal = positive(doc, "ordinal")
-        if !Forge::commitOk(commit) || epoch == "" || ordinal == "" { Error { message: badRequest } }
-        else { operations.release(token, pkg, commit, epoch, ordinal) }
+        if !sourceOk(source) || epoch == "" || ordinal == "" { Error { message: badRequest } }
+        else { request(token, pkg, source, epoch, ordinal) }
     }
 
-    fn tail(rest) = match indexOf(rest, "/") {
-        Success { value } => drop(rest, value + 1)
-        Error => ""
+    /// A `ref` names a Git ref; otherwise `commit` must be a full commit hash.
+    fn releaseSource(token, pkg, doc, operations: HostedReview::Operations) = match Json::get(doc, "ref") {
+        Success => versioned(token, pkg, doc, "ref", HostedRepositories::refOk, operations.releaseRef)
+        Error => versioned(token, pkg, doc, "commit", Forge::commitOk, operations.release)
     }
-    fn packageAction(path) = tail(drop(path, byteLength(packages)))
-    fn packageId(path) = Bytes::before(drop(path, byteLength(packages)), "/")
+
+    /// `path` below `/v1/packages/`: the id segment, then any `/action`.
+    fn scoped(path) = drop(path, byteLength(packages))
+    fn packageId(path) = Bytes::before(scoped(path), "/")
+    fn packageAction(path) = drop(scoped(path), byteLength(packageId(path)) + 1)
 
     /// True for the ownership routes, which carry a JSON body and need the CSRF token.
     export fn owns(path) = path == organizations || (startsWith(path, organizations + "/") && endsWith(path, "/packages"))
@@ -80,7 +80,7 @@ module HostedOwnership {
     fn packageRoute(path, token, doc, operations) = {
         let pkg = packageId(path)
         if !Bytes::canonicalUuid(pkg) { Error { message: badRequest } }
-        else if packageAction(path) == "repository" { bind(token, pkg, doc, operations) } else { release(token, pkg, doc, operations) }
+        else if packageAction(path) == "repository" { bind(token, pkg, doc, operations) } else { releaseSource(token, pkg, doc, operations) }
     }
 
     /// The created id for `path` and `body`, or the request or ownership refusal.

@@ -1,0 +1,197 @@
+namespace registry_api_tests;
+import registry::Bytes
+import registry::Canonical
+import registry::Dsse
+import registry::Json
+import registry::Sha256
+import registry::WebAuthn
+import registry_api::PublisherSigning
+import registry_host::Host
+
+/// Publisher passkey routes [PACKAGE-PUBLISH] [PACKAGE-HOSTED-PUBLISH-FLOW] over a session routine fixture: creation
+/// options excluding the person's enrolled credentials, an enrolment whose attested key is the one presented, release
+/// options whose challenge commits to the exact nonce'd intent, an assertion the enrolled key verifies, the collector's
+/// independent check of a recorded signature, and the host's OpenSSL verification of a real P-256 signature.
+module SigningTests {
+    let origin = "https://packages.example.test"
+    let rpId = "packages.example.test"
+    let person = "octocat"
+    let intent = "44444444-4444-4444-8444-444444444444"
+    let row = "55555555-5555-4555-8555-555555555555"
+    let nonce = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    let refused = PublisherSigning::refused
+    let bad = PublisherSigning::badRequest
+    let challenges = PublisherSigning::releases + intent + PublisherSigning::challengesSuffix
+    let authorizations = PublisherSigning::releases + intent + PublisherSigning::authorizationsSuffix
+    let create = WebAuthn::createType
+    let get = WebAuthn::getType
+    /// A routine answer the routes refuse: not a row id.
+    let noRow = "not-a-row"
+    let payloadRoutine = "release_intent_payload"
+    let credentialText = "publisher-credential-1"
+    let userId = "Z2l0aHViOm9jdG9jYXQ"
+
+    // ---- WebAuthn fixture bytes ----
+
+    /// The P-256 point `x || y` the fixture key carries.
+    fn point() = Bytes::concatAll([Bytes::fromHex(repeat("01", 32) ?: ""), Bytes::fromHex(repeat("02", 32) ?: "")])
+    /// An uncompressed P-256 SubjectPublicKeyInfo, base64url, as a browser's `publicKey` carries it.
+    fn spki() = Dsse::base64Url(Bytes::concatAll([Bytes::fromHex("3059301306072a8648ce3d020106082a8648ce3d03010703420004"), point()]))
+    /// The CTAP2 canonical COSE_Key of the point `spki()` carries.
+    fn cose() = Bytes::concatAll([[165, 1, 2, 3, 38, 32, 1, 33, 88, 32], Bytes::fromHex(repeat("01", 32) ?: ""), [34, 88, 32],
+            Bytes::fromHex(repeat("02", 32) ?: "")])
+    fn credentialId() = Dsse::base64Url(Bytes::ofString(credentialText))
+
+    /// CTAP2 authenticator data for `rpId`: the RP ID hash, the flags, a zero 32-bit counter, then the attested
+    /// credential data (a zero AAGUID, the id length and id, the COSE key) for a creation ceremony.
+    fn authenticator(kind) = if kind == create {
+        Bytes::concatAll([Bytes::fromHex(Sha256::ofString(rpId)), [69, 0, 0, 0, 0], mapList(range(0, 16) |> toList, fn(_i) => 0),
+                [0, byteLength(credentialText)], Bytes::ofString(credentialText), cose()])
+    } else { Bytes::concatAll([Bytes::fromHex(Sha256::ofString(rpId)), [5, 0, 0, 0, 0]]) }
+
+    /// The client data of a `kind` ceremony answering `challenge` at the origin.
+    fn clientData(kind, challenge) = Dsse::base64Url(Bytes::ofString(
+            "{\"challenge\":\"${challenge}\",\"crossOrigin\":false,\"origin\":\"${origin}\",\"type\":\"${kind}\"}"))
+
+    /// One WebAuthn credential as the browser's `toJSON()` sends it, answering `challenge` with `der`.
+    fn credential(kind, challenge, der) = "{\"id\":\"${credentialId()}\",\"rawId\":\"${credentialId()}\",\"response\":{\"authenticatorData\":\"${Dsse::base64Url(authenticator(kind))}\",\"clientDataJSON\":\"${clientData(kind, challenge)}\",\"publicKey\":\"${spki()}\",\"signature\":\"${der}\"},\"type\":\"public-key\"}"
+
+    // ---- session routine fixture ----
+
+    /// The release intent the database states for `intent`, in canonical form.
+    let payload = "{\"branch\":\"main\",\"commit\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"epoch\":1,\"intent\":\"${intent}\",\"ordinal\":2,\"packageId\":\"22222222-2222-4222-8222-222222222222\",\"repositoryId\":\"4242\",\"subdirectory\":\"packages/net\"}"
+    /// The same intent once the API's nonce is bound into it.
+    let nonced = "{\"branch\":\"main\",\"commit\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"epoch\":1,\"intent\":\"${intent}\",\"nonce\":\"${nonce}\",\"ordinal\":2,\"packageId\":\"22222222-2222-4222-8222-222222222222\",\"repositoryId\":\"4242\",\"subdirectory\":\"packages/net\"}"
+
+    /// Every routine the routes need, answered as the session would: the enrolled ids, the intent, the key, the row.
+    fn session(routine) = if routine == "publisher_credential_ids" { Success { value: "[\"${credentialId()}\"]" } }
+    else if routine == payloadRoutine { Success { value: payload } }
+    else if routine == "publisher_credential_key" { Success { value: spki() } }
+    else if listContains(["issue_webauthn_challenge", "enroll_publisher_credential", "authorize_release"], routine) { Success { value: row } }
+    else { Error { message: "fixture.unexpected-routine" } }
+
+    /// The session with `routine` answering `answer` instead.
+    fn answered(routine, answer) = fn(name) => if name == routine { answer } else { session(name) }
+
+    /// A signer over the session `routine` answers, whose host verifier answers `accepted`.
+    fn signer(routine, accepted) = PublisherSigning::Signer { origin: origin, rpId: rpId, person: person,
+        call: fn(name, _casts, _values) => routine(name), nonce: fn() => nonce, verify: fn(_key, _data, _sig) => accepted }
+
+    fn standard() = signer(session, true)
+    fn route(s, path, body) = Fixture::code(PublisherSigning::route(s, path, body))
+    fn reply(s, path, body) = PublisherSigning::route(s, path, body) ?: ""
+
+    /// The challenge over the nonce'd intent: what the release options and a recorded assertion must commit to.
+    fn challenge() = WebAuthn::intentChallenge(nonced) ?: ""
+
+    fn creation() = {
+        let s = standard()
+        let ids = answered("publisher_credential_ids", Success { value: "not-json" })
+        let unissued = answered("issue_webauthn_challenge", Success { value: noRow })
+        checkAll("creation options name the site, the person and every enrolled credential to exclude", [
+                reply(s, PublisherSigning::enrollmentChallenges, "{}") == "{\"publicKey\":{\"attestation\":\"none\",\"authenticatorSelection\":{\"residentKey\":\"preferred\",\"userVerification\":\"required\"},\"challenge\":\"${nonce}\",\"excludeCredentials\":[{\"id\":\"${credentialId()}\",\"type\":\"public-key\"}],\"pubKeyCredParams\":[{\"alg\":-7,\"type\":\"public-key\"}],\"rp\":{\"id\":\"${rpId}\",\"name\":\"Osprey packages\"},\"timeout\":300000,\"user\":{\"displayName\":\"octocat\",\"id\":\"${userId}\",\"name\":\"octocat\"}}}",
+                route(s, PublisherSigning::enrollmentChallenges, "[]") == bad,
+                route(s, PublisherSigning::enrollmentChallenges, "{\"extra\":1}") == bad,
+                route(s, PublisherSigning::enrollmentChallenges, "not-json") == bad,
+                route(signer(ids, true), PublisherSigning::enrollmentChallenges, "{}") == refused,
+                route(signer(unissued, true), PublisherSigning::enrollmentChallenges, "{}") == refused,
+                PublisherSigning::rpIdOf(origin) == rpId
+        ])
+    }
+
+    fn enrolment() = {
+        let body = credential(create, nonce, "")
+        let unrecorded = signer(answered("enroll_publisher_credential", Success { value: noRow }), true)
+        checkAll("an enrolment keeps the credential whose attested key is the one presented", [
+                reply(standard(), PublisherSigning::enrollments, body) == "{\"id\":\"${row}\"}",
+                route(standard(), PublisherSigning::enrollments, "{}") == bad,
+                route(standard(), PublisherSigning::enrollments, "[]") == bad,
+                route(standard(), PublisherSigning::enrollments, credential(get, nonce, "")) == refused,
+                route(standard(), PublisherSigning::enrollments, credential(create, nonce + "A", "")) == refused,
+                route(unrecorded, PublisherSigning::enrollments, body) == refused
+        ])
+    }
+
+    fn releaseOptions() = {
+        let expected = "{\"intent\":${nonced},\"publicKey\":{\"allowCredentials\":[{\"id\":\"${credentialId()}\",\"type\":\"public-key\"}],\"challenge\":\"${challenge()}\",\"rpId\":\"${rpId}\",\"timeout\":300000,\"userVerification\":\"required\"}}"
+        let array = answered(payloadRoutine, Success { value: "[1]" })
+        let unparsable = answered(payloadRoutine, Success { value: "not-json" })
+        let unstated = answered(payloadRoutine, Success { value: "" })
+        checkAll("release options commit the challenge to the exact nonce'd intent, shown beside them", [
+                reply(standard(), challenges, "{}") == expected,
+                byteLength(challenge()) == 43 && !contains(expected, "\"challenge\":\"${nonce}\""),
+                route(standard(), challenges, "{}") == "",
+                route(standard(), challenges, "{\"extra\":1}") == bad,
+                isEmpty(filterList([array, unparsable, unstated], fn(session) => route(signer(session, true), challenges, "{}") != refused)),
+                route(standard(), PublisherSigning::releases + noRow + PublisherSigning::challengesSuffix, "{}") == bad
+        ])
+    }
+
+    fn assertion() = {
+        let body = credential(get, challenge(), "c2lnbmF0dXJl")
+        let unsigned = signer(session, false)
+        let noKey = signer(answered("publisher_credential_key", Success { value: "" }), true)
+        let unrecorded = signer(answered("authorize_release", Success { value: noRow }), true)
+        checkAll("an assertion is recorded only when the enrolled key verifies it over the ceremony", [
+                reply(standard(), authorizations, body) == "{\"id\":\"${row}\"}",
+                isEmpty(filterList([unsigned, noKey, unrecorded], fn(s) => route(s, authorizations, body) != refused)),
+                route(standard(), authorizations, credential(create, challenge(), "c2lnbmF0dXJl")) == refused,
+                route(standard(), authorizations, "[]") == bad
+        ])
+    }
+
+    /// `text` as a JSON string literal.
+    fn quoted(text) = Canonical::serialize(Json::str(text)) ?: "\"\""
+
+    /// The recorded signature the collector checks: the intent, the ceremony, the enrolled key and the nonce'd payload.
+    fn recorded(signed) = "{\"authenticatorData\":\"${Dsse::base64Url(authenticator(get))}\",\"branch\":\"main\",\"challenge\":\"${challenge()}\",\"clientDataJSON\":\"${clientData(get, challenge())}\",\"commit\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"epoch\":\"1\",\"id\":\"${intent}\",\"ordinal\":\"2\",\"packageId\":\"22222222-2222-4222-8222-222222222222\",\"publicKey\":\"${spki()}\",\"repositoryId\":\"4242\",\"signature\":\"c2lnbmF0dXJl\",\"signed\":${quoted(signed)},\"subdirectory\":\"packages/net\"}"
+
+    /// The collector's code for the recorded `doc` (JSON text) under the host verifier `verify`.
+    fn checked(verify, doc) = Fixture::code(PublisherSigning::signedIntent(origin, verify, Json::parse(doc) ?: Json::Null))
+
+    fn trusted(doc) = checked(fn(_key, _data, _sig) => true, doc)
+    fn altered(from, to) = replace(recorded(nonced), from, to) ?: ""
+
+    fn collectorCheck() = checkAll("the collector accepts a recorded signature only over exactly its intent and ceremony", [
+            trusted(recorded(nonced)) == "",
+            checked(fn(_key, _data, _sig) => false, recorded(nonced)) == refused,
+            startsWith(trusted(recorded("not-json")), "json."),
+            isEmpty(filterList([recorded(payload), recorded("[1]"), altered("\"epoch\":\"1\"", "\"epoch\":\"2\""),
+                        altered("\"id\":\"${intent}\"", "\"id\":\"${row}\""), altered("\"challenge\":\"${challenge()}\"", "\"challenge\":\"${nonce}\"")],
+                    fn(doc) => trusted(doc) != refused))
+    ])
+
+    /// A fresh P-256 key signs `hello`; the host verifier answers through OpenSSL over the public key and the signature.
+    fn signedByOpenssl() = perform Host::Process.run("d=$(mktemp -d) && openssl ecparam -name prime256v1 -genkey -noout -out $d/k && printf %s hello > $d/m"
+        + " && openssl dgst -sha256 -sign $d/k -out $d/s $d/m && openssl pkey -in $d/k -pubout -outform DER | base64 | tr '+/' '-_' | tr -d '=\n'"
+        + " && printf ' ' && base64 < $d/s | tr '+/' '-_' | tr -d '=\n'; rm -rf $d")
+
+    fn verifier() = match split(trim(signedByOpenssl().stdout), " ") {
+        Success { value } => match listGet(value, 0) {
+            Success { key } => match listGet(value, 1) {
+                Success { der } => {
+                    let hello = Bytes::ofString("hello")
+                    checkAll("the host verifies a real P-256 signature and nothing malformed", [
+                            PublisherSigning::openssl(key, hello, der),
+                            !PublisherSigning::openssl(key, Bytes::ofString("hellp"), der), !PublisherSigning::openssl(key, hello, der + "A"),
+                            !PublisherSigning::openssl("", hello, der), !PublisherSigning::openssl(key, hello, ""),
+                            !PublisherSigning::openssl("not*base64*", hello, der), !PublisherSigning::openssl(key, hello, "not*base64*"),
+                            !PublisherSigning::openssl(spki(), hello, der)
+                    ])
+                }
+                Error => check("P-256 signature fixture", "present", "absent")
+            }
+            Error => check("P-256 key fixture", "present", "absent")
+        }
+        Error => check("OpenSSL fixture output", "key and signature", "unseparated")
+    }
+
+    export fn run() = {
+        test("publisher passkey: creation options", creation)
+        test("publisher passkey: enrolment", enrolment)
+        test("publisher passkey: release options", releaseOptions)
+        test("publisher passkey: assertion", assertion)
+        test("publisher passkey: the collector's recorded signature check", collectorCheck)
+        test("publisher passkey: host OpenSSL verification", verifier)
+    }
+}

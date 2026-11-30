@@ -1,0 +1,191 @@
+namespace registry_api_tests;
+import registry::Bundle
+import registry::Bytes
+import registry::Catalog
+import registry::Digests
+import registry::Release
+import registry::ReleaseFiles
+import registry::Sha256
+import registry_api::HostedLogin
+import registry_api::HostedPublishers
+import registry_api::HostedRepositories
+import registry_api::HostedService
+import registry_api::HostedSource
+import registry_api::Supabase
+
+/// Public ingress replies beyond the live listener [PACKAGE-HOSTED-ROUTES-CATALOG] [PACKAGE-HOSTED-AUTH], each through
+/// `HostedService::publicRequest` itself: a listed release's metadata, source download and license, the publisher
+/// console's refusals, logout, and a refused passkey enrolment.
+module ReleaseHttpTests {
+    let origin = EdgeResponseTests::origin
+    let token = ReviewHttpTests::token
+    /// A well-formed token whose session the store cannot verify.
+    let revoked = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+    let publisher = "11111111-1111-4111-8111-111111111111"
+    let immutable = "Cache-Control: public, max-age=31536000, immutable\r\n"
+    let attachment = "Content-Disposition: attachment; filename=\"osprey-source.json\"\r\n"
+    let expired = "Set-Cookie: " + HostedLogin::expiredSessionCookie + "\r\n"
+    let logoutPath = "/v1/auth/logout"
+    let enrollment = "/v1/auth/passkey/enrollment/"
+    let verifyPath = "/v1/auth/passkey/verify"
+    let orgPath = "/v1/organizations/" + ReviewHttpTests::org
+    /// A listed release whose bytes the mount cannot read.
+    let unlisted = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    let manifest = "[project]\nname = \"one\"\nsource_roots = [\"src\"]\n[package]\nname = \"@team/one\"\nlicense = \"MIT\"\nsummary = \"Fixture\"\nkeywords = [\"test\"]\n"
+    let json = "application/json"
+    let problem = "application/problem+json"
+    let unavailable = HostedLogin::unavailable
+    /// No session routine: every probe is unavailable.
+    fn noSession(_method, _token) = unavailable()
+    let unknownRelease = "catalog.unknown-release"
+    let notReady = "registry.not-ready"
+    let settingsLabel = "hosted settings"
+    let other = "fixture.other"
+
+    /// The fixture release `@team/one` 1.1: a manifest, one program and a license document.
+    fn fixture() = ReleaseFiles::assemble("@team/one/1.1", [
+            Release::File { relPath: "osprey.toml", content: manifest },
+            Release::File { relPath: "src/main.osp", content: "fn main() = 1\n" },
+            Release::File { relPath: "LICENSE", content: "MIT License\n" }])
+
+    fn pin(served) = Release::digestOf(served)
+
+    /// The projection entry of one release of `@team/one`.
+    fn entry(digest, epoch, ordinal) = "{\"digest\":\"${digest}\",\"epoch\":${epoch},\"licenseExpression\":\"MIT\",\"notices\":[],\"ordinal\":${ordinal},\"publisherId\":\"${publisher}\",\"publisherName\":\"Fixture\"}"
+
+    /// The projection listing `served` beside the `unlisted` release.
+    fn projection(served) = "{\"packages\":[{\"key\":\"@team/one\",\"keywords\":[\"test\"],\"releases\":[${entry(pin(served), served.id.epoch, served.id.ordinal)},${entry(unlisted, served.id.epoch, served.id.ordinal + 1)}],\"summary\":\"Fixture\",\"warnings\":[]}]}"
+
+    /// The mounted source: `served`'s bundle for its own digest, nothing for any other.
+    fn mounted(served) = fn(digest) => if digest == pin(served) { Bundle::encode(served) } else { Error { message: "fixture.unmounted" } }
+
+    /// One request through the public ingress over the fixture edge: `catalog` and `source` serve the catalog,
+    /// `passkeys`, `session` and `reviews` answer the private routes; no identity is configured.
+    fn request(policy, catalog, source, passkeys, session, reviews, verb, path, headers, body) = HostedRepositories::closed()(fn() =>
+        HostedService::publicRequest(policy, "", verb, path, EdgeResponseTests::edge + headers, body, catalog, source,
+            unavailable, fn(_path, _headers) => unavailable(), session, passkeys, reviews))
+
+    /// A request over the empty catalog and no mount: `passkeys`, `session` and `reviews` answer the private routes.
+    fn plain(policy, passkeys, session, reviews, verb, path, headers, body) = request(policy, fn() => Success { value: "{\"packages\":[]}" },
+        fn(_digest) => Error { message: "fixture.unmounted" }, passkeys, session, reviews, verb, path, headers, body)
+
+    /// `status|content-type|body` of one reply.
+    fn line(response) = "${response.status}|${response.contentType}|${response.partialBody}"
+    fn problemLine(status, code) = "${status}|${problem}|{\"code\":\"${code}\",\"status\":${status}}"
+
+    /// The session probe: the fixture token is live, `revoked` is refused, anything else is unavailable.
+    fn probed(_method, probed) = if probed == token { Success { value: HostedLogin::csrfToken(token) } }
+    else if probed == revoked { Error { message: HostedLogin::sessionRequired } } else { unavailable() }
+
+    /// The reviews whose publisher console routine refuses with `code`.
+    fn refusing(code) = {
+        let base = ReviewHttpTests::operations()
+        base { publishers: fn(_token, _routine, _casts, _values) => Error { message: code } }
+    }
+
+    /// The strong ETag of `body`, as the anonymous cache answers it.
+    fn etagOf(body) = "\"${Digests::format(Sha256::digest(Bytes::ofString(body)))}\""
+
+    fn releaseReplies(policy, served) = {
+        let path = HostedSource::prefix + pin(served)
+        let get = fn(headers, suffix) => request(policy, fn() => Success { value: projection(served) }, mounted(served), HostedLogin::noPasskeys(),
+            noSession, ReviewHttpTests::operations(), "GET", path + suffix, headers, "")
+        let metadata = get("", "")
+        let download = get("", HostedSource::attachmentSuffix)
+        let license = get("", HostedSource::licenseSuffix)
+        let etag = etagOf(Catalog::releaseJson(served) ?: "")
+        let private = get("\r\nCookie: __Host-registry=opaque", "")
+        let notModified = get("\r\nIf-None-Match: " + etag, "")
+        checkAll("a listed release serves its metadata, source download and license immutably, and nothing else", [
+                line(metadata) == "200|${json}|" + (Catalog::releaseJson(served) ?: ""),
+                contains(metadata.headers, immutable) && contains(metadata.headers, "ETag: ${etag}\r\n"),
+                line(download) == "200|${json}|" + (Bundle::encode(served) ?: ""), contains(download.headers, attachment) && contains(download.headers, immutable),
+                line(license) == "200|text/plain; charset=utf-8|LICENSE\n\nMIT License\n", contains(license.headers, immutable),
+                line(get("", "/other")) == problemLine(404, unknownRelease),
+                line(notModified) == "304|${json}|" && contains(notModified.headers, immutable),
+                line(private) == "200|${json}|" + (Catalog::releaseJson(served) ?: ""), !contains(private.headers, "ETag:")
+        ])
+    }
+
+    /// The same mount's answers for the release it cannot read and for digests that are not digests.
+    fn unreadable(policy, served) = {
+        let catalog = fn() => Success { value: projection(served) }
+        let read = fn(target) => request(policy, catalog, mounted(served), HostedLogin::noPasskeys(), noSession, ReviewHttpTests::operations(), "GET", target, "", "")
+        let listed = HostedSource::prefix + unlisted
+        let malformed = HostedSource::prefix + "sha256:zz"
+        checkAll("a listed release the mount cannot read is an outage; a malformed digest is unknown", [
+                isEmpty(filterList(["", HostedSource::attachmentSuffix, HostedSource::licenseSuffix], fn(suffix) => line(read(listed + suffix)) != problemLine(503, notReady))),
+                isEmpty(filterList(["", HostedSource::attachmentSuffix], fn(suffix) => line(read(malformed + suffix)) != problemLine(404, unknownRelease)))
+        ])
+    }
+
+    let settings = "{\"apiHost\":\"api.example.test\",\"websiteOrigin\":\"https://packages.example.test\",\"edgeSecret\":\"test-only-secret-with-at-least-32-bytes\"}"
+
+    fn releases() = constructed(HostedService::config(settings), settingsLabel, fn(policy) =>
+        match fixture() {
+            Error { message } => check("fixture release", "assembled", message)
+            Success { value } => {
+                releaseReplies(policy, value)
+                unreadable(policy, value)
+            }
+    })
+
+    /// `GET orgPath` behind the browser cookie, with `reviews` answering the console.
+    fn consoleRead(policy, reviews) = plain(policy, HostedLogin::noPasskeys(), noSession, reviews, "GET", orgPath, origin + "\r\nCookie: __Host-registry=" + token, "")
+
+    fn consoleRefusals(policy) = {
+        let refused = fn(code, status) => line(consoleRead(policy, refusing(code))) == problemLine(status, code)
+        let malformed = plain(policy, HostedLogin::noPasskeys(), noSession, ReviewHttpTests::operations(), "GET", "/v1/organizations/not-a-uuid",
+            origin + "\r\nCookie: __Host-registry=" + token, "")
+        checkAll("the publisher console refuses a malformed route, a missing or forbidden target, a conflict, a signed-out browser and an outage", [
+                line(malformed) == problemLine(400, HostedPublishers::badRequest),
+                refused(HostedPublishers::badRequest, 400), refused(HostedPublishers::missing, 404), refused(HostedPublishers::denied, 403),
+                refused(HostedPublishers::conflict, 409), refused(HostedPublishers::lastCustodian, 409),
+                line(consoleRead(policy, refusing(HostedLogin::sessionRequired))) == problemLine(401, HostedLogin::sessionRequired),
+                line(consoleRead(policy, refusing(other))) == problemLine(503, notReady)
+        ])
+    }
+
+    fn logout(policy) = {
+        let signed = origin + "\r\nCookie: __Host-registry=${token}\r\nX-Csrf-Token: ${HostedLogin::csrfToken(token)}"
+        let stale = origin + "\r\nCookie: __Host-registry=${revoked}\r\nX-Csrf-Token: ${HostedLogin::csrfToken(revoked)}"
+        let post = fn(headers, body) => plain(policy, HostedLogin::noPasskeys(), probed, ReviewHttpTests::operations(), "POST", logoutPath, headers, body)
+        checkAll("logout expires the session cookie with or without a live session, behind the origin and CSRF chain", [
+                line(post("", "")) == problemLine(403, "req.origin-required"),
+                line(post(origin, "")) == "204|text/plain|" && contains(post(origin, "").headers, expired),
+                line(post(origin + "\r\nCookie: __Host-registry=${token}", "")) == problemLine(403, "req.csrf-missing"),
+                line(post(signed, "")) == "204|text/plain|" && contains(post(signed, "").headers, expired),
+                line(post(stale, "")) == problemLine(503, notReady),
+                line(post(signed, "x")) == problemLine(400, "req.logout-body")
+        ])
+    }
+
+    /// A passkey provider refusing every ceremony with `code`.
+    fn refusingPasskeys(code) = HostedLogin::Passkeys { options: unavailable, verify: fn(_challenge, _body) => Error { message: code },
+        enroll: fn(_token) => Error { message: code }, enrolled: fn(_token, _challenge, _body) => Error { message: code } }
+    let expiredPasskey = "Set-Cookie: " + HostedLogin::expiredPasskeyCookie + "\r\n"
+
+    fn enrollmentRefusals(policy) = {
+        let signed = origin + "\r\nCookie: __Host-registry=${token}\r\nX-Csrf-Token: ${HostedLogin::csrfToken(token)}"
+        let options = fn(code) => plain(policy, refusingPasskeys(code), noSession, ReviewHttpTests::operations(), "POST", enrollment + "options", signed, "{}")
+        let verify = fn(code) => plain(policy, refusingPasskeys(code), noSession, ReviewHttpTests::operations(), "POST", verifyPath, origin, "{}")
+        checkAll("a refused enrolment or sign-in answers its reason once, expiring the challenge cookie", [
+                line(options(Supabase::passkeyRejected)) == problemLine(400, Supabase::passkeyRejected),
+                line(options(HostedLogin::sessionRequired)) == problemLine(401, HostedLogin::sessionRequired),
+                line(options(other)) == problemLine(503, Supabase::passkeyUnavailable),
+                line(verify(Supabase::passkeyRejected)) == problemLine(401, Supabase::passkeyRejected),
+                contains(verify(Supabase::passkeyRejected).headers, expiredPasskey),
+                line(verify(other)) == problemLine(503, notReady),
+                contains(verify(other).headers, expiredPasskey)
+        ])
+    }
+
+    fn configured(check) = constructed(HostedService::config(settings), settingsLabel, check)
+
+    export fn run() = {
+        test("hosted releases: metadata, download, license and unreadable bytes over the public request", releases)
+        test("hosted console: refusals over the public request", fn() => configured(consoleRefusals))
+        test("hosted logout: over the public request", fn() => configured(logout))
+        test("hosted passkeys: refused enrolment and sign-in over the public request", fn() => configured(enrollmentRefusals))
+    }
+}

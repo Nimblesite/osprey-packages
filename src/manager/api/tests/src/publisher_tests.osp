@@ -1,0 +1,116 @@
+namespace registry_api_tests;
+import registry_api::HostedPublishers
+import registry_api::HostedService
+import registry_api::HostedLogin
+
+/// Publisher route validation and browser admission [PACKAGE-HOSTED-ROUTES-CONSOLE-PUBLISHERS].
+module PublisherTests {
+    let org = "11111111-1111-4111-8111-111111111111"
+    let pkg = "22222222-2222-4222-8222-222222222222"
+    let member = "33333333-3333-4333-8333-333333333333"
+    let grant = "44444444-4444-4444-8444-444444444444"
+    let invitation = "55555555-5555-4555-8555-555555555555"
+    let token = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    let orgPath = "/v1/organizations/" + org
+    let permissions = orgPath + "/packages/" + pkg + "/permissions"
+    let noItems = "{\"items\":[]}"
+    let invitationsPath = "/invitations"
+    let renewal = permissions + "/" + grant + "/renew"
+    let expiry = "2030-01-01T00:00:00Z"
+
+    fn call(_token, routine, _casts, values) = if routine == "organization_details" {
+        Success { value: "{\"id\":\"${org}\",\"members\":[]}" }
+    } else if listContains(["pending_invitations", "package_permission_list"], routine) {
+        Success { value: noItems }
+    } else if routine == "invite_member" && structuralEquals(values, [org, "octocat"]) {
+        Success { value: invitation }
+    } else if routine == "renew_package_permission" && (structuralEquals(values, [org, pkg, grant, expiry]) || structuralEquals(values, [org, pkg, grant, ""])) {
+        Success { value: pkg }
+    } else { Success { value: member } }
+
+    fn route(method, path, body) = HostedPublishers::route(method, path, token, body, call)
+    fn code(method, path, body) = Fixture::code(route(method, path, body))
+
+    /// Whether routing every body in `bodies` to `path` with `method` answers `expected`.
+    fn routed(method, path, bodies, expected) = isEmpty(filterList(bodies, fn(body) => code(method, path, body) != expected))
+
+    fn malformed() = {
+        let patch = orgPath
+        let invite = patch + invitationsPath
+        let role = patch + "/memberships/" + member + "/role"
+        let bad = HostedPublishers::badRequest
+        checkAll("publisher routes reject malformed identifiers and exact request bodies", [
+                routed("GET", "/v1/organizations/not-a-uuid", [""], bad),
+                routed("PATCH", patch, ["not-json", "[]", "\"text\"", "3", "null", "{\"name\":\"Atlas\",\"handle\":\"other\"}", "{\"name\":\"\"}",
+                        "{\"description\":\"" + (repeat("x", 513) ?: "") + "\"}", "{}"], bad),
+                routed("POST", invite, ["not-json", "[]", "{\"githubLogin\":\"bad_login\"}", "{\"githubLogin\":\"octocat\",\"role\":\"custodian\"}"], bad),
+                routed("POST", "/v1/invitations/" + invitation + "/accept", ["{}"], bad),
+                routed("POST", role, ["not-json", "[]", "{\"role\":\"admin\"}", "{\"role\":\"member\",\"handle\":\"x\"}"], bad),
+                code("POST", permissions, "{\"membershipId\":\"${member}\",\"permission\":\"publish-release\"}") == "",
+                routed("POST", permissions, ["not-json", "[]", "{\"membershipId\":\"${member}\"}",
+                        "{\"membershipId\":\"${member}\",\"permission\":\"publish-release\",\"expiresAt\":null,\"extra\":1}",
+                        "{\"membershipId\":\"${member}\",\"permission\":\"yank-release\"}",
+                        "{\"membershipId\":\"${member}\",\"permission\":\"publish-release\",\"expiresAt\":\"tomorrow\"}",
+                        "{\"membershipId\":\"${member}\",\"permission\":\"publish-release\",\"expiresAt\":null}"], bad),
+                routed("POST", renewal, ["{\"expiresAt\":\"tomorrow\"}", "{\"expiresAt\":null}", "{\"expiresAt\":\"${expiry}\",\"permission\":\"publish-release\"}", "[]", "not json"], bad),
+                routed("POST", permissions + "/" + grant + "/extend", ["{}"], bad),
+                routed("POST", permissions + "/not-a-uuid/renew", ["{}"], bad)
+        ])
+        expiries()
+    }
+
+    /// The permission grant's code with the RFC 3339 `stamp` as its expiry.
+    fn expiryCode(stamp) = code("POST", permissions, "{\"membershipId\":\"${member}\",\"permission\":\"publish-release\",\"expiresAt\":\"${stamp}\"}")
+
+    /// Real instants, leap days and fractions are kept; impossible calendar fields and other shapes are refused.
+    fn expiries() = checkAll("package permission expiry accepts only a real calendar instant in RFC 3339 shape", [
+            expiryCode("2026-11-29T10:00:00Z") == "", expiryCode("2028-02-29T10:00:00Z") == "", expiryCode("2000-02-29T00:00:00Z") == "",
+            expiryCode("2400-02-29T23:59:59Z") == "", expiryCode("2026-11-29T10:00:00.5Z") == "", expiryCode("2026-11-29T10:00:00.123456789Z") == "",
+            isEmpty(filterList(["2027-02-29T00:00:00Z", "1900-02-29T00:00:00Z", "2100-02-29T00:00:00Z", "2026-13-01T00:00:00Z", "2026-00-10T00:00:00Z",
+                        "2026-01-00T00:00:00Z", "2026-01-32T00:00:00Z", "2026-04-31T00:00:00Z", "1969-12-31T23:59:59Z", "2026-01-01T24:00:00Z",
+                        "2026-01-01T23:60:00Z", "2026-01-01T23:59:60Z", "2026-11-29 10:00:00Z", "2026-11-29T10:00:00", "2026-11-29T10:00:00.5",
+                        "2026-11-29T10:00:00,5Z", "2026-11-29T10:00:00.5aZ", "12026-11-29T10:00:00Z", "2026-11-29T10:00:0OZ"],
+                    fn(stamp) => expiryCode(stamp) != HostedPublishers::badRequest))
+    ])
+
+    fn routes() = {
+        let accepted = "/v1/invitations/" + invitation + "/accept"
+        checkAll("publisher routes bind typed commands and preserve response documents", [
+                (route("GET", orgPath, "") ?: "") == "{\"id\":\"${org}\",\"members\":[]}",
+                (route("POST", orgPath + invitationsPath, "{\"githubLogin\":\"octocat\"}") ?: "") == "{\"id\":\"${invitation}\"}",
+                (route("POST", accepted, "") ?: "") == "{\"id\":\"${member}\"}",
+                (route("POST", orgPath + "/memberships/" + member + "/role", "{\"role\":\"custodian\"}") ?: "") == "{\"id\":\"${member}\"}",
+                (route("POST", permissions + "/" + grant + "/revoke", "") ?: "") == "{\"id\":\"${member}\"}",
+                (route("POST", renewal, "{\"expiresAt\":\"${expiry}\"}") ?: "") == "{\"id\":\"${pkg}\"}",
+                (route("POST", renewal, "{}") ?: "") == "{\"id\":\"${pkg}\"}",
+                (route("GET", "/v1/invitations", "") ?: "") == noItems,
+                (route("GET", permissions, "") ?: "") == noItems,
+                code("PATCH", orgPath, "{\"name\":\"Atlas\",\"description\":\"Tools\"}") == ""
+        ])
+    }
+
+    let cookie = EdgeResponseTests::origin + "\r\nCookie: __Host-registry=" + token
+    fn auth() = cookie + "\r\nX-Csrf-Token: " + HostedLogin::csrfToken(token)
+
+    fn exchange(policy, method, path, headers, body) = EdgeResponseTests::exchange(policy, method, path, headers, body, HostedLogin::unavailable)
+
+    fn admission(policy) = {
+        let body = "{\"githubLogin\":\"octocat\"}"
+        let write = fn(headers) => exchange(policy, "POST", orgPath + invitationsPath, headers, body)
+        let patched = exchange(policy, "PATCH", orgPath, auth() + "\r\nContent-Type: application/json", "{\"name\":\"Atlas\"}")
+        let read = exchange(policy, "GET", orgPath, cookie, "")
+        check("publisher mutation without session", 401, write(EdgeResponseTests::origin).status)
+        check("publisher mutation without CSRF", 403, write(cookie).status)
+        check("publisher invitation", 201, write(auth() + "\r\nContent-Type: application/json").status)
+        check("publisher edit", 200, patched.status)
+        check("publisher member read", 200, read.status)
+        check("publisher read without session", 401, exchange(policy, "GET", orgPath, "", "").status)
+    }
+
+    export fn run() = {
+        test("publisher route malformed bodies", malformed)
+        test("publisher typed routes", routes)
+        constructed(HostedService::config("{\"apiHost\":\"api.example.test\",\"websiteOrigin\":\"https://packages.example.test\",\"edgeSecret\":\"test-only-secret-with-at-least-32-bytes\"}"),
+            "publisher ingress settings", admission)
+    }
+}

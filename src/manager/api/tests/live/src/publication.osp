@@ -18,7 +18,7 @@ import registry_api::Forge
 module Publication {
     let accountListing = "registry.account_listing()"
     let commit = "0123456789abcdef0123456789abcdef01234567"
-    let manifest = "[project]\nname = \"net\"\nsource_roots = [\"src\"]\n[package]\nname = \"@atlas/net\"\nlicense = \"MIT\"\nsummary = \"HTTP tools\"\nkeywords = [\"http\", \"web\"]\n"
+    export let manifest = "[project]\nname = \"net\"\nsource_roots = [\"src\"]\n[package]\nname = \"@atlas/net\"\nlicense = \"MIT\"\nsummary = \"HTTP tools\"\nkeywords = [\"http\", \"web\"]\n"
     fn files() = [
         Release::File { relPath: "osprey.toml", content: manifest },
         Release::File { relPath: "NOTICE.md", content: "Atlas attribution.\n" },
@@ -38,6 +38,7 @@ module Publication {
         query script => registry_host::Database::completed(CatalogWriter::piped("registry_publication_collector", script), "fixture.pg")
         dispatch id => if online && Ownership::answers("SELECT count(*) FROM registry.review_submissions WHERE id='${id}'", "1") { Success { value: id } } else { Error { message: "fixture.scan-dispatch" } }
         quarantine _id pinned frozen => if pinned == digest && frozen == bytes { Success { value: "quarantined" } } else { Error { message: "fixture.quarantine" } }
+        origin => Passkeys::origin
     }
     fn collectAs(digest, bytes, expectedAdmin) = forge(expectedAdmin)(fn() => collected(digest, bytes, true)(CollectJob::run))
     fn blockedCollection(digest, bytes, authority, expected) = {
@@ -87,6 +88,7 @@ module Publication {
         let strangerRequests = Ownership::asSession(eve, "registry.request_release('${pkg}','${commit}',1,1)") == ""
         let job = Ownership::asSession(ada, "registry.request_release('${pkg}','${commit}',1,1)")
         let duplicate = Ownership::asSession(ada, "registry.request_release('${pkg}','${commit}',1,1)") == ""
+        Passkeys::sign(ada, eve, job)
         let lostForgeAuthority = blockedCollection(digest, bytes, Success { value: false }, "publication.repository-authority")
         let forgeOffline = blockedCollection(digest, bytes, Error { message: "fixture.forge-offline" }, "fixture.forge-offline")
         let stillPending = Ownership::answers("SELECT count(*) FROM registry.review_submissions", "0")
@@ -97,9 +99,11 @@ module Publication {
         let retried = Forge::closed()(fn() => collected(digest, bytes, true)(CollectJob::run)) ?: ""
         let submitted = dispatchFailed && durable && retried == job && collect(digest, bytes) == "idle"
         let listing = Ownership::asSession(ada, accountListing)
-        let accounted = contains(listing, "\"key\" : \"@atlas/net\"") && contains(listing, "\"bound\" : true") && contains(listing, "\"repositoryId\" : \"4242\"")
+        let accounted = Ownership::textAt(listing, "packages/0/key") == "@atlas/net" && contains(listing, "\"bound\" : true") && Ownership::textAt(listing, "packages/0/repositoryId") == "4242"
         && contains(listing, "\"nextOrdinal\" : 2") && contains(listing, "\"handle\" : \"atlas\"")
-        let private = Ownership::asSession(eve, accountListing) == "{\"organizations\" : [], \"packages\" : []}"
+        let stranger = Ownership::asSession(eve, accountListing)
+        let private = Ownership::textAt(stranger, "organizations/0/id") == "" && Ownership::textAt(stranger, "packages/0/id") == ""
+        && Ownership::at(stranger, "organizations") != Json::Null && Ownership::at(stranger, "packages") != Json::Null
         && Ownership::asSession(ada { digest: "sha256:" + (repeat("9", 64) ?: "") }, accountListing) == ""
         let scanned = scannedAs(job, digest, bytes)
         let early = publishing(job, digest, bytes) == "idle" && scanner("registry.publish_approved_release('${job}','MIT','HTTP tools','[]','[]')") == ""
@@ -111,7 +115,7 @@ module Publication {
         let replayed = publishing(job, digest, bytes) == "idle" && scanner("registry.publish_approved_release('${job}','MIT','Other','[]','[]')") == ""
         let listed = CatalogWriter::refreshed() && catalogLists(digest, adaId)
         let downloaded = consumed(digest)
-        let clean = Ownership::owner(cleanup).status == 0
+        let clean = Ownership::owner(Passkeys::cleanup + cleanup).status == 0
         checkAll("an approved version reaches the public catalog", [ada.digest != "", rex.digest != "", eve.digest != "", reviewer, unbound, strangerBinds, bound, rebound,
                 strangerRequests, registry::Bytes::canonicalUuid(job), duplicate, lostForgeAuthority, forgeOffline, stillPending, submitted, accounted, private, scanned,
                 early, strangerDenied, substituted, approved, forged, published, replayed, listed, downloaded, clean])
@@ -134,7 +138,7 @@ module Publication {
         let published = publishing(job, digest, bytes) == job
         let listed = CatalogWriter::refreshed()
         let downloaded = consumed(digest)
-        let clean = Ownership::owner(cleanup).status == 0
+        let clean = Ownership::owner(Passkeys::cleanup + cleanup).status == 0
         let checks = [rex.digest != "", reviewer, registry::Bytes::canonicalUuid(job), scanned, approved, published, listed, downloaded, clean]
         foldList(checks, true, fn(all, step) => {
                 checkAll("the browser release reaches each publication step", [step])

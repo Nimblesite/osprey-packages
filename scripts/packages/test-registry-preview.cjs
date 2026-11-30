@@ -2,6 +2,12 @@
 const assert = require('node:assert/strict');
 const { chromium } = require('playwright');
 const { checkHostedAccount } = require('./registry-hosted-account.cjs');
+const { errorPage, browseFrom, follow, fitsViewport, rendersWithin, versionOf } = require('./registry-browser-fixture.cjs');
+
+// The status the browser itself gets from `url`.
+async function status(page, url) {
+  return (await page.request.get(url)).status();
+}
 async function checkReferenceTable(browser) {
   for (const width of [390, 1024, 1440]) {
     const page = await browser.newPage({viewport:{width, height:900}});
@@ -13,15 +19,13 @@ async function checkReferenceTable(browser) {
       return [cell.textContent, new Set([...range.getClientRects()].map(rect => rect.top)).size];
     }));
     assert.deepEqual(lines, [['Name',1], ['Kind',1], ['Description',1], ['Parsing',1], ['Module',1]], 'Reference headings, short names and kinds must each fit on one line at ' + width);
-    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    assert.equal(await fitsViewport(page), true);
     await page.close();
   }
 }
 
 async function checkReferenceHighlighting(browser) {
-  const page = await browser.newPage();
-  const errors = [];
-  page.on('pageerror', error => errors.push(error.message));
+  const {page, errors} = await errorPage(browser);
   for (const [path, language, signature, example] of [
     ['express/e1.r1/docs/api/express-encode-encodeurl.html', 'typescript', 'fn', 'encodeUrl'],
     ['einops/e1.r1/docs/api/einops-parsing-format_axes.html', 'python', 'def', 'from'],
@@ -56,7 +60,7 @@ async function checkPackageReferenceScope(browser) {
   await page.locator('#results').getByRole('link', {name: 'express::Encode::encodeUrl'}).waitFor();
   await page.getByRole('searchbox').fill('byteAt');
   assert.equal(await page.locator('#results').getByRole('link', {name: 'byteAt'}).count(), 0);
-  assert.equal((await page.request.get(base + 'functions/byteat.html')).status(), 404);
+  assert.equal(await status(page, base + 'functions/byteat.html'), 404);
   await page.close();
 }
 
@@ -101,7 +105,7 @@ async function checkLocalTagThreshold(browser) {
   assert.ok(await page.locator('.prose-package').count() >= 5);
   await page.getByRole('link', {name: '@osprey/fastapi', exact: true}).click();
   assert.equal(await page.getByRole('link', {name: 'fastapi', exact: true}).count(), 0);
-  assert.equal((await page.request.get(base + '/tags/fastapi/')).status(), 404);
+  assert.equal(await status(page, base + '/tags/fastapi/'), 404);
   await page.close();
 }
 
@@ -129,7 +133,7 @@ async function checkLocalLicense(browser) {
 async function checkCoverGeometry(browser) {
   const base = 'http://127.0.0.1:4187';
   const paths = ['/', '/publishers/', '/publishers/osprey-repository/', '/tags/',
-    '/tags/python-flavor/', '/packages/@osprey/flash-attn/', '/release/', '/guide/', '/publishing/'];
+    '/tags/python-flavor/', '/packages/@osprey/flash-attn/', '/packages/mine/', '/guide/', '/publishing/'];
   for (const width of [320, 390, 768, 1440, 1600]) {
     const page = await browser.newPage({viewport:{width, height:900}});
     let origin;
@@ -146,7 +150,7 @@ async function checkCoverGeometry(browser) {
       assert.equal(bounds.y, 108, path);
       const expectedWidth = Math.min(1216, width - (width <= 720 ? 27.2 : 48));
       assert.ok(Math.abs(bounds.width - expectedWidth) < .02, path);
-      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), path);
+      assert.ok(await fitsViewport(page), path);
       headerOrigin ??= await header.boundingBox();
       assert.deepEqual(await header.boundingBox(), headerOrigin, path);
       assert.equal(await header.evaluate(node => getComputedStyle(node).position), 'fixed');
@@ -176,12 +180,12 @@ async function checkMobileMenu(browser) {
     assert.ok(await link.isVisible());
     await Promise.all([page.waitForURL(base + path), link.tap()]);
     assert.equal(new URL(page.url()).pathname, path);
-    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    assert.ok(await fitsViewport(page));
   }
   await page.setViewportSize({width:1440, height:900});
   assert.equal(await menu.isVisible(), false);
   assert.ok(await page.locator('.prose-bar').getByRole('link', {name:'Sign in'}).isVisible());
-  assert.equal(await page.locator('.prose-bar').getByRole('link', {name:'Release a package'}).count(), 0, 'no release action while signed out');
+  assert.equal(await page.locator('.prose-bar').getByRole('link', {name:'Publish a package'}).count(), 0, 'no publish action in the header');
   await page.close();
 }
 
@@ -236,25 +240,23 @@ async function checkMobileMenu(browser) {
       const page = await browser.newPage({ viewport: { width, height: 900 } });
       await page.goto('http://127.0.0.1:4187/');
       const box = selector => page.locator(selector).boundingBox();
+      const credit = name => page.locator('.prose-credits').getByRole('link', { name, exact: true }).first();
       const header = await box('.prose-bar');
       const cover = await box('.prose-intro');
       await page.evaluate(() => scrollTo(0, 600));
       assert.deepEqual(await box('.prose-bar'), header, 'Header stays anchored while scrolling');
-      for (const path of ['/release/', '/guide/', '/publishing/', '/tags/', '/publishers/', '/packages/@osprey/express/e1.r1/docs/api/index.html']) {
+      for (const path of ['/packages/mine/', '/guide/', '/publishing/', '/tags/', '/publishers/', '/packages/@osprey/express/e1.r1/docs/api/index.html']) {
         await page.goto(new URL(path, page.url()).href);
         assert.deepEqual(await box('.prose-bar'), header, path);
         assert.equal((await box('main')).x, cover.x, path);
       }
-      await page.goto('http://127.0.0.1:4187/');
-      await page.getByRole('navigation', { name: 'Browse packages' }).getByRole('link', { name: 'By publisher' }).click();
+      await browseFrom(page, 'http://127.0.0.1:4187/', 'By publisher');
       await page.getByRole('link', { name: 'Osprey repository publisher' }).click();
-      await page.locator('.prose-credits').getByRole('link', { name: '@osprey/fastapi', exact: true }).first().click();
-      await page.getByRole('link', { name: 'python-flavor', exact: true }).click();
-      await page.getByRole('heading', { name: 'python-flavor', exact: true }).waitFor();
+      await credit('@osprey/fastapi').click();
+      await follow(page, 'link', 'python-flavor', 'python-flavor');
       assert.ok(await page.getByRole('link', { name: '@osprey/fastapi', exact: true }).count());
       assert.equal(await page.getByRole('link', { name: '@osprey/express', exact: true }).count(), 0);
-      await page.goto('http://127.0.0.1:4187/');
-      await page.getByRole('navigation', { name: 'Browse packages' }).getByRole('link', { name: 'By tag' }).click();
+      await browseFrom(page, 'http://127.0.0.1:4187/', 'By tag');
       await page.getByRole('link', { name: 'python-flavor', exact: true }).click();
       await page.getByRole('link', { name: '@osprey/fastapi', exact: true }).click();
       assert.deepEqual(await box('.prose-bar'), header);
@@ -266,14 +268,13 @@ async function checkMobileMenu(browser) {
       assert.equal(asset.status(), 200);
       const hash = require('node:crypto').createHash('sha256').update(await asset.body()).digest('hex');
       assert.equal(hash, 'b3839fb6decc4df859ec12db9c62e530dc24b91349e90cf11be1038271a94a0b', 'approved catalog drawer icon');
-      assert.equal(new URL(icon, page.url()).searchParams.get('v'), hash.slice(0, 12));
+      assert.equal(versionOf(page, icon), hash.slice(0, 12));
       assert.match(await page.locator('main').innerText(), /MIT AND BSD-3-Clause/);
       assert.match(await page.locator('main').innerText(), /python-flavor/);
       await page.getByRole('link', { name: 'Osprey repository publisher', exact: true }).first().click();
       await page.getByRole('heading', { name: 'Osprey repository publisher' }).waitFor();
-      await page.locator('.prose-credits').getByRole('link', { name: '@osprey/re', exact: true }).first().click();
-      await page.getByRole('heading', { name: '@osprey/re' }).waitFor();
-      assert.equal(await page.evaluate(() => document.body.scrollWidth <= innerWidth), true);
+      await credit('@osprey/re').click();
+      await rendersWithin(page, '@osprey/re');
       const downloadAction = page.getByRole('link', { name: 'Download e1.r1' });
       const [download] = await Promise.all([page.waitForEvent('download'), downloadAction.click()]);
       const bundle = JSON.parse(await require('node:fs/promises').readFile(await download.path(), 'utf8'));
@@ -283,12 +284,12 @@ async function checkMobileMenu(browser) {
       assert.equal(bundle.digest, await page.locator('[id="e1.r1"] code').textContent());
       assert.ok(bundle.files.some(file => file.path === 'osprey.toml'));
       await page.goto(new URL('/release/', page.url()).href);
-      await page.getByRole('heading', { name: 'Release a package' }).waitFor();
-      assert.equal(await page.locator('[data-release-steps]').count(), 0, 'a folder preview has no hosted release steps');
-      assert.equal(await page.getByText('Hosted releases are unavailable.').count(), 1);
+      await page.waitForURL(new URL('/packages/mine/', page.url()).href);
+      await page.getByRole('heading', { name: 'Your packages' }).waitFor();
+      assert.equal(await page.locator('form[data-console-action]').count(), 0, 'a folder preview has no console forms');
+      assert.equal(await page.getByText('Sign-in is unavailable on this registry.').count(), 1);
       await page.getByRole('link', { name: 'Browse packages' }).click();
-      await page.getByRole('heading', { name: 'Browse packages' }).waitFor();
-      assert.equal(await page.evaluate(() => document.body.scrollWidth <= innerWidth), true);
+      await rendersWithin(page, 'Browse packages');
       await page.goto('http://127.0.0.1:4187/packages/@osprey/flash-attn/');
       const catalogStyles = await page.locator('link[rel=stylesheet]').getAttribute('href');
       await page.locator('[id="e1.r1"]').getByRole('link', { name: 'API documentation' }).click();

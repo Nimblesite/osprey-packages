@@ -25,6 +25,7 @@ module HostedService {
     let logoutPath = "/v1/auth/logout"
     let passkeyOptionsPath = "/v1/auth/passkey/options"
     let passkeyVerifyPath = "/v1/auth/passkey/verify"
+    let enrollmentPrefix = "/v1/auth/passkey/enrollment/"
     let publicCache = "public, max-age=60, s-maxage=300, stale-while-revalidate=600"
     let immutableCache = "public, max-age=31536000, immutable"
 
@@ -35,23 +36,20 @@ module HostedService {
 
     export fn contentHost(source, policy: HostedRequest::Policy) = {
         let doc = Json::parse(source) ?: Json::Null
-        let host = field(doc, "contentHost")
+        let host = AuthText::field(doc, "contentHost")
         if host == "" { Success { value: "" } }
         else if host != policy.allowedHost && "https://" + host != policy.allowedOrigin && OAuth::validOrigin("https://" + host) {
             Success { value: host }
         } else { Error { message: "hosted.content-host-invalid" } }
     }
 
-    fn field(document, key) = JsonRead::text(JsonRead::field(document, key))
-
-    fn validSecret(value) = byteLength(value) >= 32 && byteLength(value) <= 256
-    && Bytes::everyByte(value, fn(b) => b > 32 && b < 127)
+    fn validSecret(value) = byteLength(value) >= 32 && byteLength(value) <= 256 && Bytes::everyByte(value, AuthText::graphic)
 
     fn invalidConfig() = Error { message: "hosted.config-invalid" }
 
     fn parseOverlap(value, active) = match value {
         Json::Obj { members } => {
-            let secret = field(value, "secret")
+            let secret = AuthText::field(value, "secret")
             let expiry = JsonRead::number(JsonRead::field(value, "expiresAtUnixSeconds"))
             if length(members) != 2 || !validSecret(secret) || secret == active || expiry <= HostedRequest::maxOverlapSeconds {
                 invalidConfig()
@@ -68,9 +66,9 @@ module HostedService {
     }
 
     fn policyOf(document) = {
-        let api = field(document, "apiHost")
-        let origin = field(document, "websiteOrigin")
-        let secret = field(document, "edgeSecret")
+        let api = AuthText::field(document, "apiHost")
+        let origin = AuthText::field(document, "websiteOrigin")
+        let secret = AuthText::field(document, "edgeSecret")
         if !OAuth::validOrigin("https://${api}") || !OAuth::validOrigin(origin) || origin == "https://${api}"
         || !validSecret(secret) {
             invalidConfig()
@@ -132,7 +130,7 @@ module HostedService {
         }
     }
 
-    fn dispatch(headers, policy, method, path, body, catalog, source, login, callback, session, passkeys: HostedLogin::Passkeys, reviews) = {
+    fn dispatch(headers, policy, method, path, body, catalog, source, login, callback, session, passkeys, reviews) = {
         let origin = if HostedHeaders::has(headers, "origin") { policy.allowedOrigin } else { "" }
         let cors = if origin == "" { "" } else { browserHeaders(origin) }
         if path == "/v1/ready" { problem(404, "api.not-found") }
@@ -144,12 +142,16 @@ module HostedService {
             callbackResponse(callback(path, headers), cors)
         }
         else if method == "GET" && path == accountPath { sessionRead(headers, cors, reviews.account) }
+        else if method == "GET" && HostedRepositories::owns(path) { sessionRead(headers, cors, fn(token) => HostedRepositories::route(path, token, reviews)) }
         else if method == "GET" && path == "/v1/auth/session" { sessionRequest(headers, session, cors) }
         else if method == "POST" && startsWith(path, HostedReview::prefix) { reviewRequest(headers, path, cors, reviews.approve) }
         else if method == "POST" && path == logoutPath { logoutRequest(headers, session, cors) }
         else if method == "POST" && path == passkeyOptionsPath { passkeyOptions(passkeys.options, cors) }
         else if method == "POST" && path == passkeyVerifyPath { passkeyVerify(passkeys.verify, HostedLogin::passkeyChallenge(headers), body, cors) }
+        else if method == "POST" && startsWith(path, enrollmentPrefix) { enrollmentRequest(headers, drop(path, byteLength(enrollmentPrefix)), body, cors, passkeys) }
         else if method == "POST" && HostedOwnership::owns(path) { ownershipRequest(headers, path, body, cors, reviews) }
+        else if method == "POST" && PublisherSigning::owns(path) { publisherRequest(headers, path, body, cors, reviews.publisher) }
+        else if listContains(["GET", "PATCH", "POST"], method) && HostedPublishers::owns(path) { publisherConsoleRequest(headers, method, path, body, cors, reviews.publishers) }
         else { unavailable(cors) }
     }
 
@@ -159,33 +161,68 @@ module HostedService {
         if token == "" { signedOut(cors) } else if cors == "" { problem(403, originRequired) } else { act(token) }
     }
 
+    /// A successful action's value as the JSON reply.
+    fn jsonOk(cors) = fn(value) => replyWith(200, jsonType, value, cors)
+
     /// A signed-in, same-origin read: `read(token)`'s JSON, or the session, origin, request or lookup refusal.
-    fn sessionRead(headers, cors, read) = signedIn(headers, cors, fn(token) => match read(token) {
-            Success { value } => replyWith(200, jsonType, value, cors)
-            Error { message } => if message == HostedReview::badRequest { problemWith(400, message, cors) }
-            else if message == HostedReview::missing { problemWith(404, message, cors) }
-            else if message == HostedLogin::sessionRequired { signedOut(cors) } else { unavailable(cors) }
-    })
+    fn sessionRead(headers, cors, read) = signedIn(headers, cors, fn(token) =>
+        actionReply(read(token), cors, HostedReview::badRequest, HostedReview::missing, 404, jsonOk(cors)))
+
+    fn repositoryFailure(message, cors) = if HostedRepositories::errorStatus(message) > 0 {
+        problemWith(HostedRepositories::errorStatus(message), message, cors)
+    } else { unavailable(cors) }
 
     fn receiptRequest(headers, path, cors, receipt) = {
         let id = drop(path, byteLength(HostedReview::receipts))
         sessionRead(headers, cors, fn(token) => if Bytes::canonicalUuid(id) { receipt(token, id) } else { Error { message: HostedReview::badRequest } })
     }
 
-    fn reviewRequest(headers, path, cors, approve) = signedIn(headers, cors, fn(token) => match HostedReview::route(path, token, approve) {
-            Success => replyWith(204, "text/plain", "", cors)
-            Error { message } => if message == HostedReview::badRequest { problemWith(400, message, cors) }
-            else if message == HostedLogin::sessionRequired { signedOut(cors) }
-            else if message == HostedReview::denied { problemWith(403, message, cors) }
-            else { unavailable(cors) }
-    })
+    /// A signed-in action's refusal: 400 for `bad`, 401 signed out, `status` for `refused`, else the repository failure.
+    fn refusal(message, cors, bad, refused, status) = if message == bad { problemWith(400, message, cors) }
+    else if message == HostedLogin::sessionRequired { signedOut(cors) }
+    else if message == refused { problemWith(status, message, cors) }
+    else { repositoryFailure(message, cors) }
 
-    fn ownershipRequest(headers, path, body, cors, reviews) = signedIn(headers, cors, fn(token) => match HostedOwnership::route(path, token, body, reviews) {
-            Success { value } => replyWith(201, jsonType, "{\"id\":\"${value}\"}", cors)
-            Error { message } => if message == HostedOwnership::badRequest { problemWith(400, message, cors) }
-            else if message == HostedLogin::sessionRequired { signedOut(cors) }
-            else if message == HostedOwnership::refused { problemWith(409, message, cors) }
-            else { unavailable(cors) }
+    /// A signed-in action: `reply(value)` for `Success { value }`, else its refusal.
+    fn actionReply(result, cors, bad, refused, status, reply) = match result {
+        Success { value } => reply(value)
+        Error { message } => refusal(message, cors, bad, refused, status)
+    }
+
+    fn reviewRequest(headers, path, cors, approve) = signedIn(headers, cors, fn(token) =>
+        actionReply(HostedReview::route(path, token, approve), cors, HostedReview::badRequest, HostedReview::denied, 403, fn(_receipt) => replyWith(204, "text/plain", "", cors)))
+
+    fn ownershipRequest(headers, path, body, cors, reviews) = signedIn(headers, cors, fn(token) =>
+        actionReply(HostedOwnership::route(path, token, body, reviews), cors, HostedOwnership::badRequest, HostedOwnership::refused, 409,
+            fn(id) => replyWith(201, jsonType, created(id, body), cors)))
+
+    fn publisherRequest(headers, path, body, cors, publisher) = signedIn(headers, cors, fn(token) =>
+        actionReply(publisher(token, path, body), cors, PublisherSigning::badRequest, PublisherSigning::refused, 403, jsonOk(cors)))
+
+    /// The created resource: its id beside the validated handle and name it was created with.
+    fn created(id, body) = {
+        let doc = match Json::parse(body) {
+            Success { value } => value
+            Error => Json::Null
+        }
+        let members = filterList([["id", id], ["handle", JsonRead::textOf(doc, "handle")], ["name", JsonRead::textOf(doc, "name")]],
+            fn(m) => (listGet(m, 1) ?: "") != "")
+        Canonical::serialize(Json::obj(mapList(members, fn(m) => Json::strMember(listGet(m, 0) ?: "", listGet(m, 1) ?: "")))) ?: "{}"
+    }
+
+    fn consoleStatus(method, path) = if method == "POST" && (endsWith(path, "/invitations") || endsWith(path, "/permissions")) { 201 } else { 200 }
+
+    fn consoleRefusal(message, cors) = if message == HostedPublishers::badRequest { problemWith(400, message, cors) }
+    else if message == HostedLogin::sessionRequired { signedOut(cors) }
+    else if message == HostedPublishers::missing { problemWith(404, message, cors) }
+    else if message == HostedPublishers::denied { problemWith(403, message, cors) }
+    else if listContains([HostedPublishers::conflict, HostedPublishers::lastCustodian], message) { problemWith(409, message, cors) }
+    else { unavailable(cors) }
+
+    fn publisherConsoleRequest(headers, method, path, body, cors, call) = signedIn(headers, cors, fn(token) =>
+        match HostedPublishers::route(method, path, token, body, call) {
+            Success { value } => replyWith(consoleStatus(method, path), jsonType, value, cors)
+            Error { message } => consoleRefusal(message, cors)
     })
 
     fn sessionRequest(headers, session, cors) = {
@@ -197,11 +234,16 @@ module HostedService {
 
     fn signedOut(cors) = problemWith(401, "auth.session-required", cors)
 
-    fn sessionReply(token, session, cors) = if token == "" { signedOut(cors) } else { match session("GET", token) {
+    /// The probe's answer to a visitor without a live session: 200, because a status check that finds no
+    /// session is a normal answer, and a browser logs every 401 as a failed request [PACKAGE-HOSTED-AUTH].
+    fn noSession(cors) = jsonReply(Json::obj([Json::member("authenticated", Json::Bool { flag: false })]), cors)
+
+    /// `GET /v1/auth/session` is a status probe, not a challenge: only an unverifiable session is an outage.
+    fn sessionReply(token, session, cors) = if token == "" { noSession(cors) } else { match session("GET", token) {
             Success { value } => jsonReply(Json::obj([
                         Json::member("authenticated", Json::Bool { flag: true }), Json::member("csrfToken", Json::str(value))
                 ]), cors)
-            Error { message } => if message == HostedLogin::sessionRequired { signedOut(cors) } else { unavailable(cors) }
+            Error { message } => if message == HostedLogin::sessionRequired { noSession(cors) } else { unavailable(cors) }
         } }
 
     fn loggedOut(cors) = replyWith(204, "text/plain", "", cors + "Set-Cookie: ${HostedLogin::expiredSessionCookie}\r\n")
@@ -230,6 +272,23 @@ module HostedService {
             else if message == HostedLogin::unapproved { problemWith(403, message, cors + expiredPasskey) }
             else { unavailable(cors + expiredPasskey) }
         } }
+
+    /// A passkey the signed-in person adds for sign-in [PACKAGE-HOSTED-AUTH]: `options` starts Supabase's
+    /// registration challenge, `verify` keeps the credential answering it; the challenge cookie answers once.
+    fn enrollmentRequest(headers, step, body, cors, passkeys: HostedLogin::Passkeys) = signedIn(headers, cors, fn(token) =>
+        if step == "options" { match passkeys.enroll(token) {
+                Success { value } => replyWith(200, jsonType, value.body, cors + "Set-Cookie: ${value.cookie}\r\n")
+                Error { message } => enrollmentRefusal(message, cors)
+            } }
+        else if step == "verify" { match passkeys.enrolled(token, HostedLogin::passkeyChallenge(headers), body) {
+                Success => replyWith(204, "text/plain", "", cors + expiredPasskey)
+                Error { message } => enrollmentRefusal(message, cors + expiredPasskey)
+            } }
+        else { problemWith(404, "api.not-found", cors) })
+
+    fn enrollmentRefusal(message, cors) = if message == HostedLogin::sessionRequired { signedOut(cors) }
+    else if message == Supabase::passkeyRejected { problemWith(400, message, cors) }
+    else { problemWith(503, Supabase::passkeyUnavailable, cors) }
 
     let noReferrer = "Referrer-Policy: no-referrer\r\n"
     let expiredFlow = "Set-Cookie: ${HostedLogin::expiredCookie}\r\n"
@@ -279,7 +338,7 @@ module HostedService {
     } else if startsWith(path, publisherPrefix) {
         publisherDocument(headers, JsonRead::items(JsonRead::field(doc, "packages")), path, cors)
     } else {
-        match listGet(filterList(JsonRead::items(JsonRead::field(doc, "packages")), fn(item) => "/v1/packages/" + field(item, "key") == path), 0) {
+        match listGet(filterList(JsonRead::items(JsonRead::field(doc, "packages")), fn(item) => "/v1/packages/" + AuthText::field(item, "key") == path), 0) {
             Success { value } => cachedJsonReply(headers, value, cors)
             Error => problemWith(404, "catalog.unknown-package", cors)
         }
@@ -302,7 +361,7 @@ module HostedService {
         } else { cachedSerialized(headers, Catalog::releaseJson(value.release), immutableCache, cors) }
     }
 
-    fn credited(item, id) = filterList(JsonRead::items(JsonRead::field(item, "releases")), fn(release) => field(release, "publisherId") == id)
+    fn credited(item, id) = filterList(JsonRead::items(JsonRead::field(item, "releases")), fn(release) => AuthText::field(release, "publisherId") == id)
 
     fn publisherPackage(item, id) = Json::obj([
             Json::member("key", JsonRead::field(item, "key")),
@@ -342,7 +401,8 @@ module HostedService {
 
     fn requestPolicy(policy, contentHost, method, path, fields) =
     if contentRequest(fields, contentHost, method, path) { policy { allowedHost: contentHost } }
-    else if method == "POST" && (path == logoutPath || startsWith(path, HostedReview::prefix) || HostedOwnership::owns(path)) {
+    else if listContains(["POST", "PATCH"], method) && (path == logoutPath || startsWith(path, HostedReview::prefix) || HostedOwnership::owns(path)
+        || PublisherSigning::owns(path) || HostedPublishers::owns(path) || startsWith(path, enrollmentPrefix)) {
         policy { csrfToken: HostedLogin::csrfToken(HostedLogin::browserToken(fields)) }
     } else if method == "POST" && (path == passkeyOptionsPath || path == passkeyVerifyPath) {
         // Passkey sign-in is the one mutation made before a session exists: it is admitted on its exact

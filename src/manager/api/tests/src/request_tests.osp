@@ -63,63 +63,52 @@ module RequestTests {
         checkAll("request: clean requests admitted", [admitsIntact, allHold(cases, fn(c) => sent(verdict, c))])
     }
 
-    fn edgeAndHost() = {
-        let cases = [
-            health("X-Edge-Host: api.example.test", "403:req.edge-secret"),
-            health("X-Edge-Secret: wrong\r\nX-Edge-Host: api.example.test", "403:req.edge-secret"),
-            health("X-Edge-Secret: s3cr3t-edge\r\nX-Edge-Host: run.app", hostRefusal),
-            health("X-Edge-Secret: s3cr3t-edge", hostRefusal),
-            health("X-Edge-Secret: s3cr3t-edge\r\nHost: api.example.test", hostRefusal),
-            health("X-Edge-Secret: s3cr3t-edge\r\nHost: api.example.test\r\nX-Edge-Host: evil.example.test", hostRefusal),
-            health("X-Edge-Secret: s3cr3t-edge\r\nHost: registry-abc-ts.a.run.app\r\nX-Edge-Host: API.Example.Test", "admitted"),
-            health("X-Edge-Secret: s3cr3t-edge\r\nX-Edge-Host: api.example.test\r\nx-edge-host: api.example.test", "400:req.duplicate-header")
-        ]
-        checkAll("request: edge secret and host gates", [allHold(cases, fn(c) => sent(raw, c))])
-    }
+    /// One suite of cases, each of which must reach its expected verdict when sent through `run`.
+    type Suite = { name: string, run: fn(string, string, string, string) -> string, cases: List<Case> }
 
-    fn shape() = {
-        let cases = [
-            case("TRACE", "/v1/health", "", "405:req.method"),
-            case("post", v1Packages, "", "405:req.method"),
-            case("GET", "v1/health", "", "400:req.uri"),
-            case("GET", "/v1/a b", "", "400:req.uri"),
-            case("GET", "/${repeat("a", 2100) ?: ""}", "", "414:req.uri"),
-            posting("POST", publish, "Origin: https://packages.example.test\r\nContent-Length: 12", repeat("a", 2000) ?: "", "413:req.body-size"),
-            case("POST", publish, "Origin: https://packages.example.test\r\nContent-Length: 1a", contentLengthRefusal),
-            posting("POST", v1Packages, "Content-Length: 003", "猫", "admitted"),
-            posting("POST", v1Packages, "Content-Length: 1", "猫", contentLengthRefusal),
-            posting("POST", v1Packages, "Content-Length: 4", "abc", contentLengthRefusal),
-            case("POST", v1Packages, "Content-Length: 999999999999999999999999", contentLengthRefusal)
-        ]
-        checkAll("request: method, URI and body bounds", [allHold(cases, fn(c) => sent(verdict, c))])
-    }
+    /// The suites in run order, sent raw or behind the valid edge secret and host.
+    fn suites() -> List<Suite> = [
+        { name: "request: edge secret and host gates", run: raw, cases: [
+                health("X-Edge-Host: api.example.test", "403:req.edge-secret"),
+                health("X-Edge-Secret: wrong\r\nX-Edge-Host: api.example.test", "403:req.edge-secret"),
+                health("X-Edge-Secret: s3cr3t-edge\r\nX-Edge-Host: run.app", hostRefusal),
+                health("X-Edge-Secret: s3cr3t-edge", hostRefusal),
+                health("X-Edge-Secret: s3cr3t-edge\r\nHost: api.example.test", hostRefusal),
+                health("X-Edge-Secret: s3cr3t-edge\r\nHost: api.example.test\r\nX-Edge-Host: evil.example.test", hostRefusal),
+                health("X-Edge-Secret: s3cr3t-edge\r\nHost: registry-abc-ts.a.run.app\r\nX-Edge-Host: API.Example.Test", "admitted"),
+                health("X-Edge-Secret: s3cr3t-edge\r\nX-Edge-Host: api.example.test\r\nx-edge-host: api.example.test", "400:req.duplicate-header")
+            ] },
+        { name: "request: method, URI and body bounds", run: verdict, cases: [
+                case("TRACE", "/v1/health", "", "405:req.method"),
+                case("post", v1Packages, "", "405:req.method"),
+                case("GET", "v1/health", "", "400:req.uri"),
+                case("GET", "/v1/a b", "", "400:req.uri"),
+                case("GET", "/${repeat("a", 2100) ?: ""}", "", "414:req.uri"),
+                posting("POST", publish, "Origin: https://packages.example.test\r\nContent-Length: 12", repeat("a", 2000) ?: "", "413:req.body-size"),
+                case("POST", publish, "Origin: https://packages.example.test\r\nContent-Length: 1a", contentLengthRefusal),
+                posting("POST", v1Packages, "Content-Length: 003", "猫", "admitted"),
+                posting("POST", v1Packages, "Content-Length: 1", "猫", contentLengthRefusal),
+                posting("POST", v1Packages, "Content-Length: 4", "abc", contentLengthRefusal),
+                case("POST", v1Packages, "Content-Length: 999999999999999999999999", contentLengthRefusal)
+            ] },
+        { name: "request: credentialed origin and CSRF chain", run: verdict, cases: [
+                cred("Cookie: session=abc", "403:req.origin-required"),
+                cred("Origin: https://evil.test\r\nCookie: session=abc", "403:req.origin-mismatch"),
+                cred("Origin: https://packages.example.test\r\nCookie: session=abc\r\nX-Csrf-Token: nope", "403:req.csrf-mismatch"),
+                case("GET", "/v1/private", "Origin: https://packages.example.test\r\nCookie: session=abc", "admitted"),
+                cred("Authorization: Bearer cli\r\nOrigin: https://evil.test", "403:req.origin-mismatch")
+            ] },
+        { name: "request: CLI bearer requests need no browser challenge", run: verdict, cases: [
+                cred("Authorization: Bearer cli", "admitted"),
+                posting("POST", publish, "Authorization: Bearer cli", "x", "admitted")
+            ] }
+    ]
 
-    fn credentialed() = {
-        let cases = [
-            cred("Cookie: session=abc", "403:req.origin-required"),
-            cred("Origin: https://evil.test\r\nCookie: session=abc", "403:req.origin-mismatch"),
-            cred("Origin: https://packages.example.test\r\nCookie: session=abc\r\nX-Csrf-Token: nope", "403:req.csrf-mismatch"),
-            case("GET", "/v1/private", "Origin: https://packages.example.test\r\nCookie: session=abc", "admitted"),
-            cred("Authorization: Bearer cli\r\nOrigin: https://evil.test", "403:req.origin-mismatch")
-        ]
-        checkAll("request: credentialed origin and CSRF chain", [allHold(cases, fn(c) => sent(verdict, c))])
-    }
+    /// Whether every case in `suite` reaches its expected verdict through its run.
+    fn holds(suite: Suite) = allHold(suite.cases, fn(c) => sent(suite.run, c))
 
-    fn cliBearer() = {
-        let cases = [
-            cred("Authorization: Bearer cli", "admitted"),
-            posting("POST", publish, "Authorization: Bearer cli", "x", "admitted")
-        ]
-        checkAll("request: CLI bearer requests need no browser challenge", [allHold(cases, fn(c) => sent(verdict, c))])
-    }
-
-    /// The request gate in order: admission, edge secret and host, method,
-    /// URI and body bounds, the credentialed origin/CSRF chain and CLI bearer requests.
     export fn run() = {
         test("hosted request: admitted", admitted)
-        test("hosted request: edge and host", edgeAndHost)
-        test("hosted request: shape and bounds", shape)
-        test("hosted request: credentialed chain", credentialed)
-        test("hosted request: CLI bearer", cliBearer)
+        testCases(mapList(suites(), fn(s) => { name: s.name, work: fn() => checkAll(s.name, [holds(s)]) }))
     }
 }

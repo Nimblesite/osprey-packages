@@ -51,3 +51,21 @@ resource "cloudflare_dns_record" "website" {
   proxied = true
   ttl     = 1
 }
+
+# Cloudflare injects its Insights beacon into proxied HTML; the website's CSP refuses third-party
+# script, so every visit logged a blocked script and a failed request. Drop the injection for the
+# website host instead of widening the CSP ([PACKAGE-HOSTED-EDGE]).
+resource "cloudflare_ruleset" "website_config" {
+  zone_id     = var.cloudflare_zone_id
+  name        = "osprey-registry-website-config"
+  description = "Registry website: no injected Cloudflare Insights beacon"
+  kind        = "zone"
+  phase       = "http_config_settings"
+  rules = [{
+    description       = "No Insights beacon on the registry website"
+    expression        = "(http.host eq \"${var.website_hostname}\")"
+    action            = "set_config"
+    action_parameters = { disable_rum = true }
+    enabled           = true
+  }]
+}

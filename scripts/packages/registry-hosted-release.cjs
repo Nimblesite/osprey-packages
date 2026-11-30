@@ -1,159 +1,419 @@
-// The publisher's four release steps on the packaged site [PACKAGE-HOSTED-PUBLISH-FLOW]: the Osprey
-// guest (ReleaseSteps) builds every POST and words every reply; the bridge sends the cookie and CSRF token.
+// Chromium journey through the account-driven publisher, package and release console. The guest
+// builds every request; these mocks assert methods, paths, canonical bodies and CSRF on each mutation.
 const assert = require('node:assert/strict');
-const { withHostedPage } = require('./registry-browser-fixture.cjs');
+const { withHostedPage, open, follow, followTo, fill, fitsViewport, overflowing } = require('./registry-browser-fixture.cjs');
 
 const csrfToken = 'sha256:' + 'd'.repeat(64);
 const org = '22222222-2222-4222-8222-222222222222';
+const otherOrg = '55555555-5555-4555-8555-555555555555';
 const pkg = '33333333-3333-4333-8333-333333333333';
-const submission = '44444444-4444-4444-8444-444444444444';
-const commit = 'c'.repeat(40);
-const unavailable = 'The registry is unavailable. Try again shortly.';
+const member = '44444444-4444-4444-8444-444444444444';
+const otherMember = '77777777-7777-4777-8777-777777777777';
+const grant = '66666666-6666-4666-8666-666666666666';
+const invitation = '88888888-8888-4888-8888-888888888888';
+const commit = '0123456789abcdef0123456789abcdef01234567';
+const installUrl = 'https://github.com/apps/osprey-packages/installations/new';
+const intent = '99999999-9999-4999-8999-999999999999';
+const scope = `/v1/organizations/${org}/packages/${pkg}`;
+const packagePath = '/packages/@acme/net';
 
-const stepOf = (page, title) => page.locator('[data-release-step]').filter({has: page.getByRole('heading', {name: title})});
-
-async function fill(step, values) {
-  for (const [label, value] of Object.entries(values)) await step.getByLabel(label, {exact: true}).fill(value);
+function fixture() {
+  return {
+    organizations: [], packages: [], members: [], grants: [], pending: [], override: null, calls: [],
+  };
 }
 
-// Click `button` in `step`; answer the status text it then shows.
-async function press(step, button) {
-  const status = step.getByRole('status');
-  await status.evaluate(node => { node.textContent = ''; });
-  await step.getByRole('button', {name: button}).click();
-  await status.filter({hasText: /\S/}).waitFor();
-  return (await status.textContent()).trim();
+function headers(website) {
+  return {'access-control-allow-origin': website, 'access-control-allow-credentials': 'true',
+    'access-control-allow-methods': 'GET,POST,PATCH', 'access-control-allow-headers': 'Content-Type,X-CSRF-Token'};
 }
 
-// Submit one step with `reply` waiting at the API; answer the requests it made.
-async function submit(page, current, step, button, reply, expected) {
-  current.reply = reply;
-  current.requested = [];
-  assert.equal(await press(step, button), expected);
-  return current.requested;
+function reply(route, website, status, body = {}) {
+  return route.fulfill({status, headers: headers(website), contentType: 'application/json', body: JSON.stringify(body)});
 }
 
-function routeApi(page, api, website, current) {
-  return page.route(url => url.origin === api && url.pathname !== '/v1/auth/session', route => {
-    const request = route.request();
-    current.requested.push({method: request.method(), path: new URL(request.url()).pathname, csrf: request.headers()['x-csrf-token'],
-      type: request.headers()['content-type'], body: request.postData()});
-    if (current.reply === 'abort') return route.abort('connectionrefused');
-    return route.fulfill({status: current.reply.status, headers: {'access-control-allow-origin': website, 'access-control-allow-credentials': 'true'},
-      contentType: 'application/json', body: current.reply.body ?? '{"code":"x"}'});
+function record(state, route) {
+  const request = route.request();
+  const url = new URL(request.url());
+  const call = {method: request.method(), path: url.pathname + url.search,
+    body: request.postData(), csrf: request.headers()['x-csrf-token']};
+  if (!['GET', 'OPTIONS'].includes(call.method)) assert.equal(call.csrf, csrfToken, call.method + ' ' + call.path);
+  state.calls.push(call);
+  return call;
+}
+
+function sourceResolution() {
+  return {commit, message: 'Network tools <ready>', author: 'Ada <ada@example.test>', date: '2026-11-29'};
+}
+
+function publicCatalog() {
+  return {packages: [{key:'@acme/net', summary:'Network tools', keywords:['networking'], warnings:[], releases:[{
+    digest:'sha256:' + 'a'.repeat(64), epoch:1, ordinal:1, publisherId:org, publisherName:'Acme', licenseExpression:'MIT', notices:[],
+  }]}]};
+}
+
+function controlReply(state, call) {
+  const {method, path} = call;
+  if (path === '/v1/account') return [200, {organizations:state.organizations, packages:state.packages}];
+  if (path === '/v1/invitations' && method === 'GET') return [200, {invitations:state.pending}];
+  if (path === '/v1/packages' && method === 'GET') return [200, publicCatalog()];
+  if (path === `/v1/organizations/${org}` && method === 'GET') return [200, {members:state.members}];
+  if (path === `${scope}/permissions` && method === 'GET') return [200, {permissions:state.grants, members:state.members}];
+  if (path === `${scope}/repository-candidates`) return [200, {installUrl, repositories:[{id:'4242', fullName:'acme/net', defaultBranch:'main', private:false}]}];
+  if (path === `${scope}/repository-candidates/4242/branches`) return [200, {defaultBranch:'main', branches:['develop', 'main']}];
+  if (path === `${scope}/source-resolutions?ref=branch:main`) return [200, sourceResolution()];
+  if (path === `${scope}/manifest-preview`) return [200, {commit, name:'@acme/web', license:'MIT', summary:'Network <tools>', keywords:['http', 'web'],
+    problem:'osprey.toml names @acme/web, not @acme/net, so a release would be refused.'}];
+  return null;
+}
+
+function organizationReply(state, call) {
+  if (call.method === 'POST' && call.path === '/v1/organizations') {
+    const body = JSON.parse(call.body);
+    state.organizations.push({id:org, handle:body.handle, name:body.name});
+    return [201, {id:org, handle:body.handle, name:body.name}];
+  }
+  if (call.method === 'POST' && call.path === `/v1/organizations/${org}/packages`) {
+    const body = JSON.parse(call.body);
+    state.packages.push({id:pkg, key:`@acme/${body.name}`, organizationId:org, epoch:1, nextOrdinal:1,
+      bound:false, repositoryId:null, branch:null, subdirectory:null});
+    return [201, {id:pkg, name:body.name}];
+  }
+  return null;
+}
+
+function packageReply(state, call) {
+  if (call.method === 'POST' && call.path === `/v1/packages/${pkg}/repository`) {
+    Object.assign(state.packages[0], {bound:true, ...JSON.parse(call.body)});
+    return [201, {}];
+  }
+  if (call.method === 'POST' && call.path === `/v1/packages/${pkg}/releases`) return [201, {id:intent}];
+  if (call.method === 'POST' && call.path === `/v1/releases/${intent}/challenges`) return [200, {publicKey:{allowCredentials:[], challenge:'Y2hhbGxlbmdl'}}];
+  if (call.method === 'POST' && call.path === `${scope}/permissions`) {
+    state.grants.push({id:grant, githubLogin:'octocat', permission:'publish-release', state:'active', expiresAt:'2027-01-02'});
+    return [201, {}];
+  }
+  if (call.method === 'POST' && call.path.endsWith('/role')) {
+    state.members.find(row => call.path.includes(row.id)).role = JSON.parse(call.body).role;
+    return [204, {}];
+  }
+  return null;
+}
+
+async function routeApi(page, api, website, state, session) {
+  await page.route(url => url.origin === api, route => {
+    if (route.request().method() === 'OPTIONS') return reply(route, website, 204, {});
+    const call = record(state, route);
+    // GitHub sign-in, collapsed: the callback lands on the configured /packages/mine/ with a session
+    // (a refresh, since Playwright does not route the target of a fulfilled redirect).
+    if (call.path === '/v1/auth/github/start') {
+      session.value = 200;
+      return route.fulfill({contentType:'text/html', body:`<meta http-equiv="refresh" content="0; url=${website}/packages/mine/">`});
+    }
+    if (call.path === '/v1/auth/session') return reply(route, website, session.value,
+      {authenticated:session.value === 200, csrfToken, githubLogin:'ada'});
+    if (state.override) {
+      const override = state.override;
+      state.override = null;
+      return reply(route, website, override.status, override.body);
+    }
+    const result = controlReply(state, call) ?? organizationReply(state, call) ?? packageReply(state, call);
+    if (result) return reply(route, website, ...result);
+    if (['POST', 'PATCH'].includes(call.method)) return reply(route, website, 204, {});
+    return reply(route, website, 404, {code:'not-found'});
   });
 }
 
-const one = (requested, path, body) => {
-  assert.equal(requested.length, 1, `${path} once`);
-  assert.deepEqual(requested[0], {method: 'POST', path, csrf: csrfToken, type: 'application/json', body});
-};
-
-async function refusals(page, current, steps) {
-  const {organization, release} = steps;
-  await fill(organization, {Handle: 'acme', Name: 'Acme'});
-  assert.equal((await submit(page, current, organization, 'Create organization', {status: 409}, 'That handle is taken. Choose another.')).length, 1);
-  await submit(page, current, organization, 'Create organization', {status: 400}, 'Use a lowercase handle (letters, digits, hyphens) and a name of at most 128 characters.');
-  await submit(page, current, organization, 'Create organization', {status: 401}, 'Your session has ended. Sign in again.');
-  await submit(page, current, organization, 'Create organization', {status: 403}, 'The registry refused this page. Reload it and try again.');
-  await submit(page, current, organization, 'Create organization', {status: 503}, unavailable);
-  await submit(page, current, organization, 'Create organization', 'abort', unavailable);
-  await submit(page, current, organization, 'Create organization', {status: 201, body: '{"id":"not-a-uuid"}'}, unavailable);
-  await submit(page, current, organization, 'Create organization', {status: 201, body: 'not json'}, unavailable);
-  await fill(release, {'Git commit': commit, Version: 'e1.r1'});
-  assert.deepEqual(await submit(page, current, release, 'Request release', {status: 201}, 'Create the package first.'), [], 'no POST before a package exists');
+function lastCall(state, method, path, body) {
+  const call = state.calls.findLast(item => item.method === method && item.path === path);
+  assert.ok(call, `${method} ${path} was requested`);
+  assert.equal(call.body, body === undefined ? null : body);
+  if (method !== 'GET') assert.equal(call.csrf, csrfToken);
 }
 
-async function journey(page, current, steps) {
-  const {organization, pkgStep, repository, release} = steps;
-  await fill(organization, {Handle: 'acme', Name: 'Acme "Labs" \\ Ltd'});
-  one(await submit(page, current, organization, 'Create organization', {status: 201, body: `{"id":"${org}"}`}, 'Organization created. Now create its package.'),
-    '/v1/organizations', '{"handle":"acme","name":"Acme \\"Labs\\" \\\\ Ltd"}');
-  await fill(pkgStep, {'Package name': 'net'});
-  one(await submit(page, current, pkgStep, 'Create package', {status: 409}, 'That package name is taken, or the organization is not yours.'), `/v1/organizations/${org}/packages`, '{"name":"net"}');
-  one(await submit(page, current, pkgStep, 'Create package', {status: 201, body: `{"id":"${pkg}"}`}, 'Package created. Now link its GitHub repository.'), `/v1/organizations/${org}/packages`, '{"name":"net"}');
-  await fill(repository, {'GitHub repository ID': '123456', 'Subdirectory (blank for the repository root)': 'packages/net'});
-  assert.equal(await repository.getByLabel('Branch').inputValue(), 'main');
-  one(await submit(page, current, repository, 'Link repository', {status: 409}, 'This package already has a repository, or your GitHub account is not an admin of that repository.'),
-    `/v1/packages/${pkg}/repository`, '{"branch":"main","repositoryId":"123456","subdirectory":"packages/net"}');
-  one(await submit(page, current, repository, 'Link repository', {status: 201, body: `{"id":"${pkg}"}`}, 'Repository linked. Now name the commit to release.'),
-    `/v1/packages/${pkg}/repository`, '{"branch":"main","repositoryId":"123456","subdirectory":"packages/net"}');
-  for (const bad of ['1.1', 'e0.r1', 'e1.r0', 'e1', 'e1.rx', 'r1.e1']) {
-    await fill(release, {'Git commit': commit, Version: bad});
-    assert.deepEqual(await submit(page, current, release, 'Request release', {status: 201}, 'Write the version as e<epoch>.r<release>, for example e1.r1.'), [], bad);
+async function submit(page, action, button) {
+  const form = page.locator(`form[data-console-action="${action}"]`).last();
+  await form.getByRole('button', {name:button, exact:true}).click();
+}
+
+// Submit the console form `action` and wait for `words` on the page.
+async function submitSeeing(page, action, button, words) {
+  await submit(page, action, button);
+  await page.getByText(words, {exact:true}).waitFor();
+}
+
+// Submit the console form `action` and wait until the browser reaches `website` + `landed`.
+async function submitAndLand(page, website, action, button, landed) {
+  await submit(page, action, button);
+  await page.waitForURL(website + landed);
+}
+
+// Submit the console form `action`, wait for the page it lands on, and check the request it sent.
+async function submitTo(page, state, website, action, button, landed, method, path, body) {
+  await submitAndLand(page, website, action, button, landed);
+  lastCall(state, method, path, body);
+}
+
+// Invite `login` from the publisher settings and wait for the console's `answer`.
+async function invite(page, login, answer) {
+  await fill(page, 'GitHub login', login);
+  await submit(page, 'invite', 'Invite member');
+  await page.getByText(answer, {exact:true}).waitFor();
+}
+
+// Signed out, Publish a package keeps its destination through GitHub sign-in; a stored destination
+// that is not a console page is dropped [PACKAGE-HOSTED-ROUTES-CONSOLE-PACKAGES].
+async function signInJourney(page, state, website, session) {
+  await page.goto(website + '/packages/mine/');
+  await page.evaluate(() => sessionStorage.setItem('registry-return', '//evil.example/'));
+  session.value = 200;
+  await open(page, website, '/packages/mine/', 'Your packages');
+  assert.equal(page.url(), website + '/packages/mine/');
+  assert.equal(await page.evaluate(() => sessionStorage.getItem('registry-return')), null);
+  session.value = 401;
+  await page.goto(website + '/publishers/new/?next=package');
+  await page.getByRole('link', {name:'Sign in with GitHub', exact:true}).click();
+  await page.waitForURL(website + '/publishers/new/?next=package');
+  await page.getByLabel('Handle', {exact:true}).waitFor();
+  assert.equal(session.value, 200);
+  lastCall(state, 'GET', '/v1/auth/github/start');
+}
+
+async function createJourney(page, state, website) {
+  await open(page, website, '/packages/mine/', 'Your packages');
+  await followTo(page, 'link', 'Publish a package', website + '/publishers/new/?next=package');
+  await fill(page, 'Handle', 'acme');
+  await fill(page, 'Display name', 'Acme');
+  await submitTo(page, state, website, 'publisher-create', 'Create publisher', '/publishers/acme/packages/new/', 'POST', '/v1/organizations', '{"handle":"acme","name":"Acme"}');
+  await page.getByRole('heading', {name:'Create a package', exact:true}).waitFor();
+  await fill(page, 'Package name', 'net');
+  await submitTo(page, state, website, 'package-create', 'Create package', packagePath + '/settings/', 'POST', `/v1/organizations/${org}/packages`, '{"name":"net"}');
+}
+
+async function linkRepository(page, state, website) {
+  await page.getByLabel('Repository', {exact:true}).waitFor();
+  assert.equal(await page.getByRole('link', {name:'Give the registry GitHub App access to it', exact:true}).getAttribute('href'), installUrl);
+  await checkControls(page);
+  await page.getByLabel('Repository', {exact:true}).selectOption({label:'acme/net'});
+  await page.getByLabel('Release branch', {exact:true}).waitFor();
+  assert.equal(await page.getByLabel('Release branch', {exact:true}).inputValue(), 'main');
+  await fill(page, 'Subdirectory', 'packages/net');
+  await submitTo(page, state, website, 'repository-link', 'Link repository', packagePath + '/release/', 'POST', `/v1/packages/${pkg}/repository`, '{"branch":"main","repositoryId":"4242","subdirectory":"packages/net"}');
+}
+
+async function releaseLatest(page, state, website) {
+  await page.getByRole('button', {name:'Release latest from main', exact:true}).waitFor();
+  await checkControls(page);
+  assert.equal(await page.getByRole('button', {name:'Request release', exact:true}).isDisabled(), true);
+  assert.equal(await page.getByText('Resolve a source to enable release.').isVisible(), true);
+  await follow(page, 'button', 'Release latest from main', 'Resolved commit');
+  assert.equal(await page.locator('.console-resolution ready').count(), 0);
+  assert.match(await page.locator('.console-resolution').innerText(), /Network tools <ready>/);
+  assert.equal(await page.getByLabel('Version', {exact:true}).inputValue(), 'e1.r1');
+  await submit(page, 'release', 'Request release');
+  await page.getByText('Release requested. Sign it with your passkey to send it for review.', {exact:true}).waitFor();
+  lastCall(state, 'POST', `/v1/packages/${pkg}/releases`, `{"commit":"${commit}","epoch":1,"ordinal":1}`);
+  assert.equal(await page.locator('form[data-console-action="sign"] input[name="intent"]').inputValue(), intent);
+  assert.equal(page.url(), website + packagePath + '/release/');
+  await signRefusals(page, state);
+}
+
+// Signing without the permission is refused in words; with no passkey on file the page offers enrolment.
+async function signRefusals(page, state) {
+  state.override = {status:403, body:{code:'forbidden'}};
+  await submitSeeing(page, 'sign', 'Sign with your passkey', 'You need the publish-release permission for this package.');
+  await submitSeeing(page, 'sign', 'Sign with your passkey', 'Enrol a passkey to sign releases. It stays on your device.');
+  lastCall(state, 'POST', `/v1/releases/${intent}/challenges`, '{}');
+  assert.equal(await page.locator('form[data-console-action="sign"]').count(), 0, await page.locator('main').innerHTML());
+  assert.equal(await page.locator('form[data-console-action="enrol"] input[name="intent"]').inputValue(), intent);
+  await checkControls(page);
+}
+
+// The bound package's editor reads the release branch manifest and shows the refusal a release would meet.
+async function manifestPreview(page, state, website) {
+  await open(page, website, packagePath + '/settings/', '@acme/net settings');
+  const preview = page.locator('#manifest-preview');
+  await preview.getByText('osprey.toml names @acme/web, not @acme/net, so a release would be refused.', {exact:true}).waitFor();
+  lastCall(state, 'GET', `${scope}/manifest-preview`);
+  const text = await preview.innerText();
+  for (const expected of [`Read from commit ${commit}.`, '@acme/web', 'MIT', 'Network <tools>', 'http, web']) assert.ok(text.includes(expected), text);
+  assert.equal(await preview.locator('[role="alert"]').count(), 1);
+  assert.equal(await preview.locator('tools').count(), 0);
+  await checkControls(page);
+}
+
+async function outsideBranch(page, state, website) {
+  await page.goto(website + packagePath + '/release/');
+  await page.getByRole('radio', {name:'Tag', exact:true}).check();
+  await fill(page, 'Source value', 'v1.0.0');
+  state.override = {status:409, body:{code:'source.outside-branch'}};
+  await submit(page, 'resolve', 'Resolve');
+  await page.getByText('That tag/commit is not on the release branch main.', {exact:true}).waitFor();
+  lastCall(state, 'GET', `${scope}/source-resolutions?ref=tag:v1.0.0`);
+}
+
+async function publisherSwitcher(page, state, website) {
+  state.organizations.push({id:otherOrg, handle:'atlas', name:'Atlas'});
+  await open(page, website, '/publishers/mine/', '@atlas');
+  const headings = await page.locator('.console-card h2').allTextContents();
+  assert.deepEqual(headings.slice(0, 2), ['@acme', '@atlas']);
+  await checkControls(page);
+  await page.locator('nav[aria-label="@atlas actions"]').getByRole('link', {name:'Settings'}).click();
+  await page.getByRole('heading', {name:'@atlas settings', exact:true}).waitFor();
+  await open(page, website, '/publishers/mine/', '@atlas');
+  assert.equal((await page.locator('.console-card h2').allTextContents())[0], '@atlas');
+  // With a publisher, Publish a package opens the last publisher's package editor.
+  await open(page, website, '/packages/mine/', 'Your packages');
+  await followTo(page, 'link', 'Publish a package', website + '/publishers/atlas/packages/new/');
+  await page.getByLabel('Package name', {exact:true}).waitFor();
+}
+
+async function publisherControls(page, state, website) {
+  state.members = [{id:member, githubLogin:'ada', role:'custodian', state:'active'},
+    {id:otherMember, githubLogin:'octocat', role:'member', state:'active'}];
+  await open(page, website, '/publishers/acme/settings/', '@acme settings');
+  await page.getByRole('rowheader', {name:'octocat', exact:true}).waitFor();
+  await checkControls(page);
+  await fill(page, 'Display name', 'Acme Labs');
+  await fill(page, 'Description', 'Networking tools');
+  await submit(page, 'publisher-edit', 'Save publisher');
+  await page.getByText('Publisher settings saved.', {exact:true}).waitFor().catch(async error => { console.error(await page.locator('main').innerText(), state.calls); throw error; });
+  lastCall(state, 'PATCH', `/v1/organizations/${org}`, '{"description":"Networking tools","name":"Acme Labs"}');
+  await invite(page, 'newcat', 'Invitation sent.');
+  lastCall(state, 'POST', `/v1/organizations/${org}/invitations`, '{"githubLogin":"newcat"}');
+}
+
+// Give `login` in member table row `row` the `role`, and check the request.
+async function changeRole(page, state, row, login, membership, role) {
+  await row.getByLabel(`Role for ${login}`, {exact:true}).selectOption(role);
+  await row.getByRole('button', {name:'Change role'}).click();
+  await page.getByText('Member role changed.', {exact:true}).waitFor();
+  lastCall(state, 'POST', `/v1/organizations/${org}/memberships/${membership}/role`, `{"role":"${role}"}`);
+}
+
+async function memberControls(page, state) {
+  await changeRole(page, state, page.locator('tr').filter({has:page.getByText('octocat', {exact:true})}), 'octocat', otherMember, 'custodian');
+  state.override = {status:409, body:{code:'organization.last-custodian'}};
+  const own = page.locator('tr').filter({has:page.getByText('ada', {exact:true})});
+  await own.getByRole('button', {name:'Remove member'}).click();
+  await page.getByText('A publisher must keep at least one custodian. Hand over custodianship first.', {exact:true}).waitFor();
+  lastCall(state, 'POST', `/v1/organizations/${org}/memberships/${member}/revoke`);
+  // Handover: with octocat now a custodian, ada steps down to member.
+  await changeRole(page, state, own, 'ada', member, 'member');
+  assert.deepEqual(state.members.map(row => row.role), ['member', 'custodian']);
+  state.override = {status:403, body:{code:'organization.not-custodian'}};
+  await invite(page, 'newcat', 'Only a publisher custodian can manage members.');
+}
+
+async function permissionControls(page, state) {
+  const panel = page.locator('.console-card').filter({has:page.getByRole('heading', {name:'@acme/net', exact:true})});
+  await panel.getByLabel('Member', {exact:true}).selectOption({label:'octocat'});
+  await panel.getByLabel('Expiry date (optional)', {exact:true}).fill('2027-01-02');
+  await panel.getByRole('button', {name:'Grant publish-release'}).click();
+  await page.getByText('Publish-release permission granted.', {exact:true}).waitFor();
+  lastCall(state, 'POST', `${scope}/permissions`, `{"expiresAt":"2027-01-02T23:59:59Z","membershipId":"${otherMember}","permission":"publish-release"}`);
+  state.override = {status:403, body:{code:'package.not-administrator'}};
+  await panel.getByRole('button', {name:'Grant publish-release'}).click();
+  await page.getByText('Only the package administrator can manage package permissions.', {exact:true}).waitFor();
+  state.override = null;
+  state.grants = [{id:grant, githubLogin:'octocat', permission:'publish-release', state:'active', expiresAt:'2027-01-02'}];
+  await page.reload();
+  const revoked = page.locator('.console-grant').filter({hasText:'octocat'});
+  await revoked.getByLabel('New expiry date (optional)', {exact:true}).fill('2028-03-04');
+  await revoked.getByRole('button', {name:'Renew publish-release'}).click();
+  await page.getByText('Publish-release permission renewed.', {exact:true}).waitFor();
+  lastCall(state, 'POST', `${scope}/permissions/${grant}/renew`, '{"expiresAt":"2028-03-04T23:59:59Z"}');
+  state.override = {status:409, body:{code:'publisher.conflict'}};
+  await revoked.getByRole('button', {name:'Renew publish-release'}).click();
+  await page.getByText('Choose an expiry date after today.', {exact:true}).waitFor();
+  await revoked.getByRole('button', {name:'Revoke publish-release'}).click();
+  await page.getByText('Publish-release permission revoked.', {exact:true}).waitFor();
+  lastCall(state, 'POST', `${scope}/permissions/${grant}/revoke`);
+}
+
+async function invitationControls(page, state, website) {
+  state.pending = [{id:invitation, organizationId:otherOrg, handle:'atlas', name:'Atlas', role:'member', expiresAt:'2026-12-07T00:00:00Z'}];
+  await page.goto(website + '/publishers/mine/');
+  const card = page.locator('.console-card').filter({has:page.getByRole('heading', {name:'@atlas', exact:true})}).last();
+  await card.getByRole('button', {name:'Decline', exact:true}).click();
+  await page.getByText('Invitation declined.', {exact:true}).waitFor();
+  lastCall(state, 'POST', `/v1/invitations/${invitation}/decline`);
+}
+
+// Every visible console control, as [PACKAGE-HOSTED-ROUTES-CONSOLE-CONTROLS] words it: 44 px targets, a
+// visible label, hint and error ids that exist, disabled states that say why, the site's faces.
+function controlFaults() {
+  const faults = [];
+  const shown = node => node.getClientRects().length > 0;
+  const body = getComputedStyle(document.body).fontFamily;
+  const workspace = document.querySelector('[data-console-workspace]');
+  for (const node of workspace.querySelectorAll('input:not([type=hidden]), select, textarea, button, .console-card nav a')) {
+    if (!shown(node)) continue;
+    const name = node.id || node.textContent.trim() || node.name;
+    const face = node.type === 'radio' ? node.closest('label') : node;
+    if (face.getBoundingClientRect().height < 44) faults.push(`${name}: ${face.getBoundingClientRect().height}px tall`);
+    if (getComputedStyle(face).fontFamily !== body) faults.push(`${name}: font ${getComputedStyle(face).fontFamily}`);
+    if (node.localName === 'select' && getComputedStyle(node).appearance !== 'none') faults.push(`${name}: native select chrome`);
+    const described = (node.getAttribute('aria-describedby') ?? node.closest('fieldset')?.getAttribute('aria-describedby') ?? '').split(' ').filter(Boolean);
+    if (['input', 'select', 'textarea'].includes(node.localName) && node.type !== 'radio') {
+      if (!document.querySelector(`label[for="${node.id}"]`)?.textContent.trim()) faults.push(`${name}: no visible label`);
+      if (described.length < 2 || described.some(id => !document.getElementById(id))) faults.push(`${name}: hint or error missing`);
+    }
+    if (node.disabled && !described.some(id => shown(document.getElementById(id) ?? document.body) && document.getElementById(id)?.textContent.trim())) faults.push(`${name}: disabled without a reason`);
   }
-  await fill(release, {Version: 'e2.r13'});
-  one(await submit(page, current, release, 'Request release', {status: 400}, 'Use the full 40-character commit hash in lowercase.'), `/v1/packages/${pkg}/releases`, `{"commit":"${commit}","epoch":2,"ordinal":13}`);
-  one(await submit(page, current, release, 'Request release', {status: 201, body: `{"id":"${submission}"}`},
-    `Release requested. The registry fetches that commit, scans it and publishes it once a reviewer approves. Submission ID: ${submission}`),
-    `/v1/packages/${pkg}/releases`, `{"commit":"${commit}","epoch":2,"ordinal":13}`);
+  for (const heading of workspace.querySelectorAll('h1, h2, h3')) {
+    if (/mono/i.test(getComputedStyle(heading).fontFamily) || !/Georgia/.test(getComputedStyle(heading).fontFamily)) faults.push(`${heading.textContent}: code face`);
+  }
+  return faults;
 }
 
-const otherOrg = '55555555-5555-4555-8555-555555555555';
-const otherPkg = '66666666-6666-4666-8666-666666666666';
-const listing = JSON.stringify({organizations: [{id: otherOrg, handle: 'atlas', name: 'Atlas'}, {id: 'bad', handle: 'ghost', name: 'Ghost'}],
-  packages: [{id: otherPkg, key: '@atlas/net', organizationId: otherOrg, epoch: 1, nextOrdinal: 3, bound: true, repositoryId: '4242', branch: 'main', subdirectory: ''},
-    {id: pkg, key: '@atlas/raw', organizationId: otherOrg, epoch: 2, nextOrdinal: 1, bound: false, repositoryId: null, branch: null, subdirectory: null}]});
-
-// A returning publisher [PACKAGE-HOSTED-PUBLISH-FLOW]: GET /v1/account offers each organization and
-// package; a choice carries its ids into the steps and the next version into the release form.
-async function returning(page, current, account, website, steps) {
-  const picker = page.locator('[data-release-pick]');
-  const choose = page.getByLabel('Continue with');
-  account.reply = {status: 503};
-  await page.goto(website + '/release/');
-  await picker.getByRole('status').filter({hasText: /./}).waitFor();
-  assert.equal(await picker.getByRole('status').textContent(), 'Your organizations and packages could not be loaded. Reload to retry.');
-  assert.deepEqual(await choose.locator('option').allTextContents(), ['A new organization']);
-  account.reply = {status: 200, body: listing};
-  await page.goto(website + '/release/');
-  await page.waitForFunction(() => document.querySelectorAll('[data-release-pick] option').length === 4);
-  assert.deepEqual(await choose.locator('option').allTextContents(), ['A new organization', '@atlas (organization)', '@atlas/net', '@atlas/raw'], 'a malformed id is never offered');
-  await choose.selectOption({label: '@atlas/net'});
-  assert.equal(await picker.getByRole('status').textContent(), '@atlas/net chosen. Its repository is linked: request the release in step 4.');
-  assert.equal(await steps.release.getByLabel('Version').inputValue(), 'e1.r3');
-  await fill(steps.release, {'Git commit': commit});
-  one(await submit(page, current, steps.release, 'Request release', {status: 201, body: `{"id":"${submission}"}`},
-    `Release requested. The registry fetches that commit, scans it and publishes it once a reviewer approves. Submission ID: ${submission}`),
-    `/v1/packages/${otherPkg}/releases`, `{"commit":"${commit}","epoch":1,"ordinal":3}`);
-  await choose.selectOption({label: '@atlas/raw'});
-  assert.equal(await picker.getByRole('status').textContent(), '@atlas/raw chosen. Link its GitHub repository in step 3.');
-  assert.equal(await steps.release.getByLabel('Version').inputValue(), 'e2.r1');
-  await choose.selectOption({label: '@atlas (organization)'});
-  assert.equal(await picker.getByRole('status').textContent(), '@atlas chosen. Create its package in step 2.');
-  await fill(steps.pkgStep, {'Package name': 'web'});
-  one(await submit(page, current, steps.pkgStep, 'Create package', {status: 201, body: `{"id":"${pkg}"}`}, 'Package created. Now link its GitHub repository.'),
-    `/v1/organizations/${otherOrg}/packages`, '{"name":"web"}');
-  await choose.selectOption({label: 'A new organization'});
-  assert.equal(await picker.getByRole('status').textContent(), '');
-  await fill(steps.pkgStep, {'Package name': 'web'});
-  assert.deepEqual(await submit(page, current, steps.pkgStep, 'Create package', {status: 201}, 'Create the organization first.'), [], 'a new organization clears the chosen ids');
+// The keyboard focus ring on the first field and the first button or switcher link the page has.
+async function focusRing(page) {
+  const kinds = ['.console-field :is(input, select)', ':is(.console-button, .console-card nav a)'];
+  const present = (await Promise.all(kinds.map(async selector => await page.locator(selector).count() ? selector : ''))).filter(Boolean);
+  assert.ok(present.length > 0, 'a focusable console control');
+  for (const selector of present) {
+    await page.locator(selector).first().focus();
+    await page.keyboard.press('Shift+Tab');
+    await page.keyboard.press('Tab');
+    const ring = await page.evaluate(() => { const style = getComputedStyle(document.activeElement); return `${style.outlineStyle} ${style.outlineWidth}`; });
+    assert.equal(ring, 'solid 3px', selector);
+  }
 }
 
-const checkHostedRelease = browser => withHostedPage(browser, async ({page, website, api}) => {
-  let session = 401;
-  await page.route(api + '/v1/auth/session', route => route.fulfill({status: session, headers: {'access-control-allow-origin': website, 'access-control-allow-credentials': 'true'},
-    json: {authenticated: session === 200, csrfToken}}));
-  const current = {reply: null, requested: []};
-  await routeApi(page, api, website, current);
-  const account = {reply: {status: 200, body: '{"organizations":[],"packages":[]}'}};
-  await page.route(api + '/v1/account', route => route.fulfill({status: account.reply.status, headers: {'access-control-allow-origin': website, 'access-control-allow-credentials': 'true'},
-    contentType: 'application/json', body: account.reply.body ?? '{"code":"x"}'}));
+async function checkControls(page) {
+  const size = await page.viewportSize();
+  for (const width of [320, 390, 768, 1440]) {
+    await page.setViewportSize({width, height:900});
+    assert.deepEqual(await page.evaluate(controlFaults), [], `controls at ${width}px`);
+    assert.equal(await fitsViewport(page), true, `fits ${width}px: ${page.url()} ${JSON.stringify(await overflowing(page))}`);
+  }
+  await focusRing(page);
+  await page.setViewportSize(size);
+}
+
+const checkHostedRelease = browser => withHostedPage(browser, async ({page, website, api, failures}) => {
+  const state = fixture();
+  const session = {value:401};
+  await routeApi(page, api, website, state, session);
+  await page.goto(website + '/packages/mine/');
+  await page.getByRole('link', {name:'Sign in with GitHub', exact:true}).waitFor();
+  assert.equal(await page.locator('[data-console-workspace]').isVisible(), false);
+  await signInJourney(page, state, website, session);
+  await createJourney(page, state, website);
+  await linkRepository(page, state, website);
+  await releaseLatest(page, state, website);
+  await manifestPreview(page, state, website);
+  await outsideBranch(page, state, website);
+  await publisherSwitcher(page, state, website);
+  await publisherControls(page, state, website);
+  await memberControls(page, state);
+  await permissionControls(page, state);
+  await invitationControls(page, state, website);
   await page.goto(website + '/release/');
-  await page.locator('[data-session-url]').getByRole('link', {includeHidden: true}).waitFor();
-  assert.equal(await page.locator('[data-release-steps]').isVisible(), false, 'signed out: no release steps');
-  session = 200;
-  await page.goto(website + '/release/');
-  await page.locator('[data-release-steps]').waitFor();
-  const steps = {organization: stepOf(page, '1. Found an organization'), pkgStep: stepOf(page, '2. Create its package'),
-    repository: stepOf(page, '3. Link its GitHub repository'), release: stepOf(page, '4. Release a commit')};
-  assert.deepEqual(await page.locator('[data-release-steps] h3').allTextContents(),
-    ['1. Found an organization', '2. Create its package', '3. Link its GitHub repository', '4. Release a commit']);
-  await fill(steps.pkgStep, {'Package name': 'net'});
-  assert.deepEqual(await submit(page, current, steps.pkgStep, 'Create package', {status: 201}, 'Create the organization first.'), [], 'no POST before an organization exists');
-  await refusals(page, current, steps);
-  await journey(page, current, steps);
-  await returning(page, current, account, website, steps);
+  await page.waitForURL(website + '/packages/mine/');
+  await page.getByRole('heading', {name:'Your packages', exact:true}).waitFor();
+  assert.deepEqual(failures, []);
 });
 
-module.exports = { checkHostedRelease, stepOf, fill, press };
+module.exports = { checkHostedRelease, submit, submitSeeing, submitAndLand };

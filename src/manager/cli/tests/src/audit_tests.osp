@@ -23,7 +23,16 @@ module AuditTests {
 
     fn audit(packages, yanked) = auditWith(lockOf(packages), RegistryFixture::websYanking(served(), yanked), [])
 
+    /// The pinned lock audited against a registry listing that answers `status` with `body`.
+    fn auditListing(status, body) = auditWith(lockOf(pinned()), [RegistryFixture::webRouteAt(RegistryFixture::base, Fetch::packagesListingPath, status, body)], [])
+
+    /// The pinned lock audited with `args`: the usage report, status 2.
+    fn usageOf(args) = RegistryFixture::reported(auditWith(lockOf(pinned()), [], args), 2, "audit.usage")
+
     fn finding(code, s) = "${code} ${RegistryFixture::compact(s)}"
+
+    /// The run's only report line is `code` over `s`.
+    fn soleFinding(a, code, s) = RegistryFixture::reported(a, 1, finding(code, s)) && length(RegistryFixture::linesOf(a)) == 1
 
     /// Every locked release is listed and unyanked; the registry flag picks the base.
     fn clean() = {
@@ -44,8 +53,7 @@ module AuditTests {
         let unlocked = audit(pinned(), ["@demo/one/1.1"])
         let both = audit(pinned(), ["@demo/one/1.2", "@demo/two/1.1"])
         checkAll("a locked yanked release is audit.yanked", [
-                RegistryFixture::reported(locked, 1, finding(yankedCode, RegistryFixture::one2())),
-                length(RegistryFixture::linesOf(locked)) == 1,
+                soleFinding(locked, yankedCode, RegistryFixture::one2()),
                 RegistryFixture::writeLogOf(locked) == "",
                 RegistryFixture::accepted(unlocked),
                 RegistryFixture::hasLines(both, [finding(yankedCode, RegistryFixture::one2()), finding(yankedCode, RegistryFixture::two())])
@@ -62,8 +70,7 @@ module AuditTests {
         let gone = audit([RegistryFixture::pkg(RegistryFixture::three(), []), RegistryFixture::pkg(RegistryFixture::two(), [])], [])
         let swapped = audit([forged(RegistryFixture::one()), RegistryFixture::pkg(RegistryFixture::two(), [])], ["@demo/one/1.1"])
         checkAll("a vanished or replaced release is a finding", [
-                RegistryFixture::reported(gone, 1, finding(vanished, RegistryFixture::three())),
-                length(RegistryFixture::linesOf(gone)) == 1,
+                soleFinding(gone, vanished, RegistryFixture::three()),
                 RegistryFixture::refusedStarting(swapped, "audit.replaced @demo/one e1.r1 "),
                 length(RegistryFixture::linesOf(swapped)) == 1
         ])
@@ -73,15 +80,15 @@ module AuditTests {
     fn failsClosed() = {
         let noLock = RegistryFixture::run([], RegistryFixture::websOf(served()), ["audit", "--project", RegistryFixture::project])
         let offline = auditWith(lockOf(pinned()), [], [])
-        let malformed = auditWith(lockOf(pinned()), [RegistryFixture::webRouteAt(RegistryFixture::base, Fetch::packagesListingPath, 200, "not json")], [])
-        let refused = auditWith(lockOf(pinned()), [RegistryFixture::webRouteAt(RegistryFixture::base, Fetch::packagesListingPath, 503, "{}")], [])
+        let malformed = auditListing(200, "not json")
+        let refused = auditListing(503, "{}")
         checkAll("audit fails closed", [
                 RegistryFixture::refusedStarting(noLock, "audit.no-lock "),
                 RegistryFixture::refusedStarting(offline, registryFailed),
                 RegistryFixture::refusedStarting(malformed, registryFailed),
                 RegistryFixture::refusedStarting(refused, registryFailed),
-                RegistryFixture::reported(auditWith(lockOf(pinned()), [], ["--bogus"]), 2, "audit.usage"),
-                RegistryFixture::reported(auditWith(lockOf(pinned()), [], ["extra"]), 2, "audit.usage")
+                usageOf(["--bogus"]),
+                usageOf(["extra"])
         ])
     }
 

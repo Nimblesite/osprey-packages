@@ -11,7 +11,8 @@ import time
 import unittest
 from urllib.request import urlopen
 
-ROOT = Path(__file__).resolve().parents[2]
+from client_fixture import ROOT, assert_no_local_overlay, assert_refused, client, write_main
+
 MANIFEST = ('[project]\nname="publication-proof"\nsource_roots=["src"]\n'
             '[package]\nname="@demo/proof"\nlicense="MIT"\nsummary="proof"\nkeywords=["proof"]\n')
 CACHES = ["src/.deslop/cache/fingerprint.bin", "src/.osprey/cache/entry.bin",
@@ -21,8 +22,7 @@ CACHES = ["src/.deslop/cache/fingerprint.bin", "src/.osprey/cache/entry.bin",
 def prepare(project, package="@demo/proof"):
     project.mkdir()
     (project / "osprey.toml").write_text(MANIFEST.replace("@demo/proof", package))
-    (project / "src").mkdir()
-    (project / "src/main.osp").write_text('fn main() = print("ok")\n')
+    write_main(project)
     for name in CACHES:
         path = project / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -40,8 +40,7 @@ def read_only(path, permissions=0o444):
 
 
 def command(*words, directory=None):
-    binary = str(Path(os.environ.get("OSPREY_PACKAGE_CLIENT", ROOT / "target/osprey-pkg")).resolve())
-    result = subprocess.run([binary], input="--json " + " ".join(map(str, words)) + "\n",
+    result = subprocess.run([client()], input="--json " + " ".join(map(str, words)) + "\n",
                             cwd=directory, text=True, capture_output=True, check=True, timeout=30)
     return json.loads(result.stdout.splitlines()[0])
 
@@ -158,8 +157,7 @@ class PackagePublicationTests(unittest.TestCase):
                 overlay.write_bytes(b"")
                 (consumer / "osprey.local.lock").mkdir()
                 with read_only(overlay, 0 if unreadable else 0o644):
-                    refused = command("add", "./local", "--registry", origin, "--project", consumer)
-                    self.assertNotEqual(refused["status"], 0, refused)
+                    assert_refused(self, command("add", "./local", "--registry", origin, "--project", consumer))
                 self.assertEqual(manifest.read_bytes(), original)
                 self.assertTrue(overlay.is_file(), "Rollback must retain an existing empty overlay")
                 self.assertEqual(overlay.read_bytes(), b"")
@@ -174,8 +172,7 @@ class PackagePublicationTests(unittest.TestCase):
                 self.assertEqual(report["status"], 2, report)
                 self.assertIn("add.usage", report["lines"])
                 self.assertEqual((consumer / "osprey.toml").read_bytes(), original)
-                self.assertFalse((consumer / "osprey.local.toml").exists())
-                self.assertFalse((consumer / "osprey.local.lock").exists())
+                assert_no_local_overlay(self, consumer)
 
     def test_local_add_commits_and_rolls_back_failed_development_lock_write(self):
         with installed_package() as (consumer, _tree, origin, _child):
@@ -189,8 +186,7 @@ class PackagePublicationTests(unittest.TestCase):
             originals = {path: path.read_bytes() for path in [manifest, overlay, lock]}
             prepare(consumer / "second", "@demo/second")
             with read_only(lock):
-                refused = command("add", "./second", "--registry", origin, "--project", consumer)
-                self.assertNotEqual(refused["status"], 0, refused)
+                assert_refused(self, command("add", "./second", "--registry", origin, "--project", consumer))
                 for path, content in originals.items():
                     self.assertEqual(path.read_bytes(), content, str(path))
 
@@ -199,8 +195,7 @@ class PackagePublicationTests(unittest.TestCase):
             manifest, lock = consumer / "osprey.toml", consumer / "osprey.lock"
             original_manifest, original_lock = manifest.read_bytes(), lock.read_bytes()
             with read_only(lock):
-                report = command("remove", "@demo/proof", "--registry", origin, "--project", consumer)
-                self.assertNotEqual(report["status"], 0, report)
+                assert_refused(self, command("remove", "@demo/proof", "--registry", origin, "--project", consumer))
                 self.assertEqual(manifest.read_bytes(), original_manifest)
                 self.assertEqual(lock.read_bytes(), original_lock)
 

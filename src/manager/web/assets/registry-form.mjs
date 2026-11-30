@@ -1,47 +1,44 @@
-// The account panel, and on the release page a form populated from a JSON collection and reviewed before authorization.
+// Authenticated registry requests and the generic console bridge. The Osprey guest owns every API
+// path, body, validation message and HTML fragment [PACKAGE-HOSTED-ROUTES-CONSOLE].
 function accountRequest(url, options) {
   return fetch(url, {
     ...options, credentials: 'include', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(10000),
   });
 }
 
-// [PACKAGE-HOSTED-AUTH] sign-in hierarchy: passkey first when the browser has WebAuthn, GitHub second.
 const passkeySupported = () => typeof PublicKeyCredential === 'function'
   && typeof PublicKeyCredential.parseRequestOptionsFromJSON === 'function';
 
-// The header script shows Release a package only for a session this panel verified.
-function report(parts, signedIn) {
+function report(parts, signedIn, csrfToken = '', identity = '') {
   if (signedIn) localStorage.setItem('registry-session', parts.panel.dataset.sessionUrl);
   else localStorage.removeItem('registry-session');
-  document.dispatchEvent(new CustomEvent('registry-session', {detail: signedIn}));
+  const origin = new URL(parts.panel.dataset.sessionUrl).origin;
+  document.dispatchEvent(new CustomEvent('registry-session', {detail: {signedIn, csrfToken, origin, identity}}));
 }
 
 function signedOut(parts) {
   report(parts, false);
   parts.csrfToken = '';
-  parts.receipts?.close();
-  parts.steps?.close();
+  parts.console?.close();
   parts.signOut.hidden = true;
   parts.passkey.hidden = !passkeySupported();
   parts.login.hidden = false;
 }
 
-function signedIn(parts, csrfToken) {
-  report(parts, true);
+function signedIn(parts, csrfToken, identity = '') {
+  report(parts, true, csrfToken, identity);
   parts.status.textContent = parts.panel.dataset.active;
   parts.passkey.hidden = true;
   parts.login.hidden = true;
   parts.signOut.hidden = false;
   parts.csrfToken = csrfToken;
-  parts.receipts?.open();
-  parts.steps?.open();
+  void parts.console?.open();
 }
 
 async function postJson(url, body) {
   return accountRequest(url, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
 }
 
-// Every failure (options, ceremony, verify) fails closed to GitHub: no session, GitHub focused.
 async function passkeySignIn(parts) {
   const options = await postJson(parts.panel.dataset.passkeyOptions, {});
   if (options.status !== 200) throw Error(await options.text());
@@ -73,10 +70,7 @@ function bindLogout(parts) {
       const response = await accountRequest(parts.panel.dataset.logoutUrl, {
         method: 'POST', headers: {'X-CSRF-Token': parts.csrfToken},
       });
-      if (response.status !== 204) {
-        await response.text();
-        throw Error('Logout unavailable');
-      }
+      if (response.status !== 204) throw Error('Logout unavailable');
       parts.status.textContent = parts.panel.dataset.signedOut;
       signedOut(parts);
       parts.signOut.remove();
@@ -92,155 +86,191 @@ function bindLogout(parts) {
 async function showSession(parts) {
   try {
     const response = await accountRequest(parts.panel.dataset.sessionUrl);
-    if (response.status === 401) {
+    if (response.status !== 200 && response.status !== 401) throw Error('Session unavailable');
+    const session = response.status === 200 ? await response.json() : {authenticated: false};
+    // [PACKAGE-HOSTED-AUTH] The probe answers 200 {"authenticated":false} without a live session.
+    if (session.authenticated === false) {
       parts.status.textContent = '';
       signedOut(parts);
       return;
     }
-    if (response.status !== 200) throw Error('Session unavailable');
-    const session = await response.json();
     if (session.authenticated !== true || !/^sha256:[0-9a-f]{64}$/.test(session.csrfToken)) throw Error('Invalid session');
-    signedIn(parts, session.csrfToken);
+    signedIn(parts, session.csrfToken, session.githubLogin ?? session.identity ?? '');
   } catch {
     parts.status.textContent = parts.panel.dataset.error;
   }
 }
 
-// [PACKAGE-SECURITY-SCAN-APPROVAL] Only a database-backed receipt can enable the decision.
-function bindReceipts(parts) {
-  const panel = document.querySelector('[data-receipt-panel]');
-  if (!panel) return;
-  const form = panel.querySelector('form');
-  const input = form.elements.submission;
-  const status = panel.querySelector('[role=status]');
-  const findings = panel.querySelector('[data-findings]');
-  const approve = panel.querySelector('[data-approve]');
-  const base = new URL(parts.panel.dataset.sessionUrl).origin;
-  const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
-  let pending;
-  let generation = 0;
-  function clear() {
-    generation++;
-    pending = undefined;
-    approve.hidden = true;
-    status.textContent = '';
-    findings.replaceChildren();
-  }
-  const labels = {'pending-scan':'Waiting for the security scan.', 'awaiting-admin':'Waiting for administrator approval.',
-    rejected:'Submission rejected. Address each finding and submit the corrected commit.', approved:'Administrator approval recorded.'};
-  async function load(id) {
-    clear();
-    const request = generation;
-    if (!uuid.test(id)) { status.textContent = 'Enter a valid submission ID.'; return; }
-    try {
-      const response = await accountRequest(base + '/v1/publications/' + id);
-      if (!response.ok) throw Error();
-      const row = await response.json();
-      if (row.submissionId !== id || !uuid.test(row.packageId) || !Object.hasOwn(labels, row.status) || !/^sha256:[0-9a-f]{64}$/.test(row.digest)
-        || !Number.isSafeInteger(row.epoch) || row.epoch < 1 || !Number.isSafeInteger(row.ordinal) || row.ordinal < 1
-        || !Array.isArray(row.messages) || row.messages.some(text => typeof text !== 'string' || !text.trim())) throw Error();
-      if (generation !== request) return;
-      status.textContent = `Package ${row.packageId} · Version ${row.epoch}.${row.ordinal} · ${row.digest}. ${labels[row.status]}`;
-      for (const text of row.messages) {
-        const item = document.createElement('li');
-        item.textContent = text;
-        findings.append(item);
-      }
-      if (row.canApprove === true && row.status === 'awaiting-admin') {
-        pending = row;
-        approve.hidden = false;
-      }
-    } catch { if (generation === request) status.textContent = 'The registry could not load this submission.'; }
-  }
-  approve.addEventListener('click', async () => {
-    if (!pending) return;
-    const row = pending;
-    clear();
-    const request = generation;
-    try {
-      const response = await accountRequest(`${base}/v1/reviews/${row.submissionId}/${row.digest}/approve`,
-        {method:'POST', headers:{'X-CSRF-Token':parts.csrfToken}});
-      if (response.status !== 204) throw Error();
-      if (generation === request) await load(row.submissionId);
-    } catch { if (generation === request) status.textContent = 'Check the submission status before retrying approval.'; }
-  });
-  form.addEventListener('submit', event => { event.preventDefault(); void load(input.value.trim()); });
-  input.addEventListener('input', clear);
-  return {open() { panel.hidden = false; }, close() { clear(); form.reset(); panel.hidden = true; }};
+function absolute(value, api) {
+  return value.startsWith('/') && api ? new URL(value, api).href : value;
 }
 
 function accountParts(panel) {
-  return {panel, status: panel.querySelector('[role=status]'), login: panel.querySelector('a'),
-    passkey: panel.querySelector('[data-passkey]'), signOut: panel.querySelector('[data-sign-out]'), csrfToken: ''};
+  const api = document.querySelector('script[data-api]')?.dataset.api ?? '';
+  for (const key of ['sessionUrl', 'logoutUrl', 'passkeyOptions', 'passkeyVerify']) {
+    panel.dataset[key] = absolute(panel.dataset[key], api);
+  }
+  const login = panel.querySelector('a');
+  login.href = absolute(login.getAttribute('href'), api);
+  return {panel, status: panel.querySelector('[role=status]'), login, passkey: panel.querySelector('[data-passkey]'),
+    signOut: panel.querySelector('[data-sign-out]'), csrfToken: ''};
 }
-const account = document.querySelector('[data-session-url]');
-if (account) {
-  const parts = accountParts(account);
-  parts.receipts = bindReceipts(parts);
-  parts.steps = bindReleaseSteps(parts);
-  bindPasskey(parts);
-  bindLogout(parts);
-  void showSession(parts);
+
+const oneLine = text => text.replace(/[\r\n\t]/gu, ' ');
+
+function readFields(element) {
+  const form = element.closest('form');
+  const local = element.matches('form') ? [] : [...element.querySelectorAll('[name]')];
+  const controls = [...new Set([...(form ? [...form.elements] : []), ...local])];
+  const named = controls.filter(control => control.name && !control.disabled
+    && (!['radio', 'checkbox'].includes(control.type) || control.checked));
+  return {values: named.map(control => oneLine(control.value)), named};
 }
-// The release steps [PACKAGE-HOSTED-PUBLISH-FLOW]: the Osprey guest (ReleaseSteps) builds each request
-// and words each reply; this bridge only collects the fields, POSTs and writes the answer.
-function bindReleaseSteps(parts) {
-  const section = document.querySelector('[data-release-steps]');
+
+function contextPath(state, named) {
+  const params = new URLSearchParams(location.search);
+  const publisher = localStorage.getItem('registry-publisher');
+  if (publisher) params.set('publisher', publisher);
+  for (const control of named) {
+    if (['package', 'version', 'intent'].includes(control.name)) params.set(control.name, control.value);
+  }
+  const pkg = state.packages?.find(item => location.pathname.startsWith(`/packages/${item.key}/`));
+  if (pkg?.branch) params.set('branch', pkg.branch);
+  const query = params.toString();
+  return location.pathname + (query ? '?' + query : '');
+}
+
+// One adapter for all console forms and loaders. `data-console-target` names where a returned
+// fragment goes; selects with data-console-load load on change, other loaders load when shown.
+const returnKey = 'registry-return';
+function bindConsole(parts) {
+  const workspace = document.querySelector('[data-console-workspace]');
   const script = document.querySelector('script[data-guest]');
-  if (!section || !script) return {open() {}, close() {}};
-  const oneLine = text => text.replace(/[\r\n\t]/gu, ' ');
+  if (!workspace || !script) return {open() {}, close() {}};
+  const state = {account: '', packages: [], generation: 0, active: false};
   const loaded = Promise.all([fetch(script.dataset.guest).then(r => r.ok ? r.arrayBuffer() : Promise.reject(Error())), import(script.dataset.host)]);
   loaded.catch(() => {});
   async function guest(lines) {
     const [wasm, {runModule}] = await loaded;
     let out = '';
     await runModule(wasm, part => { out += part; }, lines.join('\n') + '\n');
-    return out.split('\n');
+    return out;
   }
-  async function submit(form) {
-    const status = form.querySelector('[role=status]');
-    const fields = [...(form.dataset.needs ? [section.dataset[form.dataset.needs] ?? ''] : []),
-      ...[...form.elements].filter(e => e.name).map(e => oneLine(e.value))];
-    const [path, body] = await guest(['release-request', form.dataset.releaseStep, fields.join('\t')]);
-    if (path === 'invalid') { status.textContent = body; return; }
-    let code = '0', text = '';
+  function targetOf(element) {
+    return document.getElementById(element.dataset.consoleTarget) ?? element;
+  }
+  function showError(element, message) {
+    const error = element.closest('form')?.querySelector('[data-console-error]') ?? targetOf(element);
+    error.textContent = message;
+  }
+  async function send(path, body, method) {
+    const mutation = method !== 'GET';
+    const headers = mutation ? {'X-CSRF-Token': parts.csrfToken} : {};
+    if (body) headers['Content-Type'] = 'application/json';
+    return accountRequest(script.dataset.api + path, {method, headers, body: body || undefined});
+  }
+  async function call(element, action, given) {
+    const generation = state.generation;
+    const {values: read, named} = readFields(element);
+    const values = given ?? read;
+    const request = (await guest(['console-request', action, location.pathname + location.search, state.account, values.join('\t')])).split('\n');
+    if (request[0] === 'invalid') { showError(element, request[1]); return; }
+    let code = '0', body = '';
     try {
-      const response = await accountRequest(section.dataset.api + path, {method: 'POST',
-        headers: {'Content-Type': 'application/json', 'X-CSRF-Token': parts.csrfToken}, body});
-      [code, text] = [String(response.status), oneLine(await response.text())];
-    } catch { /* the guest words a request that never completed */ }
-    const [outcome, ...rest] = await guest(['release-reply', form.dataset.releaseStep, code, text]);
-    if (outcome === 'ok' && form.dataset.creates) section.dataset[form.dataset.creates] = rest[0];
-    status.textContent = outcome === 'ok' ? `${rest[1]}${form.dataset.creates === 'submission' ? ' ' + rest[0] : ''}` : rest[0];
+      const response = await send(request[1], request[2] ?? '', request[0]);
+      [code, body] = [String(response.status), oneLine(await response.text())];
+    } catch { /* the guest words an uncompleted request */ }
+    if (generation !== state.generation) return;
+    if (action === 'account' && code === '200') rememberAccount(body);
+    const reply = await guest(['console-reply', action, code, body, contextPath(state, named)]);
+    if (generation === state.generation) applyReply(element, action, reply);
   }
-  for (const form of section.querySelectorAll('form[data-release-step]')) {
-    form.addEventListener('submit', event => {
-      event.preventDefault();
-      submit(form).catch(() => { form.querySelector('[role=status]').textContent = 'The registry is unavailable. Try again shortly.'; });
-    });
+  function rememberAccount(body) {
+    state.account = body;
+    try { state.packages = JSON.parse(body).packages ?? []; } catch { state.packages = []; }
   }
-  // A returning publisher continues with an organization or package from GET /v1/account.
-  const pick = section.querySelector('[data-release-pick]');
-  const choice = pick.querySelector('select');
-  let picks = [];
-  async function account() {
-    let code = '0', text = '';
+  // The guest's WebAuthn step: run the browser ceremony it names, then hand the credential to `next`.
+  async function ceremony(element, [kind, options, next, intent, failure]) {
     try {
-      const response = await accountRequest(section.dataset.api + '/v1/account');
-      [code, text] = [String(response.status), oneLine(await response.text())];
-    } catch { /* the guest words a request that never completed */ }
-    const lines = (await guest(['release-account', code, text])).filter(Boolean).map(l => l.split('\t'));
-    choice.length = 1;
-    picks = lines.filter(([kind]) => kind === 'pick');
-    picks.forEach(([, label], i) => choice.add(new Option(label, String(i))));
-    pick.querySelector('[role=status]').textContent = lines.find(([kind]) => kind === 'error')?.[1] ?? '';
+      const publicKey = JSON.parse(options);
+      const credential = kind === 'create'
+        ? await navigator.credentials.create({publicKey: PublicKeyCredential.parseCreationOptionsFromJSON(publicKey)})
+        : await navigator.credentials.get({publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(publicKey)});
+      await call(element, next, [intent, JSON.stringify(credential.toJSON())]);
+    } catch {
+      showError(element, failure);
+    }
   }
-  choice.addEventListener('change', () => {
-    const [, , organization, pkg, version, message] = (choice.value === '' ? undefined : picks[Number(choice.value)]) ?? ['', '', '', '', '', ''];
-    section.dataset.organization = organization;
-    section.dataset.package = pkg;
-    if (version) section.querySelector('[data-release-step=release] [name=version]').value = version;
-    pick.querySelector('[role=status]').textContent = message;
+  function applyReply(element, action, reply) {
+    const [outcome, message = '', next = '', ...html] = reply.split('\n');
+    if (outcome === 'webauthn') { void ceremony(element, [message, next, ...html]); return; }
+    if (outcome !== 'ok') { showError(element, message); return; }
+    const target = targetOf(element);
+    const fragment = html.join('\n').trim();
+    // A fragment brings its own status line for the words; without one they share the target and the fragment wins.
+    if (fragment) target.innerHTML = fragment;
+    const status = fragment ? target.querySelector('[data-console-error]') : null;
+    if (message && status) status.textContent = message;
+    else if (message && !(fragment && (target === element || !element.isConnected))) showError(element, message);
+    const marker = target.querySelector('[data-console-publisher]');
+    if (marker) localStorage.setItem('registry-publisher', marker.dataset.consolePublisher);
+    if (next) { location.assign(next); return; }
+    if (fragment) loadWithin(target);
+  }
+  function loadWithin(root) {
+    for (const loader of root.querySelectorAll('[data-console-load]')) {
+      if (!loader.dataset.loading) {
+        loader.dataset.loading = 'true';
+        call(loader, loader.dataset.consoleLoad).catch(error => showError(loader, error.message));
+      }
+    }
+  }
+  workspace.addEventListener('submit', event => {
+    const form = event.target.closest('form[data-console-action]');
+    if (!form) return;
+    event.preventDefault();
+    call(form, form.dataset.consoleAction).catch(error => showError(form, error.message));
   });
-  return {open() { section.hidden = false; account().catch(() => {}); }, close() { section.hidden = true; }};
+  workspace.addEventListener('change', event => {
+    const loader = event.target.closest('select[data-console-load]');
+    if (loader) call(loader, loader.dataset.consoleLoad).catch(error => showError(loader, error.message));
+  });
+  // GitHub sign-in leaves the site; remember the console page it left so sign-in can come back to it.
+  document.addEventListener('click', event => {
+    if (event.target.closest('a[href$="/v1/auth/github/start"]')) sessionStorage.setItem(returnKey, location.pathname + location.search);
+  });
+  async function resume() {
+    const saved = sessionStorage.getItem(returnKey);
+    sessionStorage.removeItem(returnKey);
+    if (!saved || saved === location.pathname + location.search) return false;
+    const destination = (await guest(['console-return', saved])).trim();
+    if (destination === 'none') return false;
+    location.replace(destination);
+    return true;
+  }
+  return {
+    async open() {
+      if (state.active) return;
+      state.active = true;
+      if (await resume()) return;
+      workspace.hidden = false;
+      loadWithin(workspace);
+    },
+    close() {
+      state.active = false;
+      state.generation++;
+      state.account = '';
+      workspace.hidden = true;
+      document.getElementById('console-root')?.replaceChildren();
+    },
+  };
+}
+
+const account = document.querySelector('[data-session-url]');
+if (account) {
+  const parts = accountParts(account);
+  parts.console = bindConsole(parts);
+  bindPasskey(parts);
+  bindLogout(parts);
+  void showSession(parts);
 }

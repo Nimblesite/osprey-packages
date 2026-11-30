@@ -1,0 +1,76 @@
+mock_provider "google" {}
+mock_provider "cloudflare" {}
+mock_provider "random" {}
+variables {
+  environment              = "production"
+  project_id               = "registry-example"
+  cloudflare_account_id    = "example"
+  cloudflare_zone_id       = "example"
+  api_hostname             = "packages-api.example.test"
+  website_hostname         = "packages.example.test"
+  content_hostname         = "content.example.test"
+  image                    = "us-central1-docker.pkg.dev/registry-example/osprey-registry-production/api@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  supabase_project_ref     = "aaaaaaaaaaaaaaaaaaaa"
+  supabase_pooler_host     = "aws-1-us-east-2.pooler.supabase.com"
+  supabase_publishable_key = "example"
+}
+
+run "closed" {
+  command = plan
+  plan_options { target = [google_cloud_scheduler_job.collect] }
+  assert {
+    condition     = length(google_cloud_scheduler_job.collect) == 0 && length(google_cloud_run_v2_job.collect) == 0 && length(google_service_account.collector_trigger) == 0
+    error_message = "Without the GitHub App and scanner the collector, its trigger and its schedule stay absent."
+  }
+}
+
+run "app_without_scanner" {
+  command = plan
+  plan_options { target = [google_cloud_scheduler_job.collect] }
+  variables {
+    forge_app_id          = "12"
+    forge_installation_id = "34"
+    forge_key_version     = "1"
+  }
+  assert {
+    condition     = length(google_cloud_run_v2_job.collect) == 0 && length(google_cloud_scheduler_job.collect) == 0
+    error_message = "The collector requires a configured scanner."
+  }
+}
+
+run "open" {
+  command = plan
+  plan_options { target = [google_cloud_scheduler_job.collect, google_cloud_run_v2_job_iam_member.deploy_collector, google_service_account_iam_member.deploy_collector] }
+  variables {
+    forge_app_id              = "12"
+    forge_installation_id     = "34"
+    forge_key_version         = "1"
+    forge_app_slug            = "osprey-packages"
+    scan_agent_secret_version = "2"
+  }
+  assert {
+    condition     = local.forge_config.forgeAppSlug == "osprey-packages" && local.forge_config.forgeAppId == "12"
+    error_message = "An open forge publishes the App slug the package editor links to."
+  }
+  assert {
+    condition     = google_cloud_run_v2_job.collect[0].template[0].template[0].containers[0].command == tolist(["/usr/local/bin/registry-collect-once"])
+    error_message = "The collector job runs the collector executable."
+  }
+  assert {
+    condition     = google_cloud_scheduler_job.collect[0].schedule == "0 * * * *" && google_cloud_scheduler_job.collect[0].http_target[0].http_method == "POST"
+    error_message = "A pending intent is retried hourly."
+  }
+  assert {
+    condition     = google_cloud_run_v2_job_iam_member.collector_trigger[0].role == "roles/run.invoker" && google_cloud_run_v2_job_iam_member.deploy_collector[0].role == "roles/run.developer" && google_service_account_iam_member.deploy_collector[0].role == "roles/iam.serviceAccountUser"
+    error_message = "Only the trigger may start the collector on schedule, and the deploy identity may roll it."
+  }
+}
+
+run "app_slug_rejected" {
+  command = plan
+  plan_options { target = [google_cloud_scheduler_job.collect] }
+  variables {
+    forge_app_slug = "Osprey Packages"
+  }
+  expect_failures = [var.forge_app_slug]
+}

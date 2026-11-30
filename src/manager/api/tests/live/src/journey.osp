@@ -1,7 +1,9 @@
 namespace registry_live_tests;
 import registry_api::HostedLogin
 import registry_api::HostedOwnership
-import registry_api::HostedReview
+import registry_api::HostedRepositories
+import registry_api::OAuth
+import registry_api::PublisherSigning
 import registry_host::Database
 import registry::Bytes
 
@@ -13,6 +15,8 @@ module Journey {
     let issuer = "https://project.supabase.co/auth/v1"
     let subject = "11111111-1111-4111-8111-111111111111"
     let github = "421"
+    let releaseCommit = "0123456789abcdef0123456789abcdef01234567"
+    export let installUrl = "https://github.com/apps/osprey-packages-fixture/installations/new"
 
     fn arguments(casts) = join(mapList(range(0, length(casts)) |> toList, fn(i) => Database::decoded(i + 1) + (listGet(casts, i) ?: "")), ",")
 
@@ -24,15 +28,42 @@ module Journey {
         if Bytes::canonicalUuid(row) { Success { value: row } } else { Error { message: HostedOwnership::refused } })
 
     /// Review operations stay closed; ownership operations reach PostgreSQL through `verify` and `run`.
-    export fn operations(verify, run) = HostedReview::Operations {
-        approve: fn(_token, _id, _digest) => HostedLogin::unavailable(),
-        receipt: fn(_token, _id) => Error { message: HostedReview::missing },
-        organize: fn(token, slug, name) => call(verify, run, token, "create_organization", ["", ""], [slug, name]),
-        createPackage: fn(token, org, name) => call(verify, run, token, "create_package", ["::uuid", ""], [org, name]),
-        bind: fn(token, pkg, repository, branch, dir) => if repository == "4242" {
-            call(verify, run, token, "bind_repository", ["::uuid", "::bigint", "", ""], [pkg, repository, branch, dir])
-        } else { Error { message: HostedOwnership::refused } },
-        release: fn(token, pkg, commit, epoch, ordinal) => call(verify, run, token, "request_release", ["::uuid", "", "::bigint", "::bigint"], [pkg, commit, epoch, ordinal]),
-        account: fn(token) => row(verify, run, token, "account_listing", [], [])
+    export fn operations(verify, run) = {
+        let closed = HostedLogin::noReviews()
+        closed {
+            organize: fn(token, slug, name) => call(verify, run, token, "create_organization", ["", ""], [slug, name]),
+            createPackage: fn(token, org, name) => call(verify, run, token, "create_package", ["::uuid", ""], [org, name]),
+            bind: fn(token, pkg, repository, branch, dir) => if repository == "4242" {
+                call(verify, run, token, "bind_repository", ["::uuid", "::bigint", "", ""], [pkg, repository, branch, dir])
+            } else { Error { message: HostedOwnership::refused } },
+            release: fn(token, pkg, commit, epoch, ordinal) => call(verify, run, token, "request_release", ["::uuid", "", "::bigint", "::bigint"], [pkg, commit, epoch, ordinal]),
+            repositoryAdmin: fn(token, org, pkg) => call(verify, run, token, "repository_admin", ["::uuid", "::uuid"], [org, pkg]),
+            releaseSource: fn(token, pkg) => row(verify, run, token, "release_source", ["::uuid"], [pkg]),
+            account: fn(token) => row(verify, run, token, "account_listing", [], []),
+            publishers: fn(token, routine, casts, values) => row(verify, run, token, routine, mapList(casts, fn(c) => if c == "" { "" } else { "::" + c }), values),
+            publisher: fn(token, path, body) => PublisherSigning::route(signer(verify, run, token), path, body)
+        }
     }
+
+    /// The registry GitHub App as the fixture: its installation reads repositories 4242 (`atlas/net`, administered
+    /// by account 421) and 777 (`atlas/other`); `main` of 4242 is the one release commit.
+    export fn gateway() = handler HostedRepositories::Gateway {
+        candidates => Success { value: [
+                HostedRepositories::Candidate { id: "4242", fullName: "atlas/net", defaultBranch: "main", private: false },
+                HostedRepositories::Candidate { id: "777", fullName: "atlas/other", defaultBranch: "main", private: true }
+            ] }
+        branches _repository => Success { value: ["main"] }
+        resolve repository branch kind name => if repository == "4242" && branch == "main" && kind == "branch" && name == "main" {
+            Success { value: HostedRepositories::Resolution { commit: releaseCommit, message: "Release net", author: "Ada", date: "2026-11-29T10:00:00Z" } }
+        } else { Error { message: HostedRepositories::unknownSource } }
+        install => installUrl
+        manifest repository branch subdirectory => if repository == "4242" && branch == "main" && subdirectory == "" {
+            Success { value: HostedRepositories::Head { commit: releaseCommit, content: Publication::manifest } }
+        } else { Error { message: HostedRepositories::unknownSource } }
+    }
+
+    /// The real passkey checks and the host's P-256 verifier, over PostgreSQL in the session's scope.
+    fn signer(verify, run, token) = PublisherSigning::Signer { origin: "https://packages.example.test", rpId: "packages.example.test", person: "ada",
+        nonce: OAuth::nonce, verify: PublisherSigning::openssl,
+        call: fn(name, casts, values) => row(verify, run, token, name, mapList(casts, fn(c) => if c == "" { "" } else { "::" + c }), values) }
 }

@@ -6,6 +6,7 @@ import registry::Release
 import registry::ReleaseFiles
 import registry::FrozenListing
 import registry_api::Forge
+import registry_api::PublisherSigning
 import registry_host::Database
 
 /// The collector [PACKAGE-HOSTED-PUBLISH-FLOW] steps 5 and 6: take the oldest unfrozen release intent,
@@ -16,6 +17,7 @@ module CollectJob {
         query: fn(string) -> Result<string, string>
         dispatch: fn(string) -> Result<string, string>
         quarantine: fn(string, string, string) -> Result<string, string>
+        origin: fn() -> string
     }
 
     fn query(statement, values) = perform Inputs.query(Database::collectorScript(statement, values))
@@ -39,13 +41,19 @@ module CollectJob {
                 else { Error { message: "publication.repository-authority" } }) }
     }
 
+    /// Nothing is fetched until the publisher's recorded passkey signature over this exact intent verifies here.
+    fn signed(doc) = match PublisherSigning::signedIntent(perform Inputs.origin(), PublisherSigning::openssl, doc) {
+        Success => Success { value: doc }
+        Error => Error { message: "publication.intent-signature" }
+    }
+
     fn collect(doc) = {
         let id = JsonRead::textOf(doc, "id")
         let commit = JsonRead::textOf(doc, "commit")
         let repository = JsonRead::textOf(doc, "repositoryId")
         if !Bytes::canonicalUuid(id) || !Forge::commitOk(commit) || !Forge::repositoryOk(repository) { refused() }
-        else { andThen(authorizedFiles(repository, doc, commit), fn(files) =>
-                andThen(ReleaseFiles::assemble(JsonRead::textOf(doc, "dir"), files), fn(release) => frozen(id, doc, release))) }
+        else { andThen(signed(doc), fn(_) => andThen(authorizedFiles(repository, doc, commit), fn(files) =>
+                    andThen(ReleaseFiles::assemble(JsonRead::textOf(doc, "dir"), files), fn(release) => frozen(id, doc, release)))) }
     }
 
     fn document(raw) = JsonRead::parsed(raw, "publication.collect-intent")
