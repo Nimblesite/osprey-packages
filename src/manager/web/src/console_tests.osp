@@ -29,6 +29,8 @@ module ConsoleTests {
     let noCredential = "Your passkey returned no credential. Try again."
 
     let minePath = "/publishers/mine/"
+    let packagesMinePath = "/packages/mine/"
+    let versionHint = "Write the version as e<epoch>.r<release>, for example e1.r1."
     let sessionEnded = "error\nYour session has ended. Sign in again."
     let passkeySaved = "passkey-saved"
 
@@ -67,7 +69,7 @@ module ConsoleTests {
             invalid("resolve", releasePath, ["tag", "../bad"], "Enter a valid Git tag name."),
             invalid("resolve", releasePath, ["branch", "release..one"], "Enter a valid Git branch name."),
             invalid("release", releasePath, ["abc", "e2.r7"], "Resolve a source to its exact commit first."),
-            invalid("release", releasePath, [commit, "2.7"], "Write the version as e<epoch>.r<release>, for example e1.r1."),
+            invalid("release", releasePath, [commit, "2.7"], versionHint),
             invalid(publisherEdit, "/publishers/ghost/settings/", ["Ghost", ""], "You have no publisher @ghost."),
             invalid(repositoryLink, ghostPackagePath, ["4242", "main", ""], "You do not administer @ghost/nope."),
             invalid("member-role", publisherPath, [member, "owner"], "Choose member or custodian."),
@@ -210,7 +212,7 @@ module ConsoleTests {
 
     /// Sign-in returns only to console pages on this site.
     fn returns() = {
-        let kept = ["/packages/mine/", newPublisherPath + "?next=package", publisherPath, newPackagePath, releasePath, packagePath]
+        let kept = [packagesMinePath, newPublisherPath + "?next=package", publisherPath, newPackagePath, releasePath, packagePath]
         let dropped = ["//evil.example/", "https://evil.example/packages/mine/", "/\\evil.example/", newPublisherPath + "?next=//evil.example/",
             "/packages/mine/?next=package&to=x", "/signin/", "/packages/@acme/net/", "/publishers/Bad Handle/settings/", ""]
         checkAll("console: sign-in returns only to a console page", [
@@ -263,8 +265,53 @@ module ConsoleTests {
         ])
     }
 
+    /// A custodian walks the publisher editor, member and branch loaders, a resolution and every refusal wording.
+    fn editorWalk() = {
+        let membersDoc = "{\"members\":[{\"id\":\"${member}\",\"githubLogin\":\"ada\",\"role\":\"custodian\",\"state\":\"active\"},{\"id\":\"bad\",\"githubLogin\":\"eve\"}]}"
+        let membersReply = Console::reply("members", 200, membersDoc, publisherPath)
+        let branchesReply = Console::reply("branches", 200, "{\"defaultBranch\":\"release/v1\",\"branches\":[\"main\",{\"name\":\"release/v1\"},\"..bad\",null]}", packagePath)
+        let resolvedReply = Console::reply("resolve", 200, "{\"commit\":\"${commit}\",\"message\":\"Ship <it>\",\"author\":\"Ada\",\"date\":\"2026-11-30\"}", releasePath + "?version=e2%2Er7&x=%zz")
+        let editor = Console::reply("account", 200, account, publisherPath)
+        let orphan = "{\"organizations\":[],\"packages\":[{\"id\":\"${pkg}\",\"key\":\"not a key\",\"organizationId\":\"${org}\",\"bound\":\"yes\"}]}"
+        checkAll("console: publisher editor, loaders and refusals", [
+                contains(membersReply, "<th scope=\"row\">ada</th>"), contains(membersReply, "<option value=\"custodian\" selected>"), !contains(membersReply, "eve"),
+                contains(Console::reply("members", 200, "{\"members\":[]}", publisherPath), "No members found."),
+                contains(branchesReply, "<option value=\"main\""), contains(branchesReply, "<option value=\"release/v1\" selected>"), !contains(branchesReply, "..bad"),
+                contains(Console::reply("branches", 200, "{\"branches\":[]}", packagePath), "No branches were returned for this repository."),
+                contains(resolvedReply, "Source resolved. Review the exact commit and version."), contains(resolvedReply, "<code>${commit}</code>"),
+                contains(resolvedReply, "Ship &lt;it&gt;"), contains(resolvedReply, "value=\"e2.r7\""),
+                contains(Console::reply("resolve", 200, "{\"commit\":\"abc\"}", releasePath), "The registry returned an invalid commit."),
+                contains(editor, "data-console-publisher=\"acme\""), contains(editor, "<textarea"), contains(editor, "data-console-load=\"members\""),
+                contains(editor, "data-console-load=\"permissions\""),
+                contains(Console::reply("account", 200, account, "/publishers/new/"), "Create a publisher"),
+                contains(Console::reply("account", 200, account, newPackagePath), "Create a package under @acme"),
+                contains(Console::reply("account", 200, orphan, packagesMinePath), "/publishers/new/?next=package"),
+                !contains(Console::reply("account", 200, orphan, packagesMinePath), "not a key"),
+                request("invitations", minePath, []) == "GET\n/v1/invitations\n",
+                request("members", publisherPath, []) == "GET\n/v1/organizations/${org}\n",
+                request("invitation-decline", minePath, [grant]) == "POST\n/v1/invitations/${grant}/decline\n",
+                Console::request("members", publisherPath, "not json", []) == "invalid\nYour publishers and packages could not be loaded. Reload to retry.",
+                invalid("release", releasePath, [commit, "e1"], versionHint),
+                invalid("release", releasePath, [commit, "e0.r1"], versionHint),
+                mapList([publisherCreate, packageCreate, repositoryLink, "resolve", "release", "invite", permissionGrant, "members"], fn(action) => Console::reply(action, 400, "", publisherPath))
+                |> structuralEquals(mapList(["Check the handle and display name.", "Check the package name.", "Check the repository, release branch and subdirectory.",
+                            "Check the release source.", "Check the resolved commit and version.", "Check the GitHub login.", "Check the member and expiry date.",
+                            "The registry refused these details. Check them and try again."], fn(m) => "error\n${m}")),
+                mapList([[publisherCreate, "201"], [packageCreate, "201"], ["release", "201"], ["members", "200"], ["resolve", "200"]],
+                    fn(c) => Console::reply(listGet(c, 0) ?: "", parseInt(listGet(c, 1) ?: "") ?: 0, "not json", newPackagePath)) |> structuralEquals([unavailable, unavailable, unavailable, unavailable, unavailable]),
+                Console::reply(packageCreate, 201, "{\"name\":\"Bad Name\"}", newPackagePath) == unavailable,
+                Console::reply("account", 200, "not json", minePath) == "error\nYour publishers and packages could not be loaded. Reload to retry.",
+                Console::reply(publisherEdit, 409, "not json", publisherPath) == "error\nThe publisher or package changed. Reload and try again."
+        ])
+    }
+
+    fn editors() = {
+        manifestPreview()
+        editorWalk()
+    }
+
     export fn run() = {
-        test("console: manifest preview", manifestPreview)
+        test("console: package and publisher editors", editors)
         test("console: App install links", installLinks)
         test("console: sign-in returns", returns)
         test("console: grants list", grantList)
