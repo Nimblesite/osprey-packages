@@ -48,6 +48,10 @@ async function clickAwaiting(control, scope, text) {
 }
 // Whether the document, or its `root` element, fits the viewport without horizontal scrolling.
 const fitsViewport = (page, root = 'documentElement') => page.evaluate(root => document[root].scrollWidth <= innerWidth, root);
+// The elements whose right edge passes the viewport, so a failed fit names its cause.
+const overflowing = page => page.evaluate(() => [...document.querySelectorAll('body *')]
+  .filter(e => e.getBoundingClientRect().right > document.documentElement.clientWidth + 0.5)
+  .map(e => `${e.tagName.toLowerCase()}.${e.className} ${Math.round(e.getBoundingClientRect().width)}px "${(e.textContent || '').trim().slice(0, 30)}"`).slice(0, 8));
 // Wait until the `heading` shows, then the whole page must fit the viewport.
 async function rendersWithin(page, heading) {
   await page.getByRole('heading', {name:heading}).waitFor();
@@ -98,4 +102,4 @@ function routePages(target, website) {
   });
 }
 
-module.exports = { withHostedPage, routePages, errorPage, open, follow, followTo, fill, clickAwaiting, browseFrom, linkCount, linksOf, downloadedJson, fitsViewport, rendersWithin, versionOf };
+module.exports = { withHostedPage, routePages, errorPage, open, follow, followTo, fill, clickAwaiting, browseFrom, linkCount, linksOf, downloadedJson, fitsViewport, overflowing, rendersWithin, versionOf };

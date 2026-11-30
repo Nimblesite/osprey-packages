@@ -1,7 +1,7 @@
 // Chromium journey through the account-driven publisher, package and release console. The guest
 // builds every request; these mocks assert methods, paths, canonical bodies and CSRF on each mutation.
 const assert = require('node:assert/strict');
-const { withHostedPage, open, follow, followTo, fill, fitsViewport } = require('./registry-browser-fixture.cjs');
+const { withHostedPage, open, follow, followTo, fill, fitsViewport, overflowing } = require('./registry-browser-fixture.cjs');
 
 const csrfToken = 'sha256:' + 'd'.repeat(64);
 const org = '22222222-2222-4222-8222-222222222222';
@@ -386,7 +386,7 @@ async function checkControls(page) {
   for (const width of [390, 768, 1440]) {
     await page.setViewportSize({width, height:900});
     assert.deepEqual(await page.evaluate(controlFaults), [], `controls at ${width}px`);
-    assert.equal(await fitsViewport(page), true, `fits ${width}px`);
+    assert.equal(await fitsViewport(page), true, `fits ${width}px: ${page.url()} ${JSON.stringify(await overflowing(page))}`);
   }
   await focusRing(page);
   await page.setViewportSize(size);
