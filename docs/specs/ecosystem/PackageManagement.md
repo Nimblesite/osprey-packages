@@ -562,7 +562,8 @@ own packages:
   package that fails them, such as one with a raw `extern` declaration under
   `[PACKAGE-CAPABILITY-CONFINEMENT]`, is reported and not staged.
   `scripts/packages/stage-local-registry.sh` does this and osprey-packages' `make -f scripts/make/osprey-packages.mk registry-serve` serves
-  the result on `http://127.0.0.1:8787`, the client's default registry.
+  the result on `http://127.0.0.1:8787`; name it with `--registry http://127.0.0.1:8787`.
+  The client's default registry is the hosted one, `https://packages-api.ospreylang.dev`.
 - **Editor.** The VS Code extension bundles the server (`osprey-registry`) and
   the staged root (`bin/<platform>/registry/`). Its *Start Local Package
   Registry* and *Stop Local Package Registry* commands, the explorer action on
