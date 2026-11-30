@@ -28,9 +28,8 @@ run "app_without_scanner" {
   command = plan
   plan_options { target = [google_cloud_scheduler_job.collect] }
   variables {
-    forge_app_id          = "12"
-    forge_installation_id = "34"
-    forge_key_version     = "1"
+    forge_app_id      = "12"
+    forge_key_version = "1"
   }
   assert {
     condition     = length(google_cloud_run_v2_job.collect) == 0 && length(google_cloud_scheduler_job.collect) == 0
@@ -43,7 +42,6 @@ run "open" {
   plan_options { target = [google_cloud_scheduler_job.collect, google_cloud_run_v2_job_iam_member.deploy_collector, google_service_account_iam_member.deploy_collector] }
   variables {
     forge_app_id              = "12"
-    forge_installation_id     = "34"
     forge_key_version         = "1"
     forge_app_slug            = "osprey-packages"
     scan_agent_secret_version = "2"

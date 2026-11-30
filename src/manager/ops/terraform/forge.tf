@@ -1,16 +1,11 @@
 # [PACKAGE-HOSTED-PUBLISH-FLOW] The registry's GitHub App reads bound commits. Its private key lives
 # only in Cloud KMS: an import-only RS256 key that `deploy.sh STEP=forge` fills from the App's PEM.
-# Empty variables keep the forge closed; all three set opens it for the API and the collector.
+# Empty variables keep the forge closed; the App ID and key version open it for the API and the collector.
+# The App asks GitHub which installation holds each repository, so any account can install it.
 variable "forge_app_id" {
   type        = string
   default     = ""
   description = "Numeric GitHub App ID. Empty keeps the forge closed."
-}
-
-variable "forge_installation_id" {
-  type        = string
-  default     = ""
-  description = "Numeric installation ID of the App on the package repositories."
 }
 
 variable "forge_app_slug" {
@@ -55,12 +50,11 @@ resource "google_kms_crypto_key_iam_member" "forge" {
 }
 
 locals {
-  forge_open = var.forge_app_id != "" && var.forge_installation_id != "" && var.forge_key_version != ""
+  forge_open = var.forge_app_id != "" && var.forge_key_version != ""
   forge_config = {
-    forgeAppId          = local.forge_open ? var.forge_app_id : ""
-    forgeInstallationId = local.forge_open ? var.forge_installation_id : ""
-    forgeKmsKey         = local.forge_open ? "${google_kms_crypto_key.forge.id}/cryptoKeyVersions/${var.forge_key_version}" : ""
-    forgeAppSlug        = local.forge_open ? var.forge_app_slug : ""
+    forgeAppId   = local.forge_open ? var.forge_app_id : ""
+    forgeKmsKey  = local.forge_open ? "${google_kms_crypto_key.forge.id}/cryptoKeyVersions/${var.forge_key_version}" : ""
+    forgeAppSlug = local.forge_open ? var.forge_app_slug : ""
   }
 }
 
