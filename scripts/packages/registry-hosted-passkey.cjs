@@ -45,8 +45,10 @@ async function routeApi(page, website, api, state) {
   await page.route(api + '/v1/packages', route => route.fulfill({headers, json:{packages:[]}}));
   await page.route(api + '/v1/account', route => route.fulfill({headers, json:{organizations:[], packages:[]}}));
   await page.route(api + '/v1/invitations', route => route.fulfill({headers, json:{invitations:[]}}));
-  await page.route(api + '/v1/auth/session', route => route.fulfill({headers,
-    json:state.signedIn ? {authenticated:true, csrfToken} : {authenticated:false}}));
+  // A stalled probe never answers; a failed one is the cold-start 503.
+  await page.route(api + '/v1/auth/session', route => state.session === 'stall' ? undefined
+    : state.session === 'fail' ? problem(route, 'registry.not-ready', 503)
+    : route.fulfill({headers, json:state.signedIn ? {authenticated:true, csrfToken} : {authenticated:false}}));
   await post('/v1/auth/passkey/options', route => {
     state.options++;
     if (state.optionsStatus !== 200) return problem(route, 'auth.passkey-unavailable', state.optionsStatus);
@@ -156,7 +158,7 @@ async function assertSignedIn(page, state, website, credentialId) {
 
 async function checkPasskeySignIn({page, website, api, failures}) {
   const rpId = new URL(website).hostname;
-  const state = {rpId, signedIn:false, options:0, optionsStatus:200, verifyStatus:204, verified:[], challenge:'',
+  const state = {rpId, session:'answer', signedIn:false, options:0, optionsStatus:200, verifyStatus:204, verified:[], challenge:'',
     enrolChallenge:'', enrolStatus:204, enrolled:[], enrolHeaders:[]};
   page.api = api;
   await routeApi(page, website, api, state);
@@ -178,9 +180,13 @@ async function checkPasskeySignIn({page, website, api, failures}) {
     assert.equal(await navSignOut.count(), 0, 'no Sign out button while signed out');
     assert.equal(await fitsViewport(page), true);
   }
-  await page.goto(website + '/signin/');
-  await page.getByRole('heading', {name:'Sign in', level:1}).waitFor();
-  await assertHierarchy(page);
+  // Sign-in is offered from first paint: while the session probe is pending, and after it fails.
+  for (const session of ['stall', 'fail', 'answer']) {
+    state.session = session;
+    await page.goto(website + '/signin/');
+    await page.getByRole('heading', {name:'Sign in', level:1}).waitFor();
+    await assertHierarchy(page);
+  }
   const account = page.getByRole('navigation', {name:'Account'});
   assert.deepEqual(await linksOf(account), [['Create an account', '/register/'], ['Lost your passkey?', '/recover/']]);
   assert.equal(await signInLink.getAttribute('href'), '/signin/');
