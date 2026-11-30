@@ -4,6 +4,9 @@ import registry::Canonical
 import registry::Checked
 import registry::Json
 import registry::JsonRead
+import registry::Manifest
+import registry::Maybe
+import registry::Names
 
 /// The package editor's installation-scoped repository picker and the release page's exact source
 /// resolution [PACKAGE-HOSTED-ROUTES-CONSOLE-PACKAGES] [PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE].
@@ -13,17 +16,21 @@ module HostedRepositories {
     export type Resolution = { commit: string, message: string, author: string, date: string }
     export type Binding = { organizationId: string, repositoryId: string, branch: string }
     export type Ref = { kind: string, name: string }
+    /// The `osprey.toml` text the bound branch head holds, and that head's commit.
+    export type Head = { commit: string, content: string }
 
     export effect Gateway {
         candidates: fn() -> Result<List<Candidate>, string>
         branches: fn(string) -> Result<List<string>, string>
         resolve: fn(string, string, string, string) -> Result<Resolution, string>
         install: fn() -> string
+        manifest: fn(string, string, string) -> Result<Head, string>
     }
 
     let prefix = "/v1/organizations/"
     let candidatesAction = "repository-candidates"
     let resolutionsAction = "source-resolutions?ref="
+    let previewAction = "manifest-preview"
     export let badRequest = "repository.request"
     export let adminRequired = "repository.admin-required"
     export let publishRequired = "source.publish-required"
@@ -36,10 +43,11 @@ module HostedRepositories {
         branches _repository => Error { message: Forge::unconfigured }
         resolve _repository _branch _kind _name => Error { message: Forge::unconfigured }
         install => ""
+        manifest _repository _branch _subdirectory => Error { message: Forge::unconfigured }
     }
 
     export fn owns(path) = startsWith(path, prefix)
-    && (contains(path, "/" + candidatesAction) || contains(path, "/source-resolutions"))
+    && (contains(path, "/" + candidatesAction) || contains(path, "/source-resolutions") || endsWith(path, "/" + previewAction))
 
     fn candidateJson(c: Candidate) = Json::obj([
             Json::strMember("id", c.id), Json::strMember("fullName", c.fullName),
@@ -111,6 +119,37 @@ module HostedRepositories {
     fn resolveScoped(owner, document, ref) = andThen(binding(document), fn(value) =>
         if value.organizationId != owner { Error { message: publishRequired } } else { andThen(resolved(value, ref), resolutionJson) })
 
+    /// The bound subdirectory and package key the preview checks the branch manifest against.
+    fn previewSource(doc) = {
+        let subdirectory = AuthText::field(doc, "subdirectory")
+        match Names::parse(AuthText::field(doc, "package")) {
+            Success { value } => if HostedOwnership::subdirectoryOk(subdirectory) { Success { value: [subdirectory, Names::display(value)] } } else { Error { message: publishRequired } }
+            Error => Error { message: publishRequired }
+        }
+    }
+
+    fn previewScoped(owner, document) = andThen(binding(document), fn(value) =>
+        if value.organizationId != owner { Error { message: publishRequired } }
+        else { andThen(andThen(JsonRead::parsed(document, publishRequired), previewSource), fn(source) => previewOf(value, source)) })
+
+    fn previewOf(value: Binding, source) = {
+        let subdirectory = listGet(source, 0) ?: ""
+        let key = listGet(source, 1) ?: ""
+        andThen(perform Gateway.manifest(value.repositoryId, value.branch, subdirectory), fn(head) =>
+            serialized(Json::obj(listConcat([Json::strMember("commit", head.commit)], previewFields(head.content, key)))))
+    }
+
+    fn refusal(text) = Json::strMember("problem", text)
+
+    /// The `[package]` fields the release branch declares, and why a release of `key` would refuse them [PACKAGE-HOSTED-ROUTES-CONSOLE-PACKAGES].
+    fn previewFields(content, key) = match Manifest::parse(content) {
+        Manifest::Accepted { manifest } => Maybe::fold(manifest.publication, [refusal("osprey.toml has no [package] table, so a release would be refused.")], fn(p) => listConcat([
+                    Json::strMember("name", Names::display(p.package)), Json::strMember("license", p.licenseExpression),
+                    Json::strMember("summary", p.discovery.summary), Json::member("keywords", Json::arr(mapList(p.discovery.keywords, Json::str)))
+                ], if Names::display(p.package) == key { [] } else { [refusal("osprey.toml names ${Names::display(p.package)}, not ${key}, so a release would be refused.")] }))
+        Manifest::Rejected { problem } => [refusal("osprey.toml does not parse, so a release would be refused: ${Manifest::describe(problem)}")]
+    }
+
     fn candidatesFor(token, owner, package, operations: HostedReview::Operations) =
     andThen(operations.repositoryAdmin(token, owner, package), fn(_package) =>
         andThen(perform Gateway.candidates(), candidateList))
@@ -142,6 +181,7 @@ module HostedRepositories {
         else if startsWith(action, candidatesAction + "/") && endsWith(action, "/branches") {
             branchRoute(action, token, owner, package, operations)
         } else if startsWith(action, resolutionsAction) { sourceFor(token, package, owner, action, operations) }
+        else if action == previewAction { andThen(operations.releaseSource(token, package), fn(document) => previewScoped(owner, document)) }
         else { Error { message: badRequest } }
     }
 

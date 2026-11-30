@@ -11,6 +11,7 @@ module ConsoleTests {
     let commit = "0123456789abcdef0123456789abcdef01234567"
     let publisherPath = "/publishers/acme/settings/"
     let packagePath = "/packages/@acme/net/settings/"
+    let ghostPackagePath = "/packages/@ghost/nope/settings/"
     let releasePath = "/packages/@acme/net/release/"
     let account = "{\"organizations\":[{\"id\":\"${org}\",\"handle\":\"acme\",\"name\":\"Acme\"},{\"id\":\"${otherOrg}\",\"handle\":\"atlas\",\"name\":\"Atlas\"}],\"packages\":[{\"id\":\"${pkg}\",\"key\":\"@acme/net\",\"organizationId\":\"${org}\",\"epoch\":2,\"nextOrdinal\":7,\"bound\":true,\"repositoryId\":\"4242\",\"branch\":\"main\",\"subdirectory\":\"\"}]}"
 
@@ -68,7 +69,7 @@ module ConsoleTests {
             invalid("release", releasePath, ["abc", "e2.r7"], "Resolve a source to its exact commit first."),
             invalid("release", releasePath, [commit, "2.7"], "Write the version as e<epoch>.r<release>, for example e1.r1."),
             invalid(publisherEdit, "/publishers/ghost/settings/", ["Ghost", ""], "You have no publisher @ghost."),
-            invalid(repositoryLink, "/packages/@ghost/nope/settings/", ["4242", "main", ""], "You do not administer @ghost/nope."),
+            invalid(repositoryLink, ghostPackagePath, ["4242", "main", ""], "You do not administer @ghost/nope."),
             invalid("member-role", publisherPath, [member, "owner"], "Choose member or custodian."),
             invalid(permissionGrant, publisherPath, ["@acme/net", member, "01-02-2027"], "Write the expiry date as YYYY-MM-DD, or leave it blank."),
             invalid(permissionRenew, publisherPath, ["@acme/net", grant, "2028-3-4"], "Write the expiry date as YYYY-MM-DD, or leave it blank."),
@@ -136,7 +137,7 @@ module ConsoleTests {
                 contains(release, "value=\"e2.r7\""),
                 contains(release, "Release latest from main"),
                 contains(Console::reply("account", 200, account, "/publishers/ghost/settings/"), "You have no publisher @ghost"),
-                contains(Console::reply("account", 200, account, "/packages/@ghost/nope/settings/"), "You do not administer @ghost/nope")
+                contains(Console::reply("account", 200, account, ghostPackagePath), "You do not administer @ghost/nope")
         ])
     }
 
@@ -237,7 +238,33 @@ module ConsoleTests {
         ])
     }
 
+    /// The package editor reads the release branch's `[package]` fields and shows any refusal a release would meet.
+    fn manifestPreview() = {
+        let page = Console::reply("account", 200, account, packagePath)
+        let fields = "\"keywords\":[\"http\",\"<b>\",7],\"license\":\"MIT\",\"name\":\"@acme/net\",\"summary\":\"HTTP <tools>\""
+        let accepted = Console::reply("manifest", 200, "{\"commit\":\"${commit}\",${fields}}", packagePath)
+        let other = Console::reply("manifest", 200, "{\"commit\":\"${commit}\",${fields},\"problem\":\"osprey.toml names @acme/web, not @acme/net, so a release would be refused.\"}", packagePath)
+        let bare = Console::reply("manifest", 200, "{\"commit\":\"${commit}\",\"problem\":\"osprey.toml has no [package] table, so a release would be refused.\"}", packagePath)
+        checkAll("console: the release branch manifest preview", [
+                contains(page, "<h2>Release branch manifest</h2>"), contains(page, "data-console-load=\"manifest\" data-console-target=\"manifest-preview\""),
+                !contains(Console::reply("account", 200, replace(account, "\"bound\":true", "\"bound\":false") ?: "", packagePath), "manifest-preview"),
+                request("manifest", packagePath, []) == "GET\n/v1/organizations/${org}/packages/${pkg}/manifest-preview\n",
+                request("manifest", ghostPackagePath, []) == "invalid\nYou do not administer @ghost/nope.",
+                contains(accepted, "Read from commit <code>${commit}</code>."), contains(accepted, "<dt>Name</dt><dd>@acme/net</dd>"),
+                contains(accepted, "<dt>License</dt><dd>MIT</dd>"), contains(accepted, "<dd>HTTP &lt;tools&gt;</dd>"),
+                contains(accepted, "<dt>Keywords</dt><dd>http, &lt;b&gt;</dd>"), contains(accepted, "A release from this branch would accept these fields."),
+                !contains(accepted, "role=\"alert\""),
+                contains(other, "<p role=\"alert\">osprey.toml names @acme/web, not @acme/net, so a release would be refused.</p>"), !contains(other, "would accept"),
+                contains(bare, "no [package] table"), !contains(bare, "<dl>"),
+                contains(Console::reply("manifest", 200, "{\"commit\":\"abc\",${fields}}", packagePath), "invalid commit"),
+                Console::reply("manifest", 404, "{\"code\":\"source.unknown-ref\"}", packagePath) == "error\nThe release branch has no osprey.toml in the package subdirectory.",
+                Console::reply("manifest", 403, "{\"code\":\"source.publish-required\"}", packagePath) == "error\nYou need the publish-release permission for this package.",
+                Console::reply("manifest", 503, "{}", packagePath) == unavailable
+        ])
+    }
+
     export fn run() = {
+        test("console: manifest preview", manifestPreview)
         test("console: App install links", installLinks)
         test("console: sign-in returns", returns)
         test("console: grants list", grantList)

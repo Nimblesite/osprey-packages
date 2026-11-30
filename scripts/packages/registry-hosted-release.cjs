@@ -62,6 +62,8 @@ function controlReply(state, call) {
   if (path === `${scope}/repository-candidates`) return [200, {installUrl, repositories:[{id:'4242', fullName:'acme/net', defaultBranch:'main', private:false}]}];
   if (path === `${scope}/repository-candidates/4242/branches`) return [200, {defaultBranch:'main', branches:['develop', 'main']}];
   if (path === `${scope}/source-resolutions?ref=branch:main`) return [200, sourceResolution()];
+  if (path === `${scope}/manifest-preview`) return [200, {commit, name:'@acme/web', license:'MIT', summary:'Network <tools>', keywords:['http', 'web'],
+    problem:'osprey.toml names @acme/web, not @acme/net, so a release would be refused.'}];
   return null;
 }
 
@@ -227,6 +229,19 @@ async function signRefusals(page, state) {
   await checkControls(page);
 }
 
+// The bound package's editor reads the release branch manifest and shows the refusal a release would meet.
+async function manifestPreview(page, state, website) {
+  await open(page, website, packagePath + '/settings/', '@acme/net settings');
+  const preview = page.locator('#manifest-preview');
+  await preview.getByText('osprey.toml names @acme/web, not @acme/net, so a release would be refused.', {exact:true}).waitFor();
+  lastCall(state, 'GET', `${scope}/manifest-preview`);
+  const text = await preview.innerText();
+  for (const expected of [`Read from commit ${commit}.`, '@acme/web', 'MIT', 'Network <tools>', 'http, web']) assert.ok(text.includes(expected), text);
+  assert.equal(await preview.locator('[role="alert"]').count(), 1);
+  assert.equal(await preview.locator('tools').count(), 0);
+  await checkControls(page);
+}
+
 async function outsideBranch(page, state, website) {
   await page.goto(website + packagePath + '/release/');
   await page.getByRole('radio', {name:'Tag', exact:true}).check();
@@ -388,6 +403,7 @@ const checkHostedRelease = browser => withHostedPage(browser, async ({page, webs
   await createJourney(page, state, website);
   await linkRepository(page, state, website);
   await releaseLatest(page, state, website);
+  await manifestPreview(page, state, website);
   await outsideBranch(page, state, website);
   await publisherSwitcher(page, state, website);
   await publisherControls(page, state, website);

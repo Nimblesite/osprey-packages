@@ -79,6 +79,18 @@ async function linkRepository(page, website, seen) {
   assert.deepEqual(statusOf(seen, /\/repository \d+$/).map(line => line.slice(-3)), ['409', '201']);
 }
 
+// The bound editor reads the release branch head's osprey.toml through the real route and session grant.
+async function manifestPreview(page, website, seen) {
+  await page.goto(website + '/packages/@atlas/net/settings/');
+  const preview = page.locator('#manifest-preview');
+  await preview.getByText('A release from this branch would accept these fields.', {exact:true}).waitFor();
+  const text = await preview.innerText();
+  for (const expected of [`Read from commit ${commit}.`, '@atlas/net', 'MIT', 'HTTP tools', 'http, web']) assert.ok(text.includes(expected), text);
+  assert.equal(await preview.locator('[role="alert"]').count(), 0);
+  assert.deepEqual(statusOf(seen, /manifest-preview \d+$/).map(line => line.slice(-3)), ['200']);
+  await page.goto(website + '/packages/@atlas/net/release/');
+}
+
 async function releaseLatest(page, website, seen) {
   await page.getByRole('button', {name:'Release latest from main', exact:true}).click();
   await page.getByRole('heading', {name:'Resolved commit', exact:true}).waitFor();
@@ -114,6 +126,7 @@ const checkLiveRelease = (browser, port) => withHostedPage(browser, async ({page
   assert.ok(cookies.some(cookie => cookie.name === '__Host-registry' && cookie.httpOnly && cookie.secure), 'signed in: ' + seen.join(', '));
   await createPublisher(page, website, seen);
   await linkRepository(page, website, seen);
+  await manifestPreview(page, website, seen);
   await releaseLatest(page, website, seen);
   console.error('live release: ' + statusOf(seen, /releases 201$/)[0]);
 });

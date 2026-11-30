@@ -254,6 +254,18 @@ module ForgeGithub {
     andThen(sourceGet(token, "/repositories/${repository}/commits/${name}"), fn(doc) =>
         andThen(resolutionOf(doc, kind, name), fn(resolved) => reachableSource(token, repository, branch, resolved)))
 
+    let manifestLimit = 65536
+
+    fn manifestPath(subdirectory) = if subdirectory == "" { "osprey.toml" } else { subdirectory + "/osprey.toml" }
+
+    /// The branch head's `osprey.toml`, read at that exact commit so the preview names what it read.
+    fn manifestWith(token, repository, branch, subdirectory) = andThen(sourceGet(token, "/repositories/${repository}/commits/${branch}"), fn(doc) => {
+            let sha = AuthText::field(doc, "sha")
+            if !Forge::commitOk(sha) { Error { message: unavailable } }
+            else { andThen(sourceReply(fetch(token, raw, "/repositories/${repository}/contents/${manifestPath(subdirectory)}?ref=${sha}")), fn(content) =>
+                    if byteLength(content) <= manifestLimit { Success { value: HostedRepositories::Head { commit: sha, content: content } } } else { Error { message: refused } }) }
+    })
+
     fn consoleToken(app, clock) = if !configured(app) { Error { message: Forge::unconfigured } }
     else { andThen(Checked::mapError(clock(), fn(_reason) => unavailable), fn(now) => installationAccess(app, now)) }
 
@@ -268,5 +280,7 @@ module ForgeGithub {
         branches repository => andThen(token(app, repository, clock), fn(granted) => branchPages(granted, repository, 1, []))
         resolve repository branch kind name => consoleResolve(app, clock, repository, branch, kind, name)
         install => installUrl(app)
+        manifest repository branch subdirectory => if !HostedOwnership::branchOk(branch) || !HostedOwnership::subdirectoryOk(subdirectory) { Error { message: refused } }
+        else { andThen(token(app, repository, clock), fn(granted) => manifestWith(granted, repository, branch, subdirectory)) }
     }
 }

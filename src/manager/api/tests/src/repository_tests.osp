@@ -26,6 +26,11 @@ module RepositoryTests {
     let bindingDoc = "{\"organizationId\":\"${org}\",\"repositoryId\":\"4242\",\"branch\":\"main\"}"
     let sourceJson = "{\"author\":\"Ada\",\"commit\":\"${ForgeTests::commit}\",\"date\":\"${stamp}\",\"message\":\"Release source\"}"
 
+    /// The bound package's manifest on the release branch, and a sibling's.
+    export let netManifest = "[project]\nname = \"net\"\nsource_roots = [\"src\"]\n[package]\nname = \"@atlas/net\"\nlicense = \"MIT\"\nsummary = \"HTTP tools\"\nkeywords = [\"http\", \"web\"]\n"
+    let webManifest = "[project]\nname = \"web\"\nsource_roots = [\"src\"]\n[package]\nname = \"@atlas/web\"\nlicense = \"MIT\"\nsummary = \"HTTP tools\"\nkeywords = [\"http\", \"web\"]\n"
+    let contentsPath = "${repoPath}/contents/"
+
     fn commitDoc(sha) = "{\"sha\":\"${sha}\",\"commit\":{\"message\":\"Release source\",\"author\":{\"name\":\"Ada\",\"date\":\"${stamp}\"}}}"
 
     /// GitHub's fixed answers for the commits and comparisons the fixture serves.
@@ -33,7 +38,9 @@ module RepositoryTests {
         ["${repoPath}/commits/${ForgeTests::commit}", commitDoc(ForgeTests::commit)], ["${repoPath}/commits/v1", commitDoc(ForgeTests::commit)],
         ["${repoPath}/commits/main", commitDoc(ForgeTests::head)], ["${repoPath}/commits/v2", commitDoc(outside)], ["${repoPath}/commits/v3", commitDoc(newer)],
         ["${repoPath}/compare/${newer}...main", "{\"status\":\"behind\"}"], ["${repoPath}/compare/${ForgeTests::head}...main", "{\"status\":\"identical\"}"],
-        ["${repoPath}/compare/${outside}...main", "{\"status\":\"diverged\"}"]
+        ["${repoPath}/compare/${outside}...main", "{\"status\":\"diverged\"}"],
+        ["${contentsPath}osprey.toml?ref=${ForgeTests::head}", netManifest], ["${contentsPath}web/osprey.toml?ref=${ForgeTests::head}", webManifest],
+        ["${contentsPath}big/osprey.toml?ref=${ForgeTests::head}", "#" + join(mapList(toList(range(0, 65537)), fn(_i) => "#"), "")], ["${repoPath}/commits/release/v1", commitDoc("not-a-sha")]
     ]
 
     /// `table`'s second column where its first equals `path`, else `Error`.
@@ -79,8 +86,10 @@ module RepositoryTests {
     fn repo(id, name) = "{\"id\":${id},\"full_name\":\"atlas/${name}\",\"default_branch\":\"main\",\"private\":false}"
 
     /// The console accepts either installation grant the forge fixture knows.
+    /// Only raw-accept reads of the contents API answer file text; anything else is unauthorized.
     fn github(variant) = ForgeTests::wire(variant, ["{\"permissions\":{\"contents\":\"read\",\"metadata\":\"read\"}}", ForgeTests::grant], githubRead,
-        fn(_method, _path, _headers, _body) => Fixture::status(401))
+        fn(method, path, headers, body) => if method == "GET" && headers == ForgeTests::rawHeaders && body == "" && startsWith(path, contentsPath) { sourceRead(path, variant) }
+        else { Fixture::status(401) })
 
     fn withGateway(variant, action) = github(variant)(fn() => ForgeGithub::console(ForgeTests::app(), ForgeTests::clock)(action))
     fn candidates(variant) = withGateway(variant, fn() => perform HostedRepositories::Gateway.candidates())
@@ -140,13 +149,25 @@ module RepositoryTests {
         else if name == "missing" { Error { message: HostedRepositories::unknownSource } }
         else { Success { value: HostedRepositories::Resolution { commit: if kind == "branch" { ForgeTests::head } else { ForgeTests::commit }, message: "Release source", author: "Ada", date: stamp } } }
         install => if variant == "no-app" { "" } else { installUrl }
+        manifest _repository _branch _subdirectory => if variant == "missing" { Error { message: HostedRepositories::unknownSource } }
+        else { Success { value: HostedRepositories::Head { commit: ForgeTests::head, content: previewContent(variant) } } }
     }
+
+    fn previewContent(variant) = if variant == "other-key" { webManifest }
+    else if variant == "no-package" { take(netManifest, indexOf(netManifest, "[package]") ?: 0) }
+    else if variant == "broken" { "[package\n" } else { netManifest }
+
+    /// A release source document the session would answer; `field` replaced by `value`.
+    fn sourceWith(field, value) = "{\"organizationId\":\"${if field == "org" { value } else { org }}\",\"repositoryId\":\"4242\",\"branch\":\"main\","
+    + "\"subdirectory\":\"${if field == "subdirectory" { value } else { "" }}\",\"package\":\"${if field == "package" { value } else { "@atlas/net" }}\"}"
 
     fn operations(variant) = {
         let closed = HostedLogin::noReviews()
         closed {
             repositoryAdmin: fn(cookie, owner, package) => if variant == "non-admin" { Error { message: HostedRepositories::adminRequired } } else { ReviewHttpTests::repositoryAdmin(cookie, owner, package) },
-            releaseSource: fn(cookie, package) => if variant == "no-grant" { Error { message: HostedRepositories::publishRequired } } else { ReviewHttpTests::releaseSource(cookie, package) }
+            releaseSource: fn(cookie, package) => if variant == "no-grant" { Error { message: HostedRepositories::publishRequired } }
+            else if startsWith(variant, "source:") { Success { value: sourceWith(take(drop(variant, 7), indexOf(drop(variant, 7), "=") ?: 0), drop(variant, (indexOf(variant, "=") ?: 0) + 1)) } }
+            else { ReviewHttpTests::releaseSource(cookie, package) }
         }
     }
 
@@ -175,11 +196,12 @@ module RepositoryTests {
     fn closedCodes() = [
         Fixture::code(perform HostedRepositories::Gateway.candidates()),
         Fixture::code(perform HostedRepositories::Gateway.branches("4242")),
-        Fixture::code(perform HostedRepositories::Gateway.resolve("4242", "main", "tag", "v1"))
+        Fixture::code(perform HostedRepositories::Gateway.resolve("4242", "main", "tag", "v1")),
+        Fixture::code(perform HostedRepositories::Gateway.manifest("4242", "main", ""))
     ]
 
     fn closedReads() = HostedRepositories::closed()(fn() =>
-        checkAll("the repository gateway fails closed until the App is provisioned", [structuralEquals(closedCodes(), [Forge::unconfigured, Forge::unconfigured, Forge::unconfigured])]))
+        checkAll("the repository gateway fails closed until the App is provisioned", [structuralEquals(closedCodes(), [Forge::unconfigured, Forge::unconfigured, Forge::unconfigured, Forge::unconfigured])]))
 
     fn routes() = {
         let listed = body(route("", candidatesPath))
@@ -243,7 +265,49 @@ module RepositoryTests {
         ])
     }
 
+    fn manifestRead(variant, branch, subdirectory) = withGateway(variant, fn() => perform HostedRepositories::Gateway.manifest("4242", branch, subdirectory))
+    fn headOf(result) = result ?: HostedRepositories::Head { commit: "", content: "" }
+
+    /// The forge reads the branch head's manifest at that exact commit, bounded, and refuses unsafe inputs before GitHub.
+    fn manifestReads() = {
+        let head = headOf(manifestRead("", "main", ""))
+        check("branch head manifest", netManifest, head.content)
+        checkAll("the release branch manifest comes from the head commit alone", [
+                head.commit == ForgeTests::head && head.content == netManifest,
+                headOf(manifestRead("", "main", "web")).content == webManifest,
+                mapList([["", "main", "absent"], ["", "missing", ""], ["server", "main", "absent"], [sourceOutage, "main", ""],
+                        ["", "main", "big"], ["", "release/v1", ""], ["", "HEAD", ""], ["", "main", "../up"], ["", "main", "/abs"]],
+                    fn(c) => Fixture::code(manifestRead(listGet(c, 0) ?: "", listGet(c, 1) ?: "", listGet(c, 2) ?: "")))
+                |> structuralEquals([HostedRepositories::unknownSource, HostedRepositories::unknownSource, ForgeGithub::unavailable, ForgeGithub::unavailable,
+                        ForgeGithub::refused, ForgeGithub::unavailable, ForgeGithub::refused, ForgeGithub::refused, ForgeGithub::refused])
+        ])
+    }
+
+    /// The package editor's preview names the release branch's `[package]` fields and flags what a release would refuse.
+    fn previews() = {
+        let path = root + "/manifest-preview"
+        let fields = "\"keywords\":[\"http\",\"web\"],\"license\":\"MIT\""
+        let accepted = "{\"commit\":\"${ForgeTests::head}\",${fields},\"name\":\"@atlas/net\",\"summary\":\"HTTP tools\"}"
+        let other = body(route("other-key", path))
+        check("accepted preview", accepted, body(route("", path)))
+        checkAll("previews show branch fields and the refusal a release would meet", [
+                body(route("", path)) == accepted,
+                other == "{\"commit\":\"${ForgeTests::head}\",${fields},\"name\":\"@atlas/web\",\"problem\":\"osprey.toml names @atlas/web, not @atlas/net, so a release would be refused.\",\"summary\":\"HTTP tools\"}",
+                body(route("no-package", path)) == "{\"commit\":\"${ForgeTests::head}\",\"problem\":\"osprey.toml has no [package] table, so a release would be refused.\"}",
+                startsWith(body(route("broken", path)), "{\"commit\":\"${ForgeTests::head}\",\"problem\":\"osprey.toml does not parse, so a release would be refused: "),
+                HostedRepositories::owns(path), !HostedRepositories::owns(path + "s"),
+                routedCodes([
+                        { variant: "missing", path: path }, { variant: "no-grant", path: path }, { variant: "source:org=11111111-1111-4111-8111-111111111111", path: path },
+                        { variant: "source:package=atlas/net", path: path }, { variant: "source:subdirectory=../up", path: path }, { variant: "source:package=@Atlas/net", path: path }
+                ]) |> structuralEquals([HostedRepositories::unknownSource, HostedRepositories::publishRequired, HostedRepositories::publishRequired,
+                        HostedRepositories::publishRequired, HostedRepositories::publishRequired, HostedRepositories::publishRequired]),
+                body(route("source:subdirectory=web", path)) == accepted
+        ])
+    }
+
     export fn run() = {
+        test("repositories: release branch manifest reads", manifestReads)
+        test("repositories: package editor manifest preview", previews)
         test("repositories: GitHub candidates, branches and resolutions", wireSources)
         test("repositories: pagination bounds and GitHub failures", pagination)
         test("repositories: scoped console routes", routes)
