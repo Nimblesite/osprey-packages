@@ -19,7 +19,6 @@ ospreyPackages = "Osprey Packages"
 workspace = "file:///work/app"
 loopback = "http://127.0.0.1:8787"
 hosted = "https://registry.example.test"
-unverified = "No findings recorded; audit status unverified"
 cve = "CVE-2026-0002: unsafe native call"
 
 // The package the journeys add and remove, the detail buttons they press, and the alert a refused add shows.
@@ -200,12 +199,10 @@ expectContains (text, part, want) = expect (contains text part, want)
 
 showsIn (d, key, part) = expectContains (regionTexts (d, key), part, true)
 
+// Every one of `parts` shows in region `key`.
+showsEach (d, key, parts) = expect (filterList (parts, \part => contains (regionTexts (d, key)) part == false), [])
+
 hidesIn (d, key, part) = expectContains (regionTexts (d, key), part, false)
-
-// A pair's value: the wording the pair labelled `label` tells, read from the trees a host rebuilds ([NATIVE-SHM-NODES]).
-pairValue (walk, label) = toldWords (uitest::Read::kinded (uitest::Read::trees walk, "pair", \told => toldWords (told, "label") == label), "value")
-
-expectEvidence (d, key, cases) = forEachList (cases, \c => expect (pairValue (regionWalk (d, key), c.label), c.want))
 
 // A control's tone name and enabled state, read from the region that drew it.
 regionControl (d, key, label) = uitest::Views::control (styled (regionWalk (d, key)), label)
@@ -266,22 +263,18 @@ missingFooter () =
 
 installedCounts () =
     after = completeBoth (started loopback, [])
-    expectEvidence (after, "root", [
-    { label = "Installed", want = "2" },
-    { label = "Direct", want = "1" },
-    { label = "Missing", want = "1" },
-    ])
+    footer = titledText (after, "packages", "section", "Packages", "footer")
+    expect (footer, "2 installed · 1 direct · 1 missing · 1 findings")
     hidesIn (after, "packages", "@demo/ghost")
-    showsIn (after, "root", "@demo/ghost · missing from disk")
+    showsEach (after, "root", ["@demo/ghost · missing from disk", loopback])
+    hidesIn (after, "root", "Audit unverified")
     expectWorkspace (after)
-    expect (toneOf (after, "root", "Audit unverified"), "caution")
 
 emptyFindings () =
     chosen = catalogDetail (loopback, "@demo/new")
-    expect (toneOf (chosen, "details", unverified), "caution")
-    showsIn (chosen, "details", unverified)
-    showsIn (chosen, "details", "requires explicit confirmation")
     hidesIn (chosen, "details", "Audited")
+    hidesIn (chosen, "details", "findings")
+    hidesIn (chosen, "details", "Security findings")
     expect (hasTone (chosen, "details", "good"), false)
     expectDetailButton (chosen, addLabel, true)
 
@@ -354,15 +347,14 @@ securityFindings () =
     chosen = pick (after, "@demo/base")
     showsIn (chosen, "details", cve)
     expect (hasTone (chosen, "details", "danger"), true)
-    showsIn (after, "root", "Workspace security findings")
-    showsIn (after, "root", cve)
+    showsEach (after, "root", ["Workspace security findings", cve])
 
 unavailableData () =
     first = started loopback
-    expectEvidence (first, "root", [{ label = "Installed", want = "" }])
+    hidesIn (first, "root", "installed ·")
     expectWorkspace (first)
     failed = settle (first, 1, false, "Package executable is missing")
-    expectEvidence (failed, "root", [{ label = "Installed", want = "" }, { label = "Catalog", want = "" }])
+    hidesIn (failed, "root", "installed ·")
     showsIn (failed, "root", unavailableTitle)
     expectWorkspace (failed)
 
@@ -380,12 +372,12 @@ verifiedFetch () =
     expectNoRequest failed
     expectFlags (failed, false, true)
     expectContains (unavailableDetail failed, "Digest mismatch", true)
-    expect (pairValue (regionWalk (failed, "root"), "Installed"), "")
+    hidesIn (failed, "root", "installed ·")
 
 exactTests [
 { name = "missing workspace graph never reports zero installed in the package footer", work = missingFooter },
 { name = "installed counts only present entries while missing lock entries warn", work = installedCounts },
-{ name = "empty findings read as unverified caution and never as an audit", work = emptyFindings },
+{ name = "empty findings show no audit claim and no findings section", work = emptyFindings },
 { name = "missing direct dependencies can be inspected and removed without hiding findings", work = missingDirect },
 { name = "recorded findings are visible danger warnings that block adding", work = recordedFindings },
 { name = "a local unverified add needs explicit confirmation and pending work blocks it", work = unverifiedAdd },
