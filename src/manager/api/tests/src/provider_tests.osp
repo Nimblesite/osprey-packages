@@ -5,6 +5,7 @@ import registry_api::ForgeGithub
 import registry_api::Jwt
 import registry::Bytes
 import registry::Dsse
+import registry_host::Host
 
 /// Provider fixtures are test handlers, never a production verifier fallback.
 module ProviderTests {
@@ -13,6 +14,10 @@ module ProviderTests {
     let githubIdentity = "auth.github-identity"
     let unexpected = "unexpected-provider-request"
     let userPath = "/auth/v1/user"
+    let jwksPath = "/auth/v1/.well-known/jwks.json"
+    let invalidJwt = "auth.jwt-invalid"
+    let badSignature = "auth.jwt-signature"
+    let providerRejected = "auth.provider-rejected"
 
     fn code(result) = Fixture::code(result)
 
@@ -53,7 +58,7 @@ module ProviderTests {
             { status: 200, body: account("invalid", link("invalid", "github")), expected: githubIdentity },
             { status: 200, body: githubPlus("email"), expected: githubIdentity },
             { status: 200, body: account(subject, link(subject, "email")), expected: githubIdentity },
-            { status: 401, body: "{}", expected: "auth.provider-rejected" },
+            { status: 401, body: "{}", expected: providerRejected },
             { status: 200, body: account(subject, ""), expected: githubIdentity },
             { status: 200, body: "{\"id\":\"x\",\"user_metadata\":{\"provider_id\":\"123\"}}", expected: githubIdentity },
             { status: 200, body: githubPlus("github"), expected: githubIdentity },
@@ -113,7 +118,7 @@ module ProviderTests {
 
     fn jwksFixture(config, keySet) = handler Supabase::Provider {
         request method base path headers payload => if method == "GET" && base == config.supabaseOrigin
-        && path == "/auth/v1/.well-known/jwks.json" && headers == "" && payload == "" {
+        && path == jwksPath && headers == "" && payload == "" {
             Success { value: Supabase::Reply { status: 200, body: keySet } }
         } else { Error { message: unexpected } }
     }
@@ -131,7 +136,7 @@ module ProviderTests {
     fn unsignedHeader(token, header) = Dsse::base64Url(Bytes::ofString(header)) + drop(token, byteLength(Bytes::before(token, ".")))
 
     /// The denial of `es256Token` once its header is rewritten to `header`: unsigned, so invalid.
-    fn unsignedWith(header) = { now: fixtureTime, token: unsignedHeader(es256Token, header), expected: "auth.jwt-invalid" }
+    fn unsignedWith(header) = { now: fixtureTime, token: unsignedHeader(es256Token, header), expected: invalidJwt }
 
     fn jwtDenial(config, keys, c) = {
         let actual = code(jwtFixture(config, keys, c.now, c.token))
@@ -141,7 +146,7 @@ module ProviderTests {
     fn standardJwtDenials(tampered, outsideKey, oldAlgorithm) = [
         { now: fixtureTime, token: tampered, expected: "*" },
         { now: fixtureTime + 551, token: es256Token, expected: "auth.jwt-expired" },
-        { now: fixtureTime + 551, token: tampered, expected: "auth.jwt-signature" },
+        { now: fixtureTime + 551, token: tampered, expected: badSignature },
         { now: fixtureTime - 111, token: es256Token, expected: "*" },
         { now: fixtureTime, token: wrongAudience, expected: "*" },
         { now: fixtureTime, token: rs256Token, expected: "*" },
@@ -168,7 +173,7 @@ module ProviderTests {
             && contains(headers, "apikey: sb_publishable_fixture") {
                 Success { value: Supabase::Reply { status: status, body: "{\"access_token\":\"fixture-token\",\"refresh_token\":\"fixture-next-refresh\",\"expires_in\":600}" } }
             } else if userLookup(method, path, headers, fixtureToken) {
-                Success { value: Supabase::Reply { status: 200, body: githubAccount() } }
+                accountReply()
             } else { Error { message: unexpected } }
         }
         Supabase::refresh(config, "fixture-old-refresh")
@@ -180,7 +185,7 @@ module ProviderTests {
                 Error => false
             },
             code(refreshFixture(config, 400)) == "auth.refresh-rejected",
-            code(refreshFixture(config, 503)) == "auth.provider-rejected"
+            code(refreshFixture(config, 503)) == providerRejected
     ])
 
     fn matchesSessionSubject(config) = jwksFixture(config, "{\"keys\":[${es256Key}]}")(fn() => {
@@ -193,13 +198,23 @@ module ProviderTests {
             ])
     })
 
+    /// Supabase's answer to the account lookup.
+    fn accountReply() = Success { value: Supabase::Reply { status: 200, body: githubAccount() } }
+
+    /// octocat's stored session with `access`, `refresh` and GitHub account `github`.
+    fn storedSession(access, refresh, github) = Supabase::Session { accessToken: access, refreshToken: refresh, expiresIn: 600,
+        identity: Supabase::Identity { authSubject: subject, githubId: github, githubLogin: "octocat" } }
+
+    /// Login settings around `oauth` with no keys and no forge app.
+    fn settingsOf(oauth) = HostedLogin::Settings { oauth: oauth, key: "", sessionKey: "", forge: ForgeGithub::App { id: "", installation: "", key: "" } }
+
     fn checkedSession(oauth, access, github, keys) = {
-        let cfg = HostedLogin::Settings { oauth: oauth, key: "", sessionKey: "", forge: ForgeGithub::App { id: "", installation: "", key: "" } }
-        let stored = Supabase::Session { accessToken: access, refreshToken: "fixture-refresh", expiresIn: 600, identity: Supabase::Identity { authSubject: subject, githubId: github, githubLogin: "octocat" } }
+        let cfg = settingsOf(oauth)
+        let stored = storedSession(access, "fixture-refresh", github)
         handle Supabase::Provider {
             request method base path headers payload => if base != oauth.supabaseOrigin || payload != "" || method != "GET" { Error { message: unexpected } }
-            else if path == "/auth/v1/.well-known/jwks.json" && headers == "" { Success { value: Supabase::Reply { status: 200, body: keys } } }
-            else if userLookup(method, path, headers, es256Token) { Success { value: Supabase::Reply { status: 200, body: githubAccount() } } }
+            else if path == jwksPath && headers == "" { Success { value: Supabase::Reply { status: 200, body: keys } } }
+            else if userLookup(method, path, headers, es256Token) { accountReply() }
             else { Error { message: unexpected } }
         }
         Fixture::clock(fixtureTime, 0)(fn() => HostedLogin::validCredentials(cfg, "digest", "envelope", stored))
@@ -217,11 +232,75 @@ module ProviderTests {
         ])
     }
 
+    /// Segment `i` of the fixture token: its header, claims or signature.
+    fn segment(i) = listGet(split(es256Token, ".") ?: [], i) ?: ""
+
+    /// The fixture header and signature over fresh claims carrying `nbf`, so the signature no longer covers the claims.
+    fn notBefore(nbf) = "${segment(0)}.${Dsse::base64Url(Bytes::ofString(
+        "{\"aud\":\"authenticated\",\"exp\":1795740520,\"iat\":1795739920,\"iss\":\"https://project.supabase.co/auth/v1\",\"nbf\":${nbf},\"sub\":\"${subject}\"}"))}.${segment(2)}"
+
+    fn notBeforeDenials(config) = {
+        let keys = "{\"keys\":[${es256Key}]}"
+        /// The denial of `nbf`: a claim inside the skew reaches the signature check; later or malformed claims never fetch a key.
+        let denied = fn(nbf, expected) => code(jwtFixture(config, keys, fixtureTime, notBefore(nbf))) == expected
+        checkAll("a not-before claim is honoured within the clock skew, before any signing key is fetched", [
+                denied("1795739990", badSignature), denied(toString(fixtureTime + 30), badSignature),
+                denied(toString(fixtureTime + 31), invalidJwt), denied("1795740519", invalidJwt),
+                foldList(["0", "-5", "\"1795740000\"", "null", "true", "[]"], true, fn(valid, nbf) => denied(nbf, invalidJwt) && valid),
+                foldList(["1795740000.5", "1e3"], true, fn(valid, nbf) => startsWith(code(jwtFixture(config, keys, fixtureTime, notBefore(nbf))), "json.non-integer@") && valid)
+        ])
+    }
+
+    /// The fixture clock at `at`; every other command is the session store's psql, answering `row`.
+    fn storeClock(at, row) = handler Host::Process {
+        run command => Host::Run { status: 0, stdout: if command == "date -u +%s" { toString(at) } else { row }, stderr: "" }
+    }
+
+    /// The provider once the stored access token expired: the signing keys and the account, and the refresh
+    /// exchange answering `status`.
+    fn refreshProvider(oauth, status) = handler Supabase::Provider {
+        request method base path headers payload => if base != oauth.supabaseOrigin { Error { message: unexpected } }
+        else if method == "GET" && path == jwksPath && headers == "" { Success { value: Supabase::Reply { status: 200, body: "{\"keys\":[${es256Key}]}" } } }
+        else if userLookup(method, path, headers, es256Token) { accountReply() }
+        else if method == "POST" && path == "/auth/v1/token?grant_type=refresh_token" && payload == "{\"refresh_token\":\"fixture-old-refresh\"}" {
+            Success { value: Supabase::Reply { status: status, body: "{\"access_token\":\"fixture-token\",\"refresh_token\":\"fixture-next-refresh\",\"expires_in\":600}" } }
+        } else { Error { message: unexpected } }
+    }
+
+    let claim = "55555555-5555-4555-8555-555555555555"
+    let cookieDigest = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+
+    /// `HostedLogin::validCredentials` of the stored session at clock `at`: the store answers `row` to the refresh
+    /// claim and the provider answers the refresh with `status`.
+    fn rotated(oauth, at, row, status) = {
+        let stored = storedSession(es256Token, "fixture-old-refresh", "123456")
+        refreshProvider(oauth, status)(fn() => storeClock(at, row)(fn() => HostedLogin::validCredentials(settingsOf(oauth), cookieDigest, "envelope", stored)))
+    }
+
+    /// The fixture token expired 520 seconds after `fixtureTime`; inside the refresh window the claim and the exchange run.
+    fn rotation(oauth) = {
+        let expired = fixtureTime + 700
+        checkAll("an expired access token rotates only after the store claims the generation and the provider refreshes it", [
+                match rotated(oauth, fixtureTime, "", 400) {
+                    Success { value } => value.githubId == "123456"
+                    Error => false
+                },
+                code(rotated(oauth, expired, claim, 400)) == HostedLogin::sessionRequired,
+                code(rotated(oauth, expired, claim, 503)) == providerRejected,
+                code(rotated(oauth, expired, "", 400)) == HostedLogin::sessionUnavailable,
+                code(rotated(oauth, expired, "not-a-uuid", 400)) == HostedLogin::sessionUnavailable,
+                code(rotated(oauth, fixtureTime + 2349, "", 400)) == HostedLogin::sessionUnavailable,
+                code(rotated(oauth, fixtureTime + 2350, "", 400)) == HostedLogin::sessionRequired
+        ])
+    }
+
     /// The provider identity checks over fixture `Supabase::Provider` handlers:
     /// the immutable identity a success yields, every rejection code, and
     /// outages and header injection that never authenticate.
     export fn run(config) = {
         test("auth: revalidate sealed browser credentials", fn() => revalidation(config))
+        test("auth: refresh rotation of an expired access token", fn() => rotation(config))
+        test("auth: JWT not-before claim", fn() => notBeforeDenials(config))
         test("auth: provider refresh rotation", fn() => refreshed(config))
         test("auth: verify both Supabase signing algorithms", fn() => validJwt(config))
         test("auth: JWT signature, audience, issuer and timing failures", fn() => deniedJwt(config))

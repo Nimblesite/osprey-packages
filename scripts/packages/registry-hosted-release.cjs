@@ -133,6 +133,12 @@ async function submit(page, action, button) {
   await form.getByRole('button', {name:button, exact:true}).click();
 }
 
+// Submit the console form `action` and wait for `words` on the page.
+async function submitSeeing(page, action, button, words) {
+  await submit(page, action, button);
+  await page.getByText(words, {exact:true}).waitFor();
+}
+
 // Submit the console form `action` and wait until the browser reaches `website` + `landed`.
 async function submitAndLand(page, website, action, button, landed) {
   await submit(page, action, button);
@@ -211,10 +217,8 @@ async function releaseLatest(page, state, website) {
 // Signing without the permission is refused in words; with no passkey on file the page offers enrolment.
 async function signRefusals(page, state) {
   state.override = {status:403, body:{code:'forbidden'}};
-  await submit(page, 'sign', 'Sign with your passkey');
-  await page.getByText('You need the publish-release permission for this package.', {exact:true}).waitFor();
-  await submit(page, 'sign', 'Sign with your passkey');
-  await page.getByText('Enrol a passkey to sign releases. It stays on your device.', {exact:true}).waitFor();
+  await submitSeeing(page, 'sign', 'Sign with your passkey', 'You need the publish-release permission for this package.');
+  await submitSeeing(page, 'sign', 'Sign with your passkey', 'Enrol a passkey to sign releases. It stays on your device.');
   lastCall(state, 'POST', `/v1/releases/${intent}/challenges`, '{}');
   assert.equal(await page.locator('form[data-console-action="sign"]').count(), 0, await page.locator('main').innerHTML());
   assert.equal(await page.locator('form[data-console-action="enrol"] input[name="intent"]').inputValue(), intent);
@@ -262,22 +266,23 @@ async function publisherControls(page, state, website) {
   lastCall(state, 'POST', `/v1/organizations/${org}/invitations`, '{"githubLogin":"newcat"}');
 }
 
-async function memberControls(page, state) {
-  const row = page.locator('tr').filter({has:page.getByText('octocat', {exact:true})});
-  await row.getByLabel('Role for octocat', {exact:true}).selectOption('custodian');
+// Give `login` in member table row `row` the `role`, and check the request.
+async function changeRole(page, state, row, login, membership, role) {
+  await row.getByLabel(`Role for ${login}`, {exact:true}).selectOption(role);
   await row.getByRole('button', {name:'Change role'}).click();
   await page.getByText('Member role changed.', {exact:true}).waitFor();
-  lastCall(state, 'POST', `/v1/organizations/${org}/memberships/${otherMember}/role`, '{"role":"custodian"}');
+  lastCall(state, 'POST', `/v1/organizations/${org}/memberships/${membership}/role`, `{"role":"${role}"}`);
+}
+
+async function memberControls(page, state) {
+  await changeRole(page, state, page.locator('tr').filter({has:page.getByText('octocat', {exact:true})}), 'octocat', otherMember, 'custodian');
   state.override = {status:409, body:{code:'organization.last-custodian'}};
   const own = page.locator('tr').filter({has:page.getByText('ada', {exact:true})});
   await own.getByRole('button', {name:'Remove member'}).click();
   await page.getByText('A publisher must keep at least one custodian. Hand over custodianship first.', {exact:true}).waitFor();
   lastCall(state, 'POST', `/v1/organizations/${org}/memberships/${member}/revoke`);
   // Handover: with octocat now a custodian, ada steps down to member.
-  await own.getByLabel('Role for ada', {exact:true}).selectOption('member');
-  await own.getByRole('button', {name:'Change role'}).click();
-  await page.getByText('Member role changed.', {exact:true}).waitFor();
-  lastCall(state, 'POST', `/v1/organizations/${org}/memberships/${member}/role`, '{"role":"member"}');
+  await changeRole(page, state, own, 'ada', member, 'member');
   assert.deepEqual(state.members.map(row => row.role), ['member', 'custodian']);
   state.override = {status:403, body:{code:'organization.not-custodian'}};
   await invite(page, 'newcat', 'Only a publisher custodian can manage members.');
@@ -393,4 +398,4 @@ const checkHostedRelease = browser => withHostedPage(browser, async ({page, webs
   assert.deepEqual(failures, []);
 });
 
-module.exports = { checkHostedRelease, submit, submitAndLand };
+module.exports = { checkHostedRelease, submit, submitSeeing, submitAndLand };

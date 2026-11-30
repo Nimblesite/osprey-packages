@@ -2,7 +2,6 @@ namespace registry_live_tests;
 import registry_api::HostedLogin
 import registry_api::HostedOwnership
 import registry_api::HostedRepositories
-import registry_api::HostedReview
 import registry_api::OAuth
 import registry_api::PublisherSigning
 import registry_host::Database
@@ -28,21 +27,21 @@ module Journey {
         if Bytes::canonicalUuid(row) { Success { value: row } } else { Error { message: HostedOwnership::refused } })
 
     /// Review operations stay closed; ownership operations reach PostgreSQL through `verify` and `run`.
-    export fn operations(verify, run) = HostedReview::Operations {
-        approve: fn(_token, _id, _digest) => HostedLogin::unavailable(),
-        receipt: fn(_token, _id) => Error { message: HostedReview::missing },
-        organize: fn(token, slug, name) => call(verify, run, token, "create_organization", ["", ""], [slug, name]),
-        createPackage: fn(token, org, name) => call(verify, run, token, "create_package", ["::uuid", ""], [org, name]),
-        bind: fn(token, pkg, repository, branch, dir) => if repository == "4242" {
-            call(verify, run, token, "bind_repository", ["::uuid", "::bigint", "", ""], [pkg, repository, branch, dir])
-        } else { Error { message: HostedOwnership::refused } },
-        release: fn(token, pkg, commit, epoch, ordinal) => call(verify, run, token, "request_release", ["::uuid", "", "::bigint", "::bigint"], [pkg, commit, epoch, ordinal]),
-        releaseRef: fn(_token, _pkg, _ref, _epoch, _ordinal) => HostedLogin::unavailable(),
-        repositoryAdmin: fn(token, org, pkg) => call(verify, run, token, "repository_admin", ["::uuid", "::uuid"], [org, pkg]),
-        releaseSource: fn(token, pkg) => row(verify, run, token, "release_source", ["::uuid"], [pkg]),
-        account: fn(token) => row(verify, run, token, "account_listing", [], []),
-        publishers: fn(token, routine, casts, values) => row(verify, run, token, routine, mapList(casts, fn(c) => if c == "" { "" } else { "::" + c }), values),
-        publisher: fn(token, path, body) => PublisherSigning::route(signer(verify, run, token), path, body)
+    export fn operations(verify, run) = {
+        let closed = HostedLogin::noReviews()
+        closed {
+            organize: fn(token, slug, name) => call(verify, run, token, "create_organization", ["", ""], [slug, name]),
+            createPackage: fn(token, org, name) => call(verify, run, token, "create_package", ["::uuid", ""], [org, name]),
+            bind: fn(token, pkg, repository, branch, dir) => if repository == "4242" {
+                call(verify, run, token, "bind_repository", ["::uuid", "::bigint", "", ""], [pkg, repository, branch, dir])
+            } else { Error { message: HostedOwnership::refused } },
+            release: fn(token, pkg, commit, epoch, ordinal) => call(verify, run, token, "request_release", ["::uuid", "", "::bigint", "::bigint"], [pkg, commit, epoch, ordinal]),
+            repositoryAdmin: fn(token, org, pkg) => call(verify, run, token, "repository_admin", ["::uuid", "::uuid"], [org, pkg]),
+            releaseSource: fn(token, pkg) => row(verify, run, token, "release_source", ["::uuid"], [pkg]),
+            account: fn(token) => row(verify, run, token, "account_listing", [], []),
+            publishers: fn(token, routine, casts, values) => row(verify, run, token, routine, mapList(casts, fn(c) => if c == "" { "" } else { "::" + c }), values),
+            publisher: fn(token, path, body) => PublisherSigning::route(signer(verify, run, token), path, body)
+        }
     }
 
     /// The registry GitHub App as the fixture: its installation reads repositories 4242 (`atlas/net`, administered

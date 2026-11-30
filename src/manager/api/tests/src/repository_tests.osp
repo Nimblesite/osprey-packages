@@ -1,8 +1,8 @@
 namespace registry_api_tests;
+import registry_api::Forge
 import registry_api::ForgeGithub
 import registry_api::HostedLogin
 import registry_api::HostedRepositories
-import registry_api::HostedReview
 
 /// Repository picking and exact source resolution [PACKAGE-HOSTED-ROUTES-CONSOLE-PACKAGES]
 /// [PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE], against GitHub's wire contract and a scoped gateway.
@@ -19,8 +19,13 @@ module RepositoryTests {
     let branchesPath = candidatesPath + "/4242/branches"
     let candidateMissing = "candidate-missing"
     let candidateServer = "candidate-server"
+    let sourceOutage = "source-outage"
+    let stamp = "2026-11-29T10:00:00Z"
+    /// The binding document of the fixture package: organization `org` on repository 4242, branch `main`.
+    let bindingDoc = "{\"organizationId\":\"${org}\",\"repositoryId\":\"4242\",\"branch\":\"main\"}"
+    let sourceJson = "{\"author\":\"Ada\",\"commit\":\"${ForgeTests::commit}\",\"date\":\"${stamp}\",\"message\":\"Release source\"}"
 
-    fn commitDoc(sha) = "{\"sha\":\"${sha}\",\"commit\":{\"message\":\"Release source\",\"author\":{\"name\":\"Ada\",\"date\":\"2026-11-29T10:00:00Z\"}}}"
+    fn commitDoc(sha) = "{\"sha\":\"${sha}\",\"commit\":{\"message\":\"Release source\",\"author\":{\"name\":\"Ada\",\"date\":\"${stamp}\"}}}"
 
     /// GitHub's fixed answers for the commits and comparisons the fixture serves.
     fn fixedAnswers() = [
@@ -53,12 +58,21 @@ module RepositoryTests {
     else if path == "${route}?per_page=100&page=${page}" { Fixture::ok(full(page)) }
     else { pages(path, page + 1, route, full) }
 
+    /// GitHub's installation repository list; `variant` changes one fact about the page.
+    fn candidateRead(variant) = if variant == candidateMissing { Fixture::status(404) }
+    else if variant == candidateServer { Fixture::status(500) }
+    else if variant == "candidate-shape" { Fixture::ok("{\"total_count\":1,\"repositories\":[{\"id\":4242,\"full_name\":\"atlas/net\",\"default_branch\":\"main\",\"private\":\"yes\"}]}") }
+    else { Fixture::ok("{\"total_count\":2,\"repositories\":[" + repo(4242, "net") + "," + repo(5252, "web") + "]}") }
+
+    /// GitHub's branch list; `branch-shape` answers an object where the array of names belongs.
+    fn branchRead(variant) = if variant == "branch-shape" { Fixture::ok("{\"branches\":[\"main\"]}") }
+    else { Fixture::ok("[{\"name\":\"main\"},{\"name\":\"release/v1\"}]") }
+
     fn githubRead(path, variant) = if variant == "paged" { pages(path, 1, "/installation/repositories", fullRepositories) }
     else if variant == "paged-branches" { pages(path, 1, "${repoPath}/branches", fullBranches) }
-    else if path == "/installation/repositories?per_page=100&page=1" {
-        if variant == candidateMissing { Fixture::status(404) } else if variant == candidateServer { Fixture::status(500) }
-        else { Fixture::ok("{\"total_count\":2,\"repositories\":[" + repo(4242, "net") + "," + repo(5252, "web") + "]}") }
-    } else if path == "${repoPath}/branches?per_page=100&page=1" { Fixture::ok("[{\"name\":\"main\"},{\"name\":\"release/v1\"}]") }
+    else if variant == sourceOutage && startsWith(path, repoPath + "/") { Error { message: "fixture.outage" } }
+    else if path == "/installation/repositories?per_page=100&page=1" { candidateRead(variant) }
+    else if path == "${repoPath}/branches?per_page=100&page=1" { branchRead(variant) }
     else { sourceRead(path, variant) }
 
     fn repo(id, name) = "{\"id\":${id},\"full_name\":\"atlas/${name}\",\"default_branch\":\"main\",\"private\":false}"
@@ -85,7 +99,7 @@ module RepositoryTests {
                 length(picked) == 2, (listGet(picked, 0) ?: absent()).fullName == "atlas/net",
                 structuralEquals(branches("", "4242") ?: [], ["main", "release/v1"]),
                 (resolve("", "commit", ForgeTests::commit) ?: resolved).commit == ForgeTests::commit,
-                resolved.commit == ForgeTests::commit && resolved.author == "Ada" && resolved.date == "2026-11-29T10:00:00Z",
+                resolved.commit == ForgeTests::commit && resolved.author == "Ada" && resolved.date == stamp,
                 (resolve("", "branch", "main") ?: resolved).commit == ForgeTests::head,
                 Fixture::code(resolve("identical", "commit", ForgeTests::commit)) == "",
                 resolutionCodes([
@@ -123,18 +137,15 @@ module RepositoryTests {
         resolve _repository _branch kind name => if variant == "denied" { Error { message: HostedRepositories::publishRequired } }
         else if name == "v2" { Error { message: HostedRepositories::outsideBranch } }
         else if name == "missing" { Error { message: HostedRepositories::unknownSource } }
-        else { Success { value: HostedRepositories::Resolution { commit: if kind == "branch" { ForgeTests::head } else { ForgeTests::commit }, message: "Release source", author: "Ada", date: "2026-11-29T10:00:00Z" } } }
+        else { Success { value: HostedRepositories::Resolution { commit: if kind == "branch" { ForgeTests::head } else { ForgeTests::commit }, message: "Release source", author: "Ada", date: stamp } } }
     }
 
-    fn operations(variant) = HostedReview::Operations {
-        approve: fn(_token, _id, _digest) => HostedLogin::unavailable(), receipt: fn(_token, _id) => HostedLogin::unavailable(),
-        organize: fn(_token, _slug, _name) => HostedLogin::unavailable(), createPackage: fn(_token, _org, _name) => HostedLogin::unavailable(),
-        bind: fn(_token, _pkg, _repo, _branch, _dir) => HostedLogin::unavailable(), release: fn(_token, _pkg, _sha, _epoch, _ordinal) => HostedLogin::unavailable(),
-        releaseRef: fn(_token, _pkg, _ref, _epoch, _ordinal) => HostedLogin::unavailable(),
-        repositoryAdmin: fn(cookie, owner, package) => if variant == "non-admin" { Error { message: HostedRepositories::adminRequired } } else { ReviewHttpTests::repositoryAdmin(cookie, owner, package) },
-        releaseSource: fn(cookie, package) => if variant == "no-grant" { Error { message: HostedRepositories::publishRequired } } else { ReviewHttpTests::releaseSource(cookie, package) },
-        account: fn(_token) => HostedLogin::unavailable(), publisher: fn(_token, _path, _body) => HostedLogin::unavailable(),
-        publishers: fn(_token, _routine, _casts, _values) => HostedLogin::unavailable()
+    fn operations(variant) = {
+        let closed = HostedLogin::noReviews()
+        closed {
+            repositoryAdmin: fn(cookie, owner, package) => if variant == "non-admin" { Error { message: HostedRepositories::adminRequired } } else { ReviewHttpTests::repositoryAdmin(cookie, owner, package) },
+            releaseSource: fn(cookie, package) => if variant == "no-grant" { Error { message: HostedRepositories::publishRequired } } else { ReviewHttpTests::releaseSource(cookie, package) }
+        }
     }
 
     fn route(variant, path) = fakeGateway(variant)(fn() => HostedRepositories::route(path, token, operations(variant)))
@@ -146,11 +157,32 @@ module RepositoryTests {
     /// The codes of routing each `{ variant, path }` in `requests`, in order.
     fn routedCodes(requests) = mapList(requests, fn(r) => Fixture::code(route(r.variant, r.path)))
 
+    /// The codes of each `{ variant, kind, name }` in `refs` through the console gateway, in order.
+    fn gatewayCodes(refs) = mapList(refs, fn(r) => Fixture::code(resolve(r.variant, r.kind, r.name)))
+
+    /// GitHub's answers that are well-formed JSON of the wrong shape, or a transport that fails mid-read, fail closed.
+    fn malformedReads() = checkAll("malformed GitHub listings and a failed source read are unavailable", [
+            Fixture::code(candidates("candidate-shape")) == ForgeGithub::unavailable,
+            Fixture::code(branches("branch-shape", "4242")) == ForgeGithub::unavailable,
+            gatewayCodes([
+                    { variant: sourceOutage, kind: "tag", name: "v1" }, { variant: sourceOutage, kind: "branch", name: "main" }
+            ]) |> structuralEquals([ForgeGithub::unavailable, ForgeGithub::unavailable])
+    ])
+
+    /// Without a provisioned App every gateway read fails closed, and nothing reaches GitHub.
+    fn closedCodes() = [
+        Fixture::code(perform HostedRepositories::Gateway.candidates()),
+        Fixture::code(perform HostedRepositories::Gateway.branches("4242")),
+        Fixture::code(perform HostedRepositories::Gateway.resolve("4242", "main", "tag", "v1"))
+    ]
+
+    fn closedReads() = HostedRepositories::closed()(fn() =>
+        checkAll("the repository gateway fails closed until the App is provisioned", [structuralEquals(closedCodes(), [Forge::unconfigured, Forge::unconfigured, Forge::unconfigured])]))
+
     fn routes() = {
         let listed = body(route("", candidatesPath))
         let resolved = body(route("", root + "/source-resolutions?ref=tag:v1"))
         let candidatesJson = "{\"repositories\":[{\"defaultBranch\":\"main\",\"fullName\":\"atlas/net\",\"id\":\"4242\",\"private\":false},{\"defaultBranch\":\"main\",\"fullName\":\"atlas/web\",\"id\":\"5252\",\"private\":false}]}"
-        let sourceJson = "{\"author\":\"Ada\",\"commit\":\"${ForgeTests::commit}\",\"date\":\"2026-11-29T10:00:00Z\",\"message\":\"Release source\"}"
         check("scoped candidate response", candidatesJson, listed)
         check("scoped source response", sourceJson, resolved)
         checkAll("routes expose only scoped installation data and exact source fields", [
@@ -163,6 +195,31 @@ module RepositoryTests {
                 resolved == sourceJson,
                 body(route("", root + "/source-resolutions?ref=branch:main")) == (replace(resolved, ForgeTests::commit, ForgeTests::head) ?: ""),
                 !contains(listed + resolved, "ghs_fixture") && !contains(listed + resolved, ForgeTests::key)
+        ])
+    }
+
+    /// `HostedRepositories::exact` of `ref` on `document` through the `variant` gateway.
+    fn exact(variant, document, ref) = fakeGateway(variant)(fn() => HostedRepositories::exact(document, ref))
+    /// `HostedRepositories::resolve`, the serialized resolution, under the same fixture.
+    fn resolvedDocument(variant, document, ref) = fakeGateway(variant)(fn() => HostedRepositories::resolve(document, ref))
+
+    /// The release page resolves a ref on the bound repository alone: no caller-supplied repository exists.
+    fn exactResolutions() = {
+        let resolution = exact("", bindingDoc, "tag:v1")
+        checkAll("exact and serialized resolutions come from the bound repository's gateway", [
+                match resolution {
+                    Success { value } => value.commit == ForgeTests::commit && value.author == "Ada" && value.date == stamp
+                    Error => false
+                },
+                (resolvedDocument("", bindingDoc, "tag:v1") ?: "") == sourceJson,
+                (resolvedDocument("", bindingDoc, "commit:${ForgeTests::commit}") ?: "") == sourceJson,
+                (resolvedDocument("", bindingDoc, "branch:main") ?: "") == (replace(sourceJson, ForgeTests::commit, ForgeTests::head) ?: ""),
+                Fixture::code(exact("denied", bindingDoc, "tag:v1")) == HostedRepositories::publishRequired,
+                Fixture::code(exact("", bindingDoc, "tag:v2")) == HostedRepositories::outsideBranch,
+                isEmpty(filterList(["", "tag:", "tag:HEAD", "commit:abc", "other:main"], fn(ref) => Fixture::code(exact("", bindingDoc, ref)) != HostedRepositories::badRequest)),
+                isEmpty(filterList(["not-json", "{}", "{\"organizationId\":\"${org}\",\"repositoryId\":\"042\",\"branch\":\"main\"}",
+                            "{\"organizationId\":\"${org}\",\"repositoryId\":\"4242\",\"branch\":\"HEAD\"}"],
+                        fn(source) => Fixture::code(exact("", source, "tag:v1")) != HostedRepositories::publishRequired))
         ])
     }
 
@@ -186,6 +243,9 @@ module RepositoryTests {
         test("repositories: GitHub candidates, branches and resolutions", wireSources)
         test("repositories: pagination bounds and GitHub failures", pagination)
         test("repositories: scoped console routes", routes)
+        test("repositories: exact source resolution of the bound repository", exactResolutions)
+        test("repositories: malformed GitHub listings fail closed", malformedReads)
+        test("repositories: the gateway fails closed without an App", closedReads)
         test("repositories: authorization and malformed refs", denials)
     }
 }

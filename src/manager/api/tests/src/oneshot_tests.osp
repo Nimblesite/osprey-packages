@@ -1,0 +1,49 @@
+namespace registry_api_tests;
+import registry_api::OneShot
+import registry_api::Supabase
+import registry_host::Host
+
+/// The one-shot job [PACKAGE-HOSTED-PUBLISH-FLOW]: its work runs inside the guarded native session under a bounded
+/// provider transport, whether it succeeds or is refused.
+module OneShotTests {
+    let manifest = "src/manager/api/tests/osprey.toml"
+    let transportFailure = "auth.provider-transport"
+
+    /// What the work observed: the native session's files, the bounded transport's refusal of a method, then `outcome`.
+    fn observed(spy: Channel<List<string>>, outcome: Result<string, string>) -> Result<string, string> = {
+        let files = match perform Host::Files.exists(manifest) {
+            Success { value } => if value { "present" } else { "absent" }
+            Error { message } => "error:" + message
+        }
+        let transport = Fixture::code(perform Supabase::Provider.request("DELETE", "http://127.0.0.1:1/x", "/x", "", ""))
+        send(spy, [files, transport])
+        outcome
+    }
+
+    /// The job's mount: the work runs as it is.
+    fn mounted(work: fn() -> int) -> int = work()
+
+    /// `OneShot::run` over `outcome`, answering what the work observed.
+    fn ran(outcome: Result<string, string>) -> List<string> = match Channel(1) {
+        Error { message } => {
+            check("observation cell", "", message)
+            let none: List<string> = []
+            none
+        }
+        Success { value } => {
+            let _printed = OneShot::run(mounted, fn() => observed(value, outcome))
+            recv(value)
+        }
+    }
+
+    fn jobs() = {
+        let done = ran(Success { value: "frozen" })
+        let failed = ran(Error { message: "publication.collect-intent" })
+        checkAll("the one-shot job runs its work inside the native session and the bounded transport, succeeding or refused", [
+                structuralEquals(done, ["present", transportFailure]),
+                structuralEquals(failed, ["present", transportFailure])
+        ])
+    }
+
+    export fn run() = test("one-shot job: guarded native session and bounded transport", jobs)
+}

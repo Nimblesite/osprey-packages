@@ -5,7 +5,7 @@
 // Every API request goes to the live listener; only Supabase's authorize redirect is a fixture.
 const assert = require('node:assert/strict');
 const { withHostedPage, fill, followTo } = require('./registry-browser-fixture.cjs');
-const { submit, submitAndLand } = require('./registry-hosted-release.cjs');
+const { submit, submitSeeing, submitAndLand } = require('./registry-hosted-release.cjs');
 const { authenticator } = require('./registry-hosted-passkey.cjs');
 
 const commit = '0123456789abcdef0123456789abcdef01234567';
@@ -90,10 +90,8 @@ async function releaseLatest(page, website, seen) {
 // No passkey is enrolled yet: the first tap enrols one on the device, the second signs the exact intent.
 async function signRelease(page, website, seen) {
   await authenticator(page);
-  await submit(page, 'sign', 'Sign with your passkey');
-  await page.getByText('Enrol a passkey to sign releases. It stays on your device.', {exact:true}).waitFor();
-  await submit(page, 'enrol', 'Enrol a passkey');
-  await page.getByText('Passkey enrolled. Sign the release with it.', {exact:true}).waitFor();
+  await submitSeeing(page, 'sign', 'Sign with your passkey', 'Enrol a passkey to sign releases. It stays on your device.');
+  await submitSeeing(page, 'enrol', 'Enrol a passkey', 'Passkey enrolled. Sign the release with it.');
   await submit(page, 'sign', 'Sign with your passkey');
   await page.waitForURL(website + '/packages/@atlas/net/');
   assert.deepEqual(statusOf(seen, /\/(enrollment-challenges|enrollments|challenges|authorizations) \d+$/).map(line => line.replace(/[0-9a-f-]{36}/, 'I')), [

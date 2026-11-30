@@ -41,19 +41,37 @@ module PublisherTests {
         let bad = HostedPublishers::badRequest
         checkAll("publisher routes reject malformed identifiers and exact request bodies", [
                 routed("GET", "/v1/organizations/not-a-uuid", [""], bad),
-                routed("PATCH", patch, ["{\"name\":\"Atlas\",\"handle\":\"other\"}", "{\"name\":\"\"}", "{\"description\":\"" + (repeat("x", 513) ?: "") + "\"}", "{}"], bad),
-                routed("POST", invite, ["{\"githubLogin\":\"bad_login\"}", "{\"githubLogin\":\"octocat\",\"role\":\"custodian\"}"], bad),
+                routed("PATCH", patch, ["not-json", "[]", "\"text\"", "3", "null", "{\"name\":\"Atlas\",\"handle\":\"other\"}", "{\"name\":\"\"}",
+                        "{\"description\":\"" + (repeat("x", 513) ?: "") + "\"}", "{}"], bad),
+                routed("POST", invite, ["not-json", "[]", "{\"githubLogin\":\"bad_login\"}", "{\"githubLogin\":\"octocat\",\"role\":\"custodian\"}"], bad),
                 routed("POST", "/v1/invitations/" + invitation + "/accept", ["{}"], bad),
-                routed("POST", role, ["{\"role\":\"admin\"}", "{\"role\":\"member\",\"handle\":\"x\"}"], bad),
+                routed("POST", role, ["not-json", "[]", "{\"role\":\"admin\"}", "{\"role\":\"member\",\"handle\":\"x\"}"], bad),
                 code("POST", permissions, "{\"membershipId\":\"${member}\",\"permission\":\"publish-release\"}") == "",
-                routed("POST", permissions, ["{\"membershipId\":\"${member}\",\"permission\":\"yank-release\"}",
+                routed("POST", permissions, ["not-json", "[]", "{\"membershipId\":\"${member}\"}",
+                        "{\"membershipId\":\"${member}\",\"permission\":\"publish-release\",\"expiresAt\":null,\"extra\":1}",
+                        "{\"membershipId\":\"${member}\",\"permission\":\"yank-release\"}",
                         "{\"membershipId\":\"${member}\",\"permission\":\"publish-release\",\"expiresAt\":\"tomorrow\"}",
                         "{\"membershipId\":\"${member}\",\"permission\":\"publish-release\",\"expiresAt\":null}"], bad),
                 routed("POST", renewal, ["{\"expiresAt\":\"tomorrow\"}", "{\"expiresAt\":null}", "{\"expiresAt\":\"${expiry}\",\"permission\":\"publish-release\"}", "[]", "not json"], bad),
                 routed("POST", permissions + "/" + grant + "/extend", ["{}"], bad),
                 routed("POST", permissions + "/not-a-uuid/renew", ["{}"], bad)
         ])
+        expiries()
     }
+
+    /// The permission grant's code with the RFC 3339 `stamp` as its expiry.
+    fn expiryCode(stamp) = code("POST", permissions, "{\"membershipId\":\"${member}\",\"permission\":\"publish-release\",\"expiresAt\":\"${stamp}\"}")
+
+    /// Real instants, leap days and fractions are kept; impossible calendar fields and other shapes are refused.
+    fn expiries() = checkAll("package permission expiry accepts only a real calendar instant in RFC 3339 shape", [
+            expiryCode("2026-11-29T10:00:00Z") == "", expiryCode("2028-02-29T10:00:00Z") == "", expiryCode("2000-02-29T00:00:00Z") == "",
+            expiryCode("2400-02-29T23:59:59Z") == "", expiryCode("2026-11-29T10:00:00.5Z") == "", expiryCode("2026-11-29T10:00:00.123456789Z") == "",
+            isEmpty(filterList(["2027-02-29T00:00:00Z", "1900-02-29T00:00:00Z", "2100-02-29T00:00:00Z", "2026-13-01T00:00:00Z", "2026-00-10T00:00:00Z",
+                        "2026-01-00T00:00:00Z", "2026-01-32T00:00:00Z", "2026-04-31T00:00:00Z", "1969-12-31T23:59:59Z", "2026-01-01T24:00:00Z",
+                        "2026-01-01T23:60:00Z", "2026-01-01T23:59:60Z", "2026-11-29 10:00:00Z", "2026-11-29T10:00:00", "2026-11-29T10:00:00.5",
+                        "2026-11-29T10:00:00,5Z", "2026-11-29T10:00:00.5aZ", "12026-11-29T10:00:00Z", "2026-11-29T10:00:0OZ"],
+                    fn(stamp) => expiryCode(stamp) != HostedPublishers::badRequest))
+    ])
 
     fn routes() = {
         let accepted = "/v1/invitations/" + invitation + "/accept"

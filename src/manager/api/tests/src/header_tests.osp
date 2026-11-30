@@ -7,6 +7,10 @@ import registry_api::HostedHeaders
 module HeaderTests {
     /// The located rejection of a repeated sensitive header.
     let duplicateHeader = "req.duplicate-header"
+    let missingColon = "req.header-colon"
+    let blankLine = "req.header-blank"
+    /// A well-formed line, a blank line, another well-formed line.
+    let interiorBlank = "X-One: one\n\nX-Two: two"
 
     fn parseCode(block) = HostedHeaders::codeOf(HostedHeaders::parse(block))
     fn parseStatus(block) = HostedHeaders::statusOf(HostedHeaders::parse(block))
@@ -30,6 +34,7 @@ module HeaderTests {
         let headers = HostedHeaders::headers(parsed)
         checkAll("headers: parse and case-insensitive lookup", [
                 HostedHeaders::isOk(parsed),
+                HostedHeaders::codeOf(parsed) == "",
                 parseStatus("Host: api.example.test\r\nAuthorization: Bearer t0k") == 0,
                 (HostedHeaders::find(headers, "host") ?: "?") == "api.example.test",
                 (HostedHeaders::find(headers, "AUTHORIZATION") ?: "?") == "Bearer t0k",
@@ -40,14 +45,28 @@ module HeaderTests {
 
     fn rejects() = {
         let cases = [
-            { block: "Bad Line", expected: "req.header-colon" },
+            { block: "Bad Line", expected: missingColon },
             { block: " Host: h", expected: "req.header-whitespace" },
             { block: "Host : h", expected: "req.header-whitespace" },
             { block: "Host: ", expected: "req.header-value" },
             { block: "Ho(st: v", expected: "req.header-name" },
-            { block: "Host: a\eb", expected: "req.header-value" }
+            { block: "Host: a\eb", expected: "req.header-value" },
+            { block: interiorBlank, expected: blankLine },
+            { block: "X-One: one\r\n\r\n", expected: blankLine },
+            { block: "Bad Line\nX-Two: two", expected: missingColon },
+            { block: "X-Two: two\nBad Line\nX-Three: three", expected: missingColon },
+            { block: "Bad Line\nX-Two: ", expected: missingColon }
         ]
         checkAll("headers: malformed lines rejected", [RequestTests::allHold(cases, rejected)])
+        // A blank interior line is never skipped, and the first rejection is the one reported.
+        checkAll("headers: blank interior lines and first rejection", [
+                parseCode(interiorBlank) == blankLine,
+                parseStatus(interiorBlank) == 400,
+                HostedHeaders::isOk(HostedHeaders::parse("X-One: one\n")),
+                HostedHeaders::isOk(HostedHeaders::parse("X-One: one\r\n")),
+                parseCode("Bad Line\nX-Two: ") == missingColon,
+                parseStatus("X-One: one\nBad Line\nX-Three: three") == 400
+        ])
     }
 
     fn duplicates() = {
