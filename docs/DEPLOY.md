@@ -9,7 +9,7 @@ How to set up the organization and the person that release the core `@osprey` pa
 ## 1. The user
 
 - [ ] ✅ Open `/register/` and choose **Continue with GitHub**, using the GitHub account that will keep `@osprey`. The first sign-in creates the registry account.
-- [ ] 🚧 Enrol a passkey on that account. It becomes the default sign-in and is the credential that signs every release.
+- [ ] ✅ Enrol a passkey on that account: `/publishers/mine/` → **Sign-in passkey** → **Add a passkey for sign-in**. It becomes the default sign-in; the publisher console enrols the separate signing passkey that signs every release.
 
 ## 2. The organization
 
@@ -17,26 +17,37 @@ Do this before the site is announced: a handle goes to the first account that as
 
 - [ ] ✅ Create the organization with handle `osprey`. The signed-in user becomes its custodian.
   - API: `POST /v1/organizations` with `{"handle":"osprey","name":"Osprey"}` → `{"id"}`
-  - 🚧 No form on the website yet.
+  - Website: `/publishers/new/`.
 
 ## 3. The packages
 
 - [ ] ✅ Create each core package in the organization. Its creator is the package's administrator and holds `publish-release`.
   - API: `POST /v1/organizations/{id}/packages` with `{"name":"json"}` → `{"id"}`
-  - 🚧 No form on the website yet.
-- [ ] ✅ Create the registry's GitHub App, once: <https://github.com/organizations/Nimblesite/settings/apps/new>, webhook off, repository permissions **Contents: read** and **Metadata: read**, installable on **any account** so every publisher can install it on their own repositories. Note its App ID and slug, generate a private key (a `.pem` download), then install it on `Nimblesite/osprey` only. No installation ID is configured: the registry asks GitHub which installation holds each repository.
-  - `deploy.env`: `TF_VAR_forge_app_id=<App ID>` and `TF_VAR_forge_app_slug=<slug>`
-  - `FORGE_APP_PEM=~/Downloads/<app>.private-key.pem make deploy STEP=forge` imports the key into Cloud KMS and prints its version; set `TF_VAR_forge_key_version=<version>`, delete the `.pem`, then `make deploy STEP=infra`.
-- [ ] ✅ Bind each package to its source: `POST /v1/packages/{id}/repository` with `{"repositoryId":"<numeric GitHub repository ID>","branch":"main","subdirectory":"<package directory>"}`; you must administer the repository on GitHub.
+  - Website: `/publishers/osprey/packages/new/`.
+- [ ] ✅ Create the registry's GitHub App, once, at <https://github.com/organizations/Nimblesite/settings/apps/new>:
+  - **GitHub App name** `Osprey Packages` (the slug GitHub derives, shown later at `github.com/apps/<slug>`, is what the package editor links to); **Homepage URL** `https://packages.ospreylang.dev`.
+  - **Callback URL** empty; leave **Request user authorization (OAuth) during installation** off. Signing in uses the separate OAuth app; this App never acts for a person.
+  - **Webhook**: untick **Active**.
+  - **Repository permissions**: **Contents → Read-only**, **Metadata → Read-only** (forced). Every other permission stays **No access**; no organization or account permissions.
+  - **Where can this GitHub App be installed?** **Any account**, so every publisher installs it on their own repositories.
+  - Create it, then on its page note the **App ID** and the slug in the public link, and **Generate a private key** (a `.pem` download).
+  - **Install App** → `Nimblesite` → **Only select repositories** → `osprey`. No installation ID is configured: the registry asks GitHub which installation holds each repository.
+- [ ] ✅ Give the registry the App, from a clean `main` checkout:
+  - `FORGE_APP_PEM=~/Downloads/<slug>.<date>.private-key.pem make deploy STEP=forge` imports the key into Cloud KMS and prints its version. Then delete the `.pem`; nothing else keeps it.
+  - `src/manager/ops/deploy.env`: `TF_VAR_forge_app_id=<App ID>`, `TF_VAR_forge_app_slug=<slug>`, `TF_VAR_forge_key_version=<version>`.
+  - `make deploy STEP=infra` opens the forge for the API and the collector. Check: the package editor lists `Nimblesite/osprey` under the repository picker.
+- [ ] ✅ Bind each package to its source in its editor, `/packages/@osprey/<name>/settings/`: pick `Nimblesite/osprey`, the release branch and the package directory. You must administer the repository on GitHub.
 
-## 4. The reviewer
+## 4. The scanner and the reviewer
+
+- [ ] ✅ Turn on the release scanner. Without it nothing is scanned and no release can be approved. Provision the tool-free NAP configuration, add its JSON (`configId`, `agentRevision`, `apiKey`) as a new version of the `osprey-registry-production-scan-agent` Secret Manager secret, set `TF_VAR_scan_agent_secret_version=<that version>` in `deploy.env`, then `make deploy STEP=infra` and `make deploy STEP=database`. How to pin `agentRevision`: [ops README](../src/manager/ops/README.md).
 
 - [ ] ✅ Make the user a release reviewer. Owning a package grants no review authority; only the database owner appoints one, from a clean `main`, after the user's first sign-in:
   - `REVIEWER_GITHUB_ID=$(gh api users/<login> --jq .id) make deploy STEP=reviewer`
 
 ## 5. Release
 
-- [ ] 🚧 On `/release/`, choose the package, paste the full 40-character commit hash and sign with the passkey. The registry fetches, freezes and scans the commit.
+- [ ] ✅ On `/packages/@osprey/<name>/release/`, name a commit, tag or branch, check the exact commit shown, and sign with the passkey. The registry fetches, freezes and scans that commit.
 - [ ] ✅ Approve the scanned version on its receipt. The catalog then lists it.
 
 ## 6. Check

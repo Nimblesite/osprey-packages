@@ -82,7 +82,8 @@ done
 (
   source "$root/src/manager/ops/deploy.sh" production release
   export WORK="$scratch" REGION=region GCP_PROJECT_ID=project
-  ref="$(image_repo)/api:$(git rev-parse HEAD)"
+  RELEASE_SHA="$(git rev-parse HEAD)"
+  ref="$(image_repo)/api:$RELEASE_SHA"
   pin="sha256:$(printf '%064d' 7)"
   image_account=projects/project/serviceAccounts/registry-production-image@project.iam.gserviceaccount.com
   tf() {

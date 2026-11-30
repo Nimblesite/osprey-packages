@@ -56,6 +56,10 @@ A package is **Osprey source, identified by its SHA-256 digest**. A version is n
 
 The [manager README](src/manager/README.md) covers each part in depth.
 
+## Install
+
+Each [release](https://github.com/Nimblesite/osprey-packages/releases) publishes `osprey-pkg` for linux-x64, darwin-arm64 and win32-x64, the VS Code package panel (`package-workspace-<tag>.wasm`), and a cosign-signed `SHA256SUMS`. Check the download against `SHA256SUMS`. The client uses the hosted registry, `https://packages-api.ospreylang.dev`, unless `--registry` names another. In VS Code, set `osprey.packages.frontendPath` to `osprey-pkg`, `osprey.packages.appPath` to the `.wasm` and `osprey.packages.registry` to the hosted registry.
+
 ## Build and test
 
 You need `make`, `curl` and a POSIX shell. `make` downloads the released Osprey toolchain pinned in [`scripts/osprey-toolchain.sh`](scripts/osprey-toolchain.sh) into `target/osprey` (the compiler, its runtime and the published `@osprey` packages) and checks its SHA-256.
@@ -63,7 +67,7 @@ You need `make`, `curl` and a POSIX shell. `make` downloads the released Osprey 
 ```sh
 make build            # osprey-pkg, the folder-registry server and the editor WASM
 make ci               # every suite once under its app's memory strategy, then the website check in Chromium
-make registry-serve   # serve the @osprey packages on http://127.0.0.1:8787
+make registry-serve   # a local registry on http://127.0.0.1:8787 (--registry http://127.0.0.1:8787)
 make help             # every target
 ```
 

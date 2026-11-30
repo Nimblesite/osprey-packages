@@ -148,6 +148,7 @@ _registry-test: build
 
 ## registry-serve: Serve the released @osprey packages, published by this client into
 ##                 target/local-registry, over HTTP on 127.0.0.1:8787. Ctrl-C stops it.
+##                 Name it with --registry http://127.0.0.1:8787; the default is the hosted registry.
 target/local-registry.stamp: target/osprey-pkg scripts/packages/stage-local-registry.sh
 	scripts/packages/stage-local-registry.sh target/osprey-pkg target/local-registry
 	@touch $@
