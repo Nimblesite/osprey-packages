@@ -13,6 +13,16 @@ variable "forge_installation_id" {
   description = "Numeric installation ID of the App on the package repositories."
 }
 
+variable "forge_app_slug" {
+  type        = string
+  default     = ""
+  description = "Public slug of the App (github.com/apps/<slug>). The package editor links there to install the App or give it another repository; empty shows no link."
+  validation {
+    condition     = can(regex("^([a-z0-9]+(-[a-z0-9]+)*)?$", var.forge_app_slug)) && length(var.forge_app_slug) <= 34
+    error_message = "forge_app_slug is a GitHub App slug: lowercase letters, digits and interior hyphens, at most 34 characters."
+  }
+}
+
 variable "forge_key_version" {
   type        = string
   default     = ""
@@ -50,6 +60,7 @@ locals {
     forgeAppId          = local.forge_open ? var.forge_app_id : ""
     forgeInstallationId = local.forge_open ? var.forge_installation_id : ""
     forgeKmsKey         = local.forge_open ? "${google_kms_crypto_key.forge.id}/cryptoKeyVersions/${var.forge_key_version}" : ""
+    forgeAppSlug        = local.forge_open ? var.forge_app_slug : ""
   }
 }
 

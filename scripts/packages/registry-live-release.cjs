@@ -64,6 +64,9 @@ async function linkRepository(page, website, seen) {
   await page.goto(website + '/publishers/atlas/packages/new/');
   await fill(page, 'Package name', 'net');
   await submitAndLand(page, website, 'package-create', 'Create package', '/packages/@atlas/net/settings/');
+  await label(page, 'Repository').waitFor();
+  assert.equal(await page.getByRole('link', {name:'Give the registry GitHub App access to it', exact:true}).getAttribute('href'),
+    'https://github.com/apps/osprey-packages-fixture/installations/new');
   await label(page, 'Repository').selectOption({label:'atlas/other'});
   await label(page, 'Release branch').waitFor();
   await submit(page, 'repository-link', 'Link repository');

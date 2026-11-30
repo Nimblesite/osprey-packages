@@ -12,6 +12,7 @@ const otherMember = '77777777-7777-4777-8777-777777777777';
 const grant = '66666666-6666-4666-8666-666666666666';
 const invitation = '88888888-8888-4888-8888-888888888888';
 const commit = '0123456789abcdef0123456789abcdef01234567';
+const installUrl = 'https://github.com/apps/osprey-packages/installations/new';
 const intent = '99999999-9999-4999-8999-999999999999';
 const scope = `/v1/organizations/${org}/packages/${pkg}`;
 const packagePath = '/packages/@acme/net';
@@ -58,7 +59,7 @@ function controlReply(state, call) {
   if (path === '/v1/packages' && method === 'GET') return [200, publicCatalog()];
   if (path === `/v1/organizations/${org}` && method === 'GET') return [200, {members:state.members}];
   if (path === `${scope}/permissions` && method === 'GET') return [200, {permissions:state.grants, members:state.members}];
-  if (path === `${scope}/repository-candidates`) return [200, {candidates:[{repositoryId:'4242', fullName:'acme/net', defaultBranch:'main'}]}];
+  if (path === `${scope}/repository-candidates`) return [200, {installUrl, repositories:[{id:'4242', fullName:'acme/net', defaultBranch:'main', private:false}]}];
   if (path === `${scope}/repository-candidates/4242/branches`) return [200, {defaultBranch:'main', branches:['develop', 'main']}];
   if (path === `${scope}/source-resolutions?ref=branch:main`) return [200, sourceResolution()];
   return null;
@@ -189,6 +190,7 @@ async function createJourney(page, state, website) {
 
 async function linkRepository(page, state, website) {
   await page.getByLabel('Repository', {exact:true}).waitFor();
+  assert.equal(await page.getByRole('link', {name:'Give the registry GitHub App access to it', exact:true}).getAttribute('href'), installUrl);
   await checkControls(page);
   await page.getByLabel('Repository', {exact:true}).selectOption({label:'acme/net'});
   await page.getByLabel('Release branch', {exact:true}).waitFor();
@@ -315,7 +317,7 @@ async function permissionControls(page, state) {
 }
 
 async function invitationControls(page, state, website) {
-  state.pending = [{id:invitation, organizationHandle:'atlas', organizationName:'Atlas'}];
+  state.pending = [{id:invitation, organizationId:otherOrg, handle:'atlas', name:'Atlas', role:'member', expiresAt:'2026-12-07T00:00:00Z'}];
   await page.goto(website + '/publishers/mine/');
   const card = page.locator('.console-card').filter({has:page.getByRole('heading', {name:'@atlas', exact:true})}).last();
   await card.getByRole('button', {name:'Decline', exact:true}).click();

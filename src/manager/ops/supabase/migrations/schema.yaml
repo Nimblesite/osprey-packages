@@ -1562,6 +1562,21 @@ functions:
       WHERE i.authorized_at IS NOT NULL AND registry.can_submit_version(i.publisher_id,i.package_id) AND NOT registry.intent_is_frozen(i.id,i.publisher_id)
       ORDER BY i.requested_at,i.id LIMIT 1
 
+  # The live members of `org` with their current GitHub login, as a JSON array; RLS shows them only to a
+  # caller whose routine has set `registry.publisher_org` to `org`.
+  - schema: registry
+    name: member_list
+    arguments: [{name: org, type: uuid}]
+    returns: text
+    language: sql
+    volatility: stable
+    executeRoles: [registry_session_runtime]
+    body: >-
+      SELECT COALESCE(json_agg(json_build_object('id',m.id,'githubLogin',b.provider_login,'role',m.role,'state',m.state) ORDER BY b.provider_login,m.id),'[]'::json)::text
+      FROM registry.memberships m JOIN registry.principals p ON p.id=m.principal_id AND p.state='active'
+      LEFT JOIN LATERAL (SELECT a.provider_login FROM registry.auth_bindings a WHERE a.principal_id=m.principal_id ORDER BY a.verified_at DESC LIMIT 1) b ON true
+      WHERE m.organization_id=org AND m.state='active'
+
   # [PACKAGE-HOSTED-ROUTES-CONSOLE-PUBLISHERS] A live member reads the publisher and every live member.
   - schema: registry
     name: organization_details
@@ -1577,10 +1592,7 @@ functions:
         IF mine IS NULL THEN RETURN NULL; END IF;
         PERFORM set_config('registry.publisher_org',org::text,true);
         RETURN (SELECT json_build_object('id',o.id,'handle',o.handle,'name',o.display_name,'description',o.description,
-        'members',COALESCE((SELECT json_agg(json_build_object('id',m.id,'githubLogin',b.provider_login,'role',m.role,'state',m.state) ORDER BY b.provider_login,m.id)
-        FROM registry.memberships m JOIN registry.principals p ON p.id=m.principal_id AND p.state='active'
-        LEFT JOIN LATERAL (SELECT a.provider_login FROM registry.auth_bindings a WHERE a.principal_id=m.principal_id ORDER BY a.verified_at DESC LIMIT 1) b ON true
-        WHERE m.organization_id=o.id AND m.state='active'),'[]'::json))::text
+        'members',registry.member_list(o.id)::json)::text
         FROM registry.organizations o WHERE o.id=org AND o.state='active');
       END
 
@@ -1743,7 +1755,8 @@ functions:
         IF admin<>mine THEN RETURN 'publisher.forbidden'; END IF;
         PERFORM set_config('registry.publisher_org',org::text,true),set_config('registry.publisher_package',pkg::text,true);
         RETURN (SELECT json_build_object('permissions',COALESCE(json_agg(json_build_object('id',g.id,'membershipId',g.membership_id,
-        'githubLogin',b.provider_login,'permission',g.permission,'state',g.state,'expiresAt',g.expires_at) ORDER BY g.granted_at,g.id),'[]'::json))::text
+        'githubLogin',b.provider_login,'permission',g.permission,'state',g.state,'expiresAt',g.expires_at) ORDER BY g.granted_at,g.id),'[]'::json),
+        'members',registry.member_list(org)::json)::text
         FROM registry.package_permissions g LEFT JOIN registry.memberships m ON m.id=g.membership_id
         LEFT JOIN LATERAL (SELECT a.provider_login FROM registry.auth_bindings a WHERE a.principal_id=m.principal_id ORDER BY a.verified_at DESC LIMIT 1) b ON true
         WHERE g.organization_id=org AND g.package_id=pkg);

@@ -45,7 +45,12 @@ run "open" {
     forge_app_id              = "12"
     forge_installation_id     = "34"
     forge_key_version         = "1"
+    forge_app_slug            = "osprey-packages"
     scan_agent_secret_version = "2"
+  }
+  assert {
+    condition     = local.forge_config.forgeAppSlug == "osprey-packages" && local.forge_config.forgeAppId == "12"
+    error_message = "An open forge publishes the App slug the package editor links to."
   }
   assert {
     condition     = google_cloud_run_v2_job.collect[0].template[0].template[0].containers[0].command == tolist(["/usr/local/bin/registry-collect-once"])
@@ -59,4 +64,13 @@ run "open" {
     condition     = google_cloud_run_v2_job_iam_member.collector_trigger[0].role == "roles/run.invoker" && google_cloud_run_v2_job_iam_member.deploy_collector[0].role == "roles/run.developer" && google_service_account_iam_member.deploy_collector[0].role == "roles/iam.serviceAccountUser"
     error_message = "Only the trigger may start the collector on schedule, and the deploy identity may roll it."
   }
+}
+
+run "app_slug_rejected" {
+  command = plan
+  plan_options { target = [google_cloud_scheduler_job.collect] }
+  variables {
+    forge_app_slug = "Osprey Packages"
+  }
+  expect_failures = [var.forge_app_slug]
 }

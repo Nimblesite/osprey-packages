@@ -4,6 +4,7 @@ import registry::Checked
 import registry::Dsse
 import registry::Json
 import registry::JsonRead
+import registry::Names
 import registry::Release
 import registry::Source
 import registry::Sha256
@@ -14,8 +15,8 @@ import registry::Sha256
 /// account administers the repository now; `files` reads exactly one commit the bound branch reaches.
 /// Anything GitHub does not confirm fails closed.
 module ForgeGithub {
-    /// The App's ID, its installation and the KMS key version holding its private key.
-    export type App = { id: string, installation: string, key: string }
+    /// The App's ID, its installation, the KMS key version holding its private key and its public slug.
+    export type App = { id: string, installation: string, key: string, slug: string }
     export let unavailable = "forge.unavailable"
     export let refused = "forge.refused"
     let api = "https://api.github.com"
@@ -30,7 +31,14 @@ module ForgeGithub {
         Error => false
     }
 
-    export fn appOf(doc) = App { id: AuthText::field(doc, "forgeAppId"), installation: AuthText::field(doc, "forgeInstallationId"), key: AuthText::field(doc, "forgeKmsKey") }
+    /// A GitHub App slug: 1 to 34 lowercase letters, digits and interior hyphens; anything else is no slug.
+    fn slugOf(text) = if byteLength(text) <= 34 && Names::scopeCode(text) == "" { text } else { "" }
+
+    export fn appOf(doc) = App { id: AuthText::field(doc, "forgeAppId"), installation: AuthText::field(doc, "forgeInstallationId"),
+        key: AuthText::field(doc, "forgeKmsKey"), slug: slugOf(AuthText::field(doc, "forgeAppSlug")) }
+
+    /// Where a repository administrator installs the App or gives it access to another repository; empty without a slug.
+    export fn installUrl(app: App) = if app.slug == "" { "" } else { "https://github.com/apps/${app.slug}/installations/new" }
 
     /// A collector deployment must identify its App before opening the release queue.
     export fn collectorApp(text) = andThen(parsed(text), fn(doc) => {
@@ -259,5 +267,6 @@ module ForgeGithub {
         candidates => andThen(consoleToken(app, clock), fn(granted) => candidatePages(granted, 1, []))
         branches repository => andThen(token(app, repository, clock), fn(granted) => branchPages(granted, repository, 1, []))
         resolve repository branch kind name => consoleResolve(app, clock, repository, branch, kind, name)
+        install => installUrl(app)
     }
 }

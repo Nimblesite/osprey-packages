@@ -98,6 +98,17 @@ module ConsoleTests {
     ])
 
     /// Active grants offer renew and revoke; retired grants stay listed without actions.
+    /// Pending invitations read the API's `pending_invitations` shape: publisher handle, name and offered role.
+    fn invitationList() = {
+        let listed = Console::reply("invitations", 200, "{\"invitations\":[{\"id\":\"${member}\",\"organizationId\":\"${org}\",\"handle\":\"atlas\",\"name\":\"Atlas <Labs>\",\"role\":\"member\",\"expiresAt\":\"2026-12-07T00:00:00Z\"}]}", minePath)
+        checkAll("console: pending invitations name the publisher and role", [
+                contains(listed, "<h3>@atlas</h3><p>Atlas &lt;Labs&gt;, as member</p>"),
+                contains(listed, "data-console-action=\"invitation-accept\""), contains(listed, "data-console-action=\"invitation-decline\""),
+                contains(listed, "value=\"${member}\""),
+                contains(Console::reply("invitations", 200, "{\"invitations\":[]}", minePath), "No pending invitations.")
+        ])
+    }
+
     fn grantList() = {
         let listed = Console::reply("permissions", 200, "{\"permissions\":[{\"id\":\"${grant}\",\"githubLogin\":\"octocat\",\"permission\":\"publish-release\",\"state\":\"active\",\"expiresAt\":\"2027-01-02T23:59:59Z\"},{\"id\":\"${member}\",\"githubLogin\":\"ada\",\"permission\":\"publish-release\",\"state\":\"revoked\",\"expiresAt\":null}],\"members\":[]}", publisherPath + "?package=@acme/net")
         checkAll("console: grants list renews and revokes only active grants", [
@@ -207,9 +218,30 @@ module ConsoleTests {
         ])
     }
 
+    /// The repository picker links to the App the API names, and to nothing it cannot vouch for.
+    fn installLinks() = {
+        let app = "https://github.com/apps/osprey-packages/installations/new"
+        let repos = "\"repositories\":[{\"id\":\"4242\",\"fullName\":\"acme/net\",\"defaultBranch\":\"main\"}]"
+        let none = Console::reply("candidates", 200, "{\"installUrl\":\"${app}\",\"repositories\":[]}", packagePath)
+        let some = Console::reply("candidates", 200, "{\"installUrl\":\"${app}\",${repos}}", packagePath)
+        let unnamed = Console::reply("candidates", 200, "{${repos}}", packagePath)
+        let empty = Console::reply("candidates", 200, "{\"repositories\":[]}", packagePath)
+        let hostile = mapList(["https://evil.example/apps/x/installations/new", "https://github.com/apps/x/installations/new?next=evil", "https://github.com/apps/Bad/installations/new",
+                "javascript:alert(1)", "https://github.com/apps/x\\\"onclick/installations/new"], fn(url) => Console::reply("candidates", 200, "{\"installUrl\":\"${url}\",\"repositories\":[]}", packagePath))
+        checkAll("console: the App install link comes only from the API's App", [
+                contains(none, "The registry cannot read any of your GitHub repositories yet. <a href=\"${app}\">Install the registry GitHub App on your repository</a>, then reload this page."),
+                contains(some, ">acme/net</option>"), contains(some, "Repository not listed? <a href=\"${app}\">Give the registry GitHub App access to it</a>, then reload this page."),
+                contains(unnamed, "Repository not listed? Ask the registry operators to give its GitHub App access to your repository."), !contains(unnamed, "href="),
+                contains(empty, "The registry cannot read any of your GitHub repositories yet. Ask the registry operators"),
+                isEmpty(filterList(hostile, fn(page) => contains(page, "href=") || !contains(page, "Ask the registry operators")))
+        ])
+    }
+
     export fn run() = {
+        test("console: App install links", installLinks)
         test("console: sign-in returns", returns)
         test("console: grants list", grantList)
+        test("console: invitations", invitationList)
         test("console: sign-in passkey", signInPasskey)
         test("console: signing requests", signRequests)
         test("console: signing replies", signReplies)

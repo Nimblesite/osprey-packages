@@ -1,12 +1,13 @@
 namespace registry_web;
+import registry::Bytes
 import registry::Json
+import registry::Names
 
 /// HTML fragments returned for console GETs and source resolution. No fragment contains executable
 /// script, and every dynamic value passes through the web package's HTML escaper.
 module ConsoleFragments {
     let repositoryId = "repositoryId"
     fn esc(text) = Html::escape(text)
-    fn list(doc, primary, alternate) = if isEmpty(ConsoleData::items(doc, primary)) { ConsoleData::items(doc, alternate) } else { ConsoleData::items(doc, primary) }
     fn option(value, label, selected) = "<option value=\"${esc(value)}\"${if selected { " selected" } else { "" }}>${esc(label)}</option>"
     /// The `<option>`s of `rows`, each rendered or "".
     fn options(rows, render) = join(mapList(rows, render), "")
@@ -20,13 +21,13 @@ module ConsoleFragments {
     fn answer(id, action, button) = ConsolePages::form(action, ConsolePages::hidden("invitation", id), button)
 
     fn invitation(row) = identified(row, fn(id) => {
-            let publisher = ConsoleData::orElse(row, "organizationHandle", "handle")
+            let publisher = ConsoleData::text(row, "handle")
             let label = if publisher == "" { "Publisher invitation" } else { "@${publisher}" }
-            "<article class=\"console-card\"><h3>${esc(label)}</h3><p>${ConsolePages::cell(row, "organizationName")}</p>" +
+            "<article class=\"console-card\"><h3>${esc(label)}</h3><p>${ConsolePages::cell(row, "name")}, as ${ConsolePages::cell(row, "role")}</p>" +
             answer(id, "invitation-accept", "Accept") + answer(id, "invitation-decline", "Decline") + "</article>"
     })
 
-    export fn invitations(doc) = ConsolePages::listed(list(doc, "invitations", "items"), "<p>No pending invitations.</p>", invitation)
+    export fn invitations(doc) = ConsolePages::listed(ConsoleData::items(doc, "invitations"), "<p>No pending invitations.</p>", invitation)
 
     fn roleForm(row) = {
         let id = ConsoleData::text(row, "id")
@@ -43,7 +44,7 @@ module ConsoleFragments {
         roleForm(row) + ConsolePages::form("member-remove", ConsolePages::hidden("membership", id), "Remove member") + "</td></tr>")
 
     export fn members(doc) = {
-        let rows = list(doc, "members", "memberships")
+        let rows = ConsoleData::items(doc, "members")
         let table = if isEmpty(rows) { "<p>No members found.</p>" } else { "<div class=\"console-table\"><table><thead><tr><th>GitHub login</th><th>Role</th><th>State</th><th>Actions</th></tr></thead><tbody>${join(mapList(rows, member), "")}</tbody></table></div>" }
         table + "<h3>Invite a member</h3>" + ConsolePages::form("invite", ConsolePages::field("invite-login", "GitHub login", "githubLogin", "", "1–39 letters, digits or hyphens.", "required maxlength=\"39\" autocomplete=\"off\""), "Invite member")
     }
@@ -51,7 +52,7 @@ module ConsoleFragments {
     fn memberOption(row) = identified(row, fn(id) => option(id, ConsoleData::text(row, "githubLogin"), false))
 
     fn grantForm(doc, key) = {
-        let choices = options(list(doc, "members", "memberships"), memberOption)
+        let choices = options(ConsoleData::items(doc, "members"), memberOption)
         let id = Html::id(key)
         if choices == "" { "<p>No eligible members were returned for a new grant.</p>" } else {
             ConsolePages::form("permission-grant", ConsolePages::hidden("package", key) +
@@ -75,21 +76,36 @@ module ConsoleFragments {
 
     export fn permissions(path, doc) = {
         let requested = ConsoleData::query(path, "package")
-        let grants = list(doc, "permissions", "grants")
+        let grants = ConsoleData::items(doc, "permissions")
         let rows = join(mapList(grants, fn(row) => grant(requested, row)), "")
         (if rows == "" { "<p>No publish-release grants.</p>" } else { rows }) + grantForm(doc, requested)
     }
 
     fn candidate(row) = {
-        let id = ConsoleData::orElse(row, repositoryId, "id")
+        let id = ConsoleData::text(row, "id")
         let name = ConsoleData::text(row, "fullName")
         if ConsoleData::repositoryIdOk(id) && name != "" { option(id, name, false) } else { "" }
     }
 
+    /// The registry's GitHub App install page named by the API, or "" when the deployment names none.
+    fn installUrl(doc) = {
+        let url = ConsoleData::text(doc, "installUrl")
+        let slug = Bytes::before(drop(url, 24), "/")
+        if startsWith(url, "https://github.com/apps/") && url == "https://github.com/apps/${slug}/installations/new" && Names::scopeCode(slug) == "" { url } else { "" }
+    }
+
+    /// Where to install the App, or give the existing installation another repository [PACKAGE-HOSTED-ROUTES-CONSOLE-PACKAGES].
+    fn installNote(doc, lead, link) = {
+        let url = installUrl(doc)
+        if url == "" { "<p>${lead} Ask the registry operators to give its GitHub App access to your repository.</p>" }
+        else { "<p>${lead} <a href=\"${esc(url)}\">${link}</a>, then reload this page.</p>" }
+    }
+
     export fn candidates(doc) = {
-        let choices = options(list(doc, "candidates", "repositories"), candidate)
-        if choices == "" { "<p>Install the registry GitHub App on the repository, then reload this page. <a href=\"https://github.com/apps/osprey-packages/installations/new\">Install the Osprey Packages GitHub App</a>.</p>" }
-        else { ConsolePages::select("repository-candidate", "Repository", repositoryId, "Choose a repository by its GitHub owner/name.", "<option value=\"\">Choose a repository</option>${choices}", "branches") }
+        let choices = options(ConsoleData::items(doc, "repositories"), candidate)
+        if choices == "" { installNote(doc, "The registry cannot read any of your GitHub repositories yet.", "Install the registry GitHub App on your repository") }
+        else { ConsolePages::select("repository-candidate", "Repository", repositoryId, "Choose a repository by its GitHub owner/name.", "<option value=\"\">Choose a repository</option>${choices}", "branches") +
+            installNote(doc, "Repository not listed?", "Give the registry GitHub App access to it") }
     }
 
     fn branch(defaultBranch, value) = {
@@ -108,7 +124,7 @@ module ConsoleFragments {
     }
 
     export fn resolved(path, doc) = {
-        let commit = ConsoleData::orElse(doc, "commit", "hash")
+        let commit = ConsoleData::text(doc, "commit")
         if !ConsoleData::commitOk(commit) { "<p role=\"alert\">The registry returned an invalid commit. Resolve the source again.</p>" }
         else { resolvedCommit(path, commit, doc) }
     }
