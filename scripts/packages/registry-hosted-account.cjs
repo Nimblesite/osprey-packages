@@ -146,7 +146,8 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
       assert.equal(await login.getAttribute('href'), api + '/v1/auth/github/start');
     } else {
       await panel.getByText(code === 503 ? /could not verify/ : /Signed in/).waitFor();
-      assert.equal(await login.isVisible(), false);
+      // A failed probe keeps sign-in offered; only a live session takes it away.
+      assert.equal(await login.isVisible(), code === 503);
     }
     if (code === 200) {
       // [PACKAGE-HOSTED-ROUTES-CONSOLE-PACKAGES] With no publisher, Publish a package starts at publisher creation.

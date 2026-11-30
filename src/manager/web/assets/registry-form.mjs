@@ -98,6 +98,8 @@ async function showSession(parts) {
     signedIn(parts, session.csrfToken, session.githubLogin ?? session.identity ?? '');
   } catch {
     parts.status.textContent = parts.panel.dataset.error;
+    parts.passkey.hidden = !passkeySupported();
+    parts.login.hidden = false;
   }
 }
 
@@ -272,5 +274,6 @@ if (account) {
   parts.console = bindConsole(parts);
   bindPasskey(parts);
   bindLogout(parts);
+  parts.passkey.hidden = !passkeySupported();
   void showSession(parts);
 }
