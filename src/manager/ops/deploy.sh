@@ -377,14 +377,15 @@ step_forge() (
   ring="${key%/cryptoKeys/*}"
   [[ "$key" == "projects/$GCP_PROJECT_ID/locations/"*"/keyRings/"*"/cryptoKeys/forge" ]] || die "unexpected forge key $key"
   job="forge-$(date -u +%Y%m%d%H%M%S)"
-  gcloud kms import-jobs create "$job" --keyring="$ring" --import-method=rsa-oaep-3072-sha1-aes-256 --protection-level=software >/dev/null
+  job="$ring/importJobs/$job"
+  gcloud kms import-jobs create "$job" --import-method=rsa-oaep-3072-sha1-aes-256 --protection-level=software >/dev/null
   for _ in $(seq 1 30); do
-    state="$(gcloud kms import-jobs describe "$job" --keyring="$ring" --format='value(state)')"
+    state="$(gcloud kms import-jobs describe "$job" --format='value(state)')"
     [[ "$state" == ACTIVE ]] && break
     sleep 2
   done
   [[ "$state" == ACTIVE ]] || die "KMS import job $job is $state"
-  version="$(gcloud kms keys versions import --import-job="$ring/importJobs/$job" --key="$key" \
+  version="$(gcloud kms keys versions import --import-job="$job" --key="$key" \
     --algorithm=rsa-sign-pkcs1-2048-sha256 --target-key-file="$scratch/key.der" --format='value(name)')"
   version="${version##*/}"
   [[ "$version" =~ ^[1-9][0-9]*$ ]] || die "KMS did not return the imported key version"
