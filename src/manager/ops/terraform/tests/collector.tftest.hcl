@@ -39,7 +39,7 @@ run "app_without_scanner" {
 
 run "open" {
   command = plan
-  plan_options { target = [google_cloud_scheduler_job.collect, google_cloud_run_v2_job_iam_member.deploy_collector, google_service_account_iam_member.deploy_collector] }
+  plan_options { target = [google_cloud_scheduler_job.collect, google_cloud_run_v2_job_iam_member.deploy_collector, google_service_account_iam_member.deploy_collector, google_storage_bucket_iam_member.quarantine] }
   variables {
     forge_app_id              = "12"
     forge_key_version         = "1"
@@ -61,6 +61,14 @@ run "open" {
   assert {
     condition     = google_cloud_run_v2_job_iam_member.collector_trigger[0].role == "roles/run.invoker" && google_cloud_run_v2_job_iam_member.deploy_collector[0].role == "roles/run.developer" && google_service_account_iam_member.deploy_collector[0].role == "roles/iam.serviceAccountUser"
     error_message = "Only the trigger may start the collector on schedule, and the deploy identity may roll it."
+  }
+  assert {
+    condition = { for key, grant in google_storage_bucket_iam_member.quarantine : key => grant.role } == {
+      "collector-create" = "roles/storage.objectCreator"
+      "collector-read"   = "roles/storage.objectViewer"
+      scanner            = "roles/storage.objectViewer"
+    }
+    error_message = "The collector creates and reads back quarantine objects through its mount; the scanner only reads. No identity may delete or replace one."
   }
 }
 
