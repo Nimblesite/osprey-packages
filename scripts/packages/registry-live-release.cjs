@@ -5,7 +5,7 @@
 // Every API request goes to the live listener; only Supabase's authorize redirect is a fixture.
 const assert = require('node:assert/strict');
 const { withHostedPage, fill, followTo } = require('./registry-browser-fixture.cjs');
-const { submit, submitSeeing, submitAndLand } = require('./registry-hosted-release.cjs');
+const { submit, submitSeeing, submitAndLand, grantPublish, previewShows } = require('./registry-hosted-release.cjs');
 const { authenticator } = require('./registry-hosted-passkey.cjs');
 
 const commit = '0123456789abcdef0123456789abcdef01234567';
@@ -94,11 +94,8 @@ async function linkRepository(page, website, seen) {
 // The bound editor reads the release branch head's osprey.toml through the real route and session grant.
 async function manifestPreview(page, website, seen) {
   await page.goto(website + '/packages/@atlas/net/settings/');
-  const preview = page.locator('#manifest-preview');
-  await preview.getByText('A release from this branch would accept these fields.', {exact:true}).waitFor();
-  const text = await preview.innerText();
-  for (const expected of [`Read from commit ${commit}.`, '@atlas/net', 'MIT', 'HTTP tools', 'http, web']) assert.ok(text.includes(expected), text);
-  assert.equal(await preview.locator('[role="alert"]').count(), 0);
+  await previewShows(page, 'A release from this branch would accept these fields.',
+    [`Read from commit ${commit}.`, '@atlas/net', 'MIT', 'HTTP tools', 'http, web'], 0);
   assert.deepEqual(statusOf(seen, /manifest-preview \d+$/).map(line => line.slice(-3)), ['200']);
   await page.goto(website + '/packages/@atlas/net/release/');
 }
@@ -136,6 +133,11 @@ async function signInAs(page, api, seen, code) {
 
 const cardNamed = (page, name) => page.locator('.console-card').filter({has: page.getByRole('heading', {name, exact: true})});
 const rowFor = (page, login) => page.locator('tr').filter({has: page.getByText(login, {exact: true})});
+async function answerInvitation(page, website, answer, expected) {
+  await page.goto(website + '/publishers/mine/');
+  await clickAndSee(cardNamed(page, '@atlas').last(), page, answer, expected);
+}
+
 async function clickAndSee(scope, page, button, expected) {
   await scope.getByRole('button', {name: button, exact: true}).click();
   await page.getByText(expected, {exact: true}).waitFor();
@@ -173,15 +175,13 @@ async function twoPersonPublishers(browser, port, adaPage, adaWebsite, adaSeen) 
     await fill(evePage, 'Display name', 'Wren Tools');
     await submitAndLand(evePage, website, 'publisher-create', 'Create publisher', '/publishers/wren/settings/');
 
-    await evePage.goto(website + '/publishers/mine/');
-    await clickAndSee(cardNamed(evePage, '@atlas').last(), evePage, 'Decline', 'Invitation declined.');
+    await answerInvitation(evePage, website, 'Decline', 'Invitation declined.');
 
     await adaPage.reload();
     await fill(adaPage, 'GitHub login', 'wren');
     await submitSeeing(adaPage, 'invite', 'Invite member', 'Invitation sent.');
 
-    await evePage.goto(website + '/publishers/mine/');
-    await clickAndSee(cardNamed(evePage, '@atlas').last(), evePage, 'Accept', 'No pending invitations.');
+    await answerInvitation(evePage, website, 'Accept', 'No pending invitations.');
 
     // Eve switches between @wren and @atlas on /publishers/mine/ and the console remembers @atlas.
     await evePage.goto(website + '/publishers/mine/');
@@ -189,12 +189,13 @@ async function twoPersonPublishers(browser, port, adaPage, adaWebsite, adaSeen) 
     await evePage.waitForURL(website + '/publishers/atlas/settings/');
 
     // As an ordinary member of @atlas, Eve is refused on publisher edit, invites and package grants.
-    await fill(evePage, 'Display name', 'Unauthorized edit');
-    await submitSeeing(evePage, 'publisher-edit', 'Save publisher', 'You do not have permission to change this publisher.');
-    assert.ok(eveSeen.some(line => /^PATCH \/v1\/organizations\/[^/]+ 403$/.test(line)), eveSeen.join(', '));
-    await fill(evePage, 'GitHub login', 'octocat');
-    await submitSeeing(evePage, 'invite', 'Invite member', 'Only a publisher custodian can manage members.');
-    assert.ok(eveSeen.some(line => /^POST \/v1\/organizations\/[^/]+\/invitations 403$/.test(line)), eveSeen.join(', '));
+    const expectRefused = async (field, value, action, button, message, route) => {
+      await fill(evePage, field, value);
+      await submitSeeing(evePage, action, button, message);
+      assert.ok(eveSeen.some(line => route.test(line)), eveSeen.join(', '));
+    };
+    await expectRefused('Display name', 'Unauthorized edit', 'publisher-edit', 'Save publisher', 'You do not have permission to change this publisher.', /^PATCH \/v1\/organizations\/[^/]+ 403$/);
+    await expectRefused('GitHub login', 'octocat', 'invite', 'Invite member', 'Only a publisher custodian can manage members.', /^POST \/v1\/organizations\/[^/]+\/invitations 403$/);
     const adminDenied = 'Only the package administrator can manage package permissions.';
     await cardNamed(evePage, '@atlas/net').getByText(adminDenied, {exact:true}).waitFor();
 
@@ -206,9 +207,7 @@ async function twoPersonPublishers(browser, port, adaPage, adaWebsite, adaSeen) 
     // Ada (sole package admin) grants, renews and revokes publish-release for wren, then demotes and removes wren.
     await adaPage.reload();
     const adaNet = cardNamed(adaPage, '@atlas/net');
-    await adaNet.getByLabel('Member', {exact:true}).selectOption({label:'wren'});
-    await adaNet.getByLabel('Expiry date (optional)', {exact:true}).fill('2027-01-02');
-    await clickAndSee(adaNet, adaPage, 'Grant publish-release', 'Publish-release permission granted.');
+    await grantPublish(adaPage, adaNet, 'wren');
 
     await adaPage.reload();
     const wrenGrant = adaPage.locator('.console-grant').filter({hasText:'wren'}).first();

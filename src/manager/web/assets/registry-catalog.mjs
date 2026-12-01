@@ -10,7 +10,7 @@ followUrl();
 addEventListener('pageshow', followUrl);
 const kind = detail ? 'detail' : 'results';
 const retry = document.querySelector('[data-retry]');
-const { setBusy, setStatusLoading } = await import(document.querySelector('script[type="module"][src^="/nav."]').src);
+const { setBusy, setStatusLoading, runGuest: guest } = await import(document.querySelector('script[type="module"][src^="/nav."]').src);
 
 setStatusLoading(status, status.dataset.loading, true);
 retry.addEventListener('click', () => {
@@ -26,12 +26,6 @@ function offerRetry() {
   }
 }
 const oneLine = text => text.replace(/[\r\n]/gu, ' ');
-
-async function guest(wasm, runModule, lines) {
-  let out = '';
-  await runModule(wasm, part => { out += part; }, lines.join('\n') + '\n');
-  return out;
-}
 
 async function reply(endpoint) {
   try {

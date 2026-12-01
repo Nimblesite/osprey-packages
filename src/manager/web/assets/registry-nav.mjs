@@ -45,6 +45,13 @@ document.addEventListener(key, event => {
     show(detail === true);
   }
 });
+// One run of the Osprey guest over `lines`; its whole standard output.
+export async function runGuest(wasm, runModule, lines) {
+  let out = '';
+  await runModule(wasm, part => { out += part; }, lines.join('\n') + '\n');
+  return out;
+}
+
 export function spinner(label = '') {
   const node = document.createElement('progress');
   node.className = 'prose-spinner';

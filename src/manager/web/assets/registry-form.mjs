@@ -8,7 +8,7 @@ function accountRequest(url, options) {
 
 const passkeySupported = () => typeof PublicKeyCredential === 'function'
   && typeof PublicKeyCredential.parseRequestOptionsFromJSON === 'function';
-const { spinner, setBusy: setControlBusy, setStatusLoading } = await import(document.querySelector('script[type="module"][src^="/nav."]').src);
+const { spinner, setBusy: setControlBusy, setStatusLoading, runGuest } = await import(document.querySelector('script[type="module"][src^="/nav."]').src);
 
 function report(parts, signedIn, csrfToken = '', identity = '') {
   if (signedIn) localStorage.setItem('registry-session', parts.panel.dataset.sessionUrl);
@@ -159,9 +159,7 @@ function bindConsole(parts) {
   loaded.catch(() => {});
   async function guest(lines) {
     const [wasm, {runModule}] = await loaded;
-    let out = '';
-    await runModule(wasm, part => { out += part; }, lines.join('\n') + '\n');
-    return out;
+    return runGuest(wasm, runModule, lines);
   }
   const loadLabels = {
     account: 'Loading your account…', invitations: 'Loading invitations…', members: 'Loading members…',
