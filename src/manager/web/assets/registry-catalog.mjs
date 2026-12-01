@@ -10,8 +10,13 @@ followUrl();
 addEventListener('pageshow', followUrl);
 const kind = detail ? 'detail' : 'results';
 const retry = document.querySelector('[data-retry]');
-status.textContent = status.dataset.loading;
-retry.addEventListener('click', () => location.reload());
+const { setBusy, setStatusLoading } = globalThis.__registryBusy;
+
+setStatusLoading(status, status.dataset.loading, true);
+retry.addEventListener('click', () => {
+  setBusy(retry, true);
+  location.reload();
+});
 
 function offerRetry() {
   retry.hidden = false;
@@ -58,13 +63,13 @@ function writeCatalog(out) {
   if (target === 'html') writeHtml(text, canonical);
   else {
     results.replaceChildren();
-    status.textContent = text.trim();
+    setStatusLoading(status, text.trim(), false);
   }
 }
 
 function writeHtml(text, canonical) {
   results.innerHTML = text;
-  status.textContent = '';
+  setStatusLoading(status, '', false);
   const heading = results.querySelector('h1');
   if (heading && kind === 'detail') document.title = `${heading.textContent} · Osprey Packages`;
   if (canonical) writeCanonical(canonical);
@@ -94,6 +99,6 @@ try {
   if (!await showConsole(wasm, runModule)) await runCatalog(wasm, runModule);
 } catch {
   results.replaceChildren();
-  status.textContent = status.dataset.error;
+  setStatusLoading(status, status.dataset.error, false);
   offerRetry();
 }

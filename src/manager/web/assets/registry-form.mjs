@@ -8,6 +8,7 @@ function accountRequest(url, options) {
 
 const passkeySupported = () => typeof PublicKeyCredential === 'function'
   && typeof PublicKeyCredential.parseRequestOptionsFromJSON === 'function';
+const { spinner, setBusy: setControlBusy, setStatusLoading } = globalThis.__registryBusy;
 
 function report(parts, signedIn, csrfToken = '', identity = '') {
   if (signedIn) localStorage.setItem('registry-session', parts.panel.dataset.sessionUrl);
@@ -27,7 +28,7 @@ function signedOut(parts) {
 
 function signedIn(parts, csrfToken, identity = '') {
   report(parts, true, csrfToken, identity);
-  parts.status.textContent = parts.panel.dataset.active;
+  setStatusLoading(parts.status, parts.panel.dataset.active, false);
   parts.passkey.hidden = true;
   parts.login.hidden = true;
   parts.signOut.hidden = false;
@@ -51,55 +52,59 @@ async function passkeySignIn(parts) {
 
 function bindPasskey(parts) {
   parts.passkey.addEventListener('click', async () => {
-    parts.passkey.disabled = true;
+    setControlBusy(parts.passkey, true);
     try {
       await passkeySignIn(parts);
     } catch {
-      parts.status.textContent = parts.panel.dataset.passkeyError;
+      setStatusLoading(parts.status, parts.panel.dataset.passkeyError, false);
       parts.login.focus();
     } finally {
-      parts.passkey.disabled = false;
+      setControlBusy(parts.passkey, false);
     }
   });
 }
 
 function bindLogout(parts) {
   parts.signOut.addEventListener('click', async () => {
-    parts.signOut.disabled = true;
+    setControlBusy(parts.signOut, true);
     try {
       const response = await accountRequest(parts.panel.dataset.logoutUrl, {
         method: 'POST', headers: {'X-CSRF-Token': parts.csrfToken},
       });
       if (response.status !== 204) throw Error('Logout unavailable');
-      parts.status.textContent = parts.panel.dataset.signedOut;
+      setStatusLoading(parts.status, parts.panel.dataset.signedOut, false);
       signedOut(parts);
       parts.signOut.remove();
       (parts.passkey.hidden ? parts.login : parts.passkey).focus();
     } catch {
-      parts.status.textContent = parts.panel.dataset.logoutError;
+      setStatusLoading(parts.status, parts.panel.dataset.logoutError, false);
     } finally {
-      parts.signOut.disabled = false;
+      setControlBusy(parts.signOut, false);
     }
   });
 }
 
 async function showSession(parts) {
+  parts.panel.setAttribute('aria-busy', 'true');
+  setStatusLoading(parts.status, 'Checking session…', true);
   try {
     const response = await accountRequest(parts.panel.dataset.sessionUrl);
     if (response.status !== 200 && response.status !== 401) throw Error('Session unavailable');
     const session = response.status === 200 ? await response.json() : {authenticated: false};
     // [PACKAGE-HOSTED-AUTH] The probe answers 200 {"authenticated":false} without a live session.
     if (session.authenticated === false) {
-      parts.status.textContent = '';
+      setStatusLoading(parts.status, '', false);
       signedOut(parts);
       return;
     }
     if (session.authenticated !== true || !/^sha256:[0-9a-f]{64}$/.test(session.csrfToken)) throw Error('Invalid session');
     signedIn(parts, session.csrfToken, session.githubLogin ?? session.identity ?? '');
   } catch {
-    parts.status.textContent = parts.panel.dataset.error;
+    setStatusLoading(parts.status, parts.panel.dataset.error, false);
     parts.passkey.hidden = !passkeySupported();
     parts.login.hidden = false;
+  } finally {
+    parts.panel.removeAttribute('aria-busy');
   }
 }
 
@@ -158,8 +163,33 @@ function bindConsole(parts) {
     await runModule(wasm, part => { out += part; }, lines.join('\n') + '\n');
     return out;
   }
+  const loadLabels = {
+    account: 'Loading your account…', invitations: 'Loading invitations…', members: 'Loading members…',
+    permissions: 'Loading permissions…', candidates: 'Loading repositories…', branches: 'Loading branches…',
+    manifest: 'Reading manifest…',
+  };
   function targetOf(element) {
     return document.getElementById(element.dataset.consoleTarget) ?? element;
+  }
+  function submitButtonOf(element) {
+    return element.matches('form') ? element.querySelector('button:not([type=button])') : null;
+  }
+  function showLoading(element, action) {
+    const button = submitButtonOf(element);
+    if (button) {
+      element.setAttribute('aria-busy', 'true');
+      setControlBusy(button, true);
+      return () => { element.removeAttribute('aria-busy'); setControlBusy(button, false); };
+    }
+    const target = targetOf(element);
+    const label = loadLabels[action] ?? 'Loading…';
+    const note = document.createElement('p');
+    note.className = 'prose-loading';
+    note.setAttribute('role', 'status');
+    note.append(spinner(), document.createTextNode(label));
+    target.setAttribute('aria-busy', 'true');
+    target.replaceChildren(note);
+    return () => { target.removeAttribute('aria-busy'); };
   }
   function showError(element, message) {
     const error = element.closest('form')?.querySelector('[data-console-error]') ?? targetOf(element);
@@ -175,24 +205,30 @@ function bindConsole(parts) {
     const generation = state.generation;
     const {values: read, named} = readFields(element);
     const values = given ?? read;
-    const request = (await guest(['console-request', action, location.pathname + location.search, state.account, values.join('\t')])).split('\n');
-    if (request[0] === 'invalid') { showError(element, request[1]); return; }
-    let code = '0', body = '';
+    const done = showLoading(element, action);
+    let keepBusy = false;
     try {
-      const response = await send(request[1], request[2] ?? '', request[0]);
-      [code, body] = [String(response.status), oneLine(await response.text())];
-    } catch { /* the guest words an uncompleted request */ }
-    if (generation !== state.generation) return;
-    if (action === 'account' && code === '200') rememberAccount(body);
-    const reply = await guest(['console-reply', action, code, body, contextPath(state, named)]);
-    if (generation === state.generation) applyReply(element, action, reply);
+      const request = (await guest(['console-request', action, location.pathname + location.search, state.account, values.join('\t')])).split('\n');
+      if (request[0] === 'invalid') { showError(element, request[1]); return; }
+      let code = '0', body = '';
+      try {
+        const response = await send(request[1], request[2] ?? '', request[0]);
+        [code, body] = [String(response.status), oneLine(await response.text())];
+      } catch { /* the guest words an uncompleted request */ }
+      if (generation !== state.generation) return;
+      if (action === 'account' && code === '200') rememberAccount(body);
+      const reply = await guest(['console-reply', action, code, body, contextPath(state, named)]);
+      if (generation === state.generation) keepBusy = applyReply(element, action, reply, done);
+    } finally {
+      if (!keepBusy) done();
+    }
   }
   function rememberAccount(body) {
     state.account = body;
     try { state.packages = JSON.parse(body).packages ?? []; } catch { state.packages = []; }
   }
   // The guest's WebAuthn step: run the browser ceremony it names, then hand the credential to `next`.
-  async function ceremony(element, [kind, options, next, intent, failure]) {
+  async function ceremony(element, [kind, options, next, intent, failure], done) {
     try {
       const publicKey = JSON.parse(options);
       const credential = kind === 'create'
@@ -201,12 +237,13 @@ function bindConsole(parts) {
       await call(element, next, [intent, JSON.stringify(credential.toJSON())]);
     } catch {
       showError(element, failure);
+      done();
     }
   }
-  function applyReply(element, action, reply) {
+  function applyReply(element, action, reply, done) {
     const [outcome, message = '', next = '', ...html] = reply.split('\n');
-    if (outcome === 'webauthn') { void ceremony(element, [message, next, ...html]); return; }
-    if (outcome !== 'ok') { showError(element, message); return; }
+    if (outcome === 'webauthn') { void ceremony(element, [message, next, ...html], done); return true; }
+    if (outcome !== 'ok') { showError(element, message); return false; }
     const target = targetOf(element);
     const fragment = html.join('\n').trim();
     // A fragment brings its own status line for the words; without one they share the target and the fragment wins.
@@ -216,8 +253,9 @@ function bindConsole(parts) {
     else if (message && !(fragment && (target === element || !element.isConnected))) showError(element, message);
     const marker = target.querySelector('[data-console-publisher]');
     if (marker) localStorage.setItem('registry-publisher', marker.dataset.consolePublisher);
-    if (next) { location.assign(next); return; }
+    if (next) { location.assign(next); return true; }
     if (fragment) loadWithin(target);
+    return false;
   }
   function loadWithin(root) {
     for (const loader of root.querySelectorAll('[data-console-load]')) {

@@ -45,12 +45,60 @@ document.addEventListener(key, event => {
     show(detail === true);
   }
 });
+function spinner(label = '') {
+  const node = document.createElement('progress');
+  node.className = 'prose-spinner';
+  if (label) node.setAttribute('aria-label', label);
+  else node.setAttribute('aria-hidden', 'true');
+  return node;
+}
+
+function setBusy(control, busy) {
+  if (!control) return;
+  if ('disabled' in control) control.disabled = busy;
+  if (busy) {
+    control.setAttribute('aria-busy', 'true');
+    if (!control.querySelector('.prose-spinner')) control.prepend(spinner());
+  } else {
+    control.removeAttribute('aria-busy');
+    control.querySelector('.prose-spinner')?.remove();
+  }
+}
+
+function setStatusLoading(node, text, loading) {
+  if (!node) return;
+  node.classList.toggle('prose-loading', loading);
+  if (loading) {
+    node.setAttribute('aria-busy', 'true');
+    node.replaceChildren(spinner(), document.createTextNode(text));
+  } else {
+    node.removeAttribute('aria-busy');
+    node.textContent = text;
+  }
+}
+
+globalThis.__registryBusy = Object.freeze({ spinner, setBusy, setStatusLoading });
+
+document.addEventListener('click', event => {
+  const link = event.target.closest('a[href$="/v1/auth/github/start"]');
+  if (link) setBusy(link, true);
+});
+document.addEventListener('submit', event => {
+  const form = event.target.closest('form[role="search"]');
+  if (form && form.checkValidity()) setBusy(form.querySelector('button'), true);
+});
+addEventListener('pageshow', () => {
+  for (const node of document.querySelectorAll('[aria-busy="true"]')) {
+    if (node.matches('a[href$="/v1/auth/github/start"], form[role="search"] button')) setBusy(node, false);
+  }
+});
+
 for (const button of document.querySelectorAll('[data-nav-sign-out]')) {
   button.addEventListener('click', async () => {
     const sessionUrl = localStorage.getItem(key);
     const origin = activeOrigin || (sessionUrl ? new URL(sessionUrl).origin : '');
     if (!origin || !activeCsrf) return;
-    button.disabled = true;
+    setBusy(button, true);
     try {
       const response = await fetch(origin + '/v1/auth/logout', {
         method: 'POST', credentials: 'include', cache: 'no-store', redirect: 'error',
@@ -63,7 +111,7 @@ for (const button of document.querySelectorAll('[data-nav-sign-out]')) {
       show(false);
       document.dispatchEvent(new CustomEvent(key, {detail: {signedIn: false}}));
     } catch { /* stay signed in so the user can retry */ } finally {
-      button.disabled = false;
+      setBusy(button, false);
     }
   });
 }

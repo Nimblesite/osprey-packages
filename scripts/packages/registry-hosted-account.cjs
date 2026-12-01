@@ -4,12 +4,14 @@ const { withHostedPage, open, follow, browseFrom, clickAwaiting, linkCount, link
 const { checkHostedPasskey } = require('./registry-hosted-passkey.cjs');
 const { checkHostedCatalog } = require('./registry-hosted-catalog.cjs');
 const { checkHostedRelease } = require('./registry-hosted-release.cjs');
+const { checkHostedSpinners } = require('./registry-hosted-spinners.cjs');
 const checkHostedAccount = async (browser, livePort) => {
   await withHostedPage(browser, fixture => checkPackagedAccount(fixture, livePort));
   if (!livePort) await checkHostedPasskey(browser);
   if (!livePort) {
     await checkHostedCatalog(browser);
     await checkHostedRelease(browser);
+    await checkHostedSpinners(browser);
   }
 };
 async function checkPackagedAccount({page, website, api, failures}, livePort) {
