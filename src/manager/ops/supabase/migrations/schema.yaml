@@ -259,6 +259,7 @@ tables:
       - { name: subdirectory, type: Text, isNullable: false, checkConstraint: "length(subdirectory) <= 255 AND subdirectory ~ '^([a-z0-9._-]+(/[a-z0-9._-]+)*)?$' AND subdirectory !~ '(^|/)[.][.]?(/|$)'" }
       - { name: bound_by, type: Uuid, isNullable: false }
       - { name: bound_at, type: DateTimeOffset, isNullable: false }
+      - { name: quarantine_until, type: DateTimeOffset, isNullable: true }
     primaryKey: { columns: [package_id] }
     foreignKeys:
       - { columns: [package_id], referencedSchema: registry, referencedTable: packages, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
@@ -273,7 +274,20 @@ tables:
           roles: [registry_session_runtime]
           withCheck: >-
             current_setting('session_authorization') = 'registry_session_runtime' AND bound_at = statement_timestamp()
-            AND bound_by = registry.review_session_principal()
+            AND quarantine_until IS NULL AND bound_by = registry.review_session_principal()
+            AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = package_repositories.package_id AND p.state = 'active'
+            AND EXISTS (SELECT 1 FROM registry.memberships m WHERE m.id = p.admin_membership_id AND m.state = 'active' AND m.principal_id = package_repositories.bound_by))
+        - name: admin_rebinds_repository
+          permissive: true
+          operations: [Update]
+          roles: [registry_session_runtime]
+          using: >-
+            current_setting('session_authorization') = 'registry_session_runtime'
+            AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = package_repositories.package_id AND p.state = 'active'
+            AND EXISTS (SELECT 1 FROM registry.memberships m WHERE m.id = p.admin_membership_id AND m.state = 'active' AND m.principal_id = registry.review_session_principal()))
+          withCheck: >-
+            current_setting('session_authorization') = 'registry_session_runtime' AND bound_at = statement_timestamp()
+            AND quarantine_until = statement_timestamp() + interval '24 hours' AND bound_by = registry.review_session_principal()
             AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = package_repositories.package_id AND p.state = 'active'
             AND EXISTS (SELECT 1 FROM registry.memberships m WHERE m.id = p.admin_membership_id AND m.state = 'active' AND m.principal_id = package_repositories.bound_by))
         - { name: member_sees_repository, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = package_repositories.package_id)" }
@@ -304,6 +318,19 @@ tables:
             AND r.bound_by = registry.review_session_principal()
             AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = r.package_id AND p.state = 'active'
             AND EXISTS (SELECT 1 FROM registry.memberships m WHERE m.id = p.admin_membership_id AND m.state = 'active' AND m.principal_id = r.bound_by)))
+        - name: binder_updates_account
+          permissive: true
+          operations: [Update]
+          roles: [registry_session_runtime]
+          using: >-
+            current_setting('session_authorization')='registry_session_runtime'
+            AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = repository_binding_accounts.package_id AND p.state = 'active'
+            AND EXISTS (SELECT 1 FROM registry.memberships m WHERE m.id = p.admin_membership_id AND m.state = 'active' AND m.principal_id = registry.review_session_principal()))
+          withCheck: >-
+            current_setting('session_authorization')='registry_session_runtime'
+            AND github_account=current_setting('registry.session_provider')
+            AND EXISTS (SELECT 1 FROM registry.package_repositories r WHERE r.package_id = repository_binding_accounts.package_id
+            AND r.bound_by = registry.review_session_principal() AND r.bound_at = statement_timestamp())
         - name: binder_reads_own_account
           permissive: true
           operations: [Select]
@@ -313,6 +340,41 @@ tables:
             AND EXISTS (SELECT 1 FROM registry.package_repositories r WHERE r.package_id = repository_binding_accounts.package_id
             AND r.bound_by = registry.review_session_principal())
         - { name: collector_binding_accounts, permissive: true, operations: [Select], roles: [registry_publication_collector], using: "current_setting('session_authorization')='registry_publication_collector'" }
+
+  # Append-only log of repository bindings and rebindings [PACKAGE-PUBLISH] [PACKAGE-HOSTED-ROUTES-CONSOLE-PACKAGES].
+  - name: repository_binding_events
+    schema: registry
+    columns:
+      - { name: id, type: Uuid, isNullable: false }
+      - { name: package_id, type: Uuid, isNullable: false }
+      - { name: repository_id, type: BigInt, isNullable: false, checkConstraint: "repository_id > 0" }
+      - { name: branch, type: Text, isNullable: false, checkConstraint: "length(branch) BETWEEN 1 AND 255 AND branch <> 'HEAD' AND branch ~ '^[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$' AND branch !~ '(^-|[.]$|[.][.]|[.]lock(/|$))'" }
+      - { name: subdirectory, type: Text, isNullable: false, checkConstraint: "length(subdirectory) <= 255 AND subdirectory ~ '^([a-z0-9._-]+(/[a-z0-9._-]+)*)?$' AND subdirectory !~ '(^|/)[.][.]?(/|$)'" }
+      - { name: bound_by, type: Uuid, isNullable: false }
+      - { name: github_account, type: Text, isNullable: false, checkConstraint: "github_account ~ '^[1-9][0-9]{0,18}$'" }
+      - { name: kind, type: Text, isNullable: false, checkConstraint: "kind IN ('bind', 'rebind')" }
+      - { name: quarantine_until, type: DateTimeOffset, isNullable: true }
+      - { name: recorded_at, type: DateTimeOffset, isNullable: false }
+    primaryKey: { columns: [id] }
+    checkConstraints:
+      - { name: ck_binding_event_quarantine, expression: "(kind = 'bind' AND quarantine_until IS NULL) OR (kind = 'rebind' AND quarantine_until = recorded_at + INTERVAL '24 hours')" }
+    foreignKeys:
+      - { columns: [package_id], referencedSchema: registry, referencedTable: packages, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
+      - { columns: [bound_by], referencedSchema: registry, referencedTable: principals, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
+    rowLevelSecurity:
+      enabled: true
+      forced: true
+      policies:
+        - name: admin_logs_repository_binding
+          permissive: true
+          operations: [Insert]
+          roles: [registry_session_runtime]
+          withCheck: >-
+            current_setting('session_authorization') = 'registry_session_runtime' AND recorded_at = statement_timestamp()
+            AND bound_by = registry.review_session_principal() AND github_account = current_setting('registry.session_provider')
+            AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = repository_binding_events.package_id AND p.state = 'active'
+            AND EXISTS (SELECT 1 FROM registry.memberships m WHERE m.id = p.admin_membership_id AND m.state = 'active' AND m.principal_id = repository_binding_events.bound_by))
+        - { name: member_sees_repository_binding_events, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = repository_binding_events.package_id)" }
 
   # [PACKAGE-HOSTED-PUBLISH-FLOW] step 3: a publisher names one commit of the bound repository for one version.
   # The collector fetches it; the frozen submission reuses the intent's id.
@@ -363,6 +425,7 @@ tables:
       - { name: authenticator_data, type: Text, isNullable: true, checkConstraint: "length(authenticator_data) BETWEEN 50 AND 1400 AND authenticator_data ~ '^[A-Za-z0-9_-]+$'" }
       - { name: client_data_json, type: Text, isNullable: true, checkConstraint: "length(client_data_json) BETWEEN 20 AND 2800 AND client_data_json ~ '^[A-Za-z0-9_-]+$'" }
       - { name: signature, type: Text, isNullable: true, checkConstraint: "signature ~ '^[A-Za-z0-9_-]{8,200}$'" }
+      - { name: invalidated_at, type: DateTimeOffset, isNullable: true }
     primaryKey: { columns: [id] }
     uniqueConstraints:
       - { name: uq_release_intent_version, columns: [package_id, epoch, ordinal] }
@@ -370,6 +433,11 @@ tables:
       - { columns: [package_id], referencedSchema: registry, referencedTable: packages, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
       - { columns: [publisher_id], referencedSchema: registry, referencedTable: principals, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
       - { columns: [credential_id], referencedSchema: registry, referencedTable: publisher_credentials, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
+    triggers:
+      - name: preserve_release_intent_identity
+        events: [Update]
+        raiseWhen: "old.id <> new.id or old.package_id <> new.package_id or old.publisher_id <> new.publisher_id or old.repository_id <> new.repository_id or old.commit_sha <> new.commit_sha or old.epoch <> new.epoch or old.ordinal <> new.ordinal or old.requested_at <> new.requested_at"
+        errorMessage: release intent identity is immutable
     rowLevelSecurity:
       enabled: true
       forced: true
@@ -378,14 +446,26 @@ tables:
           permissive: true
           operations: [Update]
           roles: [registry_session_runtime]
-          using: "current_setting('session_authorization') = 'registry_session_runtime' AND publisher_id = registry.review_session_principal() AND authorized_at IS NULL"
+          using: "current_setting('session_authorization') = 'registry_session_runtime' AND publisher_id = registry.review_session_principal() AND authorized_at IS NULL AND invalidated_at IS NULL"
           withCheck: >-
             current_setting('session_authorization') = 'registry_session_runtime' AND publisher_id = registry.review_session_principal()
-            AND authorized_at = statement_timestamp() AND authenticator_data IS NOT NULL AND client_data_json IS NOT NULL AND signature IS NOT NULL
+            AND authorized_at = statement_timestamp() AND invalidated_at IS NULL AND authenticator_data IS NOT NULL AND client_data_json IS NOT NULL AND signature IS NOT NULL
             AND EXISTS (SELECT 1 FROM registry.publisher_credentials c WHERE c.id = release_intents.credential_id
             AND c.principal_id = release_intents.publisher_id AND c.revoked_at IS NULL)
             AND EXISTS (SELECT 1 FROM registry.webauthn_challenges w WHERE w.intent_id = release_intents.id AND w.principal_id = release_intents.publisher_id
             AND w.purpose = 'release' AND w.consumed_at = statement_timestamp())
+        - name: admin_invalidates_rebound_intents
+          permissive: true
+          operations: [Update]
+          roles: [registry_session_runtime]
+          using: >-
+            current_setting('session_authorization') = 'registry_session_runtime' AND invalidated_at IS NULL
+            AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = release_intents.package_id AND p.state = 'active'
+            AND EXISTS (SELECT 1 FROM registry.memberships m WHERE m.id = p.admin_membership_id AND m.state = 'active' AND m.principal_id = registry.review_session_principal()))
+            AND EXISTS (SELECT 1 FROM registry.package_repositories r WHERE r.package_id = release_intents.package_id
+            AND r.bound_at = statement_timestamp() AND r.quarantine_until = statement_timestamp() + interval '24 hours')
+          withCheck: >-
+            current_setting('session_authorization') = 'registry_session_runtime' AND invalidated_at = statement_timestamp()
         - name: publisher_requests_release
           permissive: true
           operations: [Insert]
@@ -393,8 +473,9 @@ tables:
           withCheck: >-
             current_setting('session_authorization') = 'registry_session_runtime' AND requested_at = statement_timestamp()
             AND publisher_id = registry.review_session_principal()
-            AND registry.can_submit_version(publisher_id,package_id) AND authorized_at IS NULL AND credential_id IS NULL
-            AND EXISTS (SELECT 1 FROM registry.package_repositories r WHERE r.package_id = release_intents.package_id AND r.repository_id = release_intents.repository_id)
+            AND registry.can_submit_version(publisher_id,package_id) AND authorized_at IS NULL AND credential_id IS NULL AND invalidated_at IS NULL
+            AND EXISTS (SELECT 1 FROM registry.package_repositories r WHERE r.package_id = release_intents.package_id AND r.repository_id = release_intents.repository_id
+            AND (r.quarantine_until IS NULL OR r.quarantine_until <= statement_timestamp()))
         - { name: member_sees_intent, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = release_intents.package_id)" }
         - { name: collector_intents, permissive: true, operations: [Select], roles: [registry_publication_collector], using: "current_setting('session_authorization') = 'registry_publication_collector'" }
 
@@ -833,12 +914,13 @@ tables:
         - { name: scan_claim_insert, permissive: true, operations: [Insert], roles: [registry_scan_worker], withCheck: &lease_deadline "expires_at = statement_timestamp() + interval '5 minutes'" }
         - { name: scan_claim_retry, permissive: true, operations: [Update], roles: [registry_scan_worker], using: "expires_at <= statement_timestamp()", withCheck: *lease_deadline }
 
-  # [PACKAGE-SECURITY-SCAN-VERDICT] Only the migration operator may select the active scanner revision.
+  # [PACKAGE-SECURITY-SCAN-VERDICT] Only the migration operator may select the active scanner revision,
+  # or 'manual-review' to let reviewers decide without an agent [PACKAGE-SECURITY-SCAN-MANUAL].
   - name: scan_configuration
     schema: registry
     columns:
       - { name: id, type: Int, isNullable: false, checkConstraint: "id = 1" }
-      - { name: agent_revision, type: Text, isNullable: false, checkConstraint: "agent_revision ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}@sha256:[0-9a-f]{64}$'" }
+      - { name: agent_revision, type: Text, isNullable: false, checkConstraint: "agent_revision = 'manual-review' OR agent_revision ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}@sha256:[0-9a-f]{64}$'" }
     primaryKey: { columns: [id] }
     rowLevelSecurity:
       enabled: true
@@ -1032,9 +1114,10 @@ grants:
   - { schema: registry, target: Table, objectName: invitations, privileges: [SELECT, INSERT, UPDATE], roles: [registry_session_runtime] }
   - { schema: registry, target: Table, objectName: packages, privileges: [INSERT], roles: [registry_session_runtime] }
   - { schema: registry, target: Table, objectName: package_permissions, privileges: [SELECT, INSERT, UPDATE], roles: [registry_session_runtime] }
-  - { schema: registry, target: Table, objectName: repository_binding_accounts, privileges: [SELECT, INSERT], roles: [registry_session_runtime] }
+  - { schema: registry, target: Table, objectName: repository_binding_accounts, privileges: [SELECT, INSERT, UPDATE], roles: [registry_session_runtime] }
   - { schema: registry, target: Table, objectName: repository_binding_accounts, privileges: [SELECT], roles: [registry_publication_collector] }
-  - { schema: registry, target: Table, objectName: package_repositories, privileges: [SELECT, INSERT], roles: [registry_session_runtime] }
+  - { schema: registry, target: Table, objectName: package_repositories, privileges: [SELECT, INSERT, UPDATE], roles: [registry_session_runtime] }
+  - { schema: registry, target: Table, objectName: repository_binding_events, privileges: [SELECT, INSERT], roles: [registry_session_runtime] }
   - { schema: registry, target: Table, objectName: release_intents, privileges: [SELECT, INSERT, UPDATE], roles: [registry_session_runtime] }
   - { schema: registry, target: Table, objectName: publisher_credentials, privileges: [SELECT, INSERT], roles: [registry_session_runtime] }
   - { schema: registry, target: Table, objectName: webauthn_challenges, privileges: [SELECT, INSERT, UPDATE], roles: [registry_session_runtime] }
@@ -1443,7 +1526,9 @@ functions:
       SELECT id FROM published UNION ALL SELECT r.id FROM registry.releases r WHERE r.id=job_id
       AND r.state='eligible' AND (r.license_expression,r.summary,r.keywords,r.notices)=(license,about,tags,attributions) LIMIT 1
 
-  # [PACKAGE-HOSTED-PUBLISH-FLOW] The package admin binds its one repository; NULL for anyone else or a second binding.
+  # [PACKAGE-HOSTED-PUBLISH-FLOW] The package admin binds or rebinds its one repository; rebinding
+  # logs an append-only event, replaces the binding account, invalidates pending intents and starts a
+  # 24-hour release quarantine [PACKAGE-PUBLISH]. NULL for anyone else or a no-op rebind.
   - schema: registry
     name: bind_repository
     arguments: [{name: pkg, type: uuid}, {name: repo, type: bigint}, {name: repo_branch, type: text}, {name: repo_subdirectory, type: text}]
@@ -1452,20 +1537,42 @@ functions:
     volatility: volatile
     executeRoles: [registry_session_runtime]
     body: >-
-      DECLARE me uuid := registry.review_session_principal();
+      DECLARE me uuid := registry.review_session_principal(); existing registry.package_repositories%ROWTYPE; has_account boolean;
       BEGIN
         IF me IS NULL OR NOT EXISTS (SELECT FROM registry.packages p JOIN registry.memberships m ON m.id=p.admin_membership_id
         WHERE p.id=pkg AND p.state='active' AND m.state='active' AND m.principal_id=me) THEN RETURN NULL; END IF;
-        INSERT INTO registry.package_repositories(package_id,repository_id,branch,subdirectory,bound_by,bound_at)
-        VALUES (pkg,repo,repo_branch,repo_subdirectory,me,statement_timestamp()) ON CONFLICT (package_id) DO NOTHING;
-        IF NOT FOUND AND NOT EXISTS (SELECT FROM registry.package_repositories r WHERE r.package_id=pkg
-        AND r.repository_id=repo AND r.branch=repo_branch AND r.subdirectory=repo_subdirectory AND r.bound_by=me) THEN RETURN NULL; END IF;
-        INSERT INTO registry.repository_binding_accounts(package_id,github_account) VALUES (pkg,current_setting('registry.session_provider'));
+        SELECT * INTO existing FROM registry.package_repositories r WHERE r.package_id=pkg FOR UPDATE;
+        IF NOT FOUND THEN
+          INSERT INTO registry.package_repositories(package_id,repository_id,branch,subdirectory,bound_by,bound_at)
+          VALUES (pkg,repo,repo_branch,repo_subdirectory,me,statement_timestamp());
+          INSERT INTO registry.repository_binding_accounts(package_id,github_account) VALUES (pkg,current_setting('registry.session_provider'));
+          INSERT INTO registry.repository_binding_events(id,package_id,repository_id,branch,subdirectory,bound_by,github_account,kind,quarantine_until,recorded_at)
+          VALUES (gen_random_uuid(),pkg,repo,repo_branch,repo_subdirectory,me,current_setting('registry.session_provider'),'bind',NULL,statement_timestamp());
+          RETURN pkg;
+        END IF;
+        SELECT EXISTS (SELECT FROM registry.repository_binding_accounts b WHERE b.package_id=pkg) INTO has_account;
+        IF NOT has_account THEN
+          IF existing.repository_id=repo AND existing.branch=repo_branch AND existing.subdirectory=repo_subdirectory AND existing.bound_by=me THEN
+            INSERT INTO registry.repository_binding_accounts(package_id,github_account) VALUES (pkg,current_setting('registry.session_provider'));
+            INSERT INTO registry.repository_binding_events(id,package_id,repository_id,branch,subdirectory,bound_by,github_account,kind,quarantine_until,recorded_at)
+            VALUES (gen_random_uuid(),pkg,repo,repo_branch,repo_subdirectory,me,current_setting('registry.session_provider'),'bind',NULL,statement_timestamp());
+            RETURN pkg;
+          END IF;
+          RETURN NULL;
+        END IF;
+        IF existing.repository_id=repo AND existing.branch=repo_branch AND existing.subdirectory=repo_subdirectory THEN RETURN NULL; END IF;
+        UPDATE registry.package_repositories SET repository_id=repo,branch=repo_branch,subdirectory=repo_subdirectory,bound_by=me,bound_at=statement_timestamp(),quarantine_until=statement_timestamp()+interval '24 hours'
+        WHERE package_id=pkg;
+        UPDATE registry.repository_binding_accounts SET github_account=current_setting('registry.session_provider') WHERE package_id=pkg;
+        INSERT INTO registry.repository_binding_events(id,package_id,repository_id,branch,subdirectory,bound_by,github_account,kind,quarantine_until,recorded_at)
+        VALUES (gen_random_uuid(),pkg,repo,repo_branch,repo_subdirectory,me,current_setting('registry.session_provider'),'rebind',statement_timestamp()+interval '24 hours',statement_timestamp());
+        UPDATE registry.release_intents i SET invalidated_at=statement_timestamp()
+        WHERE i.package_id=pkg AND i.invalidated_at IS NULL AND NOT EXISTS (SELECT FROM registry.review_submissions j WHERE j.id=i.id);
         RETURN pkg;
       EXCEPTION WHEN unique_violation THEN RETURN NULL;
       END
 
-  # A signed-in publisher names a commit of the package's bound repository for one version; NULL when unbound or taken.
+  # A signed-in publisher names a commit of the package's bound repository for one version; NULL when unbound, quarantined or taken.
   - schema: registry
     name: request_release
     arguments: [{name: pkg, type: uuid}, {name: sha, type: text}, {name: release_epoch, type: bigint}, {name: release_ordinal, type: bigint}]
@@ -1479,7 +1586,7 @@ functions:
         IF me IS NULL THEN RETURN NULL; END IF;
         INSERT INTO registry.release_intents(id,package_id,publisher_id,repository_id,commit_sha,epoch,ordinal,requested_at)
         SELECT gen_random_uuid(),r.package_id,me,r.repository_id,sha,release_epoch,release_ordinal,statement_timestamp()
-        FROM registry.package_repositories r WHERE r.package_id=pkg RETURNING id INTO made;
+        FROM registry.package_repositories r WHERE r.package_id=pkg AND (r.quarantine_until IS NULL OR r.quarantine_until<=statement_timestamp()) RETURNING id INTO made;
         RETURN made;
       EXCEPTION WHEN unique_violation THEN RETURN NULL;
       END
@@ -1559,7 +1666,7 @@ functions:
       JOIN registry.webauthn_challenges w ON w.intent_id=i.id AND w.principal_id=i.publisher_id AND w.purpose='release' AND w.consumed_at IS NOT NULL
       JOIN registry.publisher_credentials k ON k.id=i.credential_id AND k.principal_id=i.publisher_id AND k.revoked_at IS NULL
       JOIN registry.packages p ON p.id=i.package_id JOIN registry.organizations o ON o.id=p.organization_id
-      WHERE i.authorized_at IS NOT NULL AND registry.can_submit_version(i.publisher_id,i.package_id) AND NOT registry.intent_is_frozen(i.id,i.publisher_id)
+      WHERE i.authorized_at IS NOT NULL AND i.invalidated_at IS NULL AND (r.quarantine_until IS NULL OR r.quarantine_until<=statement_timestamp()) AND registry.can_submit_version(i.publisher_id,i.package_id) AND NOT registry.intent_is_frozen(i.id,i.publisher_id)
       ORDER BY i.requested_at,i.id LIMIT 1
 
   # The live members of `org` with their current GitHub login, as a JSON array; RLS shows them only to a
@@ -1846,7 +1953,7 @@ functions:
       FROM registry.organizations o WHERE o.state='active'),'[]'::json),
       'packages',COALESCE((SELECT json_agg(json_build_object('id',p.id,'key','@'||o.handle||'/'||p.name,'organizationId',o.id,
       'epoch',v.epoch,'nextOrdinal',COALESCE((SELECT max(i.ordinal) FROM registry.release_intents i WHERE i.package_id=p.id AND i.epoch=v.epoch),0)+1,
-      'bound',r.package_id IS NOT NULL AND (r.bound_by<>registry.review_session_principal() OR EXISTS (SELECT FROM registry.repository_binding_accounts b WHERE b.package_id=r.package_id)),'repositoryId',r.repository_id::text,'branch',r.branch,'subdirectory',r.subdirectory) ORDER BY o.handle,p.name)
+      'bound',r.package_id IS NOT NULL AND (r.bound_by<>registry.review_session_principal() OR EXISTS (SELECT FROM registry.repository_binding_accounts b WHERE b.package_id=r.package_id)),'repositoryId',r.repository_id::text,'branch',r.branch,'subdirectory',r.subdirectory,'quarantineUntil',CASE WHEN r.quarantine_until>statement_timestamp() THEN to_char(r.quarantine_until AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"') ELSE NULL END) ORDER BY o.handle,p.name)
       FROM registry.packages p JOIN registry.organizations o ON o.id=p.organization_id
       LEFT JOIN registry.package_repositories r ON r.package_id=p.id
       CROSS JOIN LATERAL (SELECT COALESCE(max(i.epoch),1) AS epoch FROM registry.release_intents i WHERE i.package_id=p.id) v
@@ -1923,7 +2030,7 @@ functions:
       'epoch',i.epoch,'ordinal',i.ordinal)::text
       FROM registry.release_intents i JOIN registry.package_repositories r ON r.package_id=i.package_id AND r.repository_id=i.repository_id
       JOIN registry.packages p ON p.id=i.package_id JOIN registry.organizations o ON o.id=p.organization_id
-      WHERE i.id=intent AND i.publisher_id=registry.review_session_principal() AND i.authorized_at IS NULL
+      WHERE i.id=intent AND i.publisher_id=registry.review_session_principal() AND i.authorized_at IS NULL AND i.invalidated_at IS NULL
 
   # Consume the intent's challenge and record the verified assertion as evidence; NULL when refused.
   - schema: registry
@@ -1942,6 +2049,6 @@ functions:
         IF used IS NULL THEN RETURN NULL; END IF;
         UPDATE registry.release_intents SET authorized_at=statement_timestamp(), authenticator_data=auth_data, client_data_json=client_data, signature=sig,
         credential_id=(SELECT c.id FROM registry.publisher_credentials c WHERE c.credential_id=credential AND c.revoked_at IS NULL)
-        WHERE id=intent AND publisher_id=me AND authorized_at IS NULL RETURNING id INTO done;
+        WHERE id=intent AND publisher_id=me AND authorized_at IS NULL AND invalidated_at IS NULL RETURNING id INTO done;
         RETURN done;
       END

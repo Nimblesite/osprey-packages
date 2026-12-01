@@ -21,16 +21,30 @@ module ScanJob {
     fn receipt(id, ticket, revision, result) = andThen(query(Database::routine("record_scan", ["uuid", "uuid", "", ""]),
             [id, ticket, revision, result]), echoed(id, "publication.scan-lease"))
 
-    fn review(id, ticket, doc, config) = {
-        let revision = JsonRead::textOf(config, "agentRevision")
+    let manualReview = "manual-review"
+    let agentRevision = "agentRevision"
+
+    fn checked(id, ticket, doc, revision, scan) = andThen(Digests::parse(JsonRead::textOf(doc, "digest")), fn(digest) =>
+        andThen(perform Inputs.bundle(id, digest), fn(bytes) => PublicationScan::run(JsonRead::textOf(doc, "dir"), digest, bytes,
+                scan, fn(result) => receipt(id, ticket, revision, result))))
+
+    fn configMismatch() = Error { message: "publication.scan-config" }
+
+    /// No agent reads the source; a release reviewer still decides [PACKAGE-SECURITY-SCAN-MANUAL].
+    fn manual(id, ticket, doc) = if JsonRead::textOf(doc, agentRevision) != manualReview { configMismatch() }
+    else { checked(id, ticket, doc, manualReview, fn(_) => Success { value: "accepted" }) }
+
+    fn agentReview(id, ticket, doc, config) = {
+        let revision = JsonRead::textOf(config, agentRevision)
         let configId = JsonRead::textOf(config, "configId")
         let selected = configId + "@" + revision
-        if !Bytes::canonicalUuid(configId) || JsonRead::textOf(doc, "agentRevision") != selected { Error { message: "publication.scan-config" } }
-        else { andThen(Digests::parse(JsonRead::textOf(doc, "digest")), fn(digest) =>
-                andThen(perform Inputs.bundle(id, digest), fn(bytes) => PublicationScan::run(JsonRead::textOf(doc, "dir"), digest, bytes,
-                        fn(source) => PublicationScan::nap(configId, revision, JsonRead::textOf(config, "apiKey"), source),
-                        fn(result) => receipt(id, ticket, selected, result)))) }
+        if !Bytes::canonicalUuid(configId) || JsonRead::textOf(doc, agentRevision) != selected { configMismatch() }
+        else { checked(id, ticket, doc, selected,
+                fn(source) => PublicationScan::nap(configId, revision, JsonRead::textOf(config, "apiKey"), source)) }
     }
+
+    fn review(id, ticket, doc, config) = if JsonRead::textOf(config, "mode") == manualReview { manual(id, ticket, doc) }
+    else { agentReview(id, ticket, doc, config) }
 
     fn document(raw) = JsonRead::parsed(raw, "publication.scan-input")
 

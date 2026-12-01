@@ -441,6 +441,17 @@ The scanner is an agent hosted on NAP ([Nimblesite agents](https://www.nimblesit
 It reviews the frozen canonical source of the submission. The scan is a
 mandatory gate: no path publishes a release whose submission was not scanned.
 
+### Manual review mode `[PACKAGE-SECURITY-SCAN-MANUAL]`
+
+Until the NAP scanner can run in production (issue #31), the operator may select
+manual review instead of an agent. The worker and the database policy must both
+select it: the worker's mounted settings are `{"mode":"manual-review"}` and the
+operator's scan configuration is `manual-review`. The worker still verifies the
+frozen bundle, its digest, directory and package key, then records an `accepted`
+receipt under the `manual-review` revision without contacting any agent. A
+release reviewer must still approve the version before it publishes. A mismatch
+between the worker and the policy leaves the version pending.
+
 ### Per-version approval `[PACKAGE-SECURITY-SCAN-APPROVAL]`
 
 Each hosted submission starts pending. The collector freezes the package key, epoch,

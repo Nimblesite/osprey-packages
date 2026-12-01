@@ -13,19 +13,25 @@ import registry::Bytes
 /// Only the forge's admin answer is a fixture: GitHub account 421 administers repository 4242.
 module Journey {
     let issuer = "https://project.supabase.co/auth/v1"
-    let subject = "11111111-1111-4111-8111-111111111111"
     let github = "421"
     let releaseCommit = "0123456789abcdef0123456789abcdef01234567"
     export let installUrl = "https://github.com/apps/osprey-packages-fixture/installations/new"
 
     fn arguments(casts) = join(mapList(range(0, length(casts)) |> toList, fn(i) => Database::decoded(i + 1) + (listGet(casts, i) ?: "")), ",")
 
-    fn row(verify, run, token, routine, casts, values) = andThen(verify(token), fn(_session) =>
-        run(Success { value: Database::sessionRuntimeScript([HostedLogin::sessionDigest(token), issuer, subject, github],
-                    "SELECT registry." + routine + "(" + arguments(casts) + ")", values) }))
+    fn rowFor(run, token, identity: registry_api::Supabase::Identity, routine, casts, values) =
+    run(Success { value: Database::sessionRuntimeScript([HostedLogin::sessionDigest(token), issuer, identity.authSubject, identity.githubId],
+                "SELECT registry." + routine + "(" + arguments(casts) + ")", values) })
 
-    fn call(verify, run, token, routine, casts, values) = andThen(row(verify, run, token, routine, casts, values), fn(row) =>
+    fn row(verify, run, token, routine, casts, values) = andThen(verify(token), fn(identity) =>
+        rowFor(run, token, identity, routine, casts, values))
+
+    fn uuidRow(result) = andThen(result, fn(row) =>
         if Bytes::canonicalUuid(row) { Success { value: row } } else { Error { message: HostedOwnership::refused } })
+
+    fn postgresCasts(casts) = mapList(casts, fn(c) => if c == "" { "" } else { "::" + c })
+
+    fn call(verify, run, token, routine, casts, values) = uuidRow(row(verify, run, token, routine, casts, values))
 
     /// Review operations stay closed; ownership operations reach PostgreSQL through `verify` and `run`.
     export fn operations(verify, run) = {
@@ -33,15 +39,18 @@ module Journey {
         closed {
             organize: fn(token, slug, name) => call(verify, run, token, "create_organization", ["", ""], [slug, name]),
             createPackage: fn(token, org, name) => call(verify, run, token, "create_package", ["::uuid", ""], [org, name]),
-            bind: fn(token, pkg, repository, branch, dir) => if repository == "4242" {
-                call(verify, run, token, "bind_repository", ["::uuid", "::bigint", "", ""], [pkg, repository, branch, dir])
-            } else { Error { message: HostedOwnership::refused } },
+            bind: fn(token, pkg, repository, branch, dir) => andThen(verify(token), fn(identity) =>
+                if repository == "4242" && identity.githubId == github {
+                    uuidRow(rowFor(run, token, identity, "bind_repository", ["::uuid", "::bigint", "", ""], [pkg, repository, branch, dir]))
+                } else { Error { message: HostedOwnership::refused } }),
             release: fn(token, pkg, commit, epoch, ordinal) => call(verify, run, token, "request_release", ["::uuid", "", "::bigint", "::bigint"], [pkg, commit, epoch, ordinal]),
-            repositoryAdmin: fn(token, org, pkg) => andThen(call(verify, run, token, "repository_admin", ["::uuid", "::uuid"], [org, pkg]), fn(_package) => Success { value: github }),
+            repositoryAdmin: fn(token, org, pkg) => andThen(verify(token), fn(identity) =>
+                andThen(uuidRow(rowFor(run, token, identity, "repository_admin", ["::uuid", "::uuid"], [org, pkg])), fn(_) =>
+                    Success { value: identity.githubId })),
             releaseSource: fn(token, pkg) => row(verify, run, token, "release_source", ["::uuid"], [pkg]),
             account: fn(token) => row(verify, run, token, "account_listing", [], []),
-            publishers: fn(token, routine, casts, values) => row(verify, run, token, routine, mapList(casts, fn(c) => if c == "" { "" } else { "::" + c }), values),
-            publisher: fn(token, path, body) => PublisherSigning::route(signer(verify, run, token), path, body)
+            publishers: fn(token, routine, casts, values) => row(verify, run, token, routine, postgresCasts(casts), values),
+            publisher: fn(token, path, body) => andThen(verify(token), fn(identity) => PublisherSigning::route(signer(run, token, identity), path, body))
         }
     }
 
@@ -52,9 +61,9 @@ module Journey {
                     HostedRepositories::Candidate { id: "4242", fullName: "atlas/net", defaultBranch: "main", private: false },
                     HostedRepositories::Candidate { id: "777", fullName: "atlas/other", defaultBranch: "main", private: true }
                 ] } }
-        branches _repository => Success { value: ["main"] }
-        resolve repository branch kind name => if repository == "4242" && branch == "main" && kind == "branch" && name == "main" {
-            Success { value: HostedRepositories::Resolution { commit: releaseCommit, message: "Release net", author: "Ada", date: "2026-11-29T10:00:00Z" } }
+        branches _repository => Success { value: ["main", "release"] }
+        resolve repository branch kind name => if repository == "4242" && (branch == "main" || branch == "release") && kind == "branch" && name == branch {
+            Success { value: HostedRepositories::Resolution { commit: if Ownership::answers("SELECT count(*) FROM registry.release_intents", "0") { releaseCommit } else { Publication::commit2 }, message: "Release net", author: "Ada", date: "2026-11-29T10:00:00Z" } }
         } else { Error { message: HostedRepositories::unknownSource } }
         install => installUrl
         manifest repository branch subdirectory => if repository == "4242" && branch == "main" && subdirectory == "" {
@@ -63,7 +72,7 @@ module Journey {
     }
 
     /// The real passkey checks and the host's P-256 verifier, over PostgreSQL in the session's scope.
-    fn signer(verify, run, token) = PublisherSigning::Signer { origin: "https://packages.example.test", rpId: "packages.example.test", person: "ada",
+    fn signer(run, token, identity) = PublisherSigning::Signer { origin: "https://packages.example.test", rpId: "packages.example.test", person: identity.githubLogin,
         nonce: OAuth::nonce, verify: PublisherSigning::openssl,
-        call: fn(name, casts, values) => row(verify, run, token, name, mapList(casts, fn(c) => if c == "" { "" } else { "::" + c }), values) }
+        call: fn(name, casts, values) => rowFor(run, token, identity, name, postgresCasts(casts), values) }
 }

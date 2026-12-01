@@ -75,33 +75,37 @@ async function routeApi(page, website, api, state) {
   });
 }
 
+function assertClientData(credential, type, challenge, website) {
+  const client = JSON.parse(Buffer.from(credential.response.clientDataJSON, 'base64url').toString('utf8'));
+  assert.deepEqual([client.type, client.challenge, client.origin], [type, challenge, website]);
+}
+
+async function tryAddPasskey(page, website, section, add, expected) {
+  await page.goto(website + '/publishers/mine/');
+  await add.click();
+  await section.getByText(expected, {exact:true}).waitFor();
+}
+
 // A signed-in person adds a sign-in passkey from their publishers page; the API receives Chromium's
 // attestation over its own challenge from the website origin, and a refusal or cancel says so.
 async function assertEnrols(page, state, website, cdp, authenticatorId) {
   const add = page.getByRole('button', {name:'Add a passkey for sign-in'});
   const section = page.locator('section', {has:page.getByRole('heading', {name:'Sign-in passkey'})});
-  await page.goto(website + '/publishers/mine/');
-  await add.click();
-  await section.getByText('Passkey added. Next time, sign in with it.', {exact:true}).waitFor();
+  await tryAddPasskey(page, website, section, add, 'Passkey added. Next time, sign in with it.');
   assert.equal(state.enrolled.length, 1);
   const {challenge, credential} = state.enrolled[0];
   assert.equal(credential.type, 'public-key');
   assert.equal(credential.id, credential.rawId);
   for (const field of ['attestationObject', 'clientDataJSON']) assert.match(credential.response[field], /^[A-Za-z0-9_-]+$/u, field);
-  const client = JSON.parse(Buffer.from(credential.response.clientDataJSON, 'base64url').toString('utf8'));
-  assert.deepEqual([client.type, client.challenge, client.origin], ['webauthn.create', challenge, website]);
+  assertClientData(credential, 'webauthn.create', challenge, website);
   assert.equal(state.enrolHeaders.at(-1)['x-csrf-token'], csrfToken, 'enrolment is a CSRF-guarded mutation');
   const {credentials} = await cdp.send('WebAuthn.getCredentials', {authenticatorId});
   assert.ok(credentials.some(c => Buffer.from(c.credentialId, 'base64').toString('base64url') === credential.id), 'the authenticator holds the new passkey');
   state.enrolStatus = 400;
-  await page.goto(website + '/publishers/mine/');
-  await add.click();
-  await section.getByText('Your passkey could not be added, or it is already added. Try again.', {exact:true}).waitFor();
+  await tryAddPasskey(page, website, section, add, 'Your passkey could not be added, or it is already added. Try again.');
   await cdp.send('WebAuthn.setUserVerified', {authenticatorId, isUserVerified:false});
   const before = state.enrolled.length;
-  await page.goto(website + '/publishers/mine/');
-  await add.click();
-  await section.getByText('The passkey step was cancelled or failed. Try again.', {exact:true}).waitFor();
+  await tryAddPasskey(page, website, section, add, 'The passkey step was cancelled or failed. Try again.');
   assert.equal(state.enrolled.length, before, 'a refused ceremony never reaches the API');
   await cdp.send('WebAuthn.setUserVerified', {authenticatorId, isUserVerified:true});
   state.enrolStatus = 204;
@@ -149,8 +153,7 @@ async function assertSignedIn(page, state, website, credentialId) {
   assert.equal(credential.id, credentialId);
   assert.equal(credential.rawId, credentialId);
   for (const field of ['authenticatorData', 'clientDataJSON', 'signature', 'userHandle']) assert.match(credential.response[field], /^[A-Za-z0-9_-]+$/u, field);
-  const client = JSON.parse(Buffer.from(credential.response.clientDataJSON, 'base64url').toString('utf8'));
-  assert.deepEqual([client.type, client.challenge, client.origin], ['webauthn.get', challenge, website]);
+  assertClientData(credential, 'webauthn.get', challenge, website);
   assert.equal(await passkey.isVisible(), false);
   assert.equal(await github.isVisible(), false);
   assert.equal(await panel.getByRole('button', {name:'Sign out'}).isVisible(), true);

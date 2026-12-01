@@ -272,8 +272,9 @@ scan_revision() {
   [[ "$version" != disabled ]] || return 0
   [[ "$version" =~ ^[1-9][0-9]*$ ]] || die "invalid scanner secret version"
   gcloud secrets versions access "$version" --secret="$NAME-scan-agent" --project="$GCP_PROJECT_ID" |
-    jq -er 'select((.configId | test("^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")) and
-                   (.agentRevision | test("^sha256:[0-9a-f]{64}$"))) | .configId + "@" + .agentRevision'
+    jq -er 'if . == {mode: "manual-review"} then .mode
+            else select((.configId | test("^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")) and
+                   (.agentRevision | test("^sha256:[0-9a-f]{64}$"))) | .configId + "@" + .agentRevision end'
 }
 
 revoke_legacy_owner_access() {
