@@ -114,18 +114,123 @@ async function signRelease(page, website, seen) {
     'POST /v1/releases/I/challenges 200', 'POST /v1/releases/I/authorizations 200']);
 }
 
-const checkLiveRelease = (browser, port) => withHostedPage(browser, async ({page, website, api}) => {
-  assert.match(port, /^[0-9]{4,5}$/);
-  const seen = [];
-  await proxyApi(page, api, port, seen);
-  for (const [hop, query] of [['start', ''], ['callback', '?code=fixture-callback-code']]) {
+async function signInAs(page, api, seen, code) {
+  for (const [hop, query] of [['start', ''], ['callback', '?code=' + code]]) {
     await page.goto(`${api}/v1/auth/github/${hop}${query}`);
     assert.ok(seen.includes(`GET /v1/auth/github/${hop} 303`), seen.join(', '));
   }
   const cookies = await page.context().cookies(api);
   assert.ok(cookies.some(cookie => cookie.name === '__Host-registry' && cookie.httpOnly && cookie.secure), 'signed in: ' + seen.join(', '));
+}
+
+// Live two-person publisher governance [PACKAGE-HOSTED-ROUTES-CONSOLE-PUBLISHERS]: two signed-in people
+// (octocat + wren) and two publishers (@atlas + @wren), exercising edit, invite, decline/accept,
+// switcher, non-custodian and non-administrator refusals, custodian promotion, grant/renew/revoke, and removal.
+async function twoPersonPublishers(browser, port, adaPage, adaWebsite, adaSeen) {
+  await adaPage.goto(adaWebsite + '/publishers/atlas/settings/');
+  await fill(adaPage, 'Display name', 'Atlas Engineering');
+  await fill(adaPage, 'Description', 'Networking tools');
+  await submitSeeing(adaPage, 'publisher-edit', 'Save publisher', 'Publisher settings saved.');
+  await fill(adaPage, 'GitHub login', 'wren');
+  await submitSeeing(adaPage, 'invite', 'Invite member', 'Invitation sent.');
+
+  await withHostedPage(browser, async ({page: evePage, website, api}) => {
+    const eveSeen = [];
+    await proxyApi(evePage, api, port, eveSeen);
+    await signInAs(evePage, api, eveSeen, 'fixture-callback-code-2');
+
+    // Eve creates a second publisher (@wren) and declines then accepts Ada's invitation to @atlas.
+    await evePage.goto(website + '/publishers/new/');
+    await fill(evePage, 'Handle', 'wren');
+    await fill(evePage, 'Display name', 'Wren Tools');
+    await submitAndLand(evePage, website, 'publisher-create', 'Create publisher', '/publishers/wren/settings/');
+
+    await evePage.goto(website + '/publishers/mine/');
+    const declineCard = evePage.locator('.console-card').filter({has: evePage.getByRole('heading', {name:'@atlas', exact:true})}).last();
+    await declineCard.getByRole('button', {name:'Decline', exact:true}).click();
+    await evePage.getByText('Invitation declined.', {exact:true}).waitFor();
+
+    await adaPage.reload();
+    await fill(adaPage, 'GitHub login', 'wren');
+    await submitSeeing(adaPage, 'invite', 'Invite member', 'Invitation sent.');
+
+    await evePage.goto(website + '/publishers/mine/');
+    const acceptCard = evePage.locator('.console-card').filter({has: evePage.getByRole('heading', {name:'@atlas', exact:true})}).last();
+    await acceptCard.getByRole('button', {name:'Accept', exact:true}).click();
+    await evePage.getByText('No pending invitations.', {exact:true}).waitFor();
+
+    // Eve switches between @wren and @atlas on /publishers/mine/ and the console remembers @atlas.
+    await evePage.goto(website + '/publishers/mine/');
+    await evePage.getByRole('navigation', {name:'@atlas actions'}).getByRole('link', {name:'Settings', exact:true}).click();
+    await evePage.waitForURL(website + '/publishers/atlas/settings/');
+
+    // As an ordinary member of @atlas, Eve is refused on publisher edit, invites and package grants.
+    await fill(evePage, 'Display name', 'Unauthorized edit');
+    await submitSeeing(evePage, 'publisher-edit', 'Save publisher', 'You do not have permission to change this publisher.');
+    assert.ok(eveSeen.some(line => /^PATCH \/v1\/organizations\/[^/]+ 403$/.test(line)), eveSeen.join(', '));
+    await fill(evePage, 'GitHub login', 'octocat');
+    await submitSeeing(evePage, 'invite', 'Invite member', 'Only a publisher custodian can manage members.');
+    assert.ok(eveSeen.some(line => /^POST \/v1\/organizations\/[^/]+\/invitations 403$/.test(line)), eveSeen.join(', '));
+    await evePage.locator('.console-card').filter({has: evePage.getByRole('heading', {name:'@atlas/net', exact:true})})
+      .getByText('Only the package administrator can manage package permissions.', {exact:true}).waitFor();
+
+    // Ada promotes Eve to custodian; Eve still cannot manage package permissions on @atlas/net (not package admin).
+    await adaPage.reload();
+    const wrenRow = adaPage.locator('tr').filter({has: adaPage.getByText('wren', {exact:true})});
+    await wrenRow.getByLabel('Role for wren', {exact:true}).selectOption('custodian');
+    await wrenRow.getByRole('button', {name:'Change role'}).click();
+    await adaPage.getByText('Member role changed.', {exact:true}).waitFor();
+
+    await evePage.reload();
+    await evePage.locator('.console-card').filter({has: evePage.getByRole('heading', {name:'@atlas/net', exact:true})})
+      .getByText('Only the package administrator can manage package permissions.', {exact:true}).waitFor();
+
+    // Ada (sole package admin) grants, renews and revokes publish-release for wren, then demotes and removes wren.
+    await adaPage.reload();
+    const adaNet = adaPage.locator('.console-card').filter({has: adaPage.getByRole('heading', {name:'@atlas/net', exact:true})});
+    await adaNet.getByLabel('Member', {exact:true}).selectOption({label:'wren'});
+    await adaNet.getByLabel('Expiry date (optional)', {exact:true}).fill('2027-01-02');
+    await adaNet.getByRole('button', {name:'Grant publish-release'}).click();
+    await adaPage.getByText('Publish-release permission granted.', {exact:true}).waitFor();
+
+    await adaPage.reload();
+    const wrenGrant = adaPage.locator('.console-grant').filter({hasText:'wren'}).first();
+    await wrenGrant.getByLabel('New expiry date (optional)', {exact:true}).fill('2028-03-04');
+    await wrenGrant.getByRole('button', {name:'Renew publish-release'}).click();
+    await adaPage.getByText('Publish-release permission renewed.', {exact:true}).waitFor();
+
+    await adaPage.reload();
+    const renewedGrant = adaPage.locator('.console-grant').filter({hasText:'wren'}).filter({has: adaPage.getByRole('button', {name:'Revoke publish-release'})}).first();
+    await renewedGrant.getByRole('button', {name:'Revoke publish-release'}).click();
+    await adaPage.getByText('Publish-release permission revoked.', {exact:true}).waitFor();
+
+    await adaPage.reload();
+    const demoteRow = adaPage.locator('tr').filter({has: adaPage.getByText('wren', {exact:true})});
+    await demoteRow.getByLabel('Role for wren', {exact:true}).selectOption('member');
+    await demoteRow.getByRole('button', {name:'Change role'}).click();
+    await adaPage.getByText('Member role changed.', {exact:true}).waitFor();
+    await adaPage.reload();
+    const removeRow = adaPage.locator('tr').filter({has: adaPage.getByText('wren', {exact:true})});
+    await removeRow.getByRole('button', {name:'Remove member'}).click();
+    await adaPage.getByText('Member removed.', {exact:true}).waitFor();
+
+    // Last custodian refusal against real PostgreSQL.
+    await adaPage.reload();
+    const ownRow = adaPage.locator('tr').filter({has: adaPage.getByText('octocat', {exact:true})});
+    await ownRow.getByRole('button', {name:'Remove member'}).click();
+    await adaPage.getByText('A publisher must keep at least one custodian. Hand over custodianship first.', {exact:true}).waitFor();
+    assert.ok(adaSeen.some(line => /^POST \/v1\/organizations\/[^/]+\/memberships\/[^/]+\/revoke 409$/.test(line)), adaSeen.join(', '));
+  });
+}
+
+const checkLiveRelease = (browser, port) => withHostedPage(browser, async ({page, website, api}) => {
+  assert.match(port, /^[0-9]{4,5}$/);
+  const seen = [];
+  await proxyApi(page, api, port, seen);
+  await signInAs(page, api, seen, 'fixture-callback-code');
   await createPublisher(page, website, seen);
   await linkRepository(page, website, seen);
+  await twoPersonPublishers(browser, port, page, website, seen);
   await manifestPreview(page, website, seen);
   await releaseLatest(page, website, seen);
   console.error('live release: ' + statusOf(seen, /releases 201$/)[0]);

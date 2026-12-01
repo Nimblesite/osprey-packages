@@ -150,7 +150,7 @@ fn catalogListener() = {
     let created = fixtureRun(setup + ";" + fixtureBrowserBinding())
     let config = "{\"apiHost\":\"api.example.test\",\"websiteOrigin\":\"https://packages.example.test\",\"edgeSecret\":\"fixture-edge-secret-at-least-32-bytes\"}"
     let port = 20000 + random() % 15000
-    let served = andThen(HostedService::config(config), fn(policy) => HostedService::withListeners(policy { allowedHost: "127.0.0.1" }, "content.example.test", "127.0.0.1", port, port + 1, fixtureCatalog, fixtureSource, openLogin, loginCallback, browserSession, HostedLogin::noPasskeys(), Journey::operations(readBrowser, runRuntime), fn() => catalogRequest(port)))
+    let served = andThen(HostedService::config(config), fn(policy) => HostedService::withListeners(policy { allowedHost: "127.0.0.1" }, "content.example.test", "127.0.0.1", port, port + 1, fixtureCatalog, fixtureSource, openLogin, loginCallback, browserSession, HostedLogin::noPasskeys(), Journey::operations(readIdentity, runRuntime), fn() => catalogRequest(port)))
     checkAll("restricted PostgreSQL login behind public HTTP ingress", [created.status == 0, (served ?: -1) == 0])
 }
 
@@ -294,12 +294,15 @@ let cacheControl = "cache-control"
 let fixtureCiphertext = "c2VhbGVkLWZpeHR1cmU="
 let sessionCiphertext = "c2VhbGVkLXNlc3Npb24="
 let sessionPlaintext = "eyJhY2Nlc3NUb2tlbiI6ImZpeHR1cmUtcHJvdmlkZXItYWNjZXNzIiwiYXV0aFN1YmplY3QiOiIxMTExMTExMS0xMTExLTQxMTEtODExMS0xMTExMTExMTExMTEiLCJleHBpcmVzSW4iOjYwMCwiZ2l0aHViSWQiOiI0MjEiLCJnaXRodWJMb2dpbiI6Im9jdG9jYXQiLCJyZWZyZXNoVG9rZW4iOiJmaXh0dXJlLXByb3ZpZGVyLXJlZnJlc2gifQ=="
+let sessionCiphertext2 = "c2VhbGVkLXNlc3Npb24tMg=="
+let sessionPlaintext2 = "eyJhY2Nlc3NUb2tlbiI6ImZpeHR1cmUtcHJvdmlkZXItYWNjZXNzLTIiLCJhdXRoU3ViamVjdCI6IjIyMjIyMjIyLTIyMjItNDIyMi04MjIyLTIyMjIyMjIyMjIyMiIsImV4cGlyZXNJbiI6NjAwLCJnaXRodWJJZCI6IjQyMiIsImdpdGh1YkxvZ2luIjoid3JlbiIsInJlZnJlc2hUb2tlbiI6ImZpeHR1cmUtcHJvdmlkZXItcmVmcmVzaC0yIn0="
 let rotatedPlaintext = "eyJhY2Nlc3NUb2tlbiI6ImZpeHR1cmUtcHJvdmlkZXItcm90YXRlZCIsImF1dGhTdWJqZWN0IjoiMTExMTExMTEtMTExMS00MTExLTgxMTEtMTExMTExMTExMTExIiwiZXhwaXJlc0luIjo2MDAsImdpdGh1YklkIjoiNDIxIiwiZ2l0aHViTG9naW4iOiJvY3RvY2F0IiwicmVmcmVzaFRva2VuIjoiZml4dHVyZS1wcm92aWRlci1uZXh0In0="
 let rotatedCiphertext = "cm90YXRlZC1zZXNzaW9u"
 let fixtureBrowserSubject = "11111111-1111-4111-8111-111111111111"
+let fixtureBrowserSubject2 = "22222222-2222-4222-8222-222222222222"
 let fixtureOAuth = OAuth::Config { supabaseOrigin: "https://project.supabase.co",
     callback: "https://api.example.test/v1/auth/github/callback", websiteOrigin: "https://packages.example.test", publishableKey: "sb_publishable_fixture" }
-fn fixtureBrowserBinding() = "INSERT INTO registry.principals(id,kind,state,credential_epoch,created_at) VALUES (md5('hosted-browser')::uuid,'human','active',1,now()); INSERT INTO registry.auth_bindings(id,principal_id,issuer,provider,provider_subject,auth_subject,state,verified_at) VALUES (md5('hosted-binding')::uuid,md5('hosted-browser')::uuid,'${fixtureOAuth.supabaseOrigin}/auth/v1','github','421','${fixtureBrowserSubject}','active',now());"
+fn fixtureBrowserBinding() = "INSERT INTO registry.principals(id,kind,state,credential_epoch,created_at) VALUES (md5('hosted-browser')::uuid,'human','active',1,now()),(md5('hosted-browser-2')::uuid,'human','active',1,now()); INSERT INTO registry.auth_bindings(id,principal_id,issuer,provider,provider_subject,provider_login,auth_subject,state,verified_at) VALUES (md5('hosted-binding')::uuid,md5('hosted-browser')::uuid,'${fixtureOAuth.supabaseOrigin}/auth/v1','github','421','octocat','${fixtureBrowserSubject}','active',now()),(md5('hosted-binding-2')::uuid,md5('hosted-browser-2')::uuid,'${fixtureOAuth.supabaseOrigin}/auth/v1','github','422','wren','${fixtureBrowserSubject2}','active',now());"
 
 fn postTo(origin, method, base) = method == "POST" && base == origin
 fn oauthRequest(method, base, path, expected) = postTo(fixtureOAuth.supabaseOrigin, method, base) && path == expected
@@ -324,16 +327,22 @@ fn kmsFixture() = handler Supabase::Provider {
     } else if oauthRequest(method, base, path, "/auth/v1/token?grant_type=pkce")
     && body == "{\"auth_code\":\"fixture-callback-code\",\"code_verifier\":\"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk\"}" {
         jsonReply("{\"access_token\":\"fixture-provider-access\",\"refresh_token\":\"fixture-provider-refresh\",\"expires_in\":600}")
+    } else if oauthRequest(method, base, path, "/auth/v1/token?grant_type=pkce")
+    && body == "{\"auth_code\":\"fixture-callback-code-2\",\"code_verifier\":\"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk\"}" {
+        jsonReply("{\"access_token\":\"fixture-provider-access-2\",\"refresh_token\":\"fixture-provider-refresh-2\",\"expires_in\":600}")
     } else if oauthRequest(method, base, path, "/auth/v1/token?grant_type=refresh_token")
     && body == "{\"refresh_token\":\"fixture-provider-refresh\"}" {
         jsonReply("{\"access_token\":\"fixture-provider-rotated\",\"refresh_token\":\"fixture-provider-next\",\"expires_in\":600}")
     } else if method == "GET" && base == fixtureOAuth.supabaseOrigin && path == "/auth/v1/user"
     && listContains(["apikey: sb_publishable_fixture\r\nAuthorization: Bearer fixture-provider-access", "apikey: sb_publishable_fixture\r\nAuthorization: Bearer fixture-provider-rotated"], headers) {
         jsonReply("{\"id\":\"${fixtureBrowserSubject}\",\"identities\":[{\"provider\":\"github\",\"id\":\"421\",\"user_id\":\"${fixtureBrowserSubject}\"}],\"user_metadata\":{\"user_name\":\"octocat\"}}")
+    } else if method == "GET" && base == fixtureOAuth.supabaseOrigin && path == "/auth/v1/user"
+    && headers == "apikey: sb_publishable_fixture\r\nAuthorization: Bearer fixture-provider-access-2" {
+        jsonReply("{\"id\":\"${fixtureBrowserSubject2}\",\"identities\":[{\"provider\":\"github\",\"id\":\"422\",\"user_id\":\"${fixtureBrowserSubject2}\"}],\"user_metadata\":{\"user_name\":\"wren\"}}")
     } else { Error { message: "fixture.unexpected-encryption-request" } }
 }
 /// The session key's paired envelopes, the current token's first and the rotated token's second: each plaintext beside the ciphertext it seals to.
-fn sessionEnvelopes() = [{ clear: sessionPlaintext, sealed: sessionCiphertext }, { clear: rotatedPlaintext, sealed: rotatedCiphertext }]
+fn sessionEnvelopes() = [{ clear: sessionPlaintext, sealed: sessionCiphertext }, { clear: sessionPlaintext2, sealed: sessionCiphertext2 }, { clear: rotatedPlaintext, sealed: rotatedCiphertext }]
 
 /// A session envelope's plaintext, and the ciphertext the session key seals it to.
 fn clearOf(envelope) = envelope.clear
@@ -367,6 +376,10 @@ fn browserRuntime(role, script) = andThen(script,
     fn(value) => Database::completed(fixtureScript(roleClient(role), value), "fixture.session-runtime"))
 fn runRuntime(script) = browserRuntime(runtimeRole, script)
 fn readBrowser(token) = kmsFixture()(fn() => HostedLogin::readSession(fixtureOAuth, token,
+        fn(digest) => runRuntime(BrowserSessions::readScript(digest)), fn(aad, envelope) => LoginKms::openSession(sessionKmsKey, aad, envelope),
+        fixtureCredentials, fn(digest, issuer, subject, github) =>
+        runRuntime(BrowserSessions::touchScript(digest, issuer, subject, github))))
+fn readIdentity(token) = kmsFixture()(fn() => HostedLogin::readIdentity(fixtureOAuth, token,
         fn(digest) => runRuntime(BrowserSessions::readScript(digest)), fn(aad, envelope) => LoginKms::openSession(sessionKmsKey, aad, envelope),
         fixtureCredentials, fn(digest, issuer, subject, github) =>
         runRuntime(BrowserSessions::touchScript(digest, issuer, subject, github))))
