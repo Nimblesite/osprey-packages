@@ -45,10 +45,34 @@ document.addEventListener(key, event => {
     show(detail === true);
   }
 });
-// One run of the Osprey guest over `lines`; its whole standard output.
-export async function runGuest(wasm, runModule, lines) {
+// Compile the Osprey WASM guest once per page and reuse the compiled Module across every run.
+const compiledGuests = new Map();
+async function compileGuest(url) {
+  const response = await fetch(url);
+  if (!response.ok) throw Error('Guest unavailable');
+  if (typeof WebAssembly.compileStreaming === 'function' && (response.headers.get('content-type') ?? '').includes('application/wasm')) {
+    return WebAssembly.compileStreaming(response);
+  }
+  return WebAssembly.compile(await response.arrayBuffer());
+}
+export function loadGuest(guestUrl, hostUrl) {
+  const cacheKey = `${guestUrl}\0${hostUrl}`;
+  let entry = compiledGuests.get(cacheKey);
+  if (!entry) {
+    entry = Promise.all([compileGuest(guestUrl), import(hostUrl)]);
+    entry.catch(() => compiledGuests.delete(cacheKey));
+    compiledGuests.set(cacheKey, entry);
+  }
+  return entry;
+}
+// One run of the pre-compiled Osprey guest over `lines`; its whole standard output.
+export async function runGuest(compiled, makeWasi, lines) {
   let out = '';
-  await runModule(wasm, part => { out += part; }, lines.join('\n') + '\n');
+  const wasi = makeWasi(part => { out += part; }, lines.join('\n') + '\n');
+  const instance = await WebAssembly.instantiate(compiled, { wasi_snapshot_preview1: wasi.imports });
+  wasi.setMemory(instance.exports.memory);
+  instance.exports._start();
+  wasi.flush();
   return out;
 }
 
