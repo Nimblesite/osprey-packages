@@ -47,8 +47,8 @@ theorem pathPunctuation : ∀ b : Fin 256,
     result ReleaseIR.«__osp_12x72656769737472795f617069_15x486f737465644f776e657273686970_15x7061746850756e6374756174696f6e(i64)» b =
       bit (punctuation b) := by decide +kernel
 
-theorem branchByte : ∀ b : Fin 256,
-    result ReleaseIR.«__osp_12x72656769737472795f617069_15x486f737465644f776e657273686970_10x6272616e636842797465(i64)» b =
+theorem refByte : ∀ b : Fin 256,
+    result ReleaseIR.«__osp_8x7265676973747279_5x5061746873_7x72656642797465(i64)» b =
       bit (lower b || upper b || decimal b || punctuation b) := by decide +kernel
 
 theorem directoryByte : ∀ b : Fin 256,
