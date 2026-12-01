@@ -43,7 +43,7 @@ module Publication {
     }
     /// The collector's real login, with quarantine accepting only the expected frozen bytes.
     fn collected(digest, bytes, online) = handler CollectJob::Inputs {
-        query script => registry_host::Database::completed(CatalogWriter::piped("registry_publication_collector", script), "fixture.pg")
+        query script => FixtureJobs::answered("registry_publication_collector", script)
         dispatch id => if online && Ownership::answers("SELECT count(*) FROM registry.review_submissions WHERE id='${id}'", "1") { Success { value: id } } else { Error { message: "fixture.scan-dispatch" } }
         quarantine _id pinned frozen => if pinned == digest && frozen == bytes { Success { value: "quarantined" } } else { Error { message: "fixture.quarantine" } }
         origin => Passkeys::origin
@@ -81,28 +81,28 @@ module Publication {
     }
 
     fn chain(digest, bytes) = {
-        let ada = Ownership::person("1", "6a1f0e8e-1c1d-4f3a-9b5e-1e2d3c4b5a71", "7201")
+        let ada = publisherPerson()
         let rex = reviewerPerson()
-        let eve = Ownership::person("3", "6a1f0e8e-1c1d-4f3a-9b5e-1e2d3c4b5a73", "7203")
+        let eve = strangerPerson()
         let org = Ownership::asSession(ada, "registry.create_organization('atlas', 'Atlas Engineering')")
-        let pkg = Ownership::asSession(ada, "registry.create_package('${org}', 'net')")
-        let adaId = trim(Ownership::owner("SELECT ${Ownership::principalOf("7201")}").stdout)
+        let pkg = packageOf(ada, org, "net")
+        let adaId = Ownership::selectAs("registry_check", Ownership::principalOf("7201"))
         let reviewer = appointed()
-        let unbound = Ownership::asSession(ada, "registry.request_release('${pkg}','${commit}',1,1)") == ""
-        let strangerBinds = Ownership::asSession(eve, "registry.bind_repository('${pkg}',4242,'main','')") == ""
-        let bound = Ownership::asSession(ada, "registry.bind_repository('${pkg}',4242,'main','')") == pkg
-        let noOpRebind = Ownership::asSession(ada, "registry.bind_repository('${pkg}',4242,'main','')") == ""
-        let rebindPkg = Ownership::asSession(ada, "registry.create_package('${org}', 'rebind-check')")
-        let rebindInitial = Ownership::asSession(ada, "registry.bind_repository('${rebindPkg}',4242,'main','')") == rebindPkg
-        let staleIntent = Ownership::asSession(ada, "registry.request_release('${rebindPkg}','${commit}',1,1)")
-        let rebound = Ownership::asSession(ada, "registry.bind_repository('${rebindPkg}',4243,'release','')") == rebindPkg
+        let unbound = requestRelease(ada, pkg) == ""
+        let strangerBinds = bind(eve, pkg, 4242, "main") == ""
+        let bound = bind(ada, pkg, 4242, "main") == pkg
+        let noOpRebind = bind(ada, pkg, 4242, "main") == ""
+        let rebindPkg = packageOf(ada, org, "rebind-check")
+        let rebindInitial = bind(ada, rebindPkg, 4242, "main") == rebindPkg
+        let staleIntent = requestRelease(ada, rebindPkg)
+        let rebound = bind(ada, rebindPkg, 4243, "release") == rebindPkg
         && Ownership::answers("SELECT count(*) FROM registry.repository_binding_events WHERE package_id='${rebindPkg}'", "2")
         && Ownership::answers("SELECT count(*) FROM registry.release_intents WHERE id='${staleIntent}' AND invalidated_at IS NOT NULL", "1")
         && Ownership::asSession(ada, "registry.request_release('${rebindPkg}','${commit}',1,2)") == ""
         && contains(Ownership::asSession(ada, accountListing), "\"quarantineUntil\"")
-        let strangerRequests = Ownership::asSession(eve, "registry.request_release('${pkg}','${commit}',1,1)") == ""
-        let job = Ownership::asSession(ada, "registry.request_release('${pkg}','${commit}',1,1)")
-        let duplicate = Ownership::asSession(ada, "registry.request_release('${pkg}','${commit}',1,1)") == ""
+        let strangerRequests = requestRelease(eve, pkg) == ""
+        let job = requestRelease(ada, pkg)
+        let duplicate = requestRelease(ada, pkg) == ""
         Passkeys::sign(ada, eve, job)
         let lostForgeAuthority = blockedCollection(digest, bytes, Success { value: false }, "publication.repository-authority")
         let forgeOffline = blockedCollection(digest, bytes, Error { message: "fixture.forge-offline" }, "fixture.forge-offline")
@@ -119,31 +119,50 @@ module Publication {
         let stranger = Ownership::asSession(eve, accountListing)
         let private = Ownership::textAt(stranger, "organizations/0/id") == "" && Ownership::textAt(stranger, "packages/0/id") == ""
         && Ownership::at(stranger, "organizations") != Json::Null && Ownership::at(stranger, "packages") != Json::Null
-        && Ownership::asSession(ada { digest: "sha256:" + (repeat("9", 64) ?: "") }, accountListing) == ""
+        && Ownership::asSession(ada { digest: FixtureJobs::digestOf("9") }, accountListing) == ""
         let scanned = scannedAs(job, digest, bytes)
-        let early = publishing(job, digest, bytes) == "idle" && scanner("registry.publish_approved_release('${job}','MIT','HTTP tools','[]','[]')") == ""
+        let early = unpublishable(job, digest, bytes, "HTTP tools")
         let strangerDenied = approval(eve, job, digest) == ""
         let substituted = approval(rex, job, unknownDigest()) == ""
         let approved = approval(rex, job, digest) == job
         let forged = scanner("1; INSERT INTO registry.releases VALUES ('${job}','${org}','${pkg}',1,2,'${digest}','${adaId}','Atlas Engineering','MIT','x','[]','[]','[]','eligible',statement_timestamp())") == "error"
         let published = publishing(job, digest, bytes) == job
-        let replayed = publishing(job, digest, bytes) == "idle" && scanner("registry.publish_approved_release('${job}','MIT','Other','[]','[]')") == ""
+        let replayed = unpublishable(job, digest, bytes, "Other")
         let listed = CatalogWriter::refreshed() && catalogLists(digest, adaId)
         let downloaded = consumed(digest)
-        let clean = Ownership::owner(Passkeys::cleanup + cleanup).status == 0
+        let clean = cleaned()
         checkAll("an approved version reaches the public catalog", [ada.digest != "", rex.digest != "", eve.digest != "", reviewer, unbound, strangerBinds, bound, noOpRebind, rebindInitial, rebound,
                 strangerRequests, registry::Bytes::canonicalUuid(job), duplicate, lostForgeAuthority, forgeOffline, stillPending, submitted, accounted, private, scanned,
                 early, strangerDenied, substituted, approved, forged, published, replayed, listed, downloaded, clean])
     }
 
+    fn publisherPerson() = Ownership::person("1", "6a1f0e8e-1c1d-4f3a-9b5e-1e2d3c4b5a71", "7201")
     fn reviewerPerson() = Ownership::person("2", "6a1f0e8e-1c1d-4f3a-9b5e-1e2d3c4b5a72", "7202")
+    fn strangerPerson() = Ownership::person("3", "6a1f0e8e-1c1d-4f3a-9b5e-1e2d3c4b5a73", "7203")
     fn appointed() = Ownership::owner("INSERT INTO registry.release_reviewers VALUES (${Ownership::principalOf("7202")})").status == 0
-    fn unknownDigest() = "sha256:${repeat("0", 64) ?: ""}"
+    /// `who` creates package `name` in `org`.
+    fn packageOf(who, org, name) = Ownership::asSession(who, "registry.create_package('${org}', '${name}')")
+    /// `who` asks for `pkg`'s next release of `commit`.
+    fn requestRelease(who, pkg) = Ownership::asSession(who, "registry.request_release('${pkg}','${commit}',1,1)")
+    /// `who` binds `pkg` to `repository`'s `branch` at its root.
+    fn bind(who, pkg, repository, branch) = Ownership::asSession(who, "registry.bind_repository('${pkg}',${repository},'${branch}','')")
+    /// The worker publishes nothing of `job`, and the scanner's own `publish_approved_release(job, summary)` call is refused.
+    fn unpublishable(job, digest, bytes, summary) = publishing(job, digest, bytes) == "idle"
+    && scanner("registry.publish_approved_release('${job}','MIT','${summary}','[]','[]')") == ""
+    /// The fixture's own rows, removed once `Passkeys` has dropped its keys and sessions.
+    fn cleaned() = Ownership::owner(Passkeys::cleanup + cleanup).status == 0
+    fn unknownDigest() = FixtureJobs::digestOf("0")
     fn approval(who, job, digest) = Ownership::asSession(who, "registry.approve_submission('${job}','${digest}')")
     fn scannedAs(job, digest, bytes) = (worker(job, digest, bytes, fn() => ScanWorkerTests::agent("accepted")(fn() => ScanJob::run(job))) ?: "") == job
     fn publishing(job, digest, bytes) = worker(job, digest, bytes, ScanJob::publish) ?: ""
     fn consumedVersion(version, digest) = Consume::fromPublished(fn() => Success { value: CatalogWriter::readerBody() }, "@atlas/net", version, digest, unknownDigest())
     fn consumed(digest) = consumedVersion("e1.r1", digest)
+
+    /// Every step of a carried release: reported one by one under `label`, all true.
+    fn eachStep(label, checks) = foldList(checks, true, fn(all, step) => {
+            checkAll(label, [step])
+            all && step
+    })
 
     /// Carry one signed browser release (`version`) through collection, scan, review, publication and `osprey-pkg` download.
     fn carryOne(rex, version, digest, bytes) = {
@@ -153,11 +172,8 @@ module Publication {
         let published = publishing(job, digest, bytes) == job
         let listed = CatalogWriter::refreshed()
         let downloaded = consumedVersion(version, digest)
-        let checks = [registry::Bytes::canonicalUuid(job), scanned, approved, published, listed, downloaded]
-        foldList(checks, true, fn(all, step) => {
-                checkAll("the browser release ${version} reaches each publication step", [step])
-                all && step
-        })
+        eachStep("the browser release ${version} reaches each publication step",
+            [registry::Bytes::canonicalUuid(job), scanned, approved, published, listed, downloaded])
     }
 
     fn carried(digest, bytes, digest2, bytes2) = {
@@ -166,12 +182,8 @@ module Publication {
         let first = carryOne(rex, "e1.r1", digest, bytes)
         // Even if the release branch moves after signing, the collector fetches only the exact signed commit (`commit`).
         let second = carryOne(rex, "e1.r2", digest2, bytes2)
-        let clean = Ownership::owner(Passkeys::cleanup + cleanup).status == 0
-        let checks = [rex.digest != "", reviewer, first, second, clean]
-        foldList(checks, true, fn(all, step) => {
-                checkAll("the browser releases reach each publication step", [step])
-                all && step
-        })
+        let clean = cleaned()
+        eachStep("the browser releases reach each publication step", [rex.digest != "", reviewer, first, second, clean])
     }
 
     /// The intents a browser requested on `/packages/@atlas/net/release/` (`e1.r1` and one-tap `e1.r2`),

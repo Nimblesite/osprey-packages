@@ -1,4 +1,5 @@
-# [PACKAGE-SECURITY-SCAN] The collector may add objects; the scanner verifies their frozen bytes.
+# [PACKAGE-SECURITY-SCAN] The collector may add objects and read them back through its read-only mount;
+# the scanner verifies their frozen bytes. Neither can delete or replace an object.
 resource "google_storage_bucket" "quarantine" {
   name                        = "${var.project_id}-${local.name}-quarantine"
   location                    = var.region
@@ -18,10 +19,19 @@ resource "google_service_account" "publication" {
 }
 
 resource "google_storage_bucket_iam_member" "quarantine" {
-  for_each = { collector = "roles/storage.objectCreator", scanner = "roles/storage.objectViewer" }
-  bucket   = google_storage_bucket.quarantine.name
-  role     = each.value
-  member   = "serviceAccount:${google_service_account.publication[each.key].email}"
+  for_each = {
+    "collector-create" = { account = "collector", role = "roles/storage.objectCreator" }
+    "collector-read"   = { account = "collector", role = "roles/storage.objectViewer" }
+    scanner            = { account = "scanner", role = "roles/storage.objectViewer" }
+  }
+  bucket = google_storage_bucket.quarantine.name
+  role   = each.value.role
+  member = "serviceAccount:${google_service_account.publication[each.value.account].email}"
+}
+
+moved {
+  from = google_storage_bucket_iam_member.quarantine["collector"]
+  to   = google_storage_bucket_iam_member.quarantine["collector-create"]
 }
 
 # [PLAN-ROLLOUT-PUBLICATION-SOURCE] The scanner publishes: it creates each approved bundle in the
