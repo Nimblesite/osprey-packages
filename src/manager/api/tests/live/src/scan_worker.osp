@@ -6,7 +6,6 @@ import registry::Canonical
 import registry::Json
 import registry::Release
 import registry::ReleaseFiles
-import registry_host::Database
 import registry_scan::ScanJob
 import registry_api::Supabase
 
@@ -47,7 +46,7 @@ module ScanWorkerTests {
     let agentSettings = "{\"configId\":\"${session}\",\"apiKey\":\"test\",\"agentRevision\":\"sha256:b292314792fa398e9f72b73d3ade6903f806c5c708f00a50ff4807167b2d088f\"}"
     let manualSettings = "{\"mode\":\"manual-review\"}"
     fn mounted(id, digest, bytes, config) = handler ScanJob::Inputs {
-        query script => Database::completed(CatalogWriter::piped("registry_scan_worker", script), "fixture.pg")
+        query script => FixtureJobs::answered("registry_scan_worker", script)
         bundle requested pinned => if requested == id && pinned == digest { Success { value: bytes } } else { Error { message: "fixture.missing-bundle" } }
         settings => Success { value: config }
         store pinned frozen => FixtureObjects::store("target/live-published", pinned, frozen)
@@ -85,7 +84,7 @@ module ScanWorkerTests {
 
     fn refusesInactiveAgent(n, change) = {
         let changed = CatalogWriter::sql(change).status == 0
-        let digest = "sha256:" + (repeat("a", 64) ?: "")
+        let digest = FixtureJobs::digestOf("a")
         changed && submit(n, digest) && match scanned(job(n), digest, "unreadable fixture", "unavailable") {
             Error { message } => message == "publication.scan-config"
             Success => false
@@ -110,7 +109,7 @@ module ScanWorkerTests {
         checkAll("rotated scan policy refuses the old agent", [refusesInactiveAgent(6, "UPDATE registry.scan_configuration SET agent_revision=replace(agent_revision,'11111111-','22222222-')")])
         checkAll("absent scan policy refuses a decision", [refusesInactiveAgent(7, "DELETE FROM registry.scan_configuration")])
         checkAll("concurrent scanner connections acquire exactly one matching ticket", [
-                submit(8, "sha256:" + (repeat("8", 64) ?: "")) && competingClaims(job(8))])
+                submit(8, FixtureJobs::digestOf("8")) && competingClaims(job(8))])
         checkAll("manual review accepts only when the worker and policy both select it", [
                 manualAccepts(), manualReceipt(), agentUnderManual(), manualUnderAgent(), unknownMode(), noMismatchReceipts()])
         checkAll("completed scan retry reuses its receipt", [(scanned(job(1), "", "", "unavailable") ?: "") == job(1)])
