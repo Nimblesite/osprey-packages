@@ -312,6 +312,23 @@ fn jsonReply(body) = Success { value: Supabase::Reply { status: 200, body: body 
 fn kmsCall(method, base, path, headers, body, key, operation) = postTo(fixtureKmsOrigin, method, base)
 && path == "/v1/${key}:${operation}" && headers == fixtureKmsHeaders && startsWith(body, aadField)
 
+fn sessionOperation(path, body) = if endsWith(path, ":encrypt") {
+    sessionKmsReply(body, "plaintext", "ciphertext", clearOf, sealedOf)
+} else { sessionKmsReply(body, "ciphertext", "plaintext", sealedOf, clearOf) }
+
+let pkceVerifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+let pkceGrants = [
+    { code: "fixture-callback-code", access: "fixture-provider-access", refresh: "fixture-provider-refresh" },
+    { code: "fixture-callback-code-2", access: "fixture-provider-access-2", refresh: "fixture-provider-refresh-2" }
+]
+fn pkceReply(body) = {
+    let grants = filterList(pkceGrants, fn(grant) => body == "{\"auth_code\":\"${grant.code}\",\"code_verifier\":\"${pkceVerifier}\"}")
+    match listGet(grants, 0) {
+        Success { value } => jsonReply("{\"access_token\":\"${value.access}\",\"refresh_token\":\"${value.refresh}\",\"expires_in\":600}")
+        Error => Error { message: "fixture.unexpected-encryption-request" }
+    }
+}
+
 fn kmsFixture() = handler Supabase::Provider {
     request method base path headers body =>
     if Kms::isMetadataRequest(method, base, path, headers) && body == "" {
@@ -320,16 +337,11 @@ fn kmsFixture() = handler Supabase::Provider {
         jsonReply("{\"ciphertext\":\"${fixtureCiphertext}\"}")
     } else if kmsCall(method, base, path, headers, body, kmsKey, "decrypt") && contains(body, ",\"ciphertext\":\"${fixtureCiphertext}\"") {
         jsonReply("{\"plaintext\":\"ZEJqZnRKZVo0Q1ZQLW1COTJLMjd1aGJVSlUxcDFyX3dXMWdGV0ZPRWpYaw==\"}")
-    } else if kmsCall(method, base, path, headers, body, sessionKmsKey, "encrypt") {
-        sessionKmsReply(body, "plaintext", "ciphertext", clearOf, sealedOf)
-    } else if kmsCall(method, base, path, headers, body, sessionKmsKey, "decrypt") {
-        sessionKmsReply(body, "ciphertext", "plaintext", sealedOf, clearOf)
-    } else if oauthRequest(method, base, path, "/auth/v1/token?grant_type=pkce")
-    && body == "{\"auth_code\":\"fixture-callback-code\",\"code_verifier\":\"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk\"}" {
-        jsonReply("{\"access_token\":\"fixture-provider-access\",\"refresh_token\":\"fixture-provider-refresh\",\"expires_in\":600}")
-    } else if oauthRequest(method, base, path, "/auth/v1/token?grant_type=pkce")
-    && body == "{\"auth_code\":\"fixture-callback-code-2\",\"code_verifier\":\"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk\"}" {
-        jsonReply("{\"access_token\":\"fixture-provider-access-2\",\"refresh_token\":\"fixture-provider-refresh-2\",\"expires_in\":600}")
+    } else if kmsCall(method, base, path, headers, body, sessionKmsKey, "encrypt")
+    || kmsCall(method, base, path, headers, body, sessionKmsKey, "decrypt") {
+        sessionOperation(path, body)
+    } else if oauthRequest(method, base, path, "/auth/v1/token?grant_type=pkce") {
+        pkceReply(body)
     } else if oauthRequest(method, base, path, "/auth/v1/token?grant_type=refresh_token")
     && body == "{\"refresh_token\":\"fixture-provider-refresh\"}" {
         jsonReply("{\"access_token\":\"fixture-provider-rotated\",\"refresh_token\":\"fixture-provider-next\",\"expires_in\":600}")

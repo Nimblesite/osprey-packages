@@ -26,8 +26,12 @@ module Journey {
     fn row(verify, run, token, routine, casts, values) = andThen(verify(token), fn(identity) =>
         rowFor(run, token, identity, routine, casts, values))
 
-    fn call(verify, run, token, routine, casts, values) = andThen(row(verify, run, token, routine, casts, values), fn(row) =>
+    fn uuidRow(result) = andThen(result, fn(row) =>
         if Bytes::canonicalUuid(row) { Success { value: row } } else { Error { message: HostedOwnership::refused } })
+
+    fn postgresCasts(casts) = mapList(casts, fn(c) => if c == "" { "" } else { "::" + c })
+
+    fn call(verify, run, token, routine, casts, values) = uuidRow(row(verify, run, token, routine, casts, values))
 
     /// Review operations stay closed; ownership operations reach PostgreSQL through `verify` and `run`.
     export fn operations(verify, run) = {
@@ -37,16 +41,15 @@ module Journey {
             createPackage: fn(token, org, name) => call(verify, run, token, "create_package", ["::uuid", ""], [org, name]),
             bind: fn(token, pkg, repository, branch, dir) => andThen(verify(token), fn(identity) =>
                 if repository == "4242" && identity.githubId == github {
-                    andThen(rowFor(run, token, identity, "bind_repository", ["::uuid", "::bigint", "", ""], [pkg, repository, branch, dir]), fn(bound) =>
-                        if Bytes::canonicalUuid(bound) { Success { value: bound } } else { Error { message: HostedOwnership::refused } })
+                    uuidRow(rowFor(run, token, identity, "bind_repository", ["::uuid", "::bigint", "", ""], [pkg, repository, branch, dir]))
                 } else { Error { message: HostedOwnership::refused } }),
             release: fn(token, pkg, commit, epoch, ordinal) => call(verify, run, token, "request_release", ["::uuid", "", "::bigint", "::bigint"], [pkg, commit, epoch, ordinal]),
             repositoryAdmin: fn(token, org, pkg) => andThen(verify(token), fn(identity) =>
-                andThen(rowFor(run, token, identity, "repository_admin", ["::uuid", "::uuid"], [org, pkg]), fn(found) =>
-                    if Bytes::canonicalUuid(found) { Success { value: identity.githubId } } else { Error { message: HostedOwnership::refused } })),
+                andThen(uuidRow(rowFor(run, token, identity, "repository_admin", ["::uuid", "::uuid"], [org, pkg])), fn(_) =>
+                    Success { value: identity.githubId })),
             releaseSource: fn(token, pkg) => row(verify, run, token, "release_source", ["::uuid"], [pkg]),
             account: fn(token) => row(verify, run, token, "account_listing", [], []),
-            publishers: fn(token, routine, casts, values) => row(verify, run, token, routine, mapList(casts, fn(c) => if c == "" { "" } else { "::" + c }), values),
+            publishers: fn(token, routine, casts, values) => row(verify, run, token, routine, postgresCasts(casts), values),
             publisher: fn(token, path, body) => andThen(verify(token), fn(identity) => PublisherSigning::route(signer(run, token, identity), path, body))
         }
     }
@@ -71,5 +74,5 @@ module Journey {
     /// The real passkey checks and the host's P-256 verifier, over PostgreSQL in the session's scope.
     fn signer(run, token, identity) = PublisherSigning::Signer { origin: "https://packages.example.test", rpId: "packages.example.test", person: identity.githubLogin,
         nonce: OAuth::nonce, verify: PublisherSigning::openssl,
-        call: fn(name, casts, values) => rowFor(run, token, identity, name, mapList(casts, fn(c) => if c == "" { "" } else { "::" + c }), values) }
+        call: fn(name, casts, values) => rowFor(run, token, identity, name, postgresCasts(casts), values) }
 }
