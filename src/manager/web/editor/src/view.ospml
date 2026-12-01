@@ -9,16 +9,9 @@ import ui::Ui
 module View
     current () = perform Signal<PackageState>.read ()
 
-    // The catalog carries no authenticated audit evidence until the audit
-    // contract exists, so an empty findings list stays a caution everywhere.
-    unverified = "No findings recorded; audit status unverified"
-    unverifiedSymbol = "questionmark.shield"
     // The symbols of an installed package and of one the disk no longer holds.
     installedSymbol = "checkmark.circle"
     missingSymbol = "questionmark.folder"
-    auditBanner = "No verified security audit is available. Review each package's warnings before adding it."
-    pausedNote = "Package actions are paused while package work is in progress."
-    idleNote = "Actions apply to the selected package."
 
     matches (query, key) = contains (toLowerCase key) (toLowerCase query)
 
@@ -38,15 +31,18 @@ module View
         true => Ui::badge ("Direct", "link", ui::Accent)
         false => Ui::badge ("Transitive", "arrow.triangle.branch", ui::Secondary)
 
-    findingsBadge findings = match isEmpty findings
-        true => Ui::badge (unverified, unverifiedSymbol, ui::Caution)
-        false => Ui::badge ("${length findings} findings", "exclamationmark.shield", ui::Danger)
+    // No registry carries audit evidence yet, so an empty findings list is an unverified caution, never an audit.
+    unverified = "No findings recorded; audit status unverified"
+
+    findingsBadges findings = match isEmpty findings
+        true => [Ui::badge (unverified, "questionmark.shield", ui::Caution)]
+        false => [Ui::badge ("${length findings} findings", "exclamationmark.shield", ui::Danger)]
 
     installedBadges item = [Ui::badge (item.entryIdentity.entryVersion, "tag", ui::Accent), presenceBadge item, dependencyBadge item]
 
     installedRow item = Ui::entry (installedKey item, "shippingbox", groupOf item, Ui::column [
     Ui::styled (installedKey item, ui::Headline, ui::Primary),
-    Ui::row (listAppend (installedBadges item, findingsBadge item.entryFindings)),
+    Ui::row (listConcat (installedBadges item) (findingsBadges item.entryFindings)),
     ])
 
     groupOf item = match item.entryDirect
@@ -103,33 +99,22 @@ module View
     findingLines findings = styledAll (findings, ui::Callout, ui::Danger)
 
     findingsSection findings = match isEmpty findings
-        true => findingsPanel "Findings are unverified local report data; none recorded is not an audit." [Ui::badge (unverified, unverifiedSymbol, ui::Caution)]
-        false => findingsPanel "Resolve these findings before installing or adding this release." (findingLines findings)
-
-    findingsPanel note body = Ui::section ("Security findings", note, body)
+        true => []
+        false => [Ui::section ("Security findings", "Resolve these findings before adding this release.", findingLines findings)]
 
     projectOf snapshot = match snapshot.packageGraph.workspaceProject
         "" => snapshot.packageWorkspace
         uri => uri
-
-    projectNode snapshot = Ui::pair ("Project", projectOf snapshot)
 
     installedFacts item = Ui::column [
     Ui::row (installedBadges item),
     Ui::pair ("Digest", item.entryIdentity.entryDigest),
     ]
 
-    packageBody (snapshot, key, facts, findings) = [
-    Ui::styled (key, ui::Large, ui::Primary),
-    facts,
-    projectNode snapshot,
-    findingsSection findings,
-    ]
+    // A package's detail: its key, facts, any findings, then `rest`.
+    packageBody (key, facts, findings, rest) = listConcat (listConcat [Ui::styled (key, ui::Large, ui::Primary), facts] (findingsSection findings)) rest
 
-    installedBody (snapshot, item) = listConcat (packageBody (snapshot, installedKey item, installedFacts item, item.entryFindings)) [
-    keyList ("Dependencies", item.entryDependencies),
-    keyList ("Required by", item.entryDependents),
-    ]
+    installedBody item = packageBody (installedKey item, installedFacts item, item.entryFindings, [keyList ("Dependencies", item.entryDependencies), keyList ("Required by", item.entryDependents)])
 
     idle snapshot = snapshot.packagePending == false
 
@@ -144,23 +129,20 @@ module View
 
     installedActions (snapshot, item) = packageActions (addInstalledEnabled (snapshot, item), removeInstalledEnabled (snapshot, item))
 
-    catalogNote (snapshot, item) = match isEmpty item.catalogFindings
-        false => Ui::styled ("Security findings block installation until they are resolved. Audit status is unverified.", ui::Callout, ui::Danger)
-        true => match Packages::isLoopback snapshot.packageRegistry
-            true => Ui::styled ("Audit status unverified: ${unverified}. Adding from this local registry requires explicit confirmation.", ui::Callout, ui::Caution)
-            false => Ui::styled ("Audit status unverified. Hosted installation is disabled until an authenticated audit contract exists.", ui::Callout, ui::Danger)
+    catalogBadges item = Ui::row (listPrepend (findingsBadges item.catalogFindings) (Ui::badge (Packages::newest item, "tag", ui::Accent)))
 
-    catalogBadges item = Ui::row [Ui::badge (Packages::newest item, "tag", ui::Accent), findingsBadge item.catalogFindings]
-
-    catalogFacts (snapshot, item) = Ui::column [
+    catalogFacts item = Ui::column [
     catalogBadges item,
     Ui::pair ("Releases", join item.catalogVersions ", "),
-    Ui::pair ("Registry", snapshot.packageRegistry),
     ]
 
-    catalogBody (snapshot, item) = listConcat (packageBody (snapshot, catalogKey item, catalogFacts (snapshot, item), item.catalogFindings)) [catalogNote (snapshot, item)]
+    unverifiedNote (registry, item) = match isEmpty item.catalogFindings
+        true => [Ui::styled ("Audit status unverified: adding from ${registry} needs your confirmation.", ui::Callout, ui::Caution)]
+        false => []
 
-    addOffered (snapshot, item) = idle snapshot && isEmpty item.catalogFindings && (item.catalogEvidence || Packages::isLoopback snapshot.packageRegistry)
+    catalogBody (registry, item) = packageBody (catalogKey item, catalogFacts item, item.catalogFindings, unverifiedNote (registry, item))
+
+    addOffered (snapshot, item) = idle snapshot && isEmpty item.catalogFindings
 
     removeOffered (snapshot, key) = match Packages::packageAt (snapshot.packageGraph.workspacePackages, key)
         Success item => item.entryPresent && item.entryDirect && idle snapshot
@@ -168,13 +150,9 @@ module View
 
     catalogActions (snapshot, item) = packageActions (addOffered (snapshot, item), removeOffered (snapshot, item.catalogKey))
 
-    stateNote snapshot = match snapshot.packagePending
-        true => Ui::badge (pausedNote, "hourglass", ui::Caution)
-        false => Ui::badge (idleNote, "cursorarrow.click", ui::Secondary)
-
     confirmationMessage snapshot = match snapshot.packageConfirming
         "remove" => "Removing ${snapshot.packageConfirmKey} from ${projectOf snapshot} rewrites the project manifest and lock. Its files stay in the store, but dependents must still resolve."
-        _ => "Audit status unverified: no findings are recorded, which is not proof of an audit. This adds ${snapshot.packageConfirmKey} from ${snapshot.packageRegistry} to ${projectOf snapshot} and changes its direct dependencies."
+        _ => "Adds ${snapshot.packageConfirmKey} from ${snapshot.packageRegistry} to ${projectOf snapshot}. Audit status unverified."
 
     confirmation snapshot = Ui::column [
     ui::Alert(title = "Confirm ${snapshot.packageConfirming} ${snapshot.packageConfirmKey}", message = confirmationMessage snapshot, visible = true, dismiss = DismissAlert),
@@ -190,8 +168,8 @@ module View
 
     detailColumn (snapshot, nodes) = Ui::column (withConfirmation (snapshot, nodes))
 
-    (** One selected package: its body, a row of its actions opened as the context menu, and the state note, behind any confirm prompt. *)
-    detail (snapshot, item, body, actions) = Ui::contextMenu (detailColumn (snapshot, listConcat (body (snapshot, item)) [Ui::row (actions (snapshot, item)), stateNote snapshot]), actions (snapshot, item))
+    (** One selected package: its body and a row of its actions, also opened as the context menu, behind any confirm prompt. *)
+    detail (snapshot, item, body, actions) = Ui::contextMenu (detailColumn (snapshot, listConcat (body item) [Ui::row (actions (snapshot, item))]), actions (snapshot, item))
 
     (** The detail of the selected package, installed or in the catalog, with its actions, the state note and any confirm prompt; an empty state when the selection names neither. *)
     export detailView () =
@@ -199,7 +177,7 @@ module View
         match Packages::packageAt (snapshot.packageGraph.workspacePackages, snapshot.packageSelection)
             Success item => detail (snapshot, item, installedBody, installedActions)
             Error _ => match Packages::catalogAt (snapshot.packageCatalog, snapshot.packageSelection)
-                Success item => detail (snapshot, item, catalogBody, catalogActions)
+                Success item => detail (snapshot, item, \one => catalogBody (snapshot.packageRegistry, one), catalogActions)
                 Error _ => Ui::empty ("shippingbox", "A clear view of your dependencies", "Choose a package to inspect its release, dependencies, security findings and the packages that depend on it.")
 
     noticeNode snapshot = match snapshot.packagePending
@@ -208,17 +186,9 @@ module View
             true => Ui::badge (snapshot.packageNotice, "exclamationmark.triangle", ui::Danger)
             false => Ui::badge (snapshot.packageNotice, installedSymbol, ui::Secondary)
 
-    metrics snapshot = Ui::row [
-    Ui::pair ("Installed", "${installedCount snapshot}"),
-    Ui::pair ("Direct", "${directCount snapshot}"),
-    Ui::pair ("Missing", "${length (missingItems snapshot)}"),
-    Ui::pair ("Findings", "${findingsCount snapshot}"),
-    Ui::pair ("Catalog", "${length snapshot.packageCatalog}"),
-    ]
-
     missingBadge item = Ui::badge ("${installedKey item} · missing from disk", missingSymbol, ui::Caution)
 
-    missingRow item = Ui::entry (installedKey item, missingSymbol, groupOf item, Ui::column [missingBadge item, findingsBadge item.entryFindings])
+    missingRow item = Ui::entry (installedKey item, missingSymbol, groupOf item, Ui::column (listPrepend (findingsBadges item.entryFindings) (missingBadge item)))
 
     missingSection snapshot = match isEmpty (missingItems snapshot)
         true => Ui::column []
@@ -228,18 +198,12 @@ module View
         true => Ui::column []
         false => Ui::section ("Workspace security findings", "Resolve these findings before relying on this workspace.", findingLines snapshot.packageGraph.workspaceFindings)
 
-    dataMetrics snapshot = match snapshot.packageGraph.workspaceMissing
-        true => Ui::column []
-        false => metrics snapshot
-
     availableNotice snapshot = match snapshot.packageGraph.workspaceMissing && snapshot.packageNotice == snapshot.packageGraph.workspaceReason
         true => Ui::column []
         false => noticeNode snapshot
 
     availableBody snapshot = [
-    Ui::row [Ui::badge ("Audit unverified", unverifiedSymbol, ui::Caution), Ui::caption snapshot.packageRegistry],
-    Ui::caption auditBanner,
-    dataMetrics snapshot,
+    Ui::caption snapshot.packageRegistry,
     availableNotice snapshot,
     missingSection snapshot,
     graphFindings snapshot,
@@ -252,7 +216,7 @@ module View
             true => [noticeNode snapshot]
             false => availableBody snapshot
 
-    (** The root Packages screen for the current state: the fault screen, the pending notice, or the audit banner, counts, notices, missing and workspace findings and the list and detail slots. *)
+    (** The root Packages screen for the current state: the fault screen, the pending notice, or the registry, notices, missing and workspace findings and the list and detail slots. *)
     export rootView () =
         snapshot = current ()
         Ui::screen ("Osprey Packages", projectOf snapshot, [Ui::button ("Refresh", "arrow.clockwise", Refresh)], screenBody snapshot)

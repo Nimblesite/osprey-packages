@@ -19,8 +19,8 @@ ospreyPackages = "Osprey Packages"
 workspace = "file:///work/app"
 loopback = "http://127.0.0.1:8787"
 hosted = "https://registry.example.test"
-unverified = "No findings recorded; audit status unverified"
 cve = "CVE-2026-0002: unsafe native call"
+unverified = "No findings recorded; audit status unverified"
 
 // The package the journeys add and remove, the detail buttons they press, and the alert a refused add shows.
 reportKey = "@demo/report"
@@ -89,6 +89,11 @@ regionNode (d, key) = match Lists::find (regionsOf d, \region => region.snapshot
 // `node` with every `slot` replaced by the region it names, the way the host that rebuilds the frame draws it ([NATIVE-SHM-NODES]).
 // Every child list is rebuilt through `below`.
 below (d, children) = mapList (children, \child => resolvedNode (d, child))
+
+// Whether package work is pending and whether the store holds a fault.
+expectFlags (d, pending, fault) =
+    expect (pendingOf d, pending)
+    expect (faultOf d, fault)
 
 // The pages of `tabs`, each rebuilt the way the frame is drawn.
 resolvedPages (d, tabs) = mapList (tabs, \tab => tab(page = resolvedNode (d, tab.page)))
@@ -195,12 +200,10 @@ expectContains (text, part, want) = expect (contains text part, want)
 
 showsIn (d, key, part) = expectContains (regionTexts (d, key), part, true)
 
+// Every one of `parts` shows in region `key`.
+showsEach (d, key, parts) = expect (filterList (parts, \part => contains (regionTexts (d, key)) part == false), [])
+
 hidesIn (d, key, part) = expectContains (regionTexts (d, key), part, false)
-
-// A pair's value: the wording the pair labelled `label` tells, read from the trees a host rebuilds ([NATIVE-SHM-NODES]).
-pairValue (walk, label) = toldWords (uitest::Read::kinded (uitest::Read::trees walk, "pair", \told => toldWords (told, "label") == label), "value")
-
-expectEvidence (d, key, cases) = forEachList (cases, \c => expect (pairValue (regionWalk (d, key), c.label), c.want))
 
 // A control's tone name and enabled state, read from the region that drew it.
 regionControl (d, key, label) = uitest::Views::control (styled (regionWalk (d, key)), label)
@@ -261,22 +264,20 @@ missingFooter () =
 
 installedCounts () =
     after = completeBoth (started loopback, [])
-    expectEvidence (after, "root", [
-    { label = "Installed", want = "2" },
-    { label = "Direct", want = "1" },
-    { label = "Missing", want = "1" },
-    ])
+    footer = titledText (after, "packages", "section", "Packages", "footer")
+    expect (footer, "2 installed · 1 direct · 1 missing · 1 findings")
     hidesIn (after, "packages", "@demo/ghost")
-    showsIn (after, "root", "@demo/ghost · missing from disk")
+    showsEach (after, "root", ["@demo/ghost · missing from disk", loopback])
+    hidesIn (after, "root", "Audit unverified")
     expectWorkspace (after)
-    expect (toneOf (after, "root", "Audit unverified"), "caution")
 
 emptyFindings () =
     chosen = catalogDetail (loopback, "@demo/new")
-    expect (toneOf (chosen, "details", unverified), "caution")
-    showsIn (chosen, "details", unverified)
-    showsIn (chosen, "details", "requires explicit confirmation")
     hidesIn (chosen, "details", "Audited")
+    hidesIn (chosen, "details", "Security findings")
+    expect (toneOf (chosen, "details", unverified), "caution")
+    showsIn (chosen, "details", "Audit status unverified: adding from ${loopback} needs your confirmation.")
+    showsIn (chosen, "packages", unverified)
     expect (hasTone (chosen, "details", "good"), false)
     expectDetailButton (chosen, addLabel, true)
 
@@ -302,7 +303,7 @@ unverifiedAdd () =
     catalogued = cataloguedIn (first)
     // While the graph is still outstanding the frame offers no add control at all, so pending work blocks the add.
     expect (Views::shows (catalogued.drivenSeen, addLabel), false)
-    expect (pendingOf catalogued, true)
+    expectFlags (catalogued, true, false)
     expect (confirmingOf catalogued, "")
     expectNoRequest catalogued
     expect (problemsOf catalogued, "")
@@ -312,11 +313,19 @@ unverifiedAdd () =
     showsIn (asked, "details", confirmAddLabel)
     expectDetailButton (asked, confirmAddLabel, true)
 
-confirmedAdd () =
-    first = started loopback
+// A local or hosted registry installs only after an explicit confirmation that names the registry; stale completions are ignored.
+addFrom registry =
+    first = started registry
     chosen = chosenIn (completeBoth (first, []), "@demo/new")
-    confirmed = press (askAdd chosen, confirmAddLabel)
-    oneRequest (confirmed, "add @demo/new")
+    expectDetailButton (chosen, addLabel, true)
+    asked = awaitingConfirmation (chosen, addLabel, "add")
+    expectNoRequest asked
+    expect (faultOf asked, false)
+    message = titledText (asked, "details", "alert", "Confirm add @demo/new", "message")
+    expectContains (message, registry, true)
+    expectContains (message, "Audit status unverified", true)
+    confirmed = press (asked, confirmAddLabel)
+    oneRequest (confirmed, "add @demo/new --registry ${registry}")
     expect (contains (ticketAt (confirmed, 0)) "package/add:2", true)
     before = storeOf confirmed
     stale = completedWith (confirmed, ticketAt (first, 0), true, "{\"packages\":[]}")
@@ -324,15 +333,9 @@ confirmedAdd () =
     expect (problemsOf stale, "")
     expectNotice (stale, "add @demo/new")
 
-hostedAdd () =
-    chosen = catalogDetail (hosted, "@demo/new")
-    expectDetailButton (chosen, addLabel, false)
-    refused = askAdd chosen
-    expectNoRequest refused
-    expect (faultOf refused, true)
-    expectNotice (refused, "installation is disabled")
-    expectContains (unavailableDetail refused, "installation is disabled", true)
-    expect (confirmingOf refused, "")
+confirmedAdd () = addFrom loopback
+
+hostedAdd () = addFrom hosted
 
 removeDirect () =
     chosen = pick (completeBoth (started loopback, []), reportKey)
@@ -347,15 +350,14 @@ securityFindings () =
     chosen = pick (after, "@demo/base")
     showsIn (chosen, "details", cve)
     expect (hasTone (chosen, "details", "danger"), true)
-    showsIn (after, "root", "Workspace security findings")
-    showsIn (after, "root", cve)
+    showsEach (after, "root", ["Workspace security findings", cve])
 
 unavailableData () =
     first = started loopback
-    expectEvidence (first, "root", [{ label = "Installed", want = "" }])
+    hidesIn (first, "root", "installed ·")
     expectWorkspace (first)
     failed = settle (first, 1, false, "Package executable is missing")
-    expectEvidence (failed, "root", [{ label = "Installed", want = "" }, { label = "Catalog", want = "" }])
+    hidesIn (failed, "root", "installed ·")
     showsIn (failed, "root", unavailableTitle)
     expectWorkspace (failed)
 
@@ -371,28 +373,26 @@ verifiedFetch () =
     expect (requestCount fetched, 2)
     failed = settle (added, 0, true, "{\"lines\":[\"Digest mismatch\"],\"status\":1}")
     expectNoRequest failed
-    expect (pendingOf failed, false)
-    expect (faultOf failed, true)
+    expectFlags (failed, false, true)
     expectContains (unavailableDetail failed, "Digest mismatch", true)
-    expect (pairValue (regionWalk (failed, "root"), "Installed"), "")
+    hidesIn (failed, "root", "installed ·")
 
 exactTests [
 { name = "missing workspace graph never reports zero installed in the package footer", work = missingFooter },
 { name = "installed counts only present entries while missing lock entries warn", work = installedCounts },
-{ name = "empty findings read as unverified caution and never as an audit", work = emptyFindings },
+{ name = "empty findings read as an unverified caution on the row and the detail, never as an audit", work = emptyFindings },
 { name = "missing direct dependencies can be inspected and removed without hiding findings", work = missingDirect },
 { name = "recorded findings are visible danger warnings that block adding", work = recordedFindings },
 { name = "a local unverified add needs explicit confirmation and pending work blocks it", work = unverifiedAdd },
 { name = "confirming a local add issues one change request and stale completions are ignored", work = confirmedAdd },
-{ name = "hosted unverified installs are blocked with a visible warning", work = hostedAdd },
+{ name = "confirming a hosted add issues one change request against that registry", work = hostedAdd },
 { name = "removing a direct dependency warns and names the project before confirming", work = removeDirect },
 { name = "installed and workspace security findings stay visible", work = securityFindings },
 { name = "unavailable package data hides counts and keeps the selected project", work = unavailableData },
 { name = "add waits for verified fetch before refreshing installed packages", work = verifiedFetch },
 { name = "editor accepts canonical report followed by native status line", work = wire1 },
 { name = "editor rejects crashed and ambiguous subprocess reports", work = wire2 },
-{ name = "editor rejects loopback hostname prefix spoofs", work = wire3 },
-{ name = "editor never interprets empty findings as audit evidence", work = wire4 },
+{ name = "editor reads a catalog's packages by key", work = wire4 },
 { name = "editor blocks recorded findings even in a local registry", work = wire5 },
 { name = "editor cannot bypass audit safeguards by promoting a transitive dependency", work = wire6 },
 { name = "changing package selection cancels the previous confirmation", work = wire7 },

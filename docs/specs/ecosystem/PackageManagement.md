@@ -552,17 +552,17 @@ endpoints in [PLAN-REGISTRY] without changing the layout, the bundle, or the pat
 
 ### Local registry `[PACKAGE-LOCAL-REGISTRY]`
 
-Until the hosted registry exists, the local registry is how anyone gets
-packages. It is this folder registry, run on loopback over the repository's
-own packages:
+The local registry is the development alternative to the hosted one: this
+folder registry, run on loopback over the released `@osprey` packages:
 
-- **Staging.** Every `src/osprey/packages/<dir>/osprey.toml` that declares a `[package]`
+- **Staging.** Every `target/osprey/packages/<dir>/osprey.toml` that declares a `[package]`
   name is placed into one registry root with `publish --folder`, so each release
   passes the same source, capability and digest checks the server applies. A
   package that fails them, such as one with a raw `extern` declaration under
   `[PACKAGE-CAPABILITY-CONFINEMENT]`, is reported and not staged.
-  `scripts/packages/stage-local-registry.sh` does this and osprey-packages' `make -f scripts/make/osprey-packages.mk registry-serve` serves
-  the result on `http://127.0.0.1:8787`, the client's default registry.
+  `scripts/packages/stage-local-registry.sh` does this and `make registry-serve` serves
+  the result on `http://127.0.0.1:8787`; name it with `--registry http://127.0.0.1:8787`.
+  The client's default registry is the hosted one, `https://packages-api.ospreylang.dev`.
 - **Editor.** The VS Code extension bundles the server (`osprey-registry`) and
   the staged root (`bin/<platform>/registry/`). Its *Start Local Package
   Registry* and *Stop Local Package Registry* commands, the explorer action on
@@ -738,6 +738,7 @@ A dependency with neither a local `path` nor an installed release under `.osprey
 - `[PACKAGE-EDITOR-WORKSPACE]` The workspace is a screen, not a picker: every value shown comes from the canonical graph or the catalog, and an empty findings list is never presented as an audit.
 - `[PACKAGE-EDITOR-GRAPH]` The editor consumes the canonical `osprey-pkg tree --graph` semantic report; it never scans TOML, a lock or package sources itself.
 - `[PACKAGE-EDITOR-USAGE-GRAPH]` Source requirements come from the compiler's resolved dependencies, including erased constant reads; no source text is scanned.
+- `[PACKAGE-EDITOR-ADD]` Adding a package, from a local or the hosted registry, waits for an explicit confirmation that names the registry and states that the audit status is unverified; recorded findings block the add. The hosted catalog lists only scanned, approved releases, and `osprey-pkg add` verifies what it installs.
 - `[PACKAGE-EDITOR-COMPLETIONS]` Host envelopes carry bounded raw CLI output; semantic success comes only from the CLI report, never from exit code 0.
 
 Verification: `target/release/osprey src/manager/web/editor/tests --run --quiet`, and the VSIX host through `OSPREY_TEST_GREP='package workspace|compiled SDK renderer E2E' npm test --prefix src/toolchain/vscode-extension`.

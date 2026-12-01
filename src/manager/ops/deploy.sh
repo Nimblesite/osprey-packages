@@ -197,10 +197,10 @@ bootstrap_image() {
   build_image
 }
 
-# Cloud Build from a `git archive` of HEAD: the exact committed tree, never uncommitted edits.
+# Cloud Build from a `git archive` of the pinned release commit: the exact committed tree, never uncommitted edits.
 build_image() (
   local sha context ref receipt digest paths scratch
-  sha="$(git -C "$ROOT" rev-parse --verify "${2:-HEAD}^{commit}")" || die "missing source revision"
+  sha="$(git -C "$ROOT" rev-parse --verify "${2:-${RELEASE_SHA:?deploys pin their commit in require_main}}^{commit}")" || die "missing source revision"
   scratch=$(mktemp -d "$WORK/image-build.XXXXXX") || die "image build directory unavailable"
   trap 'rm -rf -- "$scratch"' EXIT
   context="$scratch/context.tar.gz"
@@ -257,7 +257,7 @@ step_github() {
 
 dispatch() {
   local url run sha
-  sha="$(git -C "$ROOT" rev-parse HEAD)"
+  sha="${RELEASE_SHA:?deploys pin their commit in require_main}"
   url="$(gh workflow run pages.yml --repo "$REPO" --ref main -f expected_sha="$sha")" || die "workflow dispatch failed"
   run="${url##*/}"
   [[ "$run" =~ ^[1-9][0-9]*$ && "$url" == "https://github.com/$REPO/actions/runs/$run" ]] || die "GitHub did not identify the dispatched run"
@@ -335,7 +335,7 @@ step_database() (
   scratch=$(mktemp -d "$WORK/migration-build.XXXXXX")
   trap 'rm -rf -- "$scratch"' EXIT
   context="$scratch/migrate.tar.gz"
-  sha="$(git -C "$ROOT" rev-parse HEAD)"
+  sha="${RELEASE_SHA:?deploys pin their commit in require_main}"
   migrator="$(build_image migrator "$sha")" || die "migration executable build failed"
   version="$(owner_version)"
   git -C "$ROOT" archive --format=tar.gz --output="$context" "$sha" src/manager/ops/supabase/migrations/schema.yaml \
@@ -377,14 +377,15 @@ step_forge() (
   ring="${key%/cryptoKeys/*}"
   [[ "$key" == "projects/$GCP_PROJECT_ID/locations/"*"/keyRings/"*"/cryptoKeys/forge" ]] || die "unexpected forge key $key"
   job="forge-$(date -u +%Y%m%d%H%M%S)"
-  gcloud kms import-jobs create "$job" --keyring="$ring" --import-method=rsa-oaep-3072-sha1-aes-256 --protection-level=software >/dev/null
+  job="$ring/importJobs/$job"
+  gcloud kms import-jobs create "$job" --import-method=rsa-oaep-3072-sha1-aes-256 --protection-level=software >/dev/null
   for _ in $(seq 1 30); do
-    state="$(gcloud kms import-jobs describe "$job" --keyring="$ring" --format='value(state)')"
+    state="$(gcloud kms import-jobs describe "$job" --format='value(state)')"
     [[ "$state" == ACTIVE ]] && break
     sleep 2
   done
   [[ "$state" == ACTIVE ]] || die "KMS import job $job is $state"
-  version="$(gcloud kms keys versions import --import-job="$ring/importJobs/$job" --key="$key" \
+  version="$(gcloud kms keys versions import --import-job="$job" --key="$key" \
     --algorithm=rsa-sign-pkcs1-2048-sha256 --target-key-file="$scratch/key.der" --format='value(name)')"
   version="${version##*/}"
   [[ "$version" =~ ^[1-9][0-9]*$ ]] || die "KMS did not return the imported key version"
@@ -425,6 +426,8 @@ require_main() {
   git fetch -q origin main || die "cannot fetch origin/main"
   [[ "$(git rev-parse HEAD)" == "$(git rev-parse origin/main)" ]] || die "deploys run from origin/main's head only; HEAD is $(git rev-parse --short HEAD)"
   [[ -z "$(git status --porcelain)" ]] || die "deploys run from a clean main checkout only"
+  # The one commit this deploy ships: later steps never re-read HEAD, so a checkout that moves mid-deploy changes nothing.
+  RELEASE_SHA="$(git rev-parse HEAD)"; readonly RELEASE_SHA
 }
 
 main() {

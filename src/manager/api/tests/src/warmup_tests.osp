@@ -1,0 +1,39 @@
+namespace registry_api_tests;
+import registry_api::Warmup
+
+/// A fresh hosted instance proves its outbound dependencies answer before it listens
+/// [PACKAGE-HOSTED-TOPOLOGY]: a check retried up to its budget, pausing between tries, the first
+/// dependency that never answers stops the rest, and a healthy instance makes one call each.
+module WarmupTests {
+    fn answered(result) = match result {
+        Success { value } => "ok:${value}"
+        Error { message } => "error:" + message
+    }
+
+    fn counted(count) = {
+        MemoTests::bump(count)
+        MemoTests::seen(count)
+    }
+
+    /// A check that fails its first `failures` calls with `code`, counting every call in `count`.
+    fn flaky(count, failures, code) = fn() => if counted(count) <= failures { Error { message: code } } else { Success { value: "up" } }
+
+    /// One check: `failures` refusals against a budget of `attempts`; the answer and the calls made.
+    fn single(name, failures, attempts, expected) = MemoTests::counter(fn(count) =>
+        check(name, expected, "${answered(Warmup::until(flaky(count, failures, "database.transaction-failed"), attempts, 0))}|${MemoTests::seen(count)}"))
+
+    fn chained(name, failures, attempts, expected) = MemoTests::counter(fn(db) => MemoTests::counter(fn(kms) => {
+                let checks = [flaky(db, failures, "database.transaction-failed"), flaky(kms, 0, "kms.credentials")]
+                check(name, expected, "${answered(Warmup::all(checks, attempts, 0))}|${MemoTests::seen(db)}|${MemoTests::seen(kms)}")
+    }))
+
+    export fn run() = {
+        test("warmup: a healthy dependency answers the first call", fn() => single("healthy", 0, 30, "ok:1|1"))
+        test("warmup: a cold dependency is retried until it answers", fn() => single("cold", 2, 30, "ok:3|3"))
+        test("warmup: the last allowed attempt still counts", fn() => single("edge", 4, 5, "ok:5|5"))
+        test("warmup: a dead dependency stops at its budget with its code", fn() => single("dead", 99, 4, "error:database.transaction-failed|4"))
+        test("warmup: no budget makes one call", fn() => single("one", 1, 0, "error:database.transaction-failed|1"))
+        test("warmup: every dependency is proved in order", fn() => chained("all", 1, 30, "ok:3|2|1"))
+        test("warmup: a dead first dependency skips the rest", fn() => chained("stop", 99, 3, "error:database.transaction-failed|3|0"))
+    }
+}

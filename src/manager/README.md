@@ -26,7 +26,7 @@ These projects compose sibling modules through explicit `source_roots`. Registry
 
 ## Run a registry
 
-`make registry-serve` serves the released `@osprey` packages ([PACKAGE-LOCAL-REGISTRY](../../docs/specs/ecosystem/PackageManagement.md)). It builds `target/osprey-pkg` and `target/osprey-registry`, publishes every package in `target/osprey/packages` (the release `make _toolchain` lays down) that declares a `[package]` into `target/local-registry` with `publish --folder` ([`scripts/packages/stage-local-registry.sh`](../../scripts/packages/stage-local-registry.sh)) and serves that tree on `http://127.0.0.1:8787`.
+`make registry-serve` serves the released `@osprey` packages ([PACKAGE-LOCAL-REGISTRY](../../docs/specs/ecosystem/PackageManagement.md)). It builds `target/osprey-pkg` and `target/osprey-registry`, publishes every package in `target/osprey/packages` (the release `make _toolchain` lays down) that declares a `[package]` into `target/local-registry` with `publish --folder` ([`scripts/packages/stage-local-registry.sh`](../../scripts/packages/stage-local-registry.sh)) and serves that tree on `http://127.0.0.1:8787`; name it with `--registry http://127.0.0.1:8787`, since the client defaults to the hosted registry.
 
 All 31 released `@osprey` packages stage; staging fails on any refusal but `source.unclassified-builtin`. A package that binds a raw native function is refused while staging (`source.unclassified-builtin`), as capability confinement requires.
 
