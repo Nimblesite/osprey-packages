@@ -342,11 +342,13 @@ step_publisher() (
     -v handle="$PUBLISHER_HANDLE" -v name="$PUBLISHER_NAME" -v packages="${PUBLISHER_PACKAGES:-}" <<'PSQL'
 WITH person AS (SELECT registry.release_reviewer_candidate(:'issuer', :'github') AS id),
 org AS (SELECT p.id AS person, registry.found_organization(p.id, :'handle', :'name') AS id FROM person p)
-SELECT o.id || ' ' || count(registry.found_package(o.person, o.id, n)) FROM org o
-LEFT JOIN unnest(string_to_array(NULLIF(:'packages', ''), ' ')) AS n ON true WHERE o.id IS NOT NULL GROUP BY o.id;
+SELECT CASE WHEN o.person IS NULL THEN 'unsigned' WHEN o.id IS NULL THEN 'taken'
+ELSE o.id || ' ' || count(registry.found_package(o.person, o.id, n)) FILTER (WHERE n IS NOT NULL) END FROM org o
+LEFT JOIN unnest(string_to_array(NULLIF(:'packages', ''), ' ')) AS n ON true GROUP BY o.id, o.person;
 PSQL
 )"
-  [[ "$founded" =~ ^[0-9a-f-]{36}\ [0-9]+$ ]] || die "@$PUBLISHER_HANDLE not founded: GitHub account $PUBLISHER_GITHUB_ID must sign in first, and the handle must be free"
+  [[ "$founded" != unsigned ]] || die "@$PUBLISHER_HANDLE not founded: GitHub account $PUBLISHER_GITHUB_ID has no active sign-in"
+  [[ "$founded" =~ ^[0-9a-f-]{36}\ [0-9]+$ ]] || die "@$PUBLISHER_HANDLE not founded: another publisher holds the handle"
   log "@$PUBLISHER_HANDLE founded for GitHub account $PUBLISHER_GITHUB_ID with ${founded#* } package(s)"
 )
 
