@@ -223,6 +223,32 @@ async function twoPersonPublishers(browser, port, adaPage, adaWebsite, adaSeen) 
   });
 }
 
+// Rebinding [PACKAGE-HOSTED-ROUTES-CONSOLE-PACKAGES] [PACKAGE-PUBLISH]: rebinding a bound package
+// logs an append-only event, starts a 24-hour release quarantine, and refuses new releases during it.
+async function rebindPackage(page, website, seen) {
+  await page.goto(website + '/publishers/atlas/packages/new/');
+  await fill(page, 'Package name', 'rebind');
+  await submitAndLand(page, website, 'package-create', 'Create package', '/packages/@atlas/rebind/settings/');
+  await label(page, 'Repository').waitFor();
+  await label(page, 'Repository').selectOption({label:'atlas/net'});
+  await label(page, 'Release branch').waitFor();
+  await submitAndLand(page, website, 'repository-link', 'Link repository', '/packages/@atlas/rebind/release/');
+  await page.goto(website + '/packages/@atlas/rebind/settings/');
+  await label(page, 'Repository').waitFor();
+  await label(page, 'Repository').selectOption({label:'atlas/net'});
+  await label(page, 'Release branch').waitFor();
+  await label(page, 'Release branch').selectOption('release');
+  await submitAndLand(page, website, 'repository-link', 'Rebind repository', '/packages/@atlas/rebind/release/');
+  await page.goto(website + '/packages/@atlas/rebind/settings/');
+  await page.getByText(/Rebinding quarantine active until .*; releases are paused for 24 hours\./).waitFor();
+  await page.goto(website + '/packages/@atlas/rebind/release/');
+  await page.getByRole('button', {name:'Release latest from release', exact:true}).click();
+  await page.getByRole('heading', {name:'Resolved commit', exact:true}).waitFor();
+  const before = seen.length;
+  await submitSeeing(page, 'release', 'Request release', 'That version already exists, or the resolved commit is no longer eligible.');
+  assert.ok(seen.slice(before).some(line => /^POST \/v1\/packages\/[^/]+\/releases 409$/.test(line)), seen.slice(before).join(', '));
+}
+
 const checkLiveRelease = (browser, port) => withHostedPage(browser, async ({page, website, api}) => {
   assert.match(port, /^[0-9]{4,5}$/);
   const seen = [];
@@ -233,6 +259,7 @@ const checkLiveRelease = (browser, port) => withHostedPage(browser, async ({page
   await twoPersonPublishers(browser, port, page, website, seen);
   await manifestPreview(page, website, seen);
   await releaseLatest(page, website, seen);
+  await rebindPackage(page, website, seen);
   console.error('live release: ' + statusOf(seen, /releases 201$/)[0]);
 });
 

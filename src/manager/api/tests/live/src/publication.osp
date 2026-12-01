@@ -53,7 +53,7 @@ module Publication {
     }
     fn collect(digest, bytes) = collectAs(digest, bytes, "7201") ?: "error"
     fn scanner(call) = Ownership::selectAs("registry_scan_worker", call)
-    let cleanup = "DELETE FROM registry.public_catalog; DELETE FROM registry.releases; DELETE FROM registry.release_approvals; DELETE FROM registry.release_reviewers; DELETE FROM registry.review_scans; DELETE FROM registry.scan_claims; DELETE FROM registry.review_submissions; DELETE FROM registry.release_intents; DELETE FROM registry.package_repositories; DELETE FROM registry.package_permissions; DELETE FROM registry.packages; DELETE FROM registry.invitations; DELETE FROM registry.memberships; DELETE FROM registry.organizations; DELETE FROM registry.browser_sessions; DELETE FROM registry.auth_bindings WHERE provider_subject IN ('7201','7202','7203'); DELETE FROM registry.principals p WHERE NOT EXISTS (SELECT FROM registry.auth_bindings b WHERE b.principal_id=p.id);"
+    let cleanup = "DELETE FROM registry.public_catalog; DELETE FROM registry.releases; DELETE FROM registry.release_approvals; DELETE FROM registry.release_reviewers; DELETE FROM registry.review_scans; DELETE FROM registry.scan_claims; DELETE FROM registry.review_submissions; DELETE FROM registry.release_intents; DELETE FROM registry.repository_binding_events; DELETE FROM registry.package_repositories; DELETE FROM registry.package_permissions; DELETE FROM registry.packages; DELETE FROM registry.invitations; DELETE FROM registry.memberships; DELETE FROM registry.organizations; DELETE FROM registry.browser_sessions; DELETE FROM registry.auth_bindings WHERE provider_subject IN ('7201','7202','7203'); DELETE FROM registry.principals p WHERE NOT EXISTS (SELECT FROM registry.auth_bindings b WHERE b.principal_id=p.id);"
 
     fn listedEntry(entry, digest, adaId) = PublicCatalog::text(entry, "key") == "@atlas/net" && PublicCatalog::text(entry, "summary") == "HTTP tools"
     && join(PublicCatalog::keywords(entry), ",") == "http,web" && match PublicCatalog::field(entry, "releases") {
@@ -84,7 +84,15 @@ module Publication {
         let unbound = Ownership::asSession(ada, "registry.request_release('${pkg}','${commit}',1,1)") == ""
         let strangerBinds = Ownership::asSession(eve, "registry.bind_repository('${pkg}',4242,'main','')") == ""
         let bound = Ownership::asSession(ada, "registry.bind_repository('${pkg}',4242,'main','')") == pkg
-        let rebound = Ownership::asSession(ada, "registry.bind_repository('${pkg}',777,'main','')") == ""
+        let noOpRebind = Ownership::asSession(ada, "registry.bind_repository('${pkg}',4242,'main','')") == ""
+        let rebindPkg = Ownership::asSession(ada, "registry.create_package('${org}', 'rebind-check')")
+        let rebindInitial = Ownership::asSession(ada, "registry.bind_repository('${rebindPkg}',4242,'main','')") == rebindPkg
+        let staleIntent = Ownership::asSession(ada, "registry.request_release('${rebindPkg}','${commit}',1,1)")
+        let rebound = Ownership::asSession(ada, "registry.bind_repository('${rebindPkg}',4243,'release','')") == rebindPkg
+        && Ownership::answers("SELECT count(*) FROM registry.repository_binding_events WHERE package_id='${rebindPkg}'", "2")
+        && Ownership::answers("SELECT count(*) FROM registry.release_intents WHERE id='${staleIntent}' AND invalidated_at IS NOT NULL", "1")
+        && Ownership::asSession(ada, "registry.request_release('${rebindPkg}','${commit}',1,2)") == ""
+        && contains(Ownership::asSession(ada, accountListing), "\"quarantineUntil\"")
         let strangerRequests = Ownership::asSession(eve, "registry.request_release('${pkg}','${commit}',1,1)") == ""
         let job = Ownership::asSession(ada, "registry.request_release('${pkg}','${commit}',1,1)")
         let duplicate = Ownership::asSession(ada, "registry.request_release('${pkg}','${commit}',1,1)") == ""
@@ -116,7 +124,7 @@ module Publication {
         let listed = CatalogWriter::refreshed() && catalogLists(digest, adaId)
         let downloaded = consumed(digest)
         let clean = Ownership::owner(Passkeys::cleanup + cleanup).status == 0
-        checkAll("an approved version reaches the public catalog", [ada.digest != "", rex.digest != "", eve.digest != "", reviewer, unbound, strangerBinds, bound, rebound,
+        checkAll("an approved version reaches the public catalog", [ada.digest != "", rex.digest != "", eve.digest != "", reviewer, unbound, strangerBinds, bound, noOpRebind, rebindInitial, rebound,
                 strangerRequests, registry::Bytes::canonicalUuid(job), duplicate, lostForgeAuthority, forgeOffline, stillPending, submitted, accounted, private, scanned,
                 early, strangerDenied, substituted, approved, forged, published, replayed, listed, downloaded, clean])
     }
