@@ -10,7 +10,7 @@ followUrl();
 addEventListener('pageshow', followUrl);
 const kind = detail ? 'detail' : 'results';
 const retry = document.querySelector('[data-retry]');
-const { setBusy, setStatusLoading } = globalThis.__registryBusy;
+const { setBusy, setStatusLoading } = await import(document.querySelector('script[type="module"][src^="/nav."]').src);
 
 setStatusLoading(status, status.dataset.loading, true);
 retry.addEventListener('click', () => {

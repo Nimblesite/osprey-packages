@@ -45,7 +45,7 @@ document.addEventListener(key, event => {
     show(detail === true);
   }
 });
-function spinner(label = '') {
+export function spinner(label = '') {
   const node = document.createElement('progress');
   node.className = 'prose-spinner';
   if (label) node.setAttribute('aria-label', label);
@@ -53,7 +53,7 @@ function spinner(label = '') {
   return node;
 }
 
-function setBusy(control, busy) {
+export function setBusy(control, busy) {
   if (!control) return;
   if ('disabled' in control) control.disabled = busy;
   if (busy) {
@@ -65,7 +65,7 @@ function setBusy(control, busy) {
   }
 }
 
-function setStatusLoading(node, text, loading) {
+export function setStatusLoading(node, text, loading) {
   if (!node) return;
   node.classList.toggle('prose-loading', loading);
   if (loading) {
@@ -76,8 +76,6 @@ function setStatusLoading(node, text, loading) {
     node.textContent = text;
   }
 }
-
-globalThis.__registryBusy = Object.freeze({ spinner, setBusy, setStatusLoading });
 
 document.addEventListener('click', event => {
   const link = event.target.closest('a[href$="/v1/auth/github/start"]');

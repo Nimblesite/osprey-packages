@@ -29,20 +29,29 @@ async function checkSpinners({ page, website, api, failures }) {
     status: 204, headers: { ...headers, 'access-control-allow-methods': methods, 'access-control-allow-headers': reqHeaders },
   });
 
-  // 1. Home catalog loading spinner
-  const catalogGate = gate();
+  // 1. Home catalog loading spinner (200, 503, and 404 package detail)
+  let catalogGate = gate();
+  let catalogReply = { status: 200, json: { packages: [] } };
   await page.route(api + '/v1/packages', async route => {
     await catalogGate.wait;
-    await route.fulfill({ headers, json: { packages: [] } });
+    await route.fulfill({ headers, ...catalogReply });
   });
-  const homeNav = page.goto(website + '/', { waitUntil: 'domcontentloaded' });
-  await assertVisibleSpinner(page.locator('#catalog-status'), 'catalog loading');
-  assert.equal(await page.locator('#catalog-status').getAttribute('aria-busy'), 'true');
-  catalogGate.release();
-  await homeNav;
-  await page.getByText('No packages published yet.', { exact: true }).waitFor();
-  assert.equal(await page.locator('#catalog-status progress.prose-spinner').count(), 0, 'catalog spinner clears');
-  assert.equal(await page.locator('#catalog-status').getAttribute('aria-busy'), null);
+  for (const [path, reply, settledText] of [
+    ['/', { status: 200, json: { packages: [] } }, 'No packages published yet.'],
+    ['/', { status: 503, body: '{}' }, 'The package catalog is temporarily busy. Please retry in a moment.'],
+    ['/packages/@acme/missing/', { status: 404, body: '{}' }, 'Page not found.'],
+  ]) {
+    catalogGate = gate();
+    catalogReply = reply;
+    const nav = page.goto(website + path, { waitUntil: 'domcontentloaded' });
+    await assertVisibleSpinner(page.locator('#catalog-status'), `catalog ${path} ${reply.status}`);
+    assert.equal(await page.locator('#catalog-status').getAttribute('aria-busy'), 'true');
+    catalogGate.release();
+    await nav;
+    await page.getByText(settledText, { exact: true }).waitFor();
+    assert.equal(await page.locator('#catalog-status progress.prose-spinner').count(), 0, `catalog spinner clears on ${reply.status}`);
+    assert.equal(await page.locator('#catalog-status').getAttribute('aria-busy'), null);
+  }
 
   // 2. Sign-in session probe spinner + passkey button spinner
   let sessionGate = gate();

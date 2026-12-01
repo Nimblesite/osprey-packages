@@ -8,7 +8,7 @@ function accountRequest(url, options) {
 
 const passkeySupported = () => typeof PublicKeyCredential === 'function'
   && typeof PublicKeyCredential.parseRequestOptionsFromJSON === 'function';
-const { spinner, setBusy: setControlBusy, setStatusLoading } = globalThis.__registryBusy;
+const { spinner, setBusy: setControlBusy, setStatusLoading } = await import(document.querySelector('script[type="module"][src^="/nav."]').src);
 
 function report(parts, signedIn, csrfToken = '', identity = '') {
   if (signedIn) localStorage.setItem('registry-session', parts.panel.dataset.sessionUrl);
@@ -86,7 +86,7 @@ function bindLogout(parts) {
 
 async function showSession(parts) {
   parts.panel.setAttribute('aria-busy', 'true');
-  setStatusLoading(parts.status, 'Checking session…', true);
+  setStatusLoading(parts.status, parts.panel.dataset.checking ?? 'Checking session…', true);
   try {
     const response = await accountRequest(parts.panel.dataset.sessionUrl);
     if (response.status !== 200 && response.status !== 401) throw Error('Session unavailable');
