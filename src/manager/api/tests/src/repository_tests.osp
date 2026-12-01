@@ -18,6 +18,8 @@ module RepositoryTests {
     let candidatesPath = root + "/repository-candidates"
     let branchesPath = candidatesPath + "/4242/branches"
     let candidateMissing = "candidate-missing"
+    let candidateMixed = "candidate-mixed"
+    let candidateShape = "candidate-shape"
     let candidateServer = "candidate-server"
     let sourceOutage = "source-outage"
     let stamp = "2026-11-29T10:00:00Z"
@@ -69,7 +71,10 @@ module RepositoryTests {
     /// GitHub's installation repository list; `variant` changes one fact about the page.
     fn candidateRead(variant) = if variant == candidateMissing { Fixture::status(404) }
     else if variant == candidateServer { Fixture::status(500) }
-    else if variant == "candidate-shape" { Fixture::ok("{\"total_count\":1,\"repositories\":[{\"id\":4242,\"full_name\":\"atlas/net\",\"default_branch\":\"main\",\"private\":\"yes\"}]}") }
+    else if variant == candidateMixed { Fixture::ok("{\"total_count\":4,\"repositories\":[" + repo(4242, "net")
+            + ",{\"id\":7373,\"full_name\":\"atlas/odd\",\"default_branch\":\"bad..branch\",\"private\":false},{\"id\":0,\"full_name\":\"atlas/zero\",\"default_branch\":\"main\",\"private\":false},"
+            + "{\"id\":7474,\"full_name\":\"noslash\",\"default_branch\":\"main\",\"private\":false}]}") }
+    else if variant == candidateShape { Fixture::ok("{\"total_count\":1,\"repositories\":[{\"id\":4242,\"full_name\":\"atlas/net\",\"default_branch\":\"main\",\"private\":\"yes\"}]}") }
     else { Fixture::ok("{\"total_count\":2,\"repositories\":[" + repo(4242, "net") + "," + repo(5252, "web") + "]}") }
 
     /// GitHub's branch list; `branch-shape` answers an object where the array of names belongs.
@@ -207,9 +212,20 @@ module RepositoryTests {
     /// The codes of each `{ variant, kind, name }` in `refs` through the console gateway, in order.
     fn gatewayCodes(refs) = mapList(refs, fn(r) => Fixture::code(resolve(r.variant, r.kind, r.name)))
 
-    /// GitHub's answers that are well-formed JSON of the wrong shape, or a transport that fails mid-read, fail closed.
+    /// One unusable repository (bad default branch, id or name) is left out of the picker; it never takes the
+    /// whole list down. Wrong-shaped listings, or a transport that fails mid-read, still fail closed.
     fn malformedReads() = checkAll("malformed GitHub listings and a failed source read are unavailable", [
-            Fixture::code(candidates("candidate-shape")) == ForgeGithub::unavailable,
+            Fixture::code(candidates(candidateShape)) == "",
+            !listContains(names(candidates(candidateShape)), "atlas/net"),
+            Fixture::code(candidates(candidateMixed)) == "",
+            listContains(names(candidates(candidateMixed)), "atlas/net"),
+            isEmpty(filterList(names(candidates(candidateMixed)), fn(n) => listContains(["atlas/odd", "atlas/zero", "noslash"], n))),
+            ForgeGithub::replyLine("GET", "/installation/repositories?per_page=100&page=1", Fixture::status(500)) == "forge: GET /installation/repositories status 500",
+            ForgeGithub::replyLine("POST", "/app/installations/77/access_tokens", Fixture::status(403)) == "forge: POST /app/installations/77/access_tokens status 403",
+            ForgeGithub::replyLine("GET", "/user/7201", Error { message: "fixture.outage" }) == "forge: GET /user/7201 transport fixture.outage",
+            ForgeGithub::replyLine("GET", "/user/7201", Error { message: "free text with a token ghs_x" }) == "forge: GET /user/7201 transport unclassified",
+            ForgeGithub::replyLine("GET", "/user/7201", Fixture::ok("{}")) == "",
+            ForgeGithub::replyLine("GET", "/a\tb", Fixture::status(302)) == "forge: GET /a?b status 302",
             Fixture::code(branches("branch-shape", "4242")) == ForgeGithub::unavailable,
             gatewayCodes([
                     { variant: sourceOutage, kind: "tag", name: "v1" }, { variant: sourceOutage, kind: "branch", name: "main" }
