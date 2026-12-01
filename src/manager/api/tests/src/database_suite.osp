@@ -72,7 +72,40 @@ module DatabaseSuite {
                     Database::configurationCode(cfg { serviceFile: path }) == configurationRefused && Database::configurationCode(cfg { passfile: path }) == configurationRefused && deniedConfiguration(path) == configurationRefused)])
     }
 
+    let connectRefused = "psql: error: connection to server at \"pooler.example\" (10.0.0.1), port 5432 failed: FATAL:  Max client connections reached"
+    let refusedOnce = "database.transaction-failed|1"
+    let lostMidway = "psql:<stdin>:9: server closed the connection unexpectedly"
+
+    /// psql that fails `failures` times with `stderr` and `status`, then answers "ok".
+    fn flakyPsql(count, failures, stderr, status) = handler Host::Process {
+        run _command => {
+            MemoTests::bump(count)
+            if MemoTests::seen(count) <= failures { Host::Run { status: status, stdout: "", stderr: stderr } }
+            else { Host::Run { status: 0, stdout: "ok\n", stderr: "" } }
+        }
+    }
+
+    /// The login query's answer (or refusal) and how many psql runs it took, checked against `expected`.
+    fn attempts(name, failures, stderr, status, expected) = MemoTests::counter(fn(count) => {
+            let answer = match flakyPsql(count, failures, stderr, status)(fn() => Database::login("SELECT 1")) {
+                Success { value } => value
+                Error { message } => message
+            }
+            check(name, expected, "${answer}|${MemoTests::seen(count)}")
+    })
+
+    /// A connection that never opened ran nothing, so it is retried once; a lost session or SQL error is not.
+    fn connectRetry() = {
+        attempts("healthy", 0, "", 0, "ok|1")
+        attempts("unopened then open", 1, connectRefused, 2, "ok|2")
+        attempts("unopened twice", 2, connectRefused, 2, "database.transaction-failed|2")
+        attempts("lost mid-session", 1, lostMidway, 2, refusedOnce)
+        attempts("SQL error", 1, "psql:<stdin>:9: ERROR:  permission denied for function", 3, refusedOnce)
+        attempts("script exit with connect text", 1, connectRefused, 3, refusedOnce)
+    }
+
     fn suite() = {
+        test("database: retry an unopened connection once", connectRetry)
         test("database: restrict credentials to mounted files", mountedCredentials)
         test("database: reject invalid context", rejectsContext)
         test("database: protocol binding rejects injection", binding)

@@ -81,7 +81,23 @@ module Database {
     export fn completed(result, failure) = if result.status == 0 { Success { value: trim(result.stdout) } }
     else { Error { message: failure } }
 
-    fn executed(config, source) = completed(perform Host::Process.run(command(config, source)), "database.transaction-failed")
+    /// psql's class for a failed run: it never connected (nothing ran), the session dropped, or the script stopped.
+    export fn failureClass(result) = if result.status == 2 && contains(result.stderr, "psql: error: connection to server") { "unopened" }
+    else if result.status == 2 { "lost" } else { "script" }
+
+    /// A failure's class goes to the log, never its text, which can carry SQL or row data.
+    fn reported(result) = {
+        print("database: " + failureClass(result) + " exit " + toString(result.status))
+        result
+    }
+    fn logged(result) = if result.status == 0 { result } else { reported(result) }
+
+    /// One psql run; a connection that never opened ran nothing, so it is retried once.
+    fn executed(config, source) = {
+        let first = logged(perform Host::Process.run(command(config, source)))
+        let result = if failureClass(first) == "unopened" { logged(perform Host::Process.run(command(config, source))) } else { first }
+        completed(result, "database.transaction-failed")
+    }
 
     /// The anonymous API reads only the live verified projection, through its stored function.
     fn readerScript(query) = "BEGIN READ ONLY; SET LOCAL search_path=pg_catalog; SET LOCAL statement_timeout='3s';\n\\o /dev/null\n" + roleGuard + "SELECT 1/((current_user='registry_catalog_reader')::int);\n\\o\n" + query + "; COMMIT;\n"
