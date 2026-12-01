@@ -60,20 +60,32 @@ async function createPublisher(page, website, seen) {
   assert.deepEqual(statusOf(seen, /^POST \/v1\/organizations /), ['POST /v1/organizations 201', 'POST /v1/organizations 409']);
 }
 
-async function linkRepository(page, website, seen) {
+async function createPackage(page, website, name) {
   await page.goto(website + '/publishers/atlas/packages/new/');
-  await fill(page, 'Package name', 'net');
-  await submitAndLand(page, website, 'package-create', 'Create package', '/packages/@atlas/net/settings/');
+  await fill(page, 'Package name', name);
+  await submitAndLand(page, website, 'package-create', 'Create package', `/packages/@atlas/${name}/settings/`);
   await label(page, 'Repository').waitFor();
+}
+
+async function chooseRepository(page, repository) {
+  await label(page, 'Repository').selectOption({label:repository});
+  await label(page, 'Release branch').waitFor();
+}
+
+async function resolveLatest(page, branch) {
+  await page.getByRole('button', {name:`Release latest from ${branch}`, exact:true}).click();
+  await page.getByRole('heading', {name:'Resolved commit', exact:true}).waitFor();
+}
+
+async function linkRepository(page, website, seen) {
+  await createPackage(page, website, 'net');
   assert.equal(await page.getByRole('link', {name:'Give the registry GitHub App access to it', exact:true}).getAttribute('href'),
     'https://github.com/apps/osprey-packages-fixture/installations/new');
-  await label(page, 'Repository').selectOption({label:'atlas/other'});
-  await label(page, 'Release branch').waitFor();
+  await chooseRepository(page, 'atlas/other');
   await submit(page, 'repository-link', 'Link repository');
   await page.getByText('Only an admin of that GitHub repository can link it.', {exact:true}).waitFor();
   assert.equal(page.url(), website + '/packages/@atlas/net/settings/');
-  await label(page, 'Repository').selectOption({label:'atlas/net'});
-  await label(page, 'Release branch').waitFor();
+  await chooseRepository(page, 'atlas/net');
   assert.equal(await label(page, 'Release branch').inputValue(), 'main');
   await submitAndLand(page, website, 'repository-link', 'Link repository', '/packages/@atlas/net/release/');
   assert.deepEqual(statusOf(seen, /\/repository \d+$/).map(line => line.slice(-3)), ['409', '201']);
@@ -92,8 +104,7 @@ async function manifestPreview(page, website, seen) {
 }
 
 async function releaseLatest(page, website, seen) {
-  await page.getByRole('button', {name:'Release latest from main', exact:true}).click();
-  await page.getByRole('heading', {name:'Resolved commit', exact:true}).waitFor();
+  await resolveLatest(page, 'main');
   assert.match(await page.locator('.console-resolution').innerText(), new RegExp(commit));
   assert.equal(await label(page, 'Version').inputValue(), 'e1.r1');
   await submit(page, 'release', 'Request release');
@@ -218,24 +229,18 @@ async function twoPersonPublishers(browser, port, adaPage, adaWebsite, adaSeen) 
 // Rebinding [PACKAGE-HOSTED-ROUTES-CONSOLE-PACKAGES] [PACKAGE-PUBLISH]: rebinding a bound package
 // logs an append-only event, starts a 24-hour release quarantine, and refuses new releases during it.
 async function rebindPackage(page, website, seen) {
-  await page.goto(website + '/publishers/atlas/packages/new/');
-  await fill(page, 'Package name', 'rebind');
-  await submitAndLand(page, website, 'package-create', 'Create package', '/packages/@atlas/rebind/settings/');
-  await label(page, 'Repository').waitFor();
-  await label(page, 'Repository').selectOption({label:'atlas/net'});
-  await label(page, 'Release branch').waitFor();
+  await createPackage(page, website, 'rebind');
+  await chooseRepository(page, 'atlas/net');
   await submitAndLand(page, website, 'repository-link', 'Link repository', '/packages/@atlas/rebind/release/');
   await page.goto(website + '/packages/@atlas/rebind/settings/');
   await label(page, 'Repository').waitFor();
-  await label(page, 'Repository').selectOption({label:'atlas/net'});
-  await label(page, 'Release branch').waitFor();
+  await chooseRepository(page, 'atlas/net');
   await label(page, 'Release branch').selectOption('release');
   await submitAndLand(page, website, 'repository-link', 'Rebind repository', '/packages/@atlas/rebind/release/');
   await page.goto(website + '/packages/@atlas/rebind/settings/');
   await page.getByText(/Rebinding quarantine active until .*; releases are paused for 24 hours\./).waitFor();
   await page.goto(website + '/packages/@atlas/rebind/release/');
-  await page.getByRole('button', {name:'Release latest from release', exact:true}).click();
-  await page.getByRole('heading', {name:'Resolved commit', exact:true}).waitFor();
+  await resolveLatest(page, 'release');
   const before = seen.length;
   await submitSeeing(page, 'release', 'Request release', 'That version already exists, or the resolved commit is no longer eligible.');
   assert.ok(seen.slice(before).some(line => /^POST \/v1\/packages\/[^/]+\/releases 409$/.test(line)), seen.slice(before).join(', '));
@@ -245,8 +250,7 @@ async function rebindPackage(page, website, seen) {
 // directly with the already-enrolled passkey (no second enrolment).
 async function laterOneTapRelease(page, website, seen) {
   await page.goto(website + '/packages/@atlas/net/release/');
-  await page.getByRole('button', {name:'Release latest from main', exact:true}).click();
-  await page.getByRole('heading', {name:'Resolved commit', exact:true}).waitFor();
+  await resolveLatest(page, 'main');
   assert.equal(await label(page, 'Version').inputValue(), 'e1.r2');
   const before = seen.length;
   await submitSeeing(page, 'release', 'Request release', 'Release requested. Sign it with your passkey to send it for review.');
