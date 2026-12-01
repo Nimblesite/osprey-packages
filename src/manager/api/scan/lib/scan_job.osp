@@ -24,9 +24,12 @@ module ScanJob {
     let manualReview = "manual-review"
     let agentRevision = "agentRevision"
 
-    fn checked(id, ticket, doc, revision, scan) = andThen(Digests::parse(JsonRead::textOf(doc, "digest")), fn(digest) =>
-        andThen(perform Inputs.bundle(id, digest), fn(bytes) => PublicationScan::run(JsonRead::textOf(doc, "dir"), digest, bytes,
-                scan, fn(result) => receipt(id, ticket, revision, result))))
+    /// The frozen source `doc` names: its digest parsed, its bundle read, then `read(dir, digest, bytes)`.
+    fn sourced(id, doc, read) = andThen(Digests::parse(JsonRead::textOf(doc, "digest")), fn(digest) =>
+        andThen(perform Inputs.bundle(id, digest), fn(bytes) => read(JsonRead::textOf(doc, "dir"), digest, bytes)))
+
+    fn checked(id, ticket, doc, revision, scan) = sourced(id, doc, fn(dir, digest, bytes) =>
+        PublicationScan::run(dir, digest, bytes, scan, fn(result) => receipt(id, ticket, revision, result)))
 
     fn configMismatch() = Error { message: "publication.scan-config" }
 
@@ -70,12 +73,14 @@ module ScanJob {
     fn published(id, found) = andThen(query(Database::routine("publish_approved_release", ["uuid", "", "", "", ""]), listedArgs(id, found)),
         echoed(id, "publication.release-refused"))
 
+    /// Store the canonical bundle, then publish `id` with the listing its frozen files yield.
+    fn released(id) = fn(dir, digest, bytes) => andThen(PublicationScan::listed(dir, digest, bytes), fn(found) =>
+        andThen(perform Inputs.store(digest, bytes), fn(_stored) => published(id, found)))
+
     fn release(doc) = {
         let id = JsonRead::textOf(doc, "id")
         if !Bytes::canonicalUuid(id) { Error { message: "publication.release-job" } }
-        else { andThen(Digests::parse(JsonRead::textOf(doc, "digest")), fn(digest) => andThen(perform Inputs.bundle(id, digest), fn(bytes) =>
-                    andThen(PublicationScan::listed(JsonRead::textOf(doc, "dir"), digest, bytes), fn(found) =>
-                        andThen(perform Inputs.store(digest, bytes), fn(_stored) => published(id, found))))) }
+        else { sourced(id, doc, released(id)) }
     }
 
     /// Publish one approved version from its frozen bundle, or "idle" when none waits [PACKAGE-HOSTED-PUBLISH-FLOW].
