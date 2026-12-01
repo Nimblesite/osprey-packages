@@ -8,7 +8,7 @@ function accountRequest(url, options) {
 
 const passkeySupported = () => typeof PublicKeyCredential === 'function'
   && typeof PublicKeyCredential.parseRequestOptionsFromJSON === 'function';
-const { spinner, setBusy: setControlBusy, setStatusLoading, runGuest } = await import(document.querySelector('script[type="module"][src^="/nav."]').src);
+const { spinner, setBusy: setControlBusy, setStatusLoading, loadGuest, runGuest } = await import(document.querySelector('script[type="module"][src^="/nav."]').src);
 
 function report(parts, signedIn, csrfToken = '', identity = '') {
   if (signedIn) localStorage.setItem('registry-session', parts.panel.dataset.sessionUrl);
@@ -155,11 +155,11 @@ function bindConsole(parts) {
   const script = document.querySelector('script[data-guest]');
   if (!workspace || !script) return {open() {}, close() {}};
   const state = {account: '', packages: [], generation: 0, active: false};
-  const loaded = Promise.all([fetch(script.dataset.guest).then(r => r.ok ? r.arrayBuffer() : Promise.reject(Error())), import(script.dataset.host)]);
+  const loaded = loadGuest(script.dataset.guest, script.dataset.host);
   loaded.catch(() => {});
   async function guest(lines) {
-    const [wasm, {runModule}] = await loaded;
-    return runGuest(wasm, runModule, lines);
+    const [wasm, {makeWasi}] = await loaded;
+    return runGuest(wasm, makeWasi, lines);
   }
   const loadLabels = {
     account: 'Loading your account…', invitations: 'Loading invitations…', members: 'Loading members…',

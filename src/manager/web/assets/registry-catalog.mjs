@@ -10,7 +10,7 @@ followUrl();
 addEventListener('pageshow', followUrl);
 const kind = detail ? 'detail' : 'results';
 const retry = document.querySelector('[data-retry]');
-const { setBusy, setStatusLoading, runGuest: guest } = await import(document.querySelector('script[type="module"][src^="/nav."]').src);
+const { setBusy, setStatusLoading, loadGuest, runGuest: guest } = await import(document.querySelector('script[type="module"][src^="/nav."]').src);
 
 setStatusLoading(status, status.dataset.loading, true);
 retry.addEventListener('click', () => {
@@ -87,10 +87,8 @@ async function runCatalog(wasm, runModule) {
 }
 
 try {
-  const [module, {runModule}] = await Promise.all([fetch(binding.dataset.guest), import(binding.dataset.host)]);
-  if (!module.ok) throw Error('Guest unavailable');
-  const wasm = await module.arrayBuffer();
-  if (!await showConsole(wasm, runModule)) await runCatalog(wasm, runModule);
+  const [wasm, {makeWasi}] = await loadGuest(binding.dataset.guest, binding.dataset.host);
+  if (!await showConsole(wasm, makeWasi)) await runCatalog(wasm, makeWasi);
 } catch {
   results.replaceChildren();
   setStatusLoading(status, status.dataset.error, false);

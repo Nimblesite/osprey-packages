@@ -31,7 +31,30 @@ async function assertButtonFlow(button, label, pending, waitSettled) {
   assert.equal(await button.isDisabled(), false);
 }
 
+async function assertCompiledOnce(page, minInstantiates, label) {
+  const stats = await page.evaluate(() => window.__wasmStats);
+  assert.equal(stats.bytesInstantiates, 0, `${label}: never recompile site.wasm via WebAssembly.instantiate(bytes)`);
+  assert.equal(stats.compiles, 1, `${label}: compile site.wasm exactly once per page load`);
+  assert.ok(stats.moduleInstantiates >= minInstantiates, `${label}: reused compiled Module (${stats.moduleInstantiates} >= ${minInstantiates})`);
+}
+
 async function checkSpinners({ page, website, api, failures }) {
+  await page.addInitScript(() => {
+    const stats = { compiles: 0, bytesInstantiates: 0, moduleInstantiates: 0 };
+    window.__wasmStats = stats;
+    const origCompile = WebAssembly.compile.bind(WebAssembly);
+    WebAssembly.compile = (...args) => { stats.compiles++; return origCompile(...args); };
+    if (WebAssembly.compileStreaming) {
+      const origStream = WebAssembly.compileStreaming.bind(WebAssembly);
+      WebAssembly.compileStreaming = (...args) => { stats.compiles++; return origStream(...args); };
+    }
+    const origInst = WebAssembly.instantiate.bind(WebAssembly);
+    WebAssembly.instantiate = (target, ...rest) => {
+      if (target instanceof WebAssembly.Module) stats.moduleInstantiates++;
+      else { stats.compiles++; stats.bytesInstantiates++; }
+      return origInst(target, ...rest);
+    };
+  });
   const headers = { 'access-control-allow-origin': website, 'access-control-allow-credentials': 'true' };
   const problemReply = (code, status) => () => ({ status, contentType: 'application/problem+json', body: JSON.stringify({ code, status }) });
   const routeGated = async (url, replyFn) => {
@@ -69,6 +92,7 @@ async function checkSpinners({ page, website, api, failures }) {
     await page.getByText(settledText, { exact: true }).waitFor();
     assert.equal(await page.locator('#catalog-status progress.prose-spinner').count(), 0);
     assert.equal(await page.locator('#catalog-status').getAttribute('aria-busy'), null);
+    await assertCompiledOnce(page, 3, `catalog ${path} ${reply.status}`);
   }
 
   // 2. Sign-in session probe spinner + passkey button spinner
@@ -117,6 +141,7 @@ async function checkSpinners({ page, website, api, failures }) {
   invitationsGate.release();
   await page.getByText('No pending invitations.', { exact: true }).waitFor();
   assert.equal(await page.locator('#invitation-list progress.prose-spinner').count(), 0);
+  await assertCompiledOnce(page, 4, 'console /publishers/mine/');
   await assertButtonFlow(page.locator('.prose-desktop-nav [data-nav-sign-out]'), 'nav sign-out', logoutGate,
     () => page.waitForFunction(() => !document.querySelector('.prose-desktop-nav [data-nav-sign-out] progress.prose-spinner')));
 
@@ -143,6 +168,7 @@ async function checkSpinners({ page, website, api, failures }) {
   branchesGate.release();
   await page.getByLabel('Release branch').waitFor();
   assert.equal(await page.locator('#branch-fields progress.prose-spinner').count(), 0);
+  await assertCompiledOnce(page, 7, '404 console /packages/@acme/lib/settings/');
 
   assert.deepEqual(failures, []);
   await page.close();
