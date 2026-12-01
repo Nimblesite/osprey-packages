@@ -62,10 +62,17 @@ module Ownership {
         && answers("SELECT role || ' ' || state FROM registry.memberships WHERE organization_id = '${org}' AND principal_id = '${eveId}'", "custodian active")
         && answers("SELECT m.principal_id::text FROM registry.packages p JOIN registry.memberships m ON m.id = p.admin_membership_id WHERE p.id = '${pkg}'", eveId)
         && collector("registry.can_submit_version('${eveId}', '${pkg}')") == "t"
-        && ownerSays("registry.found_organization('${eveId}', 'wren', 'Again')") == ""
-        && ownerSays("registry.found_package('${eveId}', '${org}', 'json')") == ""
+        && ownerSays("registry.found_organization('${eveId}', 'wren', 'Again')") == org
+        && ownerSays("registry.found_package('${eveId}', '${org}', 'json')") == pkg
+        && answers("SELECT display_name || ' ' || count(*) OVER () FROM registry.organizations WHERE handle = 'wren'", "Wren Tools 1")
         && ownerSays("registry.found_package(gen_random_uuid(), '${org}', 'graphics')") == ""
     }
+
+    /// Founding is idempotent for the custodian alone: another person never takes an existing handle or package.
+    fn foundingHeld(adaId, eveId) = ownerSays("registry.found_organization('${adaId}', 'wren', 'Hijack')") == ""
+    && ownerSays("registry.found_organization('${eveId}', 'atlas', 'Hijack')") == ""
+    && ownerSays("registry.found_package('${eveId}', (SELECT id FROM registry.organizations WHERE handle = 'atlas'), 'net')") == ""
+    && answers("SELECT count(*) FROM registry.memberships m JOIN registry.organizations o ON o.id = m.organization_id WHERE o.handle IN ('wren', 'atlas')", "2")
 
     /// No unknown person and no session may found anything.
     fn foundingRefused(ada, eveId) = ownerSays("registry.found_organization(gen_random_uuid(), 'nobody', 'Nobody')") == ""
@@ -90,7 +97,7 @@ module Ownership {
         let anonymous = asSession(ada { digest: cookie("9") }, "registry.create_organization('ghost', 'Ghost')") == "" && answers("SELECT count(*) FROM registry.organizations WHERE handle = 'ghost'", "0")
         checkAll("a registered person owns a new organization and package", [ada.digest != "", eve.digest != "", Bytes::canonicalUuid(org), custodian, takenHandle,
                 strangerPackage, Bytes::canonicalUuid(pkg), admin, publisher, notPublisher, takenName, anonymous])
-        checkAll("the owner founds a publisher and packages for a signed-in person [PACKAGE-OWNERSHIP-RLS]", [founded(eveId), foundingRefused(ada, eveId)])
+        checkAll("the owner founds a publisher and packages for a signed-in person [PACKAGE-OWNERSHIP-RLS]", [founded(eveId), foundingHeld(adaId, eveId), foundingRefused(ada, eveId)])
         checkAll("ownership scenario cleanup", [owner(cleanup).status == 0])
     }
 }
