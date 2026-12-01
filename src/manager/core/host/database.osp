@@ -82,20 +82,30 @@ module Database {
     else { Error { message: failure } }
 
     /// psql's class for a failed run: it never connected (nothing ran), the session dropped, or the script stopped.
-    export fn failureClass(result) = if result.status == 2 && contains(result.stderr, "psql: error: connection to server") { "unopened" }
+    export fn failureClass(result) = if result.status == 2 && startsWith(result.stderr, "psql: error:") { "unopened" }
     else if result.status == 2 { "lost" } else { "script" }
 
-    /// A failure's class goes to the log, never its text, which can carry SQL or row data.
+    let logLimit = 160
+
+    /// A failure's log line: its class and, for a connection failure, psql's first line, bounded and printable.
+    /// A script's text can carry SQL or row data, so it is never logged.
+    export fn failureLine(result) = {
+        let failure = failureClass(result)
+        let head = "database: " + failure + " exit " + toString(result.status)
+        if failure == "script" { head } else { head + ": " + Bytes::printable(take(listGet(split(result.stderr, "\n") ?: [], 0) ?: "", logLimit)) }
+    }
+
     fn reported(result) = {
-        print("database: " + failureClass(result) + " exit " + toString(result.status))
+        print(failureLine(result))
         result
     }
     fn logged(result) = if result.status == 0 { result } else { reported(result) }
 
-    /// One psql run; a connection that never opened ran nothing, so it is retried once.
+    /// One psql run, retried once when the connection failed. A transaction whose COMMIT was lost fails
+    /// closed on its retry (a one-time claim is already spent); a script error is final at once.
     fn executed(config, source) = {
         let first = logged(perform Host::Process.run(command(config, source)))
-        let result = if failureClass(first) == "unopened" { logged(perform Host::Process.run(command(config, source))) } else { first }
+        let result = if first.status == 2 { logged(perform Host::Process.run(command(config, source))) } else { first }
         completed(result, "database.transaction-failed")
     }
 
