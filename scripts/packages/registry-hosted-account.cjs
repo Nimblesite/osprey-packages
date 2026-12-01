@@ -1,6 +1,6 @@
 // Browser acceptance for the packaged hosted account page [PACKAGE-HOSTED-ROUTES-CATALOG].
 const assert = require('node:assert/strict');
-const { withHostedPage, open, follow, browseFrom, clickAwaiting, linkCount, linksOf, downloadedJson, fitsViewport, versionOf } = require('./registry-browser-fixture.cjs');
+const { withHostedPage, open, follow, browseFrom, linkCount, linksOf, downloadedJson, fitsViewport, versionOf } = require('./registry-browser-fixture.cjs');
 const { checkHostedPasskey } = require('./registry-hosted-passkey.cjs');
 const { checkHostedCatalog } = require('./registry-hosted-catalog.cjs');
 const { checkHostedRelease } = require('./registry-hosted-release.cjs');
@@ -134,6 +134,8 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
     const json = answer === 'out' ? {authenticated:false} : {authenticated:code === 200,csrfToken};
     await page.route(api + '/v1/auth/session', route => route.fulfill({status:answer === 'out' ? 200 : code,headers,json}));
     await page.goto(website + '/packages/mine/');
+    // Signed out, the console has no sign-in controls of its own: it sends the browser to /signin/.
+    if (code === 401) await page.waitForURL(website + '/signin/');
     const osprey = page.locator('footer.prose-footer').getByRole('link', { name: 'A package registry for the Osprey language' });
     assert.equal(await osprey.getAttribute('href'), 'https://www.ospreylang.dev/');
     const mark = await osprey.locator('img').getAttribute('src');
@@ -146,10 +148,11 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
     if (code === 401) {
       await login.waitFor();
       assert.equal(await login.getAttribute('href'), api + '/v1/auth/github/start');
+      assert.equal(await page.evaluate(() => sessionStorage.getItem('registry-return')), '/packages/mine/');
     } else {
       await panel.getByText(code === 503 ? /could not verify/ : /Signed in/).waitFor();
-      // A failed probe keeps sign-in offered; only a live session takes it away.
-      assert.equal(await login.isVisible(), code === 503);
+      assert.equal(new URL(page.url()).pathname, '/packages/mine/');
+      assert.equal(await login.count(), 0, 'the console never offers sign-in buttons of its own');
     }
     if (code === 200) {
       // [PACKAGE-HOSTED-ROUTES-CONSOLE-PACKAGES] With no publisher, Publish a package starts at publisher creation.
@@ -159,12 +162,11 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
       const logout = panel.getByRole('button', {name:'Sign out'});
       await logout.click();
       await panel.getByText('Could not sign out. Try again.').waitFor();
-      assert.equal(await login.isVisible(), false);
-      await clickAwaiting(logout, panel, 'Signed out.');
-      await login.waitFor();
-      assert.equal(await logout.count(), 0);
+      assert.equal(new URL(page.url()).pathname, '/packages/mine/', 'a failed sign-out stays put');
+      await logout.click();
+      // Signing out leaves the console for the home page; nothing re-offers sign-in in place.
+      await page.waitForURL(website + '/');
       assert.equal(signOutRequests, 2);
-      assert.equal(await workspace.isVisible(), false, 'signing out closes the console');
     }
     if (answer === 'out') {
       // A page without an account panel drops a remembered session the probe reports as ended.

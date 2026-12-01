@@ -165,6 +165,7 @@ async function invite(page, login, answer) {
 // that is not a console page is dropped [PACKAGE-HOSTED-ROUTES-CONSOLE-PACKAGES].
 async function signInJourney(page, state, website, session) {
   await page.goto(website + '/packages/mine/');
+  await page.waitForURL(website + '/signin/');
   await page.evaluate(() => sessionStorage.setItem('registry-return', '//evil.example/'));
   session.value = 200;
   await open(page, website, '/packages/mine/', 'Your packages');
@@ -172,6 +173,8 @@ async function signInJourney(page, state, website, session) {
   assert.equal(await page.evaluate(() => sessionStorage.getItem('registry-return')), null);
   session.value = 401;
   await page.goto(website + '/publishers/new/?next=package');
+  await page.waitForURL(website + '/signin/');
+  assert.equal(await page.evaluate(() => sessionStorage.getItem('registry-return')), '/publishers/new/?next=package');
   await page.getByRole('link', {name:'Sign in with GitHub', exact:true}).click();
   await page.waitForURL(website + '/publishers/new/?next=package');
   await page.getByLabel('Handle', {exact:true}).waitFor();
@@ -409,6 +412,7 @@ const checkHostedRelease = browser => withHostedPage(browser, async ({page, webs
   const session = {value:401};
   await routeApi(page, api, website, state, session);
   await page.goto(website + '/packages/mine/');
+  await page.waitForURL(website + '/signin/');
   await page.getByRole('link', {name:'Sign in with GitHub', exact:true}).waitFor();
   assert.equal(await page.locator('[data-console-workspace]').isVisible(), false);
   await signInJourney(page, state, website, session);
