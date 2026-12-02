@@ -285,8 +285,19 @@ function bindConsole(parts) {
     const marker = target.querySelector('[data-console-publisher]');
     if (marker) localStorage.setItem('registry-publisher', marker.dataset.consolePublisher);
     if (next) { location.assign(next); return true; }
-    if (fragment) loadWithin(target);
+    if (fragment) { loadWithin(target); restoreSaved(target); }
     return false;
+  }
+  // The package editor keeps what is saved: reselect the linked repository, then its branch.
+  function restoreSaved(target) {
+    const form = target.closest('form[data-saved-repository]');
+    if (!form) return;
+    const chosen = (select, value) => select && [...select.options].some(option => option.value === value) && ((select.value = value), true);
+    const repository = target.querySelector('#repository-candidate');
+    if (repository && !repository.value && chosen(repository, form.dataset.savedRepository)) {
+      call(repository, repository.dataset.consoleLoad).catch(error => showError(repository, error.message));
+    }
+    chosen(target.querySelector('#repository-branch'), form.dataset.savedBranch);
   }
   function loadWithin(root) {
     for (const loader of root.querySelectorAll('[data-console-load]:not(select)')) {
