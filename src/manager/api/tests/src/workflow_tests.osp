@@ -1,0 +1,133 @@
+namespace registry_api_tests;
+import registry::Bytes
+import registry::Der
+import registry_api::WorkflowClaims
+import registry_api::WorkflowSignature
+
+/// Workflow release signatures [PACKAGE-HOSTED-PUBLISH-CI-SIGNATURE] against the throwaway Fulcio-style PKI
+/// that `scripts/packages/sigstore-fixture.sh` regenerates into `target/sigstore-fixture` before this suite:
+/// the DER reader, every claim a grant pins, and the chain, validity and signature checks.
+module WorkflowTests {
+    let dir = "target/sigstore-fixture/"
+    let commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let mainRef = "refs/heads/main"
+    let repositoryRefused = "ci.repository"
+    let tagPattern = "refs/tags/v*"
+    /// 2026-12-01 00:01:00 UTC: one minute into every fixture leaf's ten-minute validity.
+    let loggedAt = 1796083260
+
+    fn hexFile(name) = Bytes::fromHex(trim(readFile(dir + name) ?: ""))
+
+    fn leaf(name) = hexFile("leaf-${name}.hex")
+
+    fn code(result) = match result {
+        Success => ""
+        Error { message } => message
+    }
+
+    fn grant() = WorkflowClaims::Grant { repositoryId: "4242", fullName: "acme/net", workflowPath: ".github/workflows/release.yml", ref: mainRef }
+
+    fn claim(name, id) = Der::textExtension(leaf(name), "2b0601040183bf3001" + id) ?: ""
+
+    fn derReads() = checkAll("DER: the good leaf's Fulcio claims read back exactly", [
+            length(leaf("good")) > 500,
+            claim("good", WorkflowClaims::issuerClaim) == WorkflowClaims::githubIssuer,
+            claim("good", WorkflowClaims::signerClaim) == "https://github.com/acme/net/.github/workflows/release.yml@refs/heads/main",
+            claim("good", WorkflowClaims::digestClaim) == commit, claim("good", WorkflowClaims::refClaim) == mainRef,
+            claim("good", WorkflowClaims::repositoryClaim) == "4242", claim("good", WorkflowClaims::triggerClaim) == "push",
+            claim("good", "0c") == "https://github.com/acme/net",
+            code(Der::textExtension(leaf("good"), "2b0601040183bf300163")) == Der::missing
+    ])
+
+    /// [PACKAGE-HOSTED-PUBLISH-CI-SIGNATURE]: a certificate whose bytes are cut, padded or re-lengthed never yields a claim.
+    fn derRefuses() = {
+        let good = leaf("good")
+        let mangled = [
+            Bytes::slice(good, 0, length(good) - 1), listAppend(good, 0), [], [48], [48, 128], [48, 129, 5, 1, 2, 3, 4, 5],
+            [48, 132, 0, 0, 0, 1, 0], [48, 130, 0, 3, 1, 2, 3], listConcat([48, 2], [5, 0]), listPrepend(good, 0),
+            listConcat([4, 2], Bytes::slice(good, 2, length(good) - 2))
+        ]
+        checkAll("DER: truncated, padded, indefinite, non-minimal, wrong-tag and empty input are malformed", [
+                isEmpty(filterList(mangled, fn(bytes) => code(Der::extensions(bytes)) != Der::malformed)),
+                code(Der::utf8Text([12, 3, 97, 98])) == Der::malformed, code(Der::utf8Text([19, 1, 97])) == Der::malformed,
+                (Der::utf8Text([12, 2, 104, 105]) ?: "") == "hi", code(Der::utf8Text([12, 0])) == Der::malformed
+        ])
+    }
+
+    /// Each fixture leaf changes exactly one claim from `good`; the grant refuses it with that claim's code.
+    fn claimPermutations() = {
+        let cases = [["good", ""], ["issuer", "ci.issuer"], ["signer", "ci.workflow"], ["repoid", repositoryRefused], ["ref", "ci.ref"],
+            ["digest", "ci.commit"], ["trigger", "ci.trigger"], ["expired", ""], ["foreign", ""]]
+        let expected = join(mapList(cases, fn(c) => (listGet(c, 0) ?: "") + "=" + (listGet(c, 1) ?: "")), "|")
+        let actual = join(mapList(cases, fn(c) => (listGet(c, 0) ?: "") + "=" + code(WorkflowClaims::check(leaf(listGet(c, 0) ?: ""), grant(), commit))), "|")
+        check("claims: each leaf is refused for exactly the claim it changes", expected, actual)
+    }
+
+    /// The same good certificate against grants that differ from it in one field.
+    fn grantPermutations() = {
+        let good = leaf("good")
+        let base = grant()
+        let refused = fn(g, wanted) => code(WorkflowClaims::check(good, g, commit)) == wanted
+        checkAll("claims: a grant for another repository, name, workflow, ref or commit refuses the good certificate", [
+                (WorkflowClaims::check(good, base, commit) ?: "") == mainRef,
+                refused(base { repositoryId: "4243" }, repositoryRefused), refused(base { repositoryId: "" }, repositoryRefused),
+                refused(base { fullName: "acme/other" }, "ci.workflow"), refused(base { fullName: "evil/net" }, "ci.workflow"),
+                refused(base { workflowPath: ".github/workflows/other.yml" }, "ci.workflow"),
+                refused(base { workflowPath: "release.yml" }, "ci.workflow"),
+                refused(base { ref: "refs/heads/dev" }, "ci.ref"), refused(base { ref: "refs/heads/*" }, "ci.ref"),
+                refused(base { ref: tagPattern }, "ci.ref"), refused(base { ref: "" }, "ci.ref"),
+                code(WorkflowClaims::check(good, base, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")) == "ci.commit",
+                code(WorkflowClaims::check(good, base, "")) == "ci.commit"
+        ])
+    }
+
+    /// [PACKAGE-HOSTED-PUBLISH-CI-GRANT]: a grant names one exact ref, or a `refs/tags/` prefix ending in `*`.
+    fn refPermutations() = {
+        let allowed = [[mainRef, mainRef], [tagPattern, "refs/tags/v1.0.0"], ["refs/tags/*", "refs/tags/x"],
+            ["refs/tags/release-*", "refs/tags/release-2026"]]
+        let refused = [[mainRef, "refs/heads/mainline"], [mainRef, "refs/heads/ma"], ["refs/heads/*", "refs/heads/dev"],
+            [tagPattern, "refs/tags/v"], [tagPattern, "refs/heads/v1"], [tagPattern, "refs/tags/x1"], ["*", mainRef],
+            ["refs/*", "refs/tags/v1"], ["", ""], [mainRef, ""], ["refs/tags/v1", "refs/tags/v1.0"]]
+        let admits = fn(pair) => WorkflowClaims::refAllowed(listGet(pair, 0) ?: "", listGet(pair, 1) ?: "")
+        checkAll("refs: exact refs and tag prefixes admit only what they name", [
+                length(filterList(allowed, admits)) == length(allowed), isEmpty(filterList(refused, admits))
+        ])
+    }
+
+    fn trust() = WorkflowSignature::Trust { root: dir + "root.pem", intermediate: dir + "intermediate.pem" }
+
+    fn verified(name, at, sig, message) = code(WorkflowSignature::verify(trust(), leaf(name), at, sig, message))
+
+    /// The chain at the logged time, then the signature over the exact payload.
+    fn signaturePermutations() = {
+        let sig = hexFile("payload.good.sig.hex")
+        let payload = Bytes::ofString(readFile(dir + "payload.bin") ?: "")
+        let tampered = Bytes::ofString(readFile(dir + "payload.tampered.bin") ?: "")
+        let foreignTrust = WorkflowSignature::Trust { root: dir + "foreign-root.pem", intermediate: dir + "intermediate.pem" }
+        checkAll("signature: only the good leaf, chained at its logged time, over the exact payload verifies", [
+                verified("good", loggedAt, sig, payload) == "",
+                verified("good", loggedAt + 540, sig, payload) == "",
+                verified("good", loggedAt - 120, sig, payload) == WorkflowSignature::chainRefused,
+                verified("good", loggedAt + 600, sig, payload) == WorkflowSignature::chainRefused,
+                verified("expired", loggedAt, sig, payload) == WorkflowSignature::chainRefused,
+                verified("foreign", loggedAt, sig, payload) == WorkflowSignature::chainRefused,
+                code(WorkflowSignature::verify(foreignTrust, leaf("good"), loggedAt, sig, payload)) == WorkflowSignature::chainRefused,
+                verified("good", loggedAt, sig, tampered) == WorkflowSignature::signatureRefused,
+                verified("good", loggedAt, sig, []) == WorkflowSignature::signatureRefused,
+                verified("issuer", loggedAt, sig, payload) == WorkflowSignature::signatureRefused,
+                verified("good", loggedAt, Bytes::slice(sig, 0, length(sig) - 1), payload) == WorkflowSignature::signatureRefused,
+                verified("good", loggedAt, [], payload) == WorkflowSignature::signatureRefused,
+                verified("good", 0, sig, payload) == WorkflowSignature::signatureRefused,
+                code(WorkflowSignature::verify(trust(), [], loggedAt, sig, payload)) == WorkflowSignature::signatureRefused
+        ])
+    }
+
+    export fn run() = {
+        test("workflow: DER reads Fulcio claims", derReads)
+        test("workflow: DER refuses malformed certificates", derRefuses)
+        test("workflow: each claim mismatch is refused", claimPermutations)
+        test("workflow: grants pin repository, workflow, ref and commit", grantPermutations)
+        test("workflow: ref grants", refPermutations)
+        test("workflow: chain, validity and signature", signaturePermutations)
+    }
+}

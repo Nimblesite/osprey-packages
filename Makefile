@@ -137,6 +137,7 @@ _test_cli:
 	$(MAKE) _package-hashing
 _test_api:
 	$(if $(REGISTRY_COVERAGE),mkdir -p $(REGISTRY_COVERAGE))
+	scripts/packages/sigstore-fixture.sh target/sigstore-fixture >/dev/null
 	$(OSPREY) test src/manager/api/tests --memory=$(API_MEMORY) $(call registry_coverage,api-tests)
 _test_web:
 	$(if $(REGISTRY_COVERAGE),mkdir -p $(REGISTRY_COVERAGE))
