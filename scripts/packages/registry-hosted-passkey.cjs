@@ -173,7 +173,8 @@ async function assertSignedIn(page, state, website, credentialId) {
   const {passkey, github} = actions(page);
   const attempts = state.verified.length;
   await passkey.click();
-  await page.waitForURL(website + '/packages/mine/');
+  await page.waitForURL(url => url.origin === website && url.pathname !== '/signin/');
+  await page.waitForLoadState('networkidle');
   await page.locator('.prose-desktop-nav [data-nav-sign-out]').waitFor({state:'visible'});
   assert.equal(state.verified.length, attempts + 1);
   const {challenge, credential} = state.verified.at(-1);
