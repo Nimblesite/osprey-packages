@@ -61,7 +61,8 @@ module HostedRepositories {
         let listed = Json::member("repositories", Json::arr(mapList(items, candidateJson)))
         serialized(Json::obj(if install == "" { [listed] } else { [Json::strMember("installUrl", install), listed] }))
     }
-    fn branchList(items) = serialized(Json::obj([Json::member("branches", Json::arr(mapList(items, Json::str)))]))
+    /// The branches, and the repository's default so the picker preselects it rather than the first by name [PACKAGE-HOSTED-ROUTES-CONSOLE-PACKAGES].
+    fn branchList(defaultBranch, items) = serialized(Json::obj([Json::member("branches", Json::arr(mapList(items, Json::str))), Json::strMember("defaultBranch", defaultBranch)]))
 
     fn resolutionJson(r: Resolution) = serialized(Json::obj([
                 Json::strMember("commit", r.commit), Json::strMember("message", r.message),
@@ -158,9 +159,10 @@ module HostedRepositories {
     andThen(operations.repositoryAdmin(token, owner, package), fn(github) =>
         andThen(perform Gateway.candidates(github), fn(items) => branchesAllowed(repository, items)))
 
-    fn branchesAllowed(repository, items) = if listContains(mapList(items, fn(c: Candidate) => c.id), repository) {
-        andThen(perform Gateway.branches(repository), branchList)
-    } else { Error { message: unknownRepository } }
+    fn branchesAllowed(repository, items) = match listGet(filterList(items, fn(c: Candidate) => c.id == repository), 0) {
+        Success { value } => andThen(perform Gateway.branches(repository), fn(names) => branchList(value.defaultBranch, names))
+        Error => Error { message: unknownRepository }
+    }
 
     fn sourceFor(token, package, owner, action, operations: HostedReview::Operations) = {
         let ref = drop(action, byteLength(resolutionsAction))

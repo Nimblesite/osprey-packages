@@ -20,6 +20,7 @@ module RepositoryTests {
     let candidateMissing = "candidate-missing"
     let candidateMixed = "candidate-mixed"
     let candidateShape = "candidate-shape"
+    let unprocessable = "unprocessable"
     let candidateServer = "candidate-server"
     let sourceOutage = "source-outage"
     let stamp = "2026-11-29T10:00:00Z"
@@ -55,7 +56,7 @@ module RepositoryTests {
     fn sourceRead(path, variant) = if path == "${repoPath}/compare/${ForgeTests::commit}...main" { Fixture::ok("{\"status\":\"${if variant == "identical" { "identical" } else { "ahead" }}\"}") }
     else { match lookup(fixedAnswers(), path) {
             Success { value } => Fixture::ok(value)
-            Error => Fixture::status(if variant == "server" { 500 } else if variant == "unprocessable" { 422 } else { 404 })
+            Error => Fixture::status(if variant == "server" { 500 } else if variant == unprocessable { 422 } else { 404 })
         } }
 
     fn fullRepositories(page) = "{\"total_count\":1001,\"repositories\":["
@@ -132,8 +133,8 @@ module RepositoryTests {
                 resolutionCodes([
                         { variant: "", kind: "tag", name: "v2" }, { variant: "", kind: "tag", name: "v3" }, { variant: "", kind: "tag", name: "missing" },
                         { variant: "server", kind: "tag", name: "missing" }, { variant: "outage", kind: "tag", name: "v1" },
-                        { variant: "unprocessable", kind: "commit", name: "aa9ed45bd54cecc654e8e93549da87ec4fc810ed" },
-                        { variant: "unprocessable", kind: "tag", name: "missing" }, { variant: "unprocessable", kind: "branch", name: "gone" }
+                        { variant: unprocessable, kind: "commit", name: "aa9ed45bd54cecc654e8e93549da87ec4fc810ed" },
+                        { variant: unprocessable, kind: "tag", name: "missing" }, { variant: unprocessable, kind: "branch", name: "gone" }
                 ]) |> structuralEquals([HostedRepositories::outsideBranch, HostedRepositories::outsideBranch, HostedRepositories::unknownSource,
                         ForgeGithub::unavailable, ForgeGithub::unavailable,
                         HostedRepositories::unknownSource, HostedRepositories::unknownSource, HostedRepositories::unknownSource])
@@ -170,8 +171,8 @@ module RepositoryTests {
         ])
     }
 
-    /// The fixture installation's public `atlas/{name}` repository on `main`: 4242 for net, 5252 otherwise.
-    fn listed(name) = HostedRepositories::Candidate { id: if name == "net" { "4242" } else { "5252" }, fullName: "atlas/${name}", defaultBranch: "main", private: false }
+    /// The fixture installation's public `atlas/{name}` repository: 4242 for net, defaulting to `release/v1` (not its first branch), 5252 on `main` otherwise.
+    fn listed(name) = HostedRepositories::Candidate { id: if name == "net" { "4242" } else { "5252" }, fullName: "atlas/${name}", defaultBranch: if name == "net" { "release/v1" } else { "main" }, private: false }
 
     export fn fakeGateway(variant) = handler HostedRepositories::Gateway {
         candidates account => Success { value: if variant == "empty" || account != ReviewHttpTests::github { [] } else { mapList(["net", "web"], listed) } }
@@ -253,14 +254,14 @@ module RepositoryTests {
     fn routes() = {
         let listed = body(route("", candidatesPath))
         let resolved = body(route("", root + "/source-resolutions?ref=tag:v1"))
-        let repositoriesJson = "\"repositories\":[{\"defaultBranch\":\"main\",\"fullName\":\"atlas/net\",\"id\":\"4242\",\"private\":false},{\"defaultBranch\":\"main\",\"fullName\":\"atlas/web\",\"id\":\"5252\",\"private\":false}]}"
+        let repositoriesJson = "\"repositories\":[{\"defaultBranch\":\"release/v1\",\"fullName\":\"atlas/net\",\"id\":\"4242\",\"private\":false},{\"defaultBranch\":\"main\",\"fullName\":\"atlas/web\",\"id\":\"5252\",\"private\":false}]}"
         let candidatesJson = "{\"installUrl\":\"${installUrl}\"," + repositoriesJson
         check("scoped candidate response", candidatesJson, listed)
         check("scoped source response", sourceJson, resolved)
         checkAll("routes expose only scoped installation data and exact source fields", [
                 listed == candidatesJson,
                 body(route("no-app", candidatesPath)) == "{" + repositoriesJson,
-                body(route("", branchesPath)) == "{\"branches\":[\"main\",\"release/v1\"]}",
+                body(route("", branchesPath)) == "{\"branches\":[\"main\",\"release/v1\"],\"defaultBranch\":\"release/v1\"}",
                 routedCodes([
                         { variant: "", path: root + "/repository-candidates/9999/branches" }, { variant: "empty", path: branchesPath },
                         { variant: "", path: root + "/source-resolutions?ref=tag:v2" }, { variant: "", path: root + "/source-resolutions?ref=tag:missing" }
