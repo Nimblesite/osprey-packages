@@ -170,11 +170,11 @@ async function assertFailsClosed(page, state, before) {
 }
 
 async function assertSignedIn(page, state, website, credentialId) {
-  const {panel, passkey, github} = actions(page);
+  const {passkey, github} = actions(page);
   const attempts = state.verified.length;
   await passkey.click();
   await page.waitForURL(website + '/packages/mine/');
-  await panel.getByText('Signed in. Publication requires a package grant and signature.').waitFor();
+  await page.locator('.prose-desktop-nav [data-nav-sign-out]').waitFor({state:'visible'});
   assert.equal(state.verified.length, attempts + 1);
   const {challenge, credential} = state.verified.at(-1);
   assert.equal(credential.type, 'public-key');
@@ -184,7 +184,8 @@ async function assertSignedIn(page, state, website, credentialId) {
   assertClientData(credential, 'webauthn.get', challenge, website);
   assert.equal(await passkey.isVisible(), false);
   assert.equal(await github.isVisible(), false);
-  assert.equal(await panel.getByRole('button', {name:'Sign out'}).isVisible(), true);
+  assert.equal(await page.getByRole('button', {name:'Sign out'}).count(), 1, 'exactly one Sign out button, in the nav (#43)');
+  assert.equal(await page.getByText('Signed in. Publication requires a package grant and signature.').count(), 0, 'no status banner under nav (#43)');
 }
 
 async function checkPasskeySignIn({page, website, api, failures}) {

@@ -28,7 +28,7 @@ function signedOut(parts) {
   report(parts, false);
   parts.csrfToken = '';
   parts.console?.close();
-  parts.signOut.hidden = true;
+  if (parts.signOut) parts.signOut.hidden = true;
   if (!parts.login) {
     sessionStorage.setItem(returnKey, location.pathname + location.search);
     location.replace('/signin/');
@@ -43,8 +43,9 @@ function signedIn(parts, csrfToken, identity = '') {
     location.replace('/packages/mine/');
     return;
   }
-  setStatusLoading(parts.status, parts.panel.dataset.active, false);
-  parts.signOut.hidden = false;
+  setStatusLoading(parts.status, '', false);
+  parts.panel.hidden = true;
+  if (parts.signOut) parts.signOut.hidden = true;
   parts.csrfToken = csrfToken;
   void parts.console?.open();
 }
@@ -78,7 +79,16 @@ function bindPasskey(parts) {
 }
 
 function bindLogout(parts) {
-  parts.signOut.addEventListener('click', async () => {
+  if (!parts.login) {
+    document.addEventListener('registry-session', event => {
+      if (event.detail?.signedIn === false && parts.csrfToken) {
+        parts.csrfToken = '';
+        parts.console?.close();
+        location.replace('/');
+      }
+    });
+  }
+  parts.signOut?.addEventListener('click', async () => {
     setControlBusy(parts.signOut, true);
     try {
       const response = await accountRequest(parts.panel.dataset.logoutUrl, {
@@ -104,7 +114,11 @@ function bindLogout(parts) {
 
 async function showSession(parts) {
   parts.panel.setAttribute('aria-busy', 'true');
-  setStatusLoading(parts.status, parts.panel.dataset.checking ?? 'Checking session…', true);
+  if (parts.login) {
+    setStatusLoading(parts.status, parts.panel.dataset.checking ?? 'Checking session…', true);
+  } else {
+    parts.panel.hidden = true;
+  }
   try {
     const response = await accountRequest(parts.panel.dataset.sessionUrl);
     if (response.status !== 200 && response.status !== 401) throw Error('Session unavailable');
@@ -118,6 +132,8 @@ async function showSession(parts) {
     if (session.authenticated !== true || !/^sha256:[0-9a-f]{64}$/.test(session.csrfToken)) throw Error('Invalid session');
     signedIn(parts, session.csrfToken, session.githubLogin ?? session.identity ?? '');
   } catch {
+    parts.panel.hidden = false;
+    parts.console?.close();
     setStatusLoading(parts.status, parts.panel.dataset.error, false);
     offer(parts, true);
   } finally {
@@ -199,7 +215,7 @@ function bindConsole(parts) {
     const target = targetOf(element);
     const label = loadLabels[action] ?? 'Loading…';
     const note = document.createElement('p');
-    note.className = 'prose-loading';
+    note.className = action === 'account' ? 'prose-loading console-loading' : 'prose-loading';
     note.setAttribute('role', 'status');
     note.append(spinner(), document.createTextNode(label));
     target.setAttribute('aria-busy', 'true');
