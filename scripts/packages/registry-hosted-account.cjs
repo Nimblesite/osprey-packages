@@ -149,8 +149,11 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
       await login.waitFor();
       assert.equal(await login.getAttribute('href'), api + '/v1/auth/github/start');
       assert.equal(await page.evaluate(() => sessionStorage.getItem('registry-return')), '/packages/mine/');
+    } else if (code === 503) {
+      await panel.getByText(/could not verify/).waitFor();
+      assert.equal(new URL(page.url()).pathname, '/packages/mine/');
+      assert.equal(await login.count(), 0, 'the console never offers sign-in buttons of its own');
     } else {
-      await panel.getByText(code === 503 ? /could not verify/ : /Signed in/).waitFor();
       assert.equal(new URL(page.url()).pathname, '/packages/mine/');
       assert.equal(await login.count(), 0, 'the console never offers sign-in buttons of its own');
     }
@@ -158,10 +161,12 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
       // [PACKAGE-HOSTED-ROUTES-CONSOLE-PACKAGES] With no publisher, Publish a package starts at publisher creation.
       const workspace = page.locator('[data-console-workspace]');
       await workspace.getByRole('heading', {name:'Your packages', level:1}).waitFor();
+      assert.equal(await page.getByText('Signed in. Publication requires a package grant and signature.').count(), 0, 'no status banner above console content (#43)');
+      assert.equal(await page.getByRole('button', {name:'Sign out'}).count(), 1, 'exactly one Sign out button, in the nav (#43)');
       assert.equal(await workspace.getByRole('link', {name:'Publish a package'}).getAttribute('href'), '/publishers/new/?next=package');
-      const logout = panel.getByRole('button', {name:'Sign out'});
+      const logout = page.locator('.prose-desktop-nav [data-nav-sign-out]');
       await logout.click();
-      await panel.getByText('Could not sign out. Try again.').waitFor();
+      await page.waitForFunction(() => !document.querySelector('.prose-desktop-nav [data-nav-sign-out] progress.prose-spinner'));
       assert.equal(new URL(page.url()).pathname, '/packages/mine/', 'a failed sign-out stays put');
       await logout.click();
       // Signing out leaves the console for the home page; nothing re-offers sign-in in place.

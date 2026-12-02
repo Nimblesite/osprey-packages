@@ -122,18 +122,37 @@ async function checkSpinners({ page, website, api, failures }) {
   assert.equal(await ghLink.getAttribute('aria-busy'), 'true');
   await page.unroute(api + '/v1/auth/github/start');
 
-  // 4. Signed-in console loaders + header Sign out spinner
+  // 4. Signed-in /packages/mine/ loading spinner (#42), single Sign out (#43), modest heading (#45), and console loaders
   signedIn = true;
   sessionGate = gate();
   sessionGate.release();
-  const accountGate = await routeGated(api + '/v1/account', () => ({
-    json: {
-      organizations: [{ id: orgId, handle: 'acme', name: 'Acme', description: '' }],
-      packages: [{ id: pkgId, organizationId: orgId, key: '@acme/lib', epoch: 1, nextOrdinal: 1, bound: false, subdirectory: '' }],
-    },
-  }));
+  let accountGate = gate();
+  await page.route(api + '/v1/account', async route => {
+    await accountGate.wait;
+    await route.fulfill({
+      headers,
+      json: {
+        organizations: [{ id: orgId, handle: 'acme', name: 'Acme', description: '' }],
+        packages: [{ id: pkgId, organizationId: orgId, key: '@acme/lib', epoch: 1, nextOrdinal: 1, bound: false, subdirectory: '' }],
+      },
+    });
+  });
   const invitationsGate = await routeGated(api + '/v1/invitations', () => ({ json: { invitations: [] } }));
   const logoutGate = await routeGated(api + '/v1/auth/logout', () => ({ status: 503, json: { code: 'registry.not-ready', status: 503 } }));
+  const packagesNav = page.goto(website + '/packages/mine/', { waitUntil: 'domcontentloaded' });
+  await assertVisibleSpinner(page.locator('#console-root'), '/packages/mine/ account load (#42)');
+  await page.locator('#console-root [role="status"]').waitFor({ state: 'visible' });
+  const loadingBox = await page.locator('#console-root').boundingBox();
+  assert.ok(loadingBox && loadingBox.height >= 200, `console loading holds vertical space (${loadingBox?.height}px >= 200) (#42)`);
+  accountGate.release();
+  await packagesNav;
+  await page.getByRole('heading', { name: '@acme/lib', level: 2 }).waitFor();
+  assert.equal(await page.locator('#console-root progress.prose-spinner').count(), 0, '/packages/mine/ spinner clears (#42)');
+  assert.equal(await page.getByRole('button', { name: 'Sign out' }).count(), 1, '/packages/mine/: single Sign out in nav (#43)');
+  const packagesH1Size = await page.locator('h1.console-heading').evaluate(el => parseFloat(getComputedStyle(el).fontSize));
+  assert.ok(packagesH1Size <= 44, `/packages/mine/ heading size modest (${packagesH1Size}px <= 44) (#45)`);
+
+  accountGate = gate();
   await page.goto(website + '/publishers/mine/');
   await assertVisibleSpinner(page.locator('#console-root'), 'account load');
   accountGate.release();
@@ -141,6 +160,7 @@ async function checkSpinners({ page, website, api, failures }) {
   invitationsGate.release();
   await page.getByText('No pending invitations.', { exact: true }).waitFor();
   assert.equal(await page.locator('#invitation-list progress.prose-spinner').count(), 0);
+  assert.equal(await page.getByRole('button', { name: 'Sign out' }).count(), 1, '/publishers/mine/: single Sign out in nav (#43)');
   await assertCompiledOnce(page, 4, 'console /publishers/mine/');
   await assertButtonFlow(page.locator('.prose-desktop-nav [data-nav-sign-out]'), 'nav sign-out', logoutGate,
     () => page.waitForFunction(() => !document.querySelector('.prose-desktop-nav [data-nav-sign-out] progress.prose-spinner')));
@@ -168,6 +188,9 @@ async function checkSpinners({ page, website, api, failures }) {
   branchesGate.release();
   await page.getByLabel('Release branch').waitFor();
   assert.equal(await page.locator('#branch-fields progress.prose-spinner').count(), 0);
+  const settingsH1Size = await page.locator('h1.console-heading').evaluate(el => parseFloat(getComputedStyle(el).fontSize));
+  assert.ok(settingsH1Size <= 44, `package settings heading size modest (${settingsH1Size}px <= 44) (#45)`);
+  assert.equal(await page.getByRole('button', { name: 'Sign out' }).count(), 1, 'package settings: single Sign out in nav (#43)');
   await assertCompiledOnce(page, 7, '404 console /packages/@acme/lib/settings/');
 
   assert.deepEqual(failures, []);
