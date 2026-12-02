@@ -69,6 +69,8 @@ module HostedLogin {
         }
     }
     export let refused = "auth.callback-invalid"
+    /// The refusal of a callback whose `part` (code, cookie or flow) failed; the log names the part, the client sees only `refused`.
+    fn refusedAt(part) = Error { message: refused + "." + part }
     export let expiredCookie = "${cookieName}=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax"
 
     fn aad(callback, stateDigest, browserDigest) = "registry.oauth.verifier.v1\n${callback}\n${stateDigest}\n${browserDigest}"
@@ -83,7 +85,7 @@ module HostedLogin {
         if startsWith(path, prefix) && byteLength(code) > 0 && byteLength(code) <= 128 &&
         Bytes::everyByte(code, fn(b) => Bytes::isAlnumIn(b, [Bytes::hyphen, Bytes::underscore])) {
             Success { value: code }
-        } else { Error { message: refused } }
+        } else { refusedAt("code") }
     }
 
     fn cookieTokens(headers) = {
@@ -91,14 +93,14 @@ module HostedLogin {
         let tokens = split(HostedCookies::foundValue(HostedCookies::select(raw, cookieName)), ".") ?: []
         if length(tokens) == 2 && foldList(tokens, true, fn(ok, token) => ok && OAuth::challengeCode(token) == "") {
             Success { value: tokens }
-        } else { Error { message: refused } }
+        } else { refusedAt("cookie") }
     }
 
     fn verified(oauth, code, tokens, claim, open) = {
         let stateDigest = stateHash(listGet(tokens, 0) ?: "")
         let browserDigest = browserHash(listGet(tokens, 1) ?: "")
         andThen(claim(stateDigest, browserDigest), fn(envelope) =>
-            if envelope == "" { Error { message: refused } }
+            if envelope == "" { refusedAt("flow") }
             else { andThen(open(aad(oauth.callback, stateDigest, browserDigest), envelope), fn(verifier) => staged("exchange", Supabase::exchange(oauth, code, verifier))) })
     }
 
