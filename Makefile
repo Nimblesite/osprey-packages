@@ -121,6 +121,8 @@ _test_cli _test_api _test_web: export OSPREY_E2E_COMPILER = $(OSPREY)
 _test_cli _test_api _test_web: export OSPREY_E2E_MEMORY = $(CLI_MEMORY)
 _test_cli:
 	$(if $(REGISTRY_COVERAGE),mkdir -p $(REGISTRY_COVERAGE))
+	@echo "==> One-shot job wrapper (log lines pass through, final status decides)..."
+	scripts/packages/test-registry-scan-once.sh
 	@echo "==> Registry fixture and schema validation (fail-fast)..."
 	$(OSPREY) test src/manager/core/fixture-check --memory=$(CLI_MEMORY) $(call registry_coverage,core-fixture-check)
 	@echo "==> Registry CLI (package frontend) tests..."
