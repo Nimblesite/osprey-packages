@@ -18,9 +18,12 @@ module BundleTests {
     // Produced with python3 (hashlib + struct) over the same file contents.
     let goldenDigest = "sha256:6f1de2d789fe080c782b2f56bd289fde94a4fb05201b137f4267784ac16c4975"
     let wrongDigest = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    let mainPath = "src/main.osp"
+    let mismatch = "bundle.digest-mismatch"
+    let mainText = "fn main() = 0\\n"
 
     fn twoFiles() = [
-        Release::File { relPath: "src/main.osp", content: "fn main() = 0\n" },
+        Release::File { relPath: mainPath, content: "fn main() = 0\n" },
         Release::File { relPath: "osprey.toml", content: "key = ledger\n" }
     ]
 
@@ -116,13 +119,65 @@ module BundleTests {
 
     fn verifyRejects() = checkAll("verify rejects tampering with its exact codes", [
             verifyCode(goodBundle(), goldenDigest) == "",
-            verifyCode(tamperedTextBundle(), goldenDigest) == "bundle.digest-mismatch",
-            verifyCode(tamperedDigestBundle(), goldenDigest) == "bundle.digest-mismatch",
+            verifyCode(tamperedTextBundle(), goldenDigest) == mismatch,
+            verifyCode(tamperedDigestBundle(), goldenDigest) == mismatch,
             verifyCode(goodBundle(), wrongDigest) == "bundle.unexpected-digest",
             verifyCode("not json", goldenDigest) == "json.unexpected-token at byte 0",
             verifyCode(missingFieldBundle(), goldenDigest) == "bundle.shape",
             structuralEquals([Bundle::sizeCode(134217728), Bundle::sizeCode(134217729)], ["", "bundle.too-large"])
     ])
+
+
+    /// One bundle file entry, JSON-escaped text supplied by the caller.
+    fn entry(path, text) = "{\"path\":\"${path}\",\"text\":\"${text}\"}"
+
+    /// The two golden entries, in canonical path order.
+    fn manifestEntry() = entry("osprey.toml", "key = ledger\\n")
+    fn mainEntry() = entry(mainPath, mainText)
+
+    /// A bundle with the golden identity, `digest` claim and raw `files` array members.
+    fn filesBundle(digest, files) = "{\"digest\":\"${digest}\",\"epoch\":1,\"files\":[${join(files, ",")}],\"key\":\"@finch/ledger\",\"ordinal\":3}"
+
+    /// [PACKAGE-HARDENING] C1 + [PACKAGE-SOURCE-CANONICAL]: every way the stored bytes can drift
+    /// from the released files is refused by the one shared `Bundle::verify` the API, CLI and scanner run.
+    fn tamperPermutations() = {
+        let cases = [
+            { name: "golden", text: filesBundle(goldenDigest, [manifestEntry(), mainEntry()]), code: "" },
+            { name: "extra file", text: filesBundle(goldenDigest, [manifestEntry(), mainEntry(), entry("src/z.osp", "x")]), code: mismatch },
+            { name: "dropped file", text: filesBundle(goldenDigest, [manifestEntry()]), code: mismatch },
+            { name: "renamed file", text: filesBundle(goldenDigest, [manifestEntry(), entry("src/maim.osp", mainText)]), code: mismatch },
+            { name: "swapped contents", text: filesBundle(goldenDigest, [entry("osprey.toml", mainText), entry(mainPath, "key = ledger\\n")]), code: mismatch },
+            { name: "trailing newline dropped", text: filesBundle(goldenDigest, [manifestEntry(), entry(mainPath, "fn main() = 0")]), code: mismatch },
+            { name: "one byte appended", text: filesBundle(goldenDigest, [manifestEntry(), entry(mainPath, "fn main() = 0\\n ")]), code: mismatch },
+            { name: "one byte flipped", text: filesBundle(goldenDigest, [manifestEntry(), entry(mainPath, "fn main() = 1\\n")]), code: mismatch },
+            { name: "empty file text", text: filesBundle(goldenDigest, [manifestEntry(), entry(mainPath, "")]), code: mismatch },
+            { name: "claim rewritten to tampered bytes", text: filesBundle(wrongDigest, [manifestEntry(), mainEntry()]), code: mismatch },
+            { name: "parent segment", text: filesBundle(goldenDigest, [manifestEntry(), entry("../main.osp", "x")]), code: "path.dot-segment" },
+            { name: "absolute path", text: filesBundle(goldenDigest, [entry("/etc/passwd", "x"), manifestEntry()]), code: "path.absolute" },
+            { name: "backslash path", text: filesBundle(goldenDigest, [manifestEntry(), entry("src\\\\main.osp", "x")]), code: "path.backslash" },
+            { name: "duplicate path", text: filesBundle(goldenDigest, [manifestEntry(), mainEntry(), mainEntry()]), code: "path.duplicate" },
+            { name: "case collision", text: filesBundle(goldenDigest, [manifestEntry(), mainEntry(), entry("src/Main.osp", "x")]), code: "path.case-collision" },
+            { name: "device stem", text: filesBundle(goldenDigest, [manifestEntry(), entry("src/con.osp", "x")]), code: "path.device-stem" },
+            { name: "duplicate member", text: "{\"digest\":\"${goldenDigest}\",\"digest\":\"${goldenDigest}\",\"epoch\":1,\"files\":[${manifestEntry()},${mainEntry()}],\"key\":\"@finch/ledger\",\"ordinal\":3}", code: "json.duplicate-key at byte 84" },
+            { name: "trailing text", text: filesBundle(goldenDigest, [manifestEntry(), mainEntry()]) + "x", code: "json.trailing-text at byte 234" },
+            { name: "front truncated", text: drop(filesBundle(goldenDigest, [manifestEntry(), mainEntry()]), 1), code: "json.trailing-text at byte 8" },
+            { name: "end truncated", text: take(goodBundle(), byteLength(goodBundle()) - 1), code: "json.unexpected-end at byte 233" }
+        ]
+        let codes = mapList(cases, fn(c) => c.name + "=" + verifyCode(c.text, goldenDigest))
+        check("verify refuses every tamper permutation with its C1 code", join(mapList(cases, fn(c) => c.name + "=" + c.code), "|"), join(codes, "|"))
+    }
+
+    /// [PACKAGE-HARDENING] C1: the requested digest must equal the recomputed one, whatever the bundle claims.
+    fn requestedDigestPermutations() = {
+        let good = goodBundle()
+        let refused = [wrongDigest, "sha256:6f1de2d789fe080c782b2f56bd289fde94a4fb05201b137f4267784ac16c4976",
+            "sha256:6F1DE2D789FE080C782B2F56BD289FDE94A4FB05201B137F4267784AC16C4975", "", "6f1de2d789fe080c782b2f56bd289fde94a4fb05201b137f4267784ac16c4975",
+            "sha512:6f1de2d789fe080c782b2f56bd289fde94a4fb05201b137f4267784ac16c4975", goldenDigest + " "]
+        checkAll("verify accepts only the exact requested lowercase digest", [
+                verifyCode(good, goldenDigest) == "",
+                structuralEquals(mapList(refused, fn(d) => verifyCode(good, d)), mapList(refused, fn(_d) => "bundle.unexpected-digest"))
+        ])
+    }
 
     /// Release assembly and the source bundle against an independent golden
     /// digest: assembly and its rejections, canonical encoding, the round-trip
@@ -135,5 +190,7 @@ module BundleTests {
         test("bundle: decode(encode(x)) round-trip", roundTrips)
         test("bundle: verify accepts", verifyAccepts)
         test("bundle: verify rejection codes", verifyRejects)
+        test("bundle: verify refuses every tamper permutation", tamperPermutations)
+        test("bundle: verify pins the requested digest", requestedDigestPermutations)
     }
 }
