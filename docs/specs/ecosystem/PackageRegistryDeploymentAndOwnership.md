@@ -280,6 +280,36 @@ This is the only way a package version enters the public registry: the website, 
 8. **Approve.** A release reviewer approves that exact version and digest `[PACKAGE-SECURITY-SCAN-APPROVAL]`.
 9. **Publish.** Only the eligibility writer projects the proved release into the public catalog. Installers verify the same digest.
 
+### Releasing from a GitHub Actions workflow `[PACKAGE-HOSTED-PUBLISH-CI]`
+
+A workflow can release a package without a person present. It still goes through every step of `[PACKAGE-HOSTED-PUBLISH-FLOW]`: the registry fetches, freezes, scans and a reviewer approves. Only the signer of step 4 differs. The design follows `[PACKAGE-TRUST]`: a workflow signs with an ephemeral key certified by Sigstore's Fulcio, never with a GitHub token.
+
+- **Workflow grant `[PACKAGE-HOSTED-PUBLISH-CI-GRANT]`.** A package admin creates a workflow publisher in the package editor and signs the grant with their passkey. The grant names:
+  - the bound repository's numeric ID, which must equal the package binding;
+  - one workflow file path (e.g. `.github/workflows/release.yml`);
+  - one exact ref: `refs/heads/<release branch>`, or a tag pattern `refs/tags/<prefix>*`;
+  - optionally a GitHub environment name;
+  - an expiry of at most 365 days.
+
+  It is stored as a `workflow` principal holding `publish-release` for that one package. A workflow principal is never a custodian, never administers and never grants. Revoking the grant, rebinding the package or changing its release branch ends it at once.
+- **Workflow identity `[PACKAGE-HOSTED-PUBLISH-CI-IDENTITY]`.** The job requests a GitHub Actions OIDC token with audience `packages-api.ospreylang.dev`. The API verifies it against GitHub's published keys (issuer `https://token.actions.githubusercontent.com`, RS256, lifetime of 10 minutes or less, `nbf`/`exp` checked). It then matches `repository_id`, `job_workflow_ref`, `ref` and `environment` to exactly one current grant.
+  - The token may only create a release intent, and only for its own `sha` claim: the commit the workflow is running. It names no other commit, tag or branch. That commit must still be reachable from the bound branch.
+  - `pull_request` and `pull_request_target` events, and forks, are refused.
+  - The token is API access only; it never signs.
+- **Workflow signature `[PACKAGE-HOSTED-PUBLISH-CI-SIGNATURE]`.** The workflow signs the intent's DSSE pre-authentication encoding with an ephemeral P-256 key. Fulcio certifies that key for the same workflow run, and the signature is logged in Rekor. The API accepts the resulting Sigstore bundle only when all of these hold:
+  - the certificate chains to the Fulcio roots pinned in this repository, which are rotated only by a reviewed change;
+  - the certificate's Fulcio extensions match the grant: issuer, Build Signer URI, Source Repository Identifier, Source Repository Ref and Build Trigger;
+  - the Source Repository Digest equals the intent's commit;
+  - the signature verifies over the exact intent payload;
+  - the Rekor entry's signed timestamp, checked against the pinned Rekor key, falls inside the certificate's validity.
+
+  Any mismatch refuses the bundle, and it is kept as evidence like a passkey assertion. A free `audience` string is never trusted as a certificate claim.
+- **Limits.**
+  - A GitHub account takeover that can push to the granted ref, or edit the granted workflow, can release through this path. Branch protection on GitHub and the registry's scan and review are the controls.
+  - The passkey path has no such exposure, so the console marks each version with how it was signed.
+  - `@osprey` packages additionally need the two-of-three publication principals of `[PACKAGE-TRUST]` before CI releases are enabled for them.
+- **Rollout.** Workflow releases stay disabled in production until grant, identity and signature verification, the CLI and a live end-to-end release from a real workflow all pass.
+
 The repository table admits a binding only with an independently issued GitHub verification record for the same repository ID and numeric GitHub account as the enrolling administrator's session. An API assertion of GitHub administration alone never satisfies the insert policy.
 
 A submission row is admitted only when it matches its release intent's ID, publisher, package, epoch and ordinal exactly and the publisher's `publish-release` grant is still current. Intent admission, submission admission, release insertion and publication queue selection share that one current-grant predicate, so a grant revoked at any point before the release row commits stops the version, including after approval.
