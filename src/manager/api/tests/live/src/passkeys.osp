@@ -16,6 +16,7 @@ import registry_host::Host
 /// nobody enrolled, a replayed challenge and a second authorization.
 module Passkeys {
     export let origin = "https://packages.example.test"
+    let challengeAt = "publicKey/challenge"
     let rpId = "packages.example.test"
     let credential = "Y3JlZGVudGlhbC1hZGEtMDE"
     let keyDir = "/tmp/osprey-registry-passkey"
@@ -92,7 +93,7 @@ module Passkeys {
 
     /// Ada enrols `spki` once every refusal is seen; the enrolment challenge she used.
     fn enrols(ada, eve, spki) = {
-        let challenge = Ownership::textAt(ok(route(ada, origin, PublisherSigning::enrollmentChallenges, "{}")), "publicKey/challenge")
+        let challenge = Ownership::textAt(ok(route(ada, origin, PublisherSigning::enrollmentChallenges, "{}")), challengeAt)
         let other = take(spki, 121) + (if endsWith(spki, "A") { "B" } else { "A" })
         let unverified = refusedBy(enrolAs(ada, challenge, spki, spki, 65))
         let stranger = refusedBy(enrolAs(eve, challenge, spki, spki, 69))
@@ -105,6 +106,14 @@ module Passkeys {
     }
 
     fn authorizeAs(who, job, challenge, at, flags, forged) = route(who, origin, PublisherSigning::releases + job + PublisherSigning::authorizationsSuffix, assertion(challenge, at, flags, forged))
+
+    /// Sign one more `job` of `pkg` with the passkey `sign` already enrolled: the challenge names `pkg`, and the signature authorizes the intent.
+    export fn signAgain(ada, job, pkg) = {
+        let reply = ok(route(ada, origin, PublisherSigning::releases + job + PublisherSigning::challengesSuffix, "{}"))
+        let shown = contains(reply, "\"package\":\"${pkg}\"")
+        let authorized = Ownership::textAt(ok(authorizeAs(ada, job, Ownership::textAt(reply, challengeAt), origin, 5, false)), "id") == job
+        shown && authorized
+    }
 
     /// The session runtime writing `job`'s authorization columns itself, beside an issued but unconsumed
     /// challenge: no verified assertion, so the row policy refuses it ("error") [PACKAGE-OWNERSHIP-RLS].
@@ -119,7 +128,7 @@ module Passkeys {
         let challengePath = PublisherSigning::releases + job + PublisherSigning::challengesSuffix
         let strangerChallenge = refusedBy(route(eve, origin, challengePath, "{}"))
         let reply = ok(route(ada, origin, challengePath, "{}"))
-        let challenge = Ownership::textAt(reply, "publicKey/challenge")
+        let challenge = Ownership::textAt(reply, challengeAt)
         let shown = contains(reply, "\"commit\":") && contains(reply, "\"package\":\"@atlas/net\"") && contains(reply, credential)
         let attempt = fn(at, from, flags, forged) => refusedBy(authorizeAs(ada, job, at, from, flags, forged))
         let wrongOrigin = attempt(challenge, "https://evil.example.test", 5, false)
