@@ -204,12 +204,24 @@ async function linkRepository(page, state, website) {
   await submitTo(page, state, website, 'repository-link', 'Link repository', packagePath + '/release/', 'POST', `/v1/packages/${pkg}/repository`, '{"branch":"main","repositoryId":"4242","subdirectory":"packages/net"}');
 }
 
+// Branch first [PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE]: the repository's default branch is preselected, not the first listed;
+// another branch is refused until the package is rebound to it, and only then does the latest commit resolve.
 async function releaseLatest(page, state, website) {
-  await page.getByRole('button', {name:'Release latest from main', exact:true}).waitFor();
+  const branch = page.getByLabel('Release branch', {exact:true});
+  await branch.waitFor();
+  lastCall(state, 'GET', `${scope}/repository-candidates/4242/branches`);
+  assert.equal(await branch.inputValue(), 'main', 'the default branch is preselected over develop');
+  assert.equal(await page.getByRole('button', {name:/^Release latest from/}).count(), 0);
+  assert.equal(await page.getByRole('radio', {name:'Latest commit on the selected branch', exact:true}).isChecked(), true);
   await checkControls(page);
   assert.equal(await page.getByRole('button', {name:'Request release', exact:true}).isDisabled(), true);
   assert.equal(await page.getByText('Resolve a source to enable release.').isVisible(), true);
-  await follow(page, 'button', 'Release latest from main', 'Resolved commit');
+  await branch.selectOption('develop');
+  await submitSeeing(page, 'resolve', 'Resolve', '@acme/net releases from main. Rebind it to develop in its settings before releasing from develop.');
+  lastCall(state, 'GET', `${scope}/repository-candidates/4242/branches`);
+  await branch.selectOption('main');
+  await follow(page, 'button', 'Resolve', 'Resolved commit');
+  lastCall(state, 'GET', `${scope}/source-resolutions?ref=branch:main`);
   assert.equal(await page.locator('.console-resolution ready').count(), 0);
   assert.match(await page.locator('.console-resolution').innerText(), /Network tools <ready>/);
   assert.equal(await page.getByLabel('Version', {exact:true}).inputValue(), 'e1.r1');
@@ -261,8 +273,9 @@ async function manifestPreview(page, state, website) {
 
 async function outsideBranch(page, state, website) {
   await page.goto(website + packagePath + '/release/');
+  await page.getByLabel('Release branch', {exact:true}).waitFor();
   await page.getByRole('radio', {name:'Tag', exact:true}).check();
-  await fill(page, 'Source value', 'v1.0.0');
+  await fill(page, 'Commit or tag', 'v1.0.0');
   state.override = {status:409, body:{code:'source.outside-branch'}};
   await submit(page, 'resolve', 'Resolve');
   await page.getByText('That tag/commit is not on the release branch main.', {exact:true}).waitFor();

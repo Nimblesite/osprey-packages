@@ -30,6 +30,9 @@ module ConsoleTests {
 
     let minePath = "/publishers/mine/"
     let packagesMinePath = "/packages/mine/"
+    let releaseBranches = "release-branches"
+    let chooseBranch = "Choose the release branch first."
+    let ghostRefusal = "You do not administer @ghost/nope."
     let versionHint = "Write the version as e<epoch>.r<release>, for example e1.r1."
     let sessionEnded = "error\nYour session has ended. Sign in again."
     let passkeySaved = "passkey-saved"
@@ -47,8 +50,11 @@ module ConsoleTests {
             request("candidates", packagePath, []) == "GET\n/v1/organizations/${org}/packages/${pkg}/repository-candidates\n",
             request("branches", packagePath, ["4242"]) == "GET\n/v1/organizations/${org}/packages/${pkg}/repository-candidates/4242/branches\n",
             request(repositoryLink, packagePath, ["4242", "main", "src"]) == "POST\n/v1/packages/${pkg}/repository\n{\"branch\":\"main\",\"repositoryId\":\"4242\",\"subdirectory\":\"src\"}",
-            request("resolve", releasePath, ["commit", commit]) == "GET\n/v1/organizations/${org}/packages/${pkg}/source-resolutions?ref=commit:${commit}\n",
-            request("resolve", releasePath, ["branch", "main"]) == "GET\n/v1/organizations/${org}/packages/${pkg}/source-resolutions?ref=branch:main\n",
+            request(releaseBranches, releasePath, [""]) == "GET\n/v1/organizations/${org}/packages/${pkg}/repository-candidates/4242/branches\n",
+            request("resolve", releasePath, ["main", "commit", commit]) == "GET\n/v1/organizations/${org}/packages/${pkg}/source-resolutions?ref=commit:${commit}\n",
+            request("resolve", releasePath, ["main", "tag", "v1.0.0"]) == "GET\n/v1/organizations/${org}/packages/${pkg}/source-resolutions?ref=tag:v1.0.0\n",
+            request("resolve", releasePath, ["main", "latest", ""]) == "GET\n/v1/organizations/${org}/packages/${pkg}/source-resolutions?ref=branch:main\n",
+            request("resolve", releasePath, ["main", "latest", "ignored", "e2.r7"]) == "GET\n/v1/organizations/${org}/packages/${pkg}/source-resolutions?ref=branch:main\n",
             request("release", releasePath, [commit, "e2.r7"]) == "POST\n/v1/packages/${pkg}/releases\n{\"commit\":\"${commit}\",\"epoch\":2,\"ordinal\":7}",
             request("invite", publisherPath, ["octocat"]) == "POST\n/v1/organizations/${org}/invitations\n{\"githubLogin\":\"octocat\"}",
             request("member-role", publisherPath, [member, "custodian"]) == "POST\n/v1/organizations/${org}/memberships/${member}/role\n{\"role\":\"custodian\"}",
@@ -68,18 +74,24 @@ module ConsoleTests {
             invalid(packageCreate, newPackagePath, ["Bad"], "Use a lowercase package name of letters, digits and interior hyphens."),
             invalid(repositoryLink, packagePath, ["4242", "HEAD", ""], "Enter a valid Git branch name."),
             invalid(repositoryLink, packagePath, ["x", "main", ""], "Choose a repository from the list."),
-            invalid("resolve", releasePath, ["commit", "abc"], "Enter the full 40-character lowercase commit hash."),
-            invalid("resolve", releasePath, ["tag", "../bad"], "Enter a valid Git tag name."),
-            invalid("resolve", releasePath, ["branch", "release..one"], "Enter a valid Git branch name."),
+            invalid("resolve", releasePath, ["main", "commit", "abc"], "Enter the full 40-character lowercase commit hash."),
+            invalid("resolve", releasePath, ["main", "tag", "../bad"], "Enter a valid Git tag name."),
+            invalid("resolve", releasePath, ["main", "branch", "main"], "Choose the latest commit, a commit or a tag."),
+            invalid("resolve", releasePath, ["", "latest", ""], chooseBranch),
+            invalid("resolve", releasePath, ["", "commit", commit], chooseBranch),
+            invalid("resolve", releasePath, ["release..one", "latest", ""], chooseBranch),
+            invalid("resolve", releasePath, ["history", "latest", ""], "@acme/net releases from main. Rebind it to history in its settings before releasing from history."),
+            invalid("resolve", releasePath, ["history", "commit", commit], "@acme/net releases from main. Rebind it to history in its settings before releasing from history."),
+            invalid(releaseBranches, ghostPackagePath, [""], ghostRefusal),
             invalid("release", releasePath, ["abc", "e2.r7"], "Resolve a source to its exact commit first."),
             invalid("release", releasePath, [commit, "2.7"], versionHint),
             invalid(publisherEdit, "/publishers/ghost/settings/", ["Ghost", ""], "You have no publisher @ghost."),
-            invalid(repositoryLink, ghostPackagePath, ["4242", "main", ""], "You do not administer @ghost/nope."),
+            invalid(repositoryLink, ghostPackagePath, ["4242", "main", ""], ghostRefusal),
             invalid("member-role", publisherPath, [member, "owner"], "Choose member or custodian."),
             invalid(permissionGrant, publisherPath, ["@acme/net", member, "01-02-2027"], "Write the expiry date as YYYY-MM-DD, or leave it blank."),
             invalid(permissionRenew, publisherPath, ["@acme/net", grant, "2028-3-4"], "Write the expiry date as YYYY-MM-DD, or leave it blank."),
             invalid(permissionRenew, publisherPath, ["@acme/net", "not-a-grant", ""], "Choose a grant to renew."),
-            invalid(permissionRenew, publisherPath, ["@ghost/nope", grant, ""], "You do not administer @ghost/nope.")
+            invalid(permissionRenew, publisherPath, ["@ghost/nope", grant, ""], ghostRefusal)
     ])
 
     fn replies() = checkAll("console: replies name success and each refusal", [
@@ -88,6 +100,7 @@ module ConsoleTests {
             replyEq("release", 201, "{}", releasePath, unavailable),
             replyEq(publisherEdit, 204, "", publisherPath, "ok\nPublisher settings saved.\n\n"),
             replyEq("resolve", 409, "{\"code\":\"source.outside-branch\"}", releasePath + "?branch=main", "error\nThat tag/commit is not on the release branch main."),
+            replyEq("resolve", 404, "{\"code\":\"source.unknown-ref\"}", releasePath + "?branch=history", "error\nThe bound repository has no such commit, tag or branch. Check it was pushed there."),
             replyEq("repository-link", 409, "{\"code\":\"ownership.refused\"}", "/packages/@acme/net/settings/", "error\nOnly an admin of that GitHub repository can link it."),
             replyEq("member-remove", 409, "{\"code\":\"organization.last-custodian\"}", publisherPath, "error\nA publisher must keep at least one custodian. Hand over custodianship first."),
             replyEq(publisherEdit, 400, "", publisherPath, "error\nCheck the display name and description."),
@@ -138,7 +151,13 @@ module ConsoleTests {
                 contains(packages, "href=\"/packages/@acme/net/release/\""),
                 contains(packages, "href=\"/publishers/atlas/packages/new/\""),
                 contains(release, "value=\"e2.r7\""),
-                contains(release, "Release latest from main"),
+                !contains(release, "Release latest from"),
+                hasAll(release, ["data-console-load=\"release-branches\"", "Select the branch to release from before resolving.",
+                        "value=\"latest\" checked> Latest commit on the selected branch", "value=\"commit\"> Commit", "value=\"tag\"> Tag"]),
+                !contains(release, "value=\"branch\""),
+                before(release, "release-branches", "name=\"source\""),
+                hasAll(Console::reply(releaseBranches, 200, "{\"defaultBranch\":\"main\",\"branches\":[\"history\",\"main\"]}", releasePath),
+                    ["ok\n", "<option value=\"main\" selected>", "<option value=\"history\">"]),
                 contains(Console::reply("account", 200, account, "/publishers/ghost/settings/"), "You have no publisher @ghost"),
                 contains(Console::reply("account", 200, account, ghostPackagePath), "You do not administer @ghost/nope")
         ])

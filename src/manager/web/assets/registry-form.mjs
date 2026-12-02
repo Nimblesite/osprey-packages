@@ -196,7 +196,7 @@ function bindConsole(parts) {
   }
   const loadLabels = {
     account: 'Loading your account…', invitations: 'Loading invitations…', members: 'Loading members…',
-    permissions: 'Loading permissions…', candidates: 'Loading repositories…', branches: 'Loading branches…',
+    permissions: 'Loading permissions…', candidates: 'Loading repositories…', branches: 'Loading branches…', 'release-branches': 'Loading branches…',
     manifest: 'Reading manifest…',
   };
   function targetOf(element) {
