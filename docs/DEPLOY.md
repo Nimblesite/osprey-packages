@@ -36,7 +36,7 @@ Do this before the site is announced: a handle goes to the first account that as
   - `FORGE_APP_PEM=~/Downloads/<slug>.<date>.private-key.pem make deploy STEP=forge` imports the key into Cloud KMS and prints its version. Then delete the `.pem`; nothing else keeps it.
   - `src/manager/ops/deploy.env`: `TF_VAR_forge_app_id=<App ID>`, `TF_VAR_forge_app_slug=<slug>`, `TF_VAR_forge_key_version=<version>`.
   - `make deploy STEP=infra` opens the forge for the API and the collector. Check: the package editor lists `Nimblesite/osprey` under the repository picker.
-- [ ] ✅ Bind each package to its source in its editor, `/packages/@osprey/<name>/settings/`: pick `Nimblesite/osprey`, the release branch and the package directory. You must administer the repository on GitHub.
+- [ ] ✅ Bind each package to its source in its editor, `/packages/@osprey/<name>/settings/`: pick `Nimblesite/osprey` (or `Nimblesite/osprey-native` for `@osprey/native`), the release branch **`main`** (the repository's default; never `history`, which is kept for historical reasons only) and the package directory. You must administer the repository on GitHub.
 
 ## 4. The scanner and the reviewer
 
