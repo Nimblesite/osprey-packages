@@ -4,6 +4,7 @@ import registry::Bytes
 import registry::JsonRead
 import registry::Release
 import registry::ReleaseFiles
+import registry::Surface
 import registry::FrozenListing
 import registry_api::Forge
 import registry_api::PublisherSigning
@@ -47,13 +48,27 @@ module CollectJob {
         Error => Error { message: "publication.intent-signature" }
     }
 
+    /// The log line for a refused tree: the bound subdirectory, its file count and the first files the scan cannot classify.
+    export fn refusalLine(code, subdirectory, files) = "collect: ${code} subdirectory '${Bytes::printable(take(subdirectory, 255))}' files ${toString(length(files))}"
+    + join(mapList(firstThree(Surface::unclassifiedPaths(files)), fn(path) => " " + Bytes::printable(take(path, 255))), "")
+
+    fn firstThree(paths) = foldList(paths, [], fn(kept, path) => if length(kept) < 3 { listAppend(kept, path) } else { kept })
+
+    fn assembled(doc, files) = match ReleaseFiles::assemble(JsonRead::textOf(doc, "dir"), files) {
+        Success { value } => Success { value: value }
+        Error { message } => {
+            print(refusalLine(message, JsonRead::textOf(doc, "subdirectory"), files))
+            Error { message: message }
+        }
+    }
+
     fn collect(doc) = {
         let id = JsonRead::textOf(doc, "id")
         let commit = JsonRead::textOf(doc, "commit")
         let repository = JsonRead::textOf(doc, "repositoryId")
         if !Bytes::canonicalUuid(id) || !Forge::commitOk(commit) || !Forge::repositoryOk(repository) { refused() }
         else { andThen(signed(doc), fn(_) => andThen(authorizedFiles(repository, doc, commit), fn(files) =>
-                    andThen(ReleaseFiles::assemble(JsonRead::textOf(doc, "dir"), files), fn(release) => frozen(id, doc, release)))) }
+                    andThen(assembled(doc, files), fn(release) => frozen(id, doc, release)))) }
     }
 
     fn document(raw) = JsonRead::parsed(raw, "publication.collect-intent")
