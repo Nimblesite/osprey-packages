@@ -40,7 +40,7 @@ Do this before the site is announced: a handle goes to the first account that as
 
 ## 4. The scanner and the reviewer
 
-- [ ] ✅ Turn on the release scanner. Without it nothing is scanned and no release can be approved. Provision the tool-free NAP configuration, add its JSON (`configId`, `agentRevision`, `apiKey`) as a new version of the `osprey-registry-production-scan-agent` Secret Manager secret, set `TF_VAR_scan_agent_secret_version=<that version>` in `deploy.env`, then `make deploy STEP=infra` and `make deploy STEP=database`. How to pin `agentRevision`: [ops README](../src/manager/ops/README.md).
+- [ ] ✅ Turn on the release worker. Until the NAP scanner works (#31), add `{"mode":"manual-review"}` as a new version of the `osprey-registry-production-scan-agent` Secret Manager secret, set `TF_VAR_scan_agent_secret_version=<that version>` in `deploy.env`, then `make deploy STEP=infra` and `make deploy STEP=database`. Reviewers then approve without an agent verdict [PACKAGE-SECURITY-SCAN-MANUAL]. For the NAP scanner, the version instead holds `configId`, `agentRevision` and `apiKey`: [ops README](../src/manager/ops/README.md).
 
 - [ ] ✅ Make the user a release reviewer. Owning a package grants no review authority; only the database owner appoints one, from a clean `main`, after the user's first sign-in:
   - `REVIEWER_GITHUB_ID=$(gh api users/<login> --jq .id) make deploy STEP=reviewer`

@@ -99,7 +99,7 @@ module HostedLogin {
         let browserDigest = browserHash(listGet(tokens, 1) ?: "")
         andThen(claim(stateDigest, browserDigest), fn(envelope) =>
             if envelope == "" { Error { message: refused } }
-            else { andThen(open(aad(oauth.callback, stateDigest, browserDigest), envelope), fn(verifier) => Supabase::exchange(oauth, code, verifier)) })
+            else { andThen(open(aad(oauth.callback, stateDigest, browserDigest), envelope), fn(verifier) => staged("exchange", Supabase::exchange(oauth, code, verifier))) })
     }
 
     /// Consume the browser-bound flow before contacting KMS or exchanging an OAuth code.
@@ -108,9 +108,16 @@ module HostedLogin {
 
     fn now() = Checked::mapError(Host::utcSeconds(), fn(_reason) => "auth.clock-unavailable")
 
-    fn verifiedNative(config, path, headers) = andThen(callback(config.oauth, path, headers, LoginFlow::redeem,
-            fn(context, envelope) => LoginKms::unseal(config.key, context, envelope)), fn(session) =>
-        verifyCurrent(config.oauth, session))
+    /// One callback step's outcome goes to the log, so a refused sign-in names the step that refused it.
+    fn staged(step, result) = {
+        print("callback: ${step} " + AuthText::outcome(result))
+        result
+    }
+
+    fn verifiedNative(config, path, headers) = andThen(callback(config.oauth, path, headers,
+            fn(flow, browser) => staged("redeem", LoginFlow::redeem(flow, browser)),
+            fn(context, envelope) => staged("unseal", LoginKms::unseal(config.key, context, envelope))), fn(session) =>
+        staged("verify", verifyCurrent(config.oauth, session)))
 
     fn verifyCurrent(oauth, session) = andThen(now(), fn(seconds) => Jwt::verifySession(oauth, seconds, session))
 
@@ -159,7 +166,7 @@ module HostedLogin {
     /// Bind the exchanged, signed identity to a durable registry browser session.
     export fn nativeCallback(config: Settings, path, headers) =
     if config.key == "" { unavailable() }
-    else { ProviderNative::transport()(fn() => andThen(verifiedNative(config, path, headers), fn(session) => issueNative(config, session))) }
+    else { ProviderNative::transport()(fn() => andThen(verifiedNative(config, path, headers), fn(session) => staged("issue", issueNative(config, session)))) }
 
     fn confirmed(oauth, token, digest, identity: Supabase::Identity, revalidate) =
     andThen(revalidate(digest, issuerOf(oauth), identity.authSubject, identity.githubId), fn(row) =>
@@ -176,6 +183,9 @@ module HostedLogin {
 
     export fn readSession(oauth, token, load, open, verify, revalidate) = verifiedAction(oauth, token, load, open, verify,
         fn(digest, identity) => confirmed(oauth, token, digest, identity, revalidate))
+
+    export fn readIdentity(oauth, token, load, open, verify, revalidate) = verifiedAction(oauth, token, load, open, verify,
+        fn(digest, identity) => andThen(confirmed(oauth, token, digest, identity, revalidate), fn(_csrf) => Success { value: identity }))
 
     fn matchedSubject(oauth, access, subject) = andThen(Supabase::verify(oauth, access), fn(identity) =>
         if subject == identity.authSubject { Success { value: identity } } else { Error { message: sessionRequired } })

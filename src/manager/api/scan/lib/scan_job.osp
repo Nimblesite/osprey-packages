@@ -21,16 +21,33 @@ module ScanJob {
     fn receipt(id, ticket, revision, result) = andThen(query(Database::routine("record_scan", ["uuid", "uuid", "", ""]),
             [id, ticket, revision, result]), echoed(id, "publication.scan-lease"))
 
-    fn review(id, ticket, doc, config) = {
-        let revision = JsonRead::textOf(config, "agentRevision")
+    let manualReview = "manual-review"
+    let agentRevision = "agentRevision"
+
+    /// The frozen source `doc` names: its digest parsed, its bundle read, then `read(dir, digest, bytes)`.
+    fn sourced(id, doc, read) = andThen(Digests::parse(JsonRead::textOf(doc, "digest")), fn(digest) =>
+        andThen(perform Inputs.bundle(id, digest), fn(bytes) => read(JsonRead::textOf(doc, "dir"), digest, bytes)))
+
+    fn checked(id, ticket, doc, revision, scan) = sourced(id, doc, fn(dir, digest, bytes) =>
+        PublicationScan::run(dir, digest, bytes, scan, fn(result) => receipt(id, ticket, revision, result)))
+
+    fn configMismatch() = Error { message: "publication.scan-config" }
+
+    /// No agent reads the source; a release reviewer still decides [PACKAGE-SECURITY-SCAN-MANUAL].
+    fn manual(id, ticket, doc) = if JsonRead::textOf(doc, agentRevision) != manualReview { configMismatch() }
+    else { checked(id, ticket, doc, manualReview, fn(_) => Success { value: "accepted" }) }
+
+    fn agentReview(id, ticket, doc, config) = {
+        let revision = JsonRead::textOf(config, agentRevision)
         let configId = JsonRead::textOf(config, "configId")
         let selected = configId + "@" + revision
-        if !Bytes::canonicalUuid(configId) || JsonRead::textOf(doc, "agentRevision") != selected { Error { message: "publication.scan-config" } }
-        else { andThen(Digests::parse(JsonRead::textOf(doc, "digest")), fn(digest) =>
-                andThen(perform Inputs.bundle(id, digest), fn(bytes) => PublicationScan::run(JsonRead::textOf(doc, "dir"), digest, bytes,
-                        fn(source) => PublicationScan::nap(configId, revision, JsonRead::textOf(config, "apiKey"), source),
-                        fn(result) => receipt(id, ticket, selected, result)))) }
+        if !Bytes::canonicalUuid(configId) || JsonRead::textOf(doc, agentRevision) != selected { configMismatch() }
+        else { checked(id, ticket, doc, selected,
+                fn(source) => PublicationScan::nap(configId, revision, JsonRead::textOf(config, "apiKey"), source)) }
     }
+
+    fn review(id, ticket, doc, config) = if JsonRead::textOf(config, "mode") == manualReview { manual(id, ticket, doc) }
+    else { agentReview(id, ticket, doc, config) }
 
     fn document(raw) = JsonRead::parsed(raw, "publication.scan-input")
 
@@ -56,12 +73,14 @@ module ScanJob {
     fn published(id, found) = andThen(query(Database::routine("publish_approved_release", ["uuid", "", "", "", ""]), listedArgs(id, found)),
         echoed(id, "publication.release-refused"))
 
+    /// Store the canonical bundle, then publish `id` with the listing its frozen files yield.
+    fn released(id) = fn(dir, digest, bytes) => andThen(PublicationScan::listed(dir, digest, bytes), fn(found) =>
+        andThen(perform Inputs.store(digest, bytes), fn(_stored) => published(id, found)))
+
     fn release(doc) = {
         let id = JsonRead::textOf(doc, "id")
         if !Bytes::canonicalUuid(id) { Error { message: "publication.release-job" } }
-        else { andThen(Digests::parse(JsonRead::textOf(doc, "digest")), fn(digest) => andThen(perform Inputs.bundle(id, digest), fn(bytes) =>
-                    andThen(PublicationScan::listed(JsonRead::textOf(doc, "dir"), digest, bytes), fn(found) =>
-                        andThen(perform Inputs.store(digest, bytes), fn(_stored) => published(id, found))))) }
+        else { sourced(id, doc, released(id)) }
     }
 
     /// Publish one approved version from its frozen bundle, or "idle" when none waits [PACKAGE-HOSTED-PUBLISH-FLOW].

@@ -165,6 +165,7 @@ async function invite(page, login, answer) {
 // that is not a console page is dropped [PACKAGE-HOSTED-ROUTES-CONSOLE-PACKAGES].
 async function signInJourney(page, state, website, session) {
   await page.goto(website + '/packages/mine/');
+  await page.waitForURL(website + '/signin/');
   await page.evaluate(() => sessionStorage.setItem('registry-return', '//evil.example/'));
   session.value = 200;
   await open(page, website, '/packages/mine/', 'Your packages');
@@ -172,6 +173,8 @@ async function signInJourney(page, state, website, session) {
   assert.equal(await page.evaluate(() => sessionStorage.getItem('registry-return')), null);
   session.value = 401;
   await page.goto(website + '/publishers/new/?next=package');
+  await page.waitForURL(website + '/signin/');
+  assert.equal(await page.evaluate(() => sessionStorage.getItem('registry-return')), '/publishers/new/?next=package');
   await page.getByRole('link', {name:'Sign in with GitHub', exact:true}).click();
   await page.waitForURL(website + '/publishers/new/?next=package');
   await page.getByLabel('Handle', {exact:true}).waitFor();
@@ -229,15 +232,22 @@ async function signRefusals(page, state) {
   await checkControls(page);
 }
 
+// The manifest preview once it says `verdict`: it lists every `expected` field and `alerts` refusals.
+async function previewShows(page, verdict, expected, alerts) {
+  const preview = page.locator('#manifest-preview');
+  await preview.getByText(verdict, {exact:true}).waitFor();
+  const text = await preview.innerText();
+  for (const field of expected) assert.ok(text.includes(field), text);
+  assert.equal(await preview.locator('[role="alert"]').count(), alerts);
+  return preview;
+}
+
 // The bound package's editor reads the release branch manifest and shows the refusal a release would meet.
 async function manifestPreview(page, state, website) {
   await open(page, website, packagePath + '/settings/', '@acme/net settings');
-  const preview = page.locator('#manifest-preview');
-  await preview.getByText('osprey.toml names @acme/web, not @acme/net, so a release would be refused.', {exact:true}).waitFor();
+  const preview = await previewShows(page, 'osprey.toml names @acme/web, not @acme/net, so a release would be refused.',
+    [`Read from commit ${commit}.`, '@acme/web', 'MIT', 'Network <tools>', 'http, web'], 1);
   lastCall(state, 'GET', `${scope}/manifest-preview`);
-  const text = await preview.innerText();
-  for (const expected of [`Read from commit ${commit}.`, '@acme/web', 'MIT', 'Network <tools>', 'http, web']) assert.ok(text.includes(expected), text);
-  assert.equal(await preview.locator('[role="alert"]').count(), 1);
   assert.equal(await preview.locator('tools').count(), 0);
   await checkControls(page);
 }
@@ -305,12 +315,17 @@ async function memberControls(page, state) {
   await invite(page, 'newcat', 'Only a publisher custodian can manage members.');
 }
 
+// Grant publish-release to `member` until 2027-01-02 from a package card.
+async function grantPublish(page, panel, member) {
+  await panel.getByLabel('Member', {exact:true}).selectOption({label:member});
+  await panel.getByLabel('Expiry date (optional)', {exact:true}).fill('2027-01-02');
+  await panel.getByRole('button', {name:'Grant publish-release', exact:true}).click();
+  await page.getByText('Publish-release permission granted.', {exact:true}).waitFor();
+}
+
 async function permissionControls(page, state) {
   const panel = page.locator('.console-card').filter({has:page.getByRole('heading', {name:'@acme/net', exact:true})});
-  await panel.getByLabel('Member', {exact:true}).selectOption({label:'octocat'});
-  await panel.getByLabel('Expiry date (optional)', {exact:true}).fill('2027-01-02');
-  await panel.getByRole('button', {name:'Grant publish-release'}).click();
-  await page.getByText('Publish-release permission granted.', {exact:true}).waitFor();
+  await grantPublish(page, panel, 'octocat');
   lastCall(state, 'POST', `${scope}/permissions`, `{"expiresAt":"2027-01-02T23:59:59Z","membershipId":"${otherMember}","permission":"publish-release"}`);
   state.override = {status:403, body:{code:'package.not-administrator'}};
   await panel.getByRole('button', {name:'Grant publish-release'}).click();
@@ -397,6 +412,7 @@ const checkHostedRelease = browser => withHostedPage(browser, async ({page, webs
   const session = {value:401};
   await routeApi(page, api, website, state, session);
   await page.goto(website + '/packages/mine/');
+  await page.waitForURL(website + '/signin/');
   await page.getByRole('link', {name:'Sign in with GitHub', exact:true}).waitFor();
   assert.equal(await page.locator('[data-console-workspace]').isVisible(), false);
   await signInJourney(page, state, website, session);
@@ -416,4 +432,4 @@ const checkHostedRelease = browser => withHostedPage(browser, async ({page, webs
   assert.deepEqual(failures, []);
 });
 
-module.exports = { checkHostedRelease, submit, submitSeeing, submitAndLand };
+module.exports = { checkHostedRelease, submit, submitSeeing, submitAndLand, grantPublish, previewShows };

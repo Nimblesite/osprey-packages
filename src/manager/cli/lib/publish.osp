@@ -1,6 +1,10 @@
 namespace registry_cli;
 import registry_host::Host
+import registry::Bytes
+import registry::Canonical
 import registry::Identity
+import registry::Json
+import registry::JsonRead
 import registry::ManifestModel
 import registry::Names
 import registry::Paths
@@ -9,27 +13,37 @@ import registry::ReleaseFiles
 import registry::ReleasePath
 import registry::Order
 
-/// `osprey-pkg publish --folder <registry-root> [--breaking] [--project <dir>]`:
-/// place this project as the next release of a folder registry, in the layout
-/// of [PACKAGE-FOLDER-REGISTRY]. The manifest must declare `[package]`; the
-/// release tree is the manifest, supplied legal documents, every file under `source_roots`, every
-/// `python_sources` and `typescript_sources` entry and every declared asset, and it is checked and
-/// digested exactly as the server will (`ReleaseFiles::assemble`, the source
-/// rules of [PACKAGE-PUBLISH]) before a byte is written. The ordinal is the
-/// newest in the current epoch plus one; `--breaking` opens the next epoch;
-/// the first release is `1.1`. The server reads a folder at startup, so the
-/// new release is served after `registry-serve` restarts. The authenticated
-/// `publish` of the trust plane (the Registry Trust and Discovery spec) replaces this in [PLAN-REGISTRY].
+/// `osprey-pkg publish --folder <registry-root> [--breaking] [--project <dir>]`
+/// or `osprey-pkg publish --registry <api-origin> (--commit <sha> | --tag <name> | --branch <name>) [--breaking] [--project <dir>]`:
+/// folder mode places a checked, canonicalized tree into a local folder registry; hosted mode
+/// requests a release intent for an exact commit, tag or branch on the package's bound GitHub
+/// repository [PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE].
 module Publish {
     let usageCode = "publish.usage"
     let noPackageCode = "publish.no-package"
+    let loginCode = "publish.login-required"
+    let replyCode = "publish.reply"
     let folderFlag = "--folder"
+    let commitFlag = "--commit"
+    let tagFlag = "--tag"
+    let branchFlag = "--branch"
     let breakingFlag = "--breaking"
-    let usageText = ["usage: osprey-pkg publish --folder <registry-root> [--breaking] [--project <dir>]"]
+    let usageText = [
+        "usage: osprey-pkg publish --folder <registry-root> [--breaking] [--project <dir>]",
+        "       osprey-pkg publish --registry <api-origin> (--commit <sha> | --tag <name> | --branch <name>) [--breaking] [--project <dir>]"
+    ]
 
-    type CommandLine = { folder: string, project: string, breaking: bool }
+    type CommandLine = { folder: string, registry: string, commit: string, tag: string, branch: string, project: string, breaking: bool }
 
-    fn commandLine(parsed) = CommandLine { folder: Flags::given(parsed, folderFlag, ""), project: Flags::project(parsed), breaking: Flags::has(parsed, breakingFlag) }
+    fn commandLine(parsed) = CommandLine {
+        folder: Flags::given(parsed, folderFlag, ""),
+        registry: Flags::given(parsed, Fetch::registryFlag, ""),
+        commit: Flags::given(parsed, commitFlag, ""),
+        tag: Flags::given(parsed, tagFlag, ""),
+        branch: Flags::given(parsed, branchFlag, ""),
+        project: Flags::project(parsed),
+        breaking: Flags::has(parsed, breakingFlag)
+    }
 
     // Implements [PACKAGE-LICENSE-DISTRIBUTION] alongside source and asset selection.
 
@@ -104,8 +118,86 @@ module Publish {
 
     fn withManifest(cmd, mf) = Reports::checked(ManifestEdit::publicationKey(mf, noPackageCode), fn(value) => withKey(cmd, mf, value))
 
-    fn withCommand(cmd) = if cmd.folder == "" { Reports::usageFor(usageCode, usageText) } else { Project::withCommand(cmd, withManifest) }
+    // ---- hosted release intent ([PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE]) ----
+
+    /// The single `commit:`/`tag:`/`branch:` source ref a hosted command line names, or "" when invalid.
+    export fn sourceRef(cmd: CommandLine) = {
+        let count = (if cmd.commit != "" { 1 } else { 0 }) + (if cmd.tag != "" { 1 } else { 0 }) + (if cmd.branch != "" { 1 } else { 0 })
+        if count != 1 { "" }
+        else if cmd.commit != "" { if Paths::commitOk(cmd.commit) { "commit:${cmd.commit}" } else { "" } }
+        else if cmd.tag != "" { if Paths::gitRefOk(cmd.tag) { "tag:${cmd.tag}" } else { "" } }
+        else if Paths::gitRefOk(cmd.branch) { "branch:${cmd.branch}" } else { "" }
+    }
+
+    fn hostedVersion(cmd: CommandLine, key) = {
+        let ids = Listing::fetch(cmd.registry) ?: []
+        let epoch = Listing::newestEpoch(ids, key) ?: 0
+        if epoch == 0 { [1, 1] }
+        else if cmd.breaking { [epoch + 1, 1] }
+        else { [epoch, (Listing::newestOrdinal(ids, key, epoch) ?: 0) + 1] }
+    }
+
+    fn storedToken(origin) = {
+        let run = perform Host::Process.run(Login::readCommand(Login::isDarwin(), origin))
+        let token = trim(run.stdout)
+        if run.status == 0 && token != "" { Success { value: token } } else { Error { message: loginCode } }
+    }
+
+    fn hostedBody(source, epoch, ordinal) = Canonical::serialize(Json::obj([
+                Json::member("epoch", Json::num(epoch)),
+                Json::member("ordinal", Json::num(ordinal)),
+                Json::strMember("ref", source)
+    ])) ?: ""
+
+    fn problemCode(body, status) = match Json::parse(body) {
+        Success { value } => {
+            let code = JsonRead::text(JsonRead::field(value, "code"))
+            if code != "" { code } else { "${replyCode} ${status}" }
+        }
+        Error => "${replyCode} ${status}"
+    }
+
+    fn hostedReply(key, source, epoch, ordinal, reply: Host::Reply) = if reply.status != 201 {
+        Reports::failure([problemCode(reply.body, reply.status)])
+    } else { match Json::parse(reply.body) {
+            Success { value } => {
+                let id = JsonRead::text(JsonRead::field(value, "id"))
+                if Bytes::canonicalUuid(id) {
+                    Reports::success([
+                            "release requested ${Names::display(key)} e${epoch}.r${ordinal}",
+                            Reports::field("source", source),
+                            Reports::field("intent", id)
+                    ])
+                } else { Reports::failure(["${replyCode} ${reply.status}"]) }
+            }
+            Error => Reports::failure(["${replyCode} ${reply.status}"])
+        } }
+
+    fn requestHosted(cmd, key, source, token) = {
+        let ver = hostedVersion(cmd, key)
+        let epoch = listGet(ver, 0) ?: 1
+        let ordinal = listGet(ver, 1) ?: 1
+        let headers = "Authorization: Bearer ${token}\r\nContent-Type: application/json\r\nAccept: application/json\r\n"
+        Reports::checked(perform Host::Auth.post(cmd.registry, "/v1/packages/${Names::display(key)}/releases", hostedBody(source, epoch, ordinal), headers),
+            fn(reply) => hostedReply(key, source, epoch, ordinal, reply))
+    }
+
+    fn withHostedKey(cmd, source, key) = Reports::checked(storedToken(cmd.registry), fn(token) => requestHosted(cmd, key, source, token))
+
+    fn withHostedManifest(cmd, source, mf) = Reports::checked(ManifestEdit::publicationKey(mf, noPackageCode), fn(key) => withHostedKey(cmd, source, key))
+
+    fn hasHostedFlag(cmd: CommandLine) = cmd.registry != "" || cmd.commit != "" || cmd.tag != "" || cmd.branch != ""
+
+    fn runHosted(cmd) = {
+        let source = sourceRef(cmd)
+        if source == "" { Reports::usageFor(usageCode, usageText) }
+        else { Project::withManifestAt(cmd.project, fn(mf) => withHostedManifest(cmd, source, mf)) }
+    }
+
+    fn withCommand(cmd) = if cmd.folder != "" {
+        if hasHostedFlag(cmd) { Reports::usageFor(usageCode, usageText) } else { Project::withCommand(cmd, withManifest) }
+    } else if cmd.registry != "" { runHosted(cmd) } else { Reports::usageFor(usageCode, usageText) }
 
     /// The whole command.
-    export fn run(args) = Flags::dispatchWith(args, [folderFlag, Flags::projectFlag], [breakingFlag], usageCode, usageText, commandLine, withCommand)
+    export fn run(args) = Flags::dispatchWith(args, [folderFlag, Fetch::registryFlag, commitFlag, tagFlag, branchFlag, Flags::projectFlag], [breakingFlag], usageCode, usageText, commandLine, withCommand)
 }

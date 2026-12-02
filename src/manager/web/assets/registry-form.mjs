@@ -8,6 +8,7 @@ function accountRequest(url, options) {
 
 const passkeySupported = () => typeof PublicKeyCredential === 'function'
   && typeof PublicKeyCredential.parseRequestOptionsFromJSON === 'function';
+const { spinner, setBusy: setControlBusy, setStatusLoading, loadGuest, runGuest } = await import(document.querySelector('script[type="module"][src^="/nav."]').src);
 
 function report(parts, signedIn, csrfToken = '', identity = '') {
   if (signedIn) localStorage.setItem('registry-session', parts.panel.dataset.sessionUrl);
@@ -16,20 +17,33 @@ function report(parts, signedIn, csrfToken = '', identity = '') {
   document.dispatchEvent(new CustomEvent('registry-session', {detail: {signedIn, csrfToken, origin, identity}}));
 }
 
+// The sign-in screen offers its actions; any other page has none of its own, so a signed-out
+// visitor goes to /signin/ and comes back to this page afterwards.
+function offer(parts, shown) {
+  if (parts.passkey) parts.passkey.hidden = !shown || !passkeySupported();
+  if (parts.login) parts.login.hidden = !shown;
+}
+
 function signedOut(parts) {
   report(parts, false);
   parts.csrfToken = '';
   parts.console?.close();
   parts.signOut.hidden = true;
-  parts.passkey.hidden = !passkeySupported();
-  parts.login.hidden = false;
+  if (!parts.login) {
+    sessionStorage.setItem(returnKey, location.pathname + location.search);
+    location.replace('/signin/');
+    return;
+  }
+  offer(parts, true);
 }
 
 function signedIn(parts, csrfToken, identity = '') {
   report(parts, true, csrfToken, identity);
-  parts.status.textContent = parts.panel.dataset.active;
-  parts.passkey.hidden = true;
-  parts.login.hidden = true;
+  if (parts.login) {
+    location.replace('/packages/mine/');
+    return;
+  }
+  setStatusLoading(parts.status, parts.panel.dataset.active, false);
   parts.signOut.hidden = false;
   parts.csrfToken = csrfToken;
   void parts.console?.open();
@@ -50,56 +64,64 @@ async function passkeySignIn(parts) {
 }
 
 function bindPasskey(parts) {
-  parts.passkey.addEventListener('click', async () => {
-    parts.passkey.disabled = true;
+  parts.passkey?.addEventListener('click', async () => {
+    setControlBusy(parts.passkey, true);
     try {
       await passkeySignIn(parts);
     } catch {
-      parts.status.textContent = parts.panel.dataset.passkeyError;
+      setStatusLoading(parts.status, parts.panel.dataset.passkeyError, false);
       parts.login.focus();
     } finally {
-      parts.passkey.disabled = false;
+      setControlBusy(parts.passkey, false);
     }
   });
 }
 
 function bindLogout(parts) {
   parts.signOut.addEventListener('click', async () => {
-    parts.signOut.disabled = true;
+    setControlBusy(parts.signOut, true);
     try {
       const response = await accountRequest(parts.panel.dataset.logoutUrl, {
         method: 'POST', headers: {'X-CSRF-Token': parts.csrfToken},
       });
       if (response.status !== 204) throw Error('Logout unavailable');
-      parts.status.textContent = parts.panel.dataset.signedOut;
+      if (!parts.login) {
+        report(parts, false);
+        location.replace('/');
+        return;
+      }
+      setStatusLoading(parts.status, parts.panel.dataset.signedOut, false);
       signedOut(parts);
       parts.signOut.remove();
-      (parts.passkey.hidden ? parts.login : parts.passkey).focus();
+      (parts.passkey && !parts.passkey.hidden ? parts.passkey : parts.login)?.focus();
     } catch {
-      parts.status.textContent = parts.panel.dataset.logoutError;
+      setStatusLoading(parts.status, parts.panel.dataset.logoutError, false);
     } finally {
-      parts.signOut.disabled = false;
+      setControlBusy(parts.signOut, false);
     }
   });
 }
 
 async function showSession(parts) {
+  parts.panel.setAttribute('aria-busy', 'true');
+  setStatusLoading(parts.status, parts.panel.dataset.checking ?? 'Checking session…', true);
   try {
     const response = await accountRequest(parts.panel.dataset.sessionUrl);
     if (response.status !== 200 && response.status !== 401) throw Error('Session unavailable');
     const session = response.status === 200 ? await response.json() : {authenticated: false};
     // [PACKAGE-HOSTED-AUTH] The probe answers 200 {"authenticated":false} without a live session.
     if (session.authenticated === false) {
-      parts.status.textContent = '';
+      setStatusLoading(parts.status, '', false);
       signedOut(parts);
       return;
     }
     if (session.authenticated !== true || !/^sha256:[0-9a-f]{64}$/.test(session.csrfToken)) throw Error('Invalid session');
     signedIn(parts, session.csrfToken, session.githubLogin ?? session.identity ?? '');
   } catch {
-    parts.status.textContent = parts.panel.dataset.error;
-    parts.passkey.hidden = !passkeySupported();
-    parts.login.hidden = false;
+    setStatusLoading(parts.status, parts.panel.dataset.error, false);
+    offer(parts, true);
+  } finally {
+    parts.panel.removeAttribute('aria-busy');
   }
 }
 
@@ -113,7 +135,7 @@ function accountParts(panel) {
     panel.dataset[key] = absolute(panel.dataset[key], api);
   }
   const login = panel.querySelector('a');
-  login.href = absolute(login.getAttribute('href'), api);
+  if (login) login.href = absolute(login.getAttribute('href'), api);
   return {panel, status: panel.querySelector('[role=status]'), login, passkey: panel.querySelector('[data-passkey]'),
     signOut: panel.querySelector('[data-sign-out]'), csrfToken: ''};
 }
@@ -150,16 +172,39 @@ function bindConsole(parts) {
   const script = document.querySelector('script[data-guest]');
   if (!workspace || !script) return {open() {}, close() {}};
   const state = {account: '', packages: [], generation: 0, active: false};
-  const loaded = Promise.all([fetch(script.dataset.guest).then(r => r.ok ? r.arrayBuffer() : Promise.reject(Error())), import(script.dataset.host)]);
+  const loaded = loadGuest(script.dataset.guest, script.dataset.host);
   loaded.catch(() => {});
   async function guest(lines) {
-    const [wasm, {runModule}] = await loaded;
-    let out = '';
-    await runModule(wasm, part => { out += part; }, lines.join('\n') + '\n');
-    return out;
+    const [wasm, {makeWasi}] = await loaded;
+    return runGuest(wasm, makeWasi, lines);
   }
+  const loadLabels = {
+    account: 'Loading your account…', invitations: 'Loading invitations…', members: 'Loading members…',
+    permissions: 'Loading permissions…', candidates: 'Loading repositories…', branches: 'Loading branches…',
+    manifest: 'Reading manifest…',
+  };
   function targetOf(element) {
     return document.getElementById(element.dataset.consoleTarget) ?? element;
+  }
+  function submitButtonOf(element) {
+    return element.matches('form') ? element.querySelector('button:not([type=button])') : null;
+  }
+  function showLoading(element, action) {
+    const button = submitButtonOf(element);
+    if (button) {
+      element.setAttribute('aria-busy', 'true');
+      setControlBusy(button, true);
+      return () => { element.removeAttribute('aria-busy'); setControlBusy(button, false); };
+    }
+    const target = targetOf(element);
+    const label = loadLabels[action] ?? 'Loading…';
+    const note = document.createElement('p');
+    note.className = 'prose-loading';
+    note.setAttribute('role', 'status');
+    note.append(spinner(), document.createTextNode(label));
+    target.setAttribute('aria-busy', 'true');
+    target.replaceChildren(note);
+    return () => { target.removeAttribute('aria-busy'); };
   }
   function showError(element, message) {
     const error = element.closest('form')?.querySelector('[data-console-error]') ?? targetOf(element);
@@ -175,24 +220,30 @@ function bindConsole(parts) {
     const generation = state.generation;
     const {values: read, named} = readFields(element);
     const values = given ?? read;
-    const request = (await guest(['console-request', action, location.pathname + location.search, state.account, values.join('\t')])).split('\n');
-    if (request[0] === 'invalid') { showError(element, request[1]); return; }
-    let code = '0', body = '';
+    const done = showLoading(element, action);
+    let keepBusy = false;
     try {
-      const response = await send(request[1], request[2] ?? '', request[0]);
-      [code, body] = [String(response.status), oneLine(await response.text())];
-    } catch { /* the guest words an uncompleted request */ }
-    if (generation !== state.generation) return;
-    if (action === 'account' && code === '200') rememberAccount(body);
-    const reply = await guest(['console-reply', action, code, body, contextPath(state, named)]);
-    if (generation === state.generation) applyReply(element, action, reply);
+      const request = (await guest(['console-request', action, location.pathname + location.search, state.account, values.join('\t')])).split('\n');
+      if (request[0] === 'invalid') { showError(element, request[1]); return; }
+      let code = '0', body = '';
+      try {
+        const response = await send(request[1], request[2] ?? '', request[0]);
+        [code, body] = [String(response.status), oneLine(await response.text())];
+      } catch { /* the guest words an uncompleted request */ }
+      if (generation !== state.generation) return;
+      if (action === 'account' && code === '200') rememberAccount(body);
+      const reply = await guest(['console-reply', action, code, body, contextPath(state, named)]);
+      if (generation === state.generation) keepBusy = applyReply(element, action, reply, done);
+    } finally {
+      if (!keepBusy) done();
+    }
   }
   function rememberAccount(body) {
     state.account = body;
     try { state.packages = JSON.parse(body).packages ?? []; } catch { state.packages = []; }
   }
   // The guest's WebAuthn step: run the browser ceremony it names, then hand the credential to `next`.
-  async function ceremony(element, [kind, options, next, intent, failure]) {
+  async function ceremony(element, [kind, options, next, intent, failure], done) {
     try {
       const publicKey = JSON.parse(options);
       const credential = kind === 'create'
@@ -201,12 +252,13 @@ function bindConsole(parts) {
       await call(element, next, [intent, JSON.stringify(credential.toJSON())]);
     } catch {
       showError(element, failure);
+      done();
     }
   }
-  function applyReply(element, action, reply) {
+  function applyReply(element, action, reply, done) {
     const [outcome, message = '', next = '', ...html] = reply.split('\n');
-    if (outcome === 'webauthn') { void ceremony(element, [message, next, ...html]); return; }
-    if (outcome !== 'ok') { showError(element, message); return; }
+    if (outcome === 'webauthn') { void ceremony(element, [message, next, ...html], done); return true; }
+    if (outcome !== 'ok') { showError(element, message); return false; }
     const target = targetOf(element);
     const fragment = html.join('\n').trim();
     // A fragment brings its own status line for the words; without one they share the target and the fragment wins.
@@ -216,8 +268,9 @@ function bindConsole(parts) {
     else if (message && !(fragment && (target === element || !element.isConnected))) showError(element, message);
     const marker = target.querySelector('[data-console-publisher]');
     if (marker) localStorage.setItem('registry-publisher', marker.dataset.consolePublisher);
-    if (next) { location.assign(next); return; }
+    if (next) { location.assign(next); return true; }
     if (fragment) loadWithin(target);
+    return false;
   }
   function loadWithin(root) {
     for (const loader of root.querySelectorAll('[data-console-load]')) {
@@ -274,6 +327,6 @@ if (account) {
   parts.console = bindConsole(parts);
   bindPasskey(parts);
   bindLogout(parts);
-  parts.passkey.hidden = !passkeySupported();
+  offer(parts, true);
   void showSession(parts);
 }

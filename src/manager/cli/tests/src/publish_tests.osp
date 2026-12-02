@@ -120,6 +120,84 @@ module PublishTests {
         ])
     }
 
+    let apiOrigin = "https://packages-api.example.test"
+    let commitHash = "0123456789abcdef0123456789abcdef01234567"
+    let intentId = "44444444-4444-4444-8444-444444444444"
+
+    fn hostedRun(args, tokenStatus, tokenOut, webRoutes, reply) = {
+        mut posted: List<string> = []
+        let files = handler registry_host::Host::Files {
+            read path => if path == "${project}/osprey.toml" { Success { value: manifestText() } } else { Error { message: "enoent" } }
+            exists path => path == "${project}/osprey.toml"
+            remove _path => Error { message: "unexpected" }
+            write _path _text => Error { message: "unexpected" }
+        }
+        let tree = handler registry_host::Host::Tree {
+            ensure _path => Error { message: "unexpected" }
+            walk _path => Error { message: "unexpected" }
+        }
+        let web = handler registry_host::Host::Web {
+            get _base _path => if isEmpty(webRoutes) { Error { message: "404" } } else { Success { value: registry_host::Host::Reply { status: 200, etag: "", body: listGet(webRoutes, 0) ?: "" } } }
+        }
+        let process = handler registry_host::Host::Process {
+            run cmd => if cmd == "uname -s" { registry_host::Host::Run { status: 0, stdout: "Darwin\n", stderr: "" } }
+            else { registry_host::Host::Run { status: tokenStatus, stdout: tokenOut, stderr: "" } }
+        }
+        let auth = handler registry_host::Host::Auth {
+            post base path body headers => {
+                posted = listAppend(posted, "${base}${path}\n${headers}${body}")
+                Success { value: reply }
+            }
+            callback _port => Error { message: "unused" }
+        }
+        let report = files(fn() => tree(fn() => web(fn() => process(fn() => auth(fn() => registry_cli::Publish::run(args))))))
+        { report: report, posted: posted }
+    }
+
+    /// `--commit`, `--tag` and `--branch` post canonical `{epoch,ordinal,ref}` intents [PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE].
+    fn hostedSources() = {
+        let ok = registry_host::Host::Reply { status: 201, etag: "", body: "{\"id\":\"${intentId}\"}" }
+        let byCommit = hostedRun(["--registry", apiOrigin, "--commit", commitHash, "--project", project], 0, "tok-1\n", [], ok)
+        let byTag = hostedRun(["--registry", apiOrigin, "--tag", "v1.2.0", "--project", project], 0, "tok-1\n", [], ok)
+        let byBranch = hostedRun(["--registry", apiOrigin, "--branch", "release/1", "--breaking", "--project", project], 0, "tok-1\n", [], ok)
+        let commitPost = listGet(byCommit.posted, 0) ?: ""
+        let tagPost = listGet(byTag.posted, 0) ?: ""
+        let branchPost = listGet(byBranch.posted, 0) ?: ""
+        checkAll("hosted publish accepts --commit, --tag and --branch", [
+                structuralEquals([byCommit.report.status, byTag.report.status, byBranch.report.status], [0, 0, 0]),
+                (listGet(byCommit.report.lines, 0) ?: "") == "release requested @demo/one e1.r1",
+                (listGet(byCommit.report.lines, 1) ?: "") == "source: commit:${commitHash}",
+                (listGet(byCommit.report.lines, 2) ?: "") == "intent: ${intentId}",
+                contains(commitPost, "${apiOrigin}/v1/packages/@demo/one/releases"),
+                contains(commitPost, "Authorization: Bearer tok-1\r\n"),
+                contains(commitPost, "{\"epoch\":1,\"ordinal\":1,\"ref\":\"commit:${commitHash}\"}"),
+                contains(tagPost, "{\"epoch\":1,\"ordinal\":1,\"ref\":\"tag:v1.2.0\"}"),
+                contains(branchPost, "{\"epoch\":1,\"ordinal\":1,\"ref\":\"branch:release/1\"}")
+        ])
+    }
+
+    /// Mixed flags, multiple sources, malformed refs, missing login and outside-branch refusal.
+    fn hostedRefusals() = {
+        let ok = registry_host::Host::Reply { status: 201, etag: "", body: "{\"id\":\"${intentId}\"}" }
+        let badCases = [
+            ["--folder", folder, "--registry", apiOrigin, "--branch", "main", "--project", project],
+            ["--registry", apiOrigin, "--tag", "v1", "--branch", "main", "--project", project],
+            ["--registry", apiOrigin, "--project", project],
+            ["--registry", apiOrigin, "--commit", "not-a-sha", "--project", project],
+            ["--registry", apiOrigin, "--tag", "HEAD", "--project", project],
+            ["--registry", apiOrigin, "--branch", "bad..ref", "--project", project]
+        ]
+        let badRuns = mapList(badCases, fn(args) => hostedRun(args, 0, "tok-1\n", [], ok))
+        let noLogin = hostedRun(["--registry", apiOrigin, "--branch", "main", "--project", project], 1, "", [], ok)
+        let outside = hostedRun(["--registry", apiOrigin, "--tag", "outside", "--project", project], 0, "tok-1\n", [],
+            registry_host::Host::Reply { status: 409, etag: "", body: "{\"code\":\"source.outside-branch\",\"status\":409}" })
+        checkAll("hosted publish refuses bad flags, bad refs, missing login and outside-branch tags", [
+                foldList(badRuns, true, fn(all, r) => all && r.report.status == 2 && isEmpty(r.posted)),
+                noLogin.report.status == 1 && (listGet(noLogin.report.lines, 0) ?: "") == "publish.login-required" && isEmpty(noLogin.posted),
+                outside.report.status == 1 && (listGet(outside.report.lines, 0) ?: "") == "source.outside-branch"
+        ])
+    }
+
     /// Every publish test.
     export fn run() = {
         test("publish: the next ordinal", nextOrdinal)
@@ -127,5 +205,7 @@ module PublishTests {
         test("publish: refusals", refusals)
         test("publish: rejects unclassified raw native externs", rejectsRawExtern)
         test("publish: licenses survive publication", licenses)
+        test("publish: hosted --commit, --tag and --branch", hostedSources)
+        test("publish: hosted refusals", hostedRefusals)
     }
 }

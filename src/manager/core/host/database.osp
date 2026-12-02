@@ -81,7 +81,33 @@ module Database {
     export fn completed(result, failure) = if result.status == 0 { Success { value: trim(result.stdout) } }
     else { Error { message: failure } }
 
-    fn executed(config, source) = completed(perform Host::Process.run(command(config, source)), "database.transaction-failed")
+    /// psql's class for a failed run: it never connected (nothing ran), the session dropped, or the script stopped.
+    export fn failureClass(result) = if result.status == 2 && startsWith(result.stderr, "psql: error:") { "unopened" }
+    else if result.status == 2 { "lost" } else { "script" }
+
+    let logLimit = 160
+
+    /// A failure's log line: its class and, for a connection failure, psql's first line, bounded and printable.
+    /// A script's text can carry SQL or row data, so it is never logged.
+    export fn failureLine(result) = {
+        let failure = failureClass(result)
+        let head = "database: " + failure + " exit " + toString(result.status)
+        if failure == "script" { head } else { head + ": " + Bytes::printable(take(listGet(split(result.stderr, "\n") ?: [], 0) ?: "", logLimit)) }
+    }
+
+    fn reported(result) = {
+        print(failureLine(result))
+        result
+    }
+    fn logged(result) = if result.status == 0 { result } else { reported(result) }
+
+    /// One psql run, retried once when the connection failed. A transaction whose COMMIT was lost fails
+    /// closed on its retry (a one-time claim is already spent); a script error is final at once.
+    fn executed(config, source) = {
+        let first = logged(perform Host::Process.run(command(config, source)))
+        let result = if first.status == 2 { logged(perform Host::Process.run(command(config, source))) } else { first }
+        completed(result, "database.transaction-failed")
+    }
 
     /// The anonymous API reads only the live verified projection, through its stored function.
     fn readerScript(query) = "BEGIN READ ONLY; SET LOCAL search_path=pg_catalog; SET LOCAL statement_timeout='3s';\n\\o /dev/null\n" + roleGuard + "SELECT 1/((current_user='registry_catalog_reader')::int);\n\\o\n" + query + "; COMMIT;\n"

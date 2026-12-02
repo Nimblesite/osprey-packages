@@ -45,12 +45,89 @@ document.addEventListener(key, event => {
     show(detail === true);
   }
 });
+// Compile the Osprey WASM guest once per page and reuse the compiled Module across every run.
+const compiledGuests = new Map();
+async function compileGuest(url) {
+  const response = await fetch(url);
+  if (!response.ok) throw Error('Guest unavailable');
+  if (typeof WebAssembly.compileStreaming === 'function' && (response.headers.get('content-type') ?? '').includes('application/wasm')) {
+    return WebAssembly.compileStreaming(response);
+  }
+  return WebAssembly.compile(await response.arrayBuffer());
+}
+export function loadGuest(guestUrl, hostUrl) {
+  const cacheKey = `${guestUrl}\0${hostUrl}`;
+  let entry = compiledGuests.get(cacheKey);
+  if (!entry) {
+    entry = Promise.all([compileGuest(guestUrl), import(hostUrl)]);
+    entry.catch(() => compiledGuests.delete(cacheKey));
+    compiledGuests.set(cacheKey, entry);
+  }
+  return entry;
+}
+// One run of the pre-compiled Osprey guest over `lines`; its whole standard output.
+export async function runGuest(compiled, makeWasi, lines) {
+  let out = '';
+  const wasi = makeWasi(part => { out += part; }, lines.join('\n') + '\n');
+  const instance = await WebAssembly.instantiate(compiled, { wasi_snapshot_preview1: wasi.imports });
+  wasi.setMemory(instance.exports.memory);
+  instance.exports._start();
+  wasi.flush();
+  return out;
+}
+
+export function spinner(label = '') {
+  const node = document.createElement('progress');
+  node.className = 'prose-spinner';
+  if (label) node.setAttribute('aria-label', label);
+  else node.setAttribute('aria-hidden', 'true');
+  return node;
+}
+
+export function setBusy(control, busy) {
+  if (!control) return;
+  if ('disabled' in control) control.disabled = busy;
+  if (busy) {
+    control.setAttribute('aria-busy', 'true');
+    if (!control.querySelector('.prose-spinner')) control.prepend(spinner());
+  } else {
+    control.removeAttribute('aria-busy');
+    control.querySelector('.prose-spinner')?.remove();
+  }
+}
+
+export function setStatusLoading(node, text, loading) {
+  if (!node) return;
+  node.classList.toggle('prose-loading', loading);
+  if (loading) {
+    node.setAttribute('aria-busy', 'true');
+    node.replaceChildren(spinner(), document.createTextNode(text));
+  } else {
+    node.removeAttribute('aria-busy');
+    node.textContent = text;
+  }
+}
+
+document.addEventListener('click', event => {
+  const link = event.target.closest('a[href$="/v1/auth/github/start"]');
+  if (link) setBusy(link, true);
+});
+document.addEventListener('submit', event => {
+  const form = event.target.closest('form[role="search"]');
+  if (form && form.checkValidity()) setBusy(form.querySelector('button'), true);
+});
+addEventListener('pageshow', () => {
+  for (const node of document.querySelectorAll('[aria-busy="true"]')) {
+    if (node.matches('a[href$="/v1/auth/github/start"], form[role="search"] button')) setBusy(node, false);
+  }
+});
+
 for (const button of document.querySelectorAll('[data-nav-sign-out]')) {
   button.addEventListener('click', async () => {
     const sessionUrl = localStorage.getItem(key);
     const origin = activeOrigin || (sessionUrl ? new URL(sessionUrl).origin : '');
     if (!origin || !activeCsrf) return;
-    button.disabled = true;
+    setBusy(button, true);
     try {
       const response = await fetch(origin + '/v1/auth/logout', {
         method: 'POST', credentials: 'include', cache: 'no-store', redirect: 'error',
@@ -63,7 +140,7 @@ for (const button of document.querySelectorAll('[data-nav-sign-out]')) {
       show(false);
       document.dispatchEvent(new CustomEvent(key, {detail: {signedIn: false}}));
     } catch { /* stay signed in so the user can retry */ } finally {
-      button.disabled = false;
+      setBusy(button, false);
     }
   });
 }

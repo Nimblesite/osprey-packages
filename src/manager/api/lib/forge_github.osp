@@ -60,8 +60,24 @@ module ForgeGithub {
 
     fn headers(token, accept) = "Authorization: Bearer ${token}\r\nAccept: ${accept}\r\nUser-Agent: osprey-registry\r\nX-GitHub-Api-Version: 2022-11-28"
 
+    /// The log line for one GitHub reply: its method, path (no query) and status, or its transport refusal; "" when it succeeded.
+    export fn replyLine(method, path, result: Result<Supabase::Reply, string>) = {
+        let route = Bytes::printable(listGet(split(path, "?") ?: [], 0) ?: "")
+        match result {
+            Error { message } => "forge: ${method} ${route} transport ${AuthText::logCode(message)}"
+            Success { value } => if value.status >= 300 { "forge: ${method} ${route} status ${toString(value.status)}" } else { "" }
+        }
+    }
+
+    /// Every GitHub request; a failed one is logged, so a forge refusal names the call that caused it.
+    fn requested(method, path, headers, body) = {
+        let result = perform Supabase::Provider.request(method, api, path, headers, body)
+        forEachList(filterList([replyLine(method, path, result)], fn(line) => line != ""), fn(line) => print(line))
+        result
+    }
+
     /// One GitHub API read with `token`, asking for `accept`.
-    fn fetch(token, accept, path) = perform Supabase::Provider.request("GET", api, path, headers(token, accept), "")
+    fn fetch(token, accept, path) = requested("GET", path, headers(token, accept), "")
 
     fn failure(status) = Error { message: if status >= 400 && status < 500 { refused } else { unavailable } }
 
@@ -80,7 +96,7 @@ module ForgeGithub {
     }
 
     fn tokenRequest(jwt, installation, body) =
-    andThen(answered(perform Supabase::Provider.request("POST", api, "/app/installations/${installation}/access_tokens",
+    andThen(answered(requested("POST", "/app/installations/${installation}/access_tokens",
                 headers(jwt, json) + "\r\nContent-Type: application/json", body), 201), fn(reply) =>
         andThen(parsed(reply), tokenOf))
 
@@ -207,7 +223,17 @@ module ForgeGithub {
 
     fn candidatePage(doc) = andThen(JsonRead::requiredItems(doc, "repositories", unavailable), fn(items) =>
         if length(items) > pageSize || JsonRead::number(JsonRead::field(doc, "total_count")) < 0 { Error { message: unavailable } }
-        else { Checked::collectAll(items, candidateOf) })
+        else { Success { value: flattened(mapList(items, usable)) } })
+
+    /// A listed repository the picker can offer; one it cannot (bad id, name or default branch) is logged and left out.
+    fn usable(doc) = match candidateOf(doc) {
+        Success { value } => [value]
+        Error => {
+            let id = Bytes::printable(take(AuthText::number(doc, "id"), 24))
+            print("forge: repository ${id} skipped: unusable id, name or default branch")
+            []
+        }
+    }
 
     fn candidateNext(token, page, accumulated, doc) = andThen(candidatePage(doc), fn(items) => {
             let all = listConcat(accumulated, items)

@@ -272,8 +272,9 @@ scan_revision() {
   [[ "$version" != disabled ]] || return 0
   [[ "$version" =~ ^[1-9][0-9]*$ ]] || die "invalid scanner secret version"
   gcloud secrets versions access "$version" --secret="$NAME-scan-agent" --project="$GCP_PROJECT_ID" |
-    jq -er 'select((.configId | test("^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")) and
-                   (.agentRevision | test("^sha256:[0-9a-f]{64}$"))) | .configId + "@" + .agentRevision'
+    jq -er 'if . == {mode: "manual-review"} then .mode
+            else select((.configId | test("^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")) and
+                   (.agentRevision | test("^sha256:[0-9a-f]{64}$"))) | .configId + "@" + .agentRevision end'
 }
 
 revoke_legacy_owner_access() {
@@ -325,6 +326,30 @@ PSQL
 )"
   [[ "$appointed" =~ ^[0-9a-f-]{36}$ ]] || die "GitHub account $REVIEWER_GITHUB_ID has no registry account: sign in at /register/ first, then re-run"
   log "GitHub account $REVIEWER_GITHUB_ID is a release reviewer"
+)
+
+# [PACKAGE-OWNERSHIP-RLS] The owner founds PUBLISHER_HANDLE for a signed-in GitHub account as custodian and
+# creates PUBLISHER_PACKAGES under it, each with that person as sole admin and publisher. Binding and
+# releases stay with the person: every release still needs their passkey and a reviewer's approval.
+step_publisher() (
+  [[ "${PUBLISHER_GITHUB_ID:-}" =~ ^[1-9][0-9]*$ ]] || die "set PUBLISHER_GITHUB_ID to the custodian's numeric GitHub account ID"
+  [[ "${PUBLISHER_HANDLE:-}" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ && -n "${PUBLISHER_NAME:-}" ]] || die "set PUBLISHER_HANDLE and PUBLISHER_NAME"
+  local ref pooler password founded
+  ref="$(supabase_ref)" && pooler="$(supabase_pooler "$ref")" || die "cannot resolve registry database"
+  owner_connection "$pooler" "$ref"
+  password="$(owner_password "$(owner_version)")"
+  founded="$(PGPASSWORD="$password" psql -XAtq -v ON_ERROR_STOP=1 -v issuer="https://$ref.supabase.co/auth/v1" -v github="$PUBLISHER_GITHUB_ID" \
+    -v handle="$PUBLISHER_HANDLE" -v name="$PUBLISHER_NAME" -v packages="${PUBLISHER_PACKAGES:-}" <<'PSQL'
+WITH person AS (SELECT registry.release_reviewer_candidate(:'issuer', :'github') AS id),
+org AS (SELECT p.id AS person, registry.found_organization(p.id, :'handle', :'name') AS id FROM person p)
+SELECT CASE WHEN o.person IS NULL THEN 'unsigned' WHEN o.id IS NULL THEN 'taken'
+ELSE o.id || ' ' || count(registry.found_package(o.person, o.id, n)) FILTER (WHERE n IS NOT NULL) END FROM org o
+LEFT JOIN unnest(string_to_array(NULLIF(:'packages', ''), ' ')) AS n ON true GROUP BY o.id, o.person;
+PSQL
+)"
+  [[ "$founded" != unsigned ]] || die "@$PUBLISHER_HANDLE not founded: GitHub account $PUBLISHER_GITHUB_ID has no active sign-in"
+  [[ "$founded" =~ ^[0-9a-f-]{36}\ [0-9]+$ ]] || die "@$PUBLISHER_HANDLE not founded: another publisher holds the handle"
+  log "@$PUBLISHER_HANDLE founded for GitHub account $PUBLISHER_GITHUB_ID with ${founded#* } package(s)"
 )
 
 step_database() (
@@ -445,7 +470,7 @@ main() {
     all|release) step_supabase; step_infra; step_github; step_database; dispatch; step_smoke ;;
     # Straight from this checkout's HEAD, without the GitHub workflow.
     local) step_supabase; step_infra; step_database; step_smoke ;;
-    supabase|infra|github|database|reviewer|ship|forge) "step_$STEP" ;;
+    supabase|infra|github|database|reviewer|publisher|ship|forge) "step_$STEP" ;;
     *) die "unknown step $STEP" ;;
   esac
   log "$STEP done"

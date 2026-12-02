@@ -36,13 +36,12 @@ module ConsoleRequests {
         else { withOrg(account, path, fn(id) => body("POST", "/v1/organizations/${id}${suffix}", [member(key, fields, i)])) }
     }
 
-    fn createPublisher(fields) = {
-        let orgHandle = ConsoleData::field(fields, 0)
-        let name = ConsoleData::field(fields, 1)
+    fn pair(fields, next) = next(ConsoleData::field(fields, 0), ConsoleData::field(fields, 1))
+
+    fn createPublisher(fields) = pair(fields, fn(orgHandle, name) =>
         if Names::scopeCode(orgHandle) != "" { invalid("Use a lowercase handle of letters, digits and interior hyphens.") }
         else if !ConsoleData::displayNameOk(name) { invalid("Enter a display name of 1 to 128 characters.") }
-        else { body("POST", "/v1/organizations", [member("handle", fields, 0), member("name", fields, 1)]) }
-    }
+        else { body("POST", "/v1/organizations", [member("handle", fields, 0), member("name", fields, 1)]) })
 
     fn editPublisher(account, path, fields) = {
         let name = ConsoleData::field(fields, 0)
@@ -61,15 +60,12 @@ module ConsoleRequests {
         else { withPackage(account, path, fn(pkg) => packageGet(pkg, "/repository-candidates/${id}/branches")) }
     }
 
-    fn link(account, path, fields) = {
-        let repository = ConsoleData::field(fields, 0)
-        let branch = ConsoleData::field(fields, 1)
+    fn link(account, path, fields) = pair(fields, fn(repository, branch) =>
         if !ConsoleData::repositoryIdOk(repository) { invalid("Choose a repository from the list.") }
         else if !ConsoleData::gitRefOk(branch) { invalid("Enter a valid Git branch name.") }
         else if byteLength(ConsoleData::field(fields, 2)) > 255 { invalid("Use a subdirectory of at most 255 characters.") }
         else { withPackage(account, path, fn(pkg) => body("POST", "/v1/packages/${ConsoleData::text(pkg, "id")}/repository",
-                    [member("repositoryId", fields, 0), member("branch", fields, 1), member("subdirectory", fields, 2)])) }
-    }
+                    [member("repositoryId", fields, 0), member("branch", fields, 1), member("subdirectory", fields, 2)])) })
 
     fn sourceRef(kind, value) = if kind == "commit" {
         if ConsoleData::commitOk(value) { "commit:${value}" } else { "" }
@@ -87,25 +83,22 @@ module ConsoleRequests {
         else { withPackage(account, path, fn(pkg) => empty("GET", ConsoleData::scopedPackage(pkg) + "/source-resolutions?ref=${reference}")) }
     }
 
-    fn release(account, path, fields) = {
-        let commit = ConsoleData::field(fields, 0)
-        let version = ConsoleData::field(fields, 1)
+    fn releaseMembers(fields, version) = [
+        member("commit", fields, 0), Json::member("epoch", Json::num(ConsoleData::epoch(version))),
+        Json::member("ordinal", Json::num(ConsoleData::ordinal(version)))
+    ]
+
+    fn release(account, path, fields) = pair(fields, fn(commit, version) =>
         if !ConsoleData::commitOk(commit) { invalid("Resolve a source to its exact commit first.") }
         else if !ConsoleData::versionOk(version) { invalid("Write the version as e<epoch>.r<release>, for example e1.r1.") }
-        else { withPackage(account, path, fn(pkg) => body("POST", "/v1/packages/${ConsoleData::text(pkg, "id")}/releases", [
-                        member("commit", fields, 0), Json::member("epoch", Json::num(ConsoleData::epoch(version))),
-                        Json::member("ordinal", Json::num(ConsoleData::ordinal(version)))])) }
-    }
+        else { withPackage(account, path, fn(pkg) => body("POST", "/v1/packages/${ConsoleData::text(pkg, "id")}/releases", releaseMembers(fields, version))) })
 
     fn invite(account, path, fields) = orgForm(account, path, fields, 0, ConsoleData::loginOk, "Enter a valid GitHub login.", "/invitations", "githubLogin")
 
-    fn role(account, path, fields) = {
-        let membership = ConsoleData::field(fields, 0)
-        let role = ConsoleData::field(fields, 1)
+    fn role(account, path, fields) = pair(fields, fn(membership, role) =>
         if !ConsoleData::uuid(membership) { invalid("Choose a member from the table.") }
         else if !listContains(["member", "custodian"], role) { invalid("Choose member or custodian.") }
-        else { withOrg(account, path, fn(id) => body("POST", "/v1/organizations/${id}/memberships/${membership}/role", [member("role", fields, 1)])) }
-    }
+        else { withOrg(account, path, fn(id) => body("POST", "/v1/organizations/${id}/memberships/${membership}/role", [member("role", fields, 1)])) })
 
     fn remove(account, path, fields) = {
         let membership = ConsoleData::field(fields, 0)
