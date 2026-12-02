@@ -118,15 +118,42 @@ function actions(page) {
     github:panel.getByRole('link', {name:'Sign in with GitHub', includeHidden:true})};
 }
 
+// The panel, its status line and both buttons as rounded [x, y, width, height] boxes.
+async function layout(page) {
+  const {panel, status, passkey, github} = actions(page);
+  return Promise.all([panel, status, passkey, github].map(async node => {
+    const box = await node.boundingBox();
+    return [box.x, box.y, box.width, box.height].map(Math.round);
+  }));
+}
+
+// One sign-in screen, two equal buttons that never move: not on hover, not as the status changes.
 async function assertHierarchy(page) {
+  assert.equal(new URL(page.url()).pathname, '/signin/', 'sign-in lives on /signin/ only');
   const {panel, passkey, github} = actions(page);
   await passkey.waitFor();
   await github.waitFor();
   const order = await panel.locator('button:visible, a:visible').evaluateAll(nodes => nodes.map(node => node.textContent.trim()));
   assert.deepEqual(order, ['Sign in with a passkey', 'Sign in with GitHub'], 'passkey first, GitHub second, nothing else');
-  const area = box => box.width * box.height;
-  assert.ok(area(await passkey.boundingBox()) > area(await github.boundingBox()), 'passkey is the largest action');
+  const [, , passkeyBox, githubBox] = await layout(page);
+  assert.deepEqual(passkeyBox.slice(2), githubBox.slice(2), 'both sign-in buttons are the same size');
+  assert.equal(passkeyBox[0], githubBox[0], 'both sign-in buttons share one left edge');
+  const still = await layout(page);
+  await passkey.hover();
+  assert.deepEqual(await layout(page), still, 'hovering the passkey button moves nothing');
+  await github.hover();
+  assert.deepEqual(await layout(page), still, 'hovering the GitHub button moves nothing');
+  await page.mouse.move(0, 0);
   assert.equal(await github.getAttribute('href'), page.api + '/v1/auth/github/start');
+  return still;
+}
+
+// Signed out, a console page has no sign-in controls of its own: it sends the browser to /signin/
+// and remembers where it was.
+async function assertSentToSignIn(page, website, path) {
+  await page.goto(website + path);
+  await page.waitForURL(website + '/signin/');
+  assert.equal(await page.evaluate(() => sessionStorage.getItem('registry-return')), path);
 }
 
 // A failed passkey path never signs in: the status says so and GitHub stays offered and focused.
@@ -146,6 +173,7 @@ async function assertSignedIn(page, state, website, credentialId) {
   const {panel, passkey, github} = actions(page);
   const attempts = state.verified.length;
   await passkey.click();
+  await page.waitForURL(website + '/packages/mine/');
   await panel.getByText('Signed in. Publication requires a package grant and signature.').waitFor();
   assert.equal(state.verified.length, attempts + 1);
   const {challenge, credential} = state.verified.at(-1);
@@ -184,15 +212,20 @@ async function checkPasskeySignIn({page, website, api, failures}) {
     assert.equal(await fitsViewport(page), true);
   }
   // Sign-in is offered from first paint: while the session probe is pending, and after it fails.
+  // The panel keeps one fixed shape whatever the session probe says: checking, failed or answered.
+  const shapes = [];
   for (const session of ['stall', 'fail', 'answer']) {
     state.session = session;
     await page.goto(website + '/signin/');
     await page.getByRole('heading', {name:'Sign in', level:1}).waitFor();
-    await assertHierarchy(page);
+    shapes.push(await assertHierarchy(page));
   }
+  assert.deepEqual(shapes[1], shapes[0], 'a failed session check moves nothing');
+  assert.deepEqual(shapes[2], shapes[0], 'an answered session check moves nothing');
   const account = page.getByRole('navigation', {name:'Account'});
   assert.deepEqual(await linksOf(account), [['Create an account', '/register/'], ['Lost your passkey?', '/recover/']]);
-  assert.equal(await signInLink.getAttribute('href'), '/signin/');
+  assert.equal(await signInLink.count(), 0, 'the sign-in page offers no second Sign in in its header');
+  for (const path of ['/packages/mine/', '/publishers/mine/', '/publishers/new/?next=package']) await assertSentToSignIn(page, website, path);
   assert.equal(await publishersLink.count(), 0, 'no Publishers link while signed out');
   await assertSignedIn(page, state, website, credentialId);
   assert.equal(await publishersLink.isVisible(), true);
@@ -210,27 +243,27 @@ async function checkPasskeySignIn({page, website, api, failures}) {
   await page.goto(website + '/recover/');
   await signInLink.waitFor();
   assert.equal(await publishersLink.count(), 0, 'an expired session takes Publishers and Packages away');
-  await page.goto(website + '/packages/mine/');
+  await assertSentToSignIn(page, website, '/packages/mine/');
   await assertHierarchy(page);
   for (const [optionsStatus, verifyStatus] of [[503, 204], [429, 204], [200, 400], [200, 401], [200, 503]]) {
     Object.assign(state, {optionsStatus, verifyStatus});
-    await page.goto(website + '/packages/mine/');
+    await assertSentToSignIn(page, website, '/packages/mine/');
     await assertHierarchy(page);
     await assertFailsClosed(page, state, {...state});
   }
   Object.assign(state, {optionsStatus:200, verifyStatus:204});
   await cdp.send('WebAuthn.setUserVerified', {authenticatorId, isUserVerified:false});
   const verifiedBefore = state.verified.length;
-  await page.goto(website + '/packages/mine/');
+  await assertSentToSignIn(page, website, '/packages/mine/');
   await assertFailsClosed(page, state, {...state});
   assert.equal(state.verified.length, verifiedBefore, 'a refused ceremony never reaches verify');
   await cdp.send('WebAuthn.setUserVerified', {authenticatorId, isUserVerified:true});
-  await page.goto(website + '/packages/mine/');
+  await assertSentToSignIn(page, website, '/packages/mine/');
   await assertSignedIn(page, state, website, credentialId);
   await assertEnrols(page, state, website, cdp, authenticatorId);
   state.signedIn = false;
   await page.addInitScript(() => { delete window.PublicKeyCredential; });
-  await page.goto(website + '/packages/mine/');
+  await assertSentToSignIn(page, website, '/packages/mine/');
   const {passkey, github} = actions(page);
   await github.waitFor();
   assert.equal(await passkey.isVisible(), false, 'without WebAuthn the screen offers GitHub only');

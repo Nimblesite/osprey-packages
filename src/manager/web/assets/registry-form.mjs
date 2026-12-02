@@ -17,20 +17,33 @@ function report(parts, signedIn, csrfToken = '', identity = '') {
   document.dispatchEvent(new CustomEvent('registry-session', {detail: {signedIn, csrfToken, origin, identity}}));
 }
 
+// The sign-in screen offers its actions; any other page has none of its own, so a signed-out
+// visitor goes to /signin/ and comes back to this page afterwards.
+function offer(parts, shown) {
+  if (parts.passkey) parts.passkey.hidden = !shown || !passkeySupported();
+  if (parts.login) parts.login.hidden = !shown;
+}
+
 function signedOut(parts) {
   report(parts, false);
   parts.csrfToken = '';
   parts.console?.close();
   parts.signOut.hidden = true;
-  parts.passkey.hidden = !passkeySupported();
-  parts.login.hidden = false;
+  if (!parts.login) {
+    sessionStorage.setItem(returnKey, location.pathname + location.search);
+    location.replace('/signin/');
+    return;
+  }
+  offer(parts, true);
 }
 
 function signedIn(parts, csrfToken, identity = '') {
   report(parts, true, csrfToken, identity);
+  if (parts.login) {
+    location.replace('/packages/mine/');
+    return;
+  }
   setStatusLoading(parts.status, parts.panel.dataset.active, false);
-  parts.passkey.hidden = true;
-  parts.login.hidden = true;
   parts.signOut.hidden = false;
   parts.csrfToken = csrfToken;
   void parts.console?.open();
@@ -51,7 +64,7 @@ async function passkeySignIn(parts) {
 }
 
 function bindPasskey(parts) {
-  parts.passkey.addEventListener('click', async () => {
+  parts.passkey?.addEventListener('click', async () => {
     setControlBusy(parts.passkey, true);
     try {
       await passkeySignIn(parts);
@@ -72,10 +85,15 @@ function bindLogout(parts) {
         method: 'POST', headers: {'X-CSRF-Token': parts.csrfToken},
       });
       if (response.status !== 204) throw Error('Logout unavailable');
+      if (!parts.login) {
+        report(parts, false);
+        location.replace('/');
+        return;
+      }
       setStatusLoading(parts.status, parts.panel.dataset.signedOut, false);
       signedOut(parts);
       parts.signOut.remove();
-      (parts.passkey.hidden ? parts.login : parts.passkey).focus();
+      (parts.passkey && !parts.passkey.hidden ? parts.passkey : parts.login)?.focus();
     } catch {
       setStatusLoading(parts.status, parts.panel.dataset.logoutError, false);
     } finally {
@@ -101,8 +119,7 @@ async function showSession(parts) {
     signedIn(parts, session.csrfToken, session.githubLogin ?? session.identity ?? '');
   } catch {
     setStatusLoading(parts.status, parts.panel.dataset.error, false);
-    parts.passkey.hidden = !passkeySupported();
-    parts.login.hidden = false;
+    offer(parts, true);
   } finally {
     parts.panel.removeAttribute('aria-busy');
   }
@@ -118,7 +135,7 @@ function accountParts(panel) {
     panel.dataset[key] = absolute(panel.dataset[key], api);
   }
   const login = panel.querySelector('a');
-  login.href = absolute(login.getAttribute('href'), api);
+  if (login) login.href = absolute(login.getAttribute('href'), api);
   return {panel, status: panel.querySelector('[role=status]'), login, passkey: panel.querySelector('[data-passkey]'),
     signOut: panel.querySelector('[data-sign-out]'), csrfToken: ''};
 }
@@ -310,6 +327,6 @@ if (account) {
   parts.console = bindConsole(parts);
   bindPasskey(parts);
   bindLogout(parts);
-  parts.passkey.hidden = !passkeySupported();
+  offer(parts, true);
   void showSession(parts);
 }
