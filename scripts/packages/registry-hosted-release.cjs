@@ -249,6 +249,13 @@ async function manifestPreview(page, state, website) {
     [`Read from commit ${commit}.`, '@acme/web', 'MIT', 'Network <tools>', 'http, web'], 1);
   lastCall(state, 'GET', `${scope}/manifest-preview`);
   assert.equal(await preview.locator('tools').count(), 0);
+  // The editor keeps what is saved: the linked repository, its branch and subdirectory stay chosen.
+  await page.getByLabel('Release branch', {exact:true}).waitFor();
+  assert.equal(await page.getByLabel('Repository', {exact:true}).inputValue(), '4242', 'saved repository preselected');
+  assert.equal(await page.getByLabel('Release branch', {exact:true}).inputValue(), 'main', 'saved branch preselected');
+  assert.equal(await page.getByLabel('Subdirectory', {exact:true}).inputValue(), 'packages/net', 'saved subdirectory kept');
+  assert.equal(await page.getByText('Choose a repository from the list.').count(), 0);
+  await page.getByRole('button', {name:'Rebind repository', exact:true}).waitFor();
   await checkControls(page);
 }
 

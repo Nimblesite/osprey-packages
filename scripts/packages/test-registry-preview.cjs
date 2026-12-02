@@ -1,6 +1,7 @@
 // Browser acceptance for the served folder registry [PACKAGE-HOSTED-ROUTES-CATALOG].
 const assert = require('node:assert/strict');
-const { chromium } = require('playwright');
+const playwright = require('playwright');
+const { chromium } = playwright;
 const { checkHostedAccount } = require('./registry-hosted-account.cjs');
 const { errorPage, browseFrom, follow, fitsViewport, rendersWithin, versionOf } = require('./registry-browser-fixture.cjs');
 
@@ -190,7 +191,7 @@ async function checkMobileMenu(browser) {
 }
 
 (async () => {
-  const browser = await chromium.launch();
+  const browser = await playwright[process.env.REGISTRY_BROWSER ?? 'chromium'].launch();
   try {
     if (process.argv[2] === '--live-release') return await require('./registry-live-release.cjs').checkLiveRelease(browser, process.argv[3]);
     if (process.argv[2] === '--database-catalog') return await checkHostedAccount(browser, process.argv[3]);
