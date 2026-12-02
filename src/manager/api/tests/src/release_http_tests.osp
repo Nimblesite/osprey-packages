@@ -119,6 +119,31 @@ module ReleaseHttpTests {
         ])
     }
 
+    /// The listed release's bundle with `from` rewritten to `to`: the bucket object altered after release.
+    fn altered(served, from, to) = replace(Bundle::encode(served) ?: "", from, to) ?: ""
+
+    /// [PACKAGE-HARDENING] C1 + [PACKAGE-HOSTED-ROUTES-CATALOG]: whatever the bucket now holds under a listed digest,
+    /// the API serves it only when `Bundle::verify` recomputes that digest and the bundle names the listed key, epoch and ordinal.
+    fn tamperedObjects(policy, served) = {
+        let catalog = fn() => Success { value: projection(served) }
+        let objects = [
+            altered(served, "fn main() = 1", "fn main() = 2"), altered(served, "MIT License", "GPL License"),
+            altered(served, "\"key\":\"@team/one\"", "\"key\":\"@team/two\""),
+            altered(served, "\"epoch\":1,", "\"epoch\":2,"), altered(served, "\"ordinal\":1}", "\"ordinal\":9}"),
+            altered(served, "{\"path\":\"LICENSE\",\"text\":\"MIT License\\n\"},", ""),
+            altered(served, pin(served), unlisted), "", "{}", "not json", altered(served, "\"files\":[", "\"files\":[{\"path\":\"x.osp\",\"text\":\"\"},")
+        ]
+        let read = fn(object, suffix) => line(request(policy, catalog, fn(_digest) => Success { value: object }, HostedLogin::noPasskeys(), noSession,
+                ReviewHttpTests::operations(), "GET", HostedSource::prefix + pin(served) + suffix, "", ""))
+        let served200 = filterList(objects, fn(object) => listContains(mapList(["", HostedSource::attachmentSuffix, HostedSource::licenseSuffix], fn(suffix) => read(object, suffix)),
+                problemLine(503, notReady)) == false)
+        checkAll("an altered bucket object is never served: metadata, download and license all refuse", [
+                length(objects) == 11, isEmpty(served200),
+                isEmpty(filterList(objects, fn(object) => contains(read(object, HostedSource::attachmentSuffix), "fn main() = 2"))),
+                read(Bundle::encode(served) ?: "", HostedSource::attachmentSuffix) == "200|${json}|" + (Bundle::encode(served) ?: "")
+        ])
+    }
+
     let settings = "{\"apiHost\":\"api.example.test\",\"websiteOrigin\":\"https://packages.example.test\",\"edgeSecret\":\"test-only-secret-with-at-least-32-bytes\"}"
 
     fn releases() = constructed(HostedService::config(settings), settingsLabel, fn(policy) =>
@@ -127,6 +152,7 @@ module ReleaseHttpTests {
             Success { value } => {
                 releaseReplies(policy, value)
                 unreadable(policy, value)
+                tamperedObjects(policy, value)
             }
     })
 
