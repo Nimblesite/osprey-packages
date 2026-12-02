@@ -289,7 +289,7 @@ function bindConsole(parts) {
     return false;
   }
   function loadWithin(root) {
-    for (const loader of root.querySelectorAll('[data-console-load]')) {
+    for (const loader of root.querySelectorAll('[data-console-load]:not(select)')) {
       if (!loader.dataset.loading) {
         loader.dataset.loading = 'true';
         call(loader, loader.dataset.consoleLoad).catch(error => showError(loader, error.message));

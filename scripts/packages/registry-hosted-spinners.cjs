@@ -183,6 +183,9 @@ async function checkSpinners({ page, website, api, failures }) {
   const repoSelect = page.getByLabel('Repository');
   await repoSelect.waitFor();
   assert.equal(await page.locator('#repository-fields progress.prose-spinner').count(), 0);
+  await page.waitForTimeout(300);
+  assert.equal(await page.locator('#branch-fields progress.prose-spinner').count(), 0, 'no branches load before a repository is chosen');
+  assert.equal(await page.getByText('Choose a repository from the list.').count(), 0, 'no repository error before the user acts');
   await repoSelect.selectOption('42');
   await assertVisibleSpinner(page.locator('#branch-fields'), 'branches load');
   branchesGate.release();
