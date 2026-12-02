@@ -60,10 +60,6 @@ module ConsoleRequests {
         else { withPackage(account, path, fn(pkg) => packageGet(pkg, "/repository-candidates/${id}/branches")) }
     }
 
-    /// The bound repository's branches for the release page's branch picker; the binding names the repository.
-    fn releaseBranches(account, path) = withPackage(account, path, fn(pkg) =>
-        packageGet(pkg, "/repository-candidates/${ConsoleData::text(pkg, "repositoryId")}/branches"))
-
     fn link(account, path, fields) = pair(fields, fn(repository, branch) =>
         if !ConsoleData::repositoryIdOk(repository) { invalid("Choose a repository from the list.") }
         else if !ConsoleData::gitRefOk(branch) { invalid("Enter a valid Git branch name.") }
@@ -71,26 +67,20 @@ module ConsoleRequests {
         else { withPackage(account, path, fn(pkg) => body("POST", "/v1/packages/${ConsoleData::text(pkg, "id")}/repository",
                     [member("repositoryId", fields, 0), member("branch", fields, 1), member("subdirectory", fields, 2)])) })
 
-    /// The source on the selected branch: its latest commit, or a named commit or tag that must be reachable from it.
-    fn sourceRef(branch, kind, value) = if kind == "latest" { "branch:${branch}" }
-    else if kind == "commit" { if ConsoleData::commitOk(value) { "commit:${value}" } else { "" } }
-    else if kind == "tag" { if ConsoleData::gitRefOk(value) { "tag:${value}" } else { "" } }
-    else { "" }
+    fn sourceRef(kind, value) = if kind == "commit" {
+        if ConsoleData::commitOk(value) { "commit:${value}" } else { "" }
+    } else if kind == "tag" || kind == "branch" {
+        if ConsoleData::gitRefOk(value) { "${kind}:${value}" } else { "" }
+    } else { "" }
 
     fn sourceMessage(kind) = if kind == "commit" { "Enter the full 40-character lowercase commit hash." }
-    else if kind == "tag" { "Enter a valid Git tag name." } else { "Choose the latest commit, a commit or a tag." }
+    else if kind == "tag" { "Enter a valid Git tag name." } else { "Enter a valid Git branch name." }
 
-    /// The publisher selects the branch first; a branch other than the bound release branch needs a rebind, never a silent swap.
     fn resolve(account, path, fields) = {
-        let branch = ConsoleData::field(fields, 0)
-        let kind = ConsoleData::field(fields, 1)
-        let reference = sourceRef(branch, kind, ConsoleData::field(fields, 2))
-        if !ConsoleData::gitRefOk(branch) { invalid("Choose the release branch first.") }
-        else if reference == "" { invalid(sourceMessage(kind)) }
-        else { withPackage(account, path, fn(pkg) => {
-                    let bound = ConsoleData::text(pkg, "branch")
-                    if branch != bound { invalid("${ConsoleData::text(pkg, "key")} releases from ${bound}. Rebind it to ${branch} in its settings before releasing from ${branch}.") }
-                    else { empty("GET", ConsoleData::scopedPackage(pkg) + "/source-resolutions?ref=${reference}") } }) }
+        let kind = ConsoleData::field(fields, 0)
+        let reference = sourceRef(kind, ConsoleData::field(fields, 1))
+        if reference == "" { invalid(sourceMessage(kind)) }
+        else { withPackage(account, path, fn(pkg) => empty("GET", ConsoleData::scopedPackage(pkg) + "/source-resolutions?ref=${reference}")) }
     }
 
     fn releaseMembers(fields, version) = [
@@ -160,7 +150,6 @@ module ConsoleRequests {
         "candidates" => candidates(account, path)
         "manifest" => withPackage(account, path, fn(pkg) => packageGet(pkg, "/manifest-preview"))
         "branches" => branches(account, path, fields)
-        "release-branches" => releaseBranches(account, path)
         "repository-link" => link(account, path, fields)
         "resolve" => resolve(account, path, fields)
         "release" => release(account, path, fields)

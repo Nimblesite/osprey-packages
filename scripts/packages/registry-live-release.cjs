@@ -72,11 +72,8 @@ async function chooseRepository(page, repository) {
   await label(page, 'Release branch').waitFor();
 }
 
-// Branch first [PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE]: select the branch, then resolve its latest commit.
 async function resolveLatest(page, branch) {
-  await label(page, 'Release branch').waitFor();
-  await label(page, 'Release branch').selectOption(branch);
-  await page.locator('form[data-console-action="resolve"]').getByRole('button', {name:'Resolve', exact:true}).click();
+  await page.getByRole('button', {name:`Release latest from ${branch}`, exact:true}).click();
   await page.getByRole('heading', {name:'Resolved commit', exact:true}).waitFor();
 }
 
