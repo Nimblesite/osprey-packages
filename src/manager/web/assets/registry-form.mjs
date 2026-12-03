@@ -158,9 +158,10 @@ function accountParts(panel) {
 
 const oneLine = text => text.replace(/[\r\n\t]/gu, ' ');
 
-// A loader inside a form sends only its own fields, never the form's.
+// A loader that carries its own fields sends only those, never its form's; a bare loader sends its form's.
 function readFields(element) {
-  const form = element.matches('[data-console-load]:not(select)') ? null : element.closest('form');
+  const own = element.matches('[data-console-load]:not(select)') && element.querySelector('[name]');
+  const form = own ? null : element.closest('form');
   const local = element.matches('form') ? [] : [...element.querySelectorAll('[name]')];
   const controls = [...new Set([...(form ? [...form.elements] : []), ...local])];
   const named = controls.filter(control => control.name && !control.disabled

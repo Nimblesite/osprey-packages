@@ -291,6 +291,12 @@ async function sourceDialog(page) {
   return dialog;
 }
 
+// The dialog's close event is queued after it hides; wait for its handler to recheck `latest`.
+async function rechecked(latest, message) {
+  await latest.page().waitForFunction(radio => radio.checked, await latest.elementHandle(), {timeout:5000}).catch(() => {});
+  assert.equal(await latest.isChecked(), true, message);
+}
+
 async function otherSource(page, state, website) {
   await page.goto(website + packagePath + '/release/');
   const latest = await latestChecked(page);
@@ -299,11 +305,11 @@ async function otherSource(page, state, website) {
   await checkControls(page);
   await dialog.getByRole('button', {name:'Cancel', exact:true}).click();
   await dialog.waitFor({state:'hidden'});
-  assert.equal(await latest.isChecked(), true, 'Cancel rechecks the latest');
+  await rechecked(latest, 'Cancel rechecks the latest');
   dialog = await sourceDialog(page);
   await page.keyboard.press('Escape');
   await dialog.waitFor({state:'hidden'});
-  assert.equal(await latest.isChecked(), true, 'Escape rechecks the latest');
+  await rechecked(latest, 'Escape rechecks the latest');
   dialog = await sourceDialog(page);
   await dialog.getByRole('radio', {name:'Tag', exact:true}).check();
   await dialog.getByLabel('Source value', {exact:true}).fill('v1.0.0');
@@ -471,9 +477,10 @@ function controlFaults() {
   return faults;
 }
 
-// The keyboard focus ring on the first field and the first button or switcher link the page has.
+// The keyboard focus ring on the first visible field and the first visible button or switcher link the page has
+// (a closed modal's fields cannot take focus).
 async function focusRing(page) {
-  const kinds = ['.console-field :is(input, select)', ':is(.console-button, .console-card nav a)'];
+  const kinds = ['.console-field :is(input, select):visible', ':is(.console-button, .console-card nav a):visible'];
   const present = (await Promise.all(kinds.map(async selector => await page.locator(selector).count() ? selector : ''))).filter(Boolean);
   assert.ok(present.length > 0, 'a focusable console control');
   for (const selector of present) {
