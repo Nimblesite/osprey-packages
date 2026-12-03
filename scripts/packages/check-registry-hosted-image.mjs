@@ -65,8 +65,8 @@ function prepareMount() {
 
 assert.equal(docker(['image', 'inspect', '--format', '{{.Os}}/{{.Architecture}}', image]), 'linux/amd64');
 assert.match(docker(['image', 'inspect', '--format', '{{ index .Config.Labels "org.opencontainers.image.revision" }}', image]), /^[a-f0-9]{40}$/);
-const dependencies = docker(['run', '--rm', '--entrypoint', 'sh', image, '-ec', 'id -u; psql --version; openssl version']);
-assert.match(dependencies, /^65532\npsql \(PostgreSQL\) 17\..*\nOpenSSL 3\./);
+const dependencies = docker(['run', '--rm', '--entrypoint', 'sh', image, '-ec', 'id -u; psql --version; openssl version; pgbouncer --version | head -1']);
+assert.match(dependencies, /^65532\npsql \(PostgreSQL\) 17\..*\nOpenSSL 3\..*\nPgBouncer 1\./s);
 for (const name of ['scan', 'collect']) {
   const worker = '/usr/local/bin/registry-' + name + '-once';
   const command = 'test -x /usr/local/bin/osprey-registry-' + name + ' && test -x ' + worker +
@@ -94,6 +94,8 @@ try {
   assert.equal(await get(ingress, '/v1/account', trusted), 401);
   assert.equal(await get(ingress, '/v1/packages', trusted), 503);
   assert.equal(docker(['exec', container, 'sh', '-ec', 'find /tmp/.osprey/scratch -type f -print']), '');
+  // [PACKAGE-HOSTED-DB-POOL]: the instance pooler runs, private to the API user.
+  assert.equal(docker(['exec', container, 'sh', '-ec', 'stat -c %a /tmp/registry-pool; test -S /tmp/registry-pool/.s.PGSQL.6432 && kill -0 "$(cat /tmp/registry-pool/pgbouncer.pid)" && echo up']), '700\nup');
   assert.ok(!docker(['logs', container]).includes(edge));
   console.log('Cloud Run image smoke passed for the non-root process, mounted configuration and isolated listener ports.');
 } finally {

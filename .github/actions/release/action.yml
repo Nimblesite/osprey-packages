@@ -1,0 +1,72 @@
+name: Release Osprey Package
+description: Release an Osprey package from GitHub Actions using OIDC and a Fulcio/Rekor Sigstore bundle [PACKAGE-HOSTED-PUBLISH-CI].
+
+inputs:
+  registry:
+    description: Hosted Osprey registry API origin
+    required: false
+    default: https://packages-api.ospreylang.dev
+  project:
+    description: Directory containing osprey.toml
+    required: false
+    default: .
+  breaking:
+    description: Start a new compatibility epoch (--breaking)
+    required: false
+    default: 'false'
+  osprey-pkg-version:
+    description: Release tag of Nimblesite/osprey-packages to download osprey-pkg from
+    required: false
+    default: v0.1.1
+
+runs:
+  using: composite
+  steps:
+    - name: Install cosign (SHA-pinned)
+      uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+    - name: Download and verify osprey-pkg
+      shell: bash
+      env:
+        PKG_VERSION: ${{ inputs.osprey-pkg-version }}
+      run: |
+        set -euo pipefail
+        os=$(uname -s)
+        arch=$(uname -m)
+        case "$os:$arch" in
+          Linux:x86_64) platform="linux-x64"; ext="tar.gz" ;;
+          Darwin:arm64) platform="darwin-arm64"; ext="tar.gz" ;;
+          *) echo "unsupported runner platform: $os/$arch" >&2; exit 1 ;;
+        esac
+        dir=$(mktemp -d)
+        echo "OSPREY_PKG_DIR=$dir" >> "$GITHUB_ENV"
+        base="https://github.com/Nimblesite/osprey-packages/releases/download/${PKG_VERSION}"
+        archive="osprey-pkg-${PKG_VERSION}-${platform}.${ext}"
+        curl -fsSL "$base/$archive" -o "$dir/$archive"
+        curl -fsSL "$base/SHA256SUMS" -o "$dir/SHA256SUMS"
+        curl -fsSL "$base/SHA256SUMS.sigstore.json" -o "$dir/SHA256SUMS.sigstore.json"
+        cosign verify-blob \
+          --bundle "$dir/SHA256SUMS.sigstore.json" \
+          --certificate-identity-regexp '^https://github\.com/Nimblesite/osprey-packages/\.github/workflows/release\.yml@refs/tags/v' \
+          --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+          "$dir/SHA256SUMS"
+        (cd "$dir" && grep "  ${archive}$" SHA256SUMS | sha256sum -c -)
+        tar -xzf "$dir/$archive" -C "$dir"
+        chmod +x "$dir/osprey-pkg-${PKG_VERSION}-${platform}/osprey-pkg"
+        echo "OSPREY_PKG_BIN=$dir/osprey-pkg-${PKG_VERSION}-${platform}/osprey-pkg" >> "$GITHUB_ENV"
+
+    - name: Request and sign release intent
+      shell: bash
+      env:
+        REGISTRY_ORIGIN: ${{ inputs.registry }}
+        PROJECT_DIR: ${{ inputs.project }}
+        BREAKING_FLAG: ${{ inputs.breaking }}
+      run: |
+        set -euo pipefail
+        cmd="publish --ci --registry ${REGISTRY_ORIGIN} --project ${PROJECT_DIR}"
+        if [ "$BREAKING_FLAG" = "true" ]; then
+          cmd="$cmd --breaking"
+        fi
+        out=$(printf '%s\n' "$cmd" | "$OSPREY_PKG_BIN")
+        printf '%s\n' "$out"
+        test "$(printf '%s\n' "$out" | tail -n 1)" = "status: 0"

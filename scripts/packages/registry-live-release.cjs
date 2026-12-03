@@ -72,9 +72,11 @@ async function chooseRepository(page, repository) {
   await label(page, 'Release branch').waitFor();
 }
 
-async function resolveLatest(page, branch) {
-  await page.getByRole('button', {name:`Release latest from ${branch}`, exact:true}).click();
-  await page.getByRole('heading', {name:'Resolved commit', exact:true}).waitFor();
+// The release panel preselects the head of `branch` with no input [PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE-PANEL].
+async function latestChecked(page, branch) {
+  const latest = page.getByRole('radio', {name:new RegExp(`^Latest on ${branch} [0-9a-f]{7}$`)});
+  await latest.waitFor();
+  assert.equal(await latest.isChecked(), true);
 }
 
 async function linkRepository(page, website, seen) {
@@ -101,21 +103,18 @@ async function manifestPreview(page, website, seen) {
 }
 
 async function releaseLatest(page, website, seen) {
-  await resolveLatest(page, 'main');
+  await authenticator(page);
+  await latestChecked(page, 'main');
   assert.match(await page.locator('.console-resolution').innerText(), new RegExp(commit));
-  assert.equal(await label(page, 'Version').inputValue(), 'e1.r1');
-  await submit(page, 'release', 'Request release');
-  await page.getByText('Release requested. Sign it with your passkey to send it for review.', {exact:true}).waitFor();
+  await page.getByText('Version e1.r1', {exact:true}).waitFor();
+  await submitSeeing(page, 'release', 'Request release', 'Enrol a passkey to sign releases. It stays on your device.');
   assert.equal(statusOf(seen, /^POST \/v1\/packages\/[^/]+\/releases 201$/).length, 1, seen.join(', '));
   await signRelease(page, website, seen);
 }
 
-// No passkey is enrolled yet: the first tap enrols one on the device, the second signs the exact intent.
+// No passkey is enrolled yet: Request release reached the challenge; one tap enrols a passkey and signing follows on its own.
 async function signRelease(page, website, seen) {
-  await authenticator(page);
-  await submitSeeing(page, 'sign', 'Sign with your passkey', 'Enrol a passkey to sign releases. It stays on your device.');
-  await submitSeeing(page, 'enrol', 'Enrol a passkey', 'Passkey enrolled. Sign the release with it.');
-  await submit(page, 'sign', 'Sign with your passkey');
+  await submit(page, 'enrol', 'Enrol a passkey');
   await page.waitForURL(website + '/packages/@atlas/net/');
   assert.deepEqual(statusOf(seen, /\/(enrollment-challenges|enrollments|challenges|authorizations) \d+$/).map(line => line.replace(/[0-9a-f-]{36}/, 'I')), [
     'POST /v1/releases/I/challenges 200', 'POST /v1/auth/webauthn/enrollment-challenges 200', 'POST /v1/auth/webauthn/enrollments 200',
@@ -239,7 +238,7 @@ async function rebindPackage(page, website, seen) {
   await page.goto(website + '/packages/@atlas/rebind/settings/');
   await page.getByText(/Rebinding quarantine active until .*; releases are paused for 24 hours\./).waitFor();
   await page.goto(website + '/packages/@atlas/rebind/release/');
-  await resolveLatest(page, 'release');
+  await latestChecked(page, 'release');
   const before = seen.length;
   await submitSeeing(page, 'release', 'Request release', 'That version already exists, or the resolved commit is no longer eligible.');
   assert.ok(seen.slice(before).some(line => /^POST \/v1\/packages\/[^/]+\/releases 409$/.test(line)), seen.slice(before).join(', '));
@@ -249,15 +248,13 @@ async function rebindPackage(page, website, seen) {
 // directly with the already-enrolled passkey (no second enrolment).
 async function laterOneTapRelease(page, website, seen) {
   await page.goto(website + '/packages/@atlas/net/release/');
-  await resolveLatest(page, 'main');
-  assert.equal(await label(page, 'Version').inputValue(), 'e1.r2');
+  await latestChecked(page, 'main');
+  await page.getByText('Version e1.r2', {exact:true}).waitFor();
   const before = seen.length;
-  await submitSeeing(page, 'release', 'Request release', 'Release requested. Sign it with your passkey to send it for review.');
-  assert.equal(statusOf(seen.slice(before), /^POST \/v1\/packages\/[^/]+\/releases 201$/).length, 1, seen.slice(before).join(', '));
-  const beforeSign = seen.length;
-  await submit(page, 'sign', 'Sign with your passkey');
+  await submit(page, 'release', 'Request release');
   await page.waitForURL(website + '/packages/@atlas/net/');
-  assert.deepEqual(statusOf(seen.slice(beforeSign), /\/(enrollment-challenges|enrollments|challenges|authorizations) \d+$/).map(line => line.replace(/[0-9a-f-]{36}/, 'I')), [
+  assert.equal(statusOf(seen.slice(before), /^POST \/v1\/packages\/[^/]+\/releases 201$/).length, 1, seen.slice(before).join(', '));
+  assert.deepEqual(statusOf(seen.slice(before), /\/(enrollment-challenges|enrollments|challenges|authorizations) \d+$/).map(line => line.replace(/[0-9a-f-]{36}/, 'I')), [
     'POST /v1/releases/I/challenges 200', 'POST /v1/releases/I/authorizations 200']);
 }
 

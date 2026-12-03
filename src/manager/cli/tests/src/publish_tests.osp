@@ -124,7 +124,8 @@ module PublishTests {
     let commitHash = "0123456789abcdef0123456789abcdef01234567"
     let intentId = "44444444-4444-4444-8444-444444444444"
 
-    fn hostedRun(args, tokenStatus, tokenOut, webRoutes, reply) = {
+    /// `publish` against a manifest-only project: `command` answers each shell command, `replyTo` each POST path.
+    fn hostedWith(args, command, replyTo, webRoutes) = {
         mut posted: List<string> = []
         let files = handler registry_host::Host::Files {
             read path => if path == "${project}/osprey.toml" { Success { value: manifestText() } } else { Error { message: "enoent" } }
@@ -139,14 +140,11 @@ module PublishTests {
         let web = handler registry_host::Host::Web {
             get _base _path => if isEmpty(webRoutes) { Error { message: "404" } } else { Success { value: registry_host::Host::Reply { status: 200, etag: "", body: listGet(webRoutes, 0) ?: "" } } }
         }
-        let process = handler registry_host::Host::Process {
-            run cmd => if cmd == "uname -s" { registry_host::Host::Run { status: 0, stdout: "Darwin\n", stderr: "" } }
-            else { registry_host::Host::Run { status: tokenStatus, stdout: tokenOut, stderr: "" } }
-        }
+        let process = handler registry_host::Host::Process { run cmd => command(cmd) }
         let auth = handler registry_host::Host::Auth {
             post base path body headers => {
                 posted = listAppend(posted, "${base}${path}\n${headers}${body}")
-                Success { value: reply }
+                Success { value: replyTo(path) }
             }
             callback _port => Error { message: "unused" }
         }
@@ -154,25 +152,31 @@ module PublishTests {
         { report: report, posted: posted }
     }
 
+    /// A run's report lines joined by `|`, and its `i`th POST.
+    fn linesOf(run) = join(run.report.lines, "|")
+    fn postOf(run, i) = listGet(run.posted, i) ?: ""
+    /// The run failed with exactly `code` and posted nothing it should not have.
+    fn refusedWith(run, code) = run.report.status == 1 && linesOf(run) == code
+
+    fn hostedRun(args, tokenStatus, tokenOut, webRoutes, reply) = hostedWith(args, fn(cmd) =>
+        if cmd == "uname -s" { registry_host::Host::Run { status: 0, stdout: "Darwin\n", stderr: "" } }
+        else { registry_host::Host::Run { status: tokenStatus, stdout: tokenOut, stderr: "" } }, fn(_path) => reply, webRoutes)
+
     /// `--commit`, `--tag` and `--branch` post canonical `{epoch,ordinal,ref}` intents [PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE].
     fn hostedSources() = {
         let ok = registry_host::Host::Reply { status: 201, etag: "", body: "{\"id\":\"${intentId}\"}" }
         let byCommit = hostedRun(["--registry", apiOrigin, "--commit", commitHash, "--project", project], 0, "tok-1\n", [], ok)
         let byTag = hostedRun(["--registry", apiOrigin, "--tag", "v1.2.0", "--project", project], 0, "tok-1\n", [], ok)
         let byBranch = hostedRun(["--registry", apiOrigin, "--branch", "release/1", "--breaking", "--project", project], 0, "tok-1\n", [], ok)
-        let commitPost = listGet(byCommit.posted, 0) ?: ""
-        let tagPost = listGet(byTag.posted, 0) ?: ""
-        let branchPost = listGet(byBranch.posted, 0) ?: ""
+        let commitPost = postOf(byCommit, 0)
         checkAll("hosted publish accepts --commit, --tag and --branch", [
                 structuralEquals([byCommit.report.status, byTag.report.status, byBranch.report.status], [0, 0, 0]),
-                (listGet(byCommit.report.lines, 0) ?: "") == "release requested @demo/one e1.r1",
-                (listGet(byCommit.report.lines, 1) ?: "") == "source: commit:${commitHash}",
-                (listGet(byCommit.report.lines, 2) ?: "") == "intent: ${intentId}",
+                linesOf(byCommit) == "release requested @demo/one e1.r1|source: commit:${commitHash}|intent: ${intentId}",
                 contains(commitPost, "${apiOrigin}/v1/packages/@demo/one/releases"),
                 contains(commitPost, "Authorization: Bearer tok-1\r\n"),
                 contains(commitPost, "{\"epoch\":1,\"ordinal\":1,\"ref\":\"commit:${commitHash}\"}"),
-                contains(tagPost, "{\"epoch\":1,\"ordinal\":1,\"ref\":\"tag:v1.2.0\"}"),
-                contains(branchPost, "{\"epoch\":1,\"ordinal\":1,\"ref\":\"branch:release/1\"}")
+                contains(postOf(byTag, 0), "{\"epoch\":1,\"ordinal\":1,\"ref\":\"tag:v1.2.0\"}"),
+                contains(postOf(byBranch, 0), "{\"epoch\":1,\"ordinal\":1,\"ref\":\"branch:release/1\"}")
         ])
     }
 
@@ -193,8 +197,34 @@ module PublishTests {
             registry_host::Host::Reply { status: 409, etag: "", body: "{\"code\":\"source.outside-branch\",\"status\":409}" })
         checkAll("hosted publish refuses bad flags, bad refs, missing login and outside-branch tags", [
                 foldList(badRuns, true, fn(all, r) => all && r.report.status == 2 && isEmpty(r.posted)),
-                noLogin.report.status == 1 && (listGet(noLogin.report.lines, 0) ?: "") == "publish.login-required" && isEmpty(noLogin.posted),
-                outside.report.status == 1 && (listGet(outside.report.lines, 0) ?: "") == "source.outside-branch"
+                refusedWith(noLogin, "publish.login-required") && isEmpty(noLogin.posted),
+                refusedWith(outside, "source.outside-branch")
+        ])
+    }
+
+    /// `publish --ci` requests OIDC JWT, creates intent, signs PAE with cosign and posts Sigstore bundle [PACKAGE-HOSTED-PUBLISH-CI].
+    fn ciPublish() = {
+        let grantId = "55555555-5555-4555-8555-555555555555"
+        let runCase = fn(args, oidcOk, signOk, intentStatus, authStatus) => hostedWith(args, fn(cmd) =>
+            if contains(cmd, "ACTIONS_ID_TOKEN_REQUEST_URL") {
+                if oidcOk { registry_host::Host::Run { status: 0, stdout: "{\"value\":\"gh-oidc-jwt\"}", stderr: "" } }
+                else { registry_host::Host::Run { status: 1, stdout: "", stderr: "no oidc" } }
+            } else if signOk { registry_host::Host::Run { status: 0, stdout: "{\"mediaType\":\"application/vnd.dev.sigstore.bundle.v0.3+json\"}", stderr: "" } }
+            else { registry_host::Host::Run { status: 1, stdout: "", stderr: "cosign failed" } }, fn(path) =>
+            if endsWith(path, "/intents") { registry_host::Host::Reply { status: intentStatus, etag: "", body: "{\"grantId\":\"${grantId}\",\"intent\":\"${intentId}\",\"paeBase64\":\"RFNTRXYx\"}" } }
+            else { registry_host::Host::Reply { status: authStatus, etag: "", body: "{\"id\":\"${intentId}\",\"status\":\"authorized\"}" } }, [])
+        let ciArgs = ["--ci", "--registry", apiOrigin, "--project", project]
+        let ok = runCase(ciArgs, true, true, 201, 200)
+        let badMix = runCase(["--ci", "--branch", "main", "--project", project], true, true, 201, 200)
+        checkAll("publish --ci creates intent with OIDC, signs with cosign and authorizes", [
+                ok.report.status == 0, linesOf(ok) == "release authorized @demo/one e1.r1|intent: ${intentId}",
+                contains(postOf(ok, 0), "${apiOrigin}/v1/ci/packages/@demo/one/intents"),
+                contains(postOf(ok, 0), "Authorization: Bearer gh-oidc-jwt\r\n"),
+                contains(postOf(ok, 1), "${apiOrigin}/v1/ci/intents/${intentId}/authorize"),
+                contains(postOf(ok, 1), "\"grantId\":\"${grantId}\""),
+                badMix.report.status == 2 && isEmpty(badMix.posted),
+                refusedWith(runCase(ciArgs, false, true, 201, 200), "publish.ci-oidc"),
+                refusedWith(runCase(ciArgs, true, false, 201, 200), "publish.ci-sign")
         ])
     }
 
@@ -207,5 +237,6 @@ module PublishTests {
         test("publish: licenses survive publication", licenses)
         test("publish: hosted --commit, --tag and --branch", hostedSources)
         test("publish: hosted refusals", hostedRefusals)
+        test("publish: --ci OIDC + cosign workflow release", ciPublish)
     }
 }

@@ -185,5 +185,56 @@ make_bundle wrong-logid good "$out/foreign-rekor.key" "$foreign_id" 1796083260 "
 make_bundle wrong-hash good "$out/rekor.key" "$rekor_id" 1796083260 "$out/payload.tampered.bin" "$out/payload.good.sig"
 make_bundle foreign-leaf foreign "$out/rekor.key" "$rekor_id" 1796083260 "$out/payload.bin" "$out/payload.good.sig"
 
+# The release intent a workflow signs [PACKAGE-HOSTED-PUBLISH-CI-SIGNATURE]: canonical JSON, its DSSE PAE and a bundle over it.
+intent_type=application/vnd.osprey.release-intent+json
+intent='{"branch":"main","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","epoch":1,"intent":"44444444-4444-4444-8444-444444444444","ordinal":2,"package":"@acme/net","packageId":"22222222-2222-4222-8222-222222222222","repositoryId":"4242","subdirectory":"packages/net"}'
+printf '%s' "$intent" > "$out/intent.json"
+printf 'DSSEv1 %s %s %s %s' "${#intent_type}" "$intent_type" "${#intent}" "$intent" > "$out/intent.pae"
+openssl dgst -sha256 -sign "$out/leaf-good.key" -out "$ca/intent.sig" "$out/intent.pae"
+make_bundle intent good "$out/rekor.key" "$rekor_id" 1796083260 "$out/intent.pae" "$ca/intent.sig"
+
+# GitHub Actions OIDC fixture [PACKAGE-HOSTED-PUBLISH-CI-IDENTITY]: an RS256 key, its JWKS and one token per claim permutation.
+b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+openssl genrsa -out "$ca/oidc.key" 2048 2>/dev/null
+modulus=$(openssl rsa -in "$ca/oidc.key" -noout -modulus | cut -d= -f2 | xxd -r -p | b64url)
+printf '{"keys":[{"kty":"RSA","alg":"RS256","use":"sig","kid":"oidc-fixture","n":"%s","e":"AQAB"}]}' "$modulus" > "$out/oidc-jwks.json"
+oidc() {
+  local name=$1; shift
+  local header='{"alg":"RS256","kid":"oidc-fixture","typ":"JWT"}' iss=https://token.actions.githubusercontent.com
+  local aud='"https://packages.example.test"' repoid='"4242"' repo=acme/net workflow=.github/workflows/release.yml
+  local ref=refs/heads/main sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa event=push environment='' jti=$name
+  local iat=1796083260 nbf=1796083260 exp=1796083560 extra=''
+  local "$@"
+  local claims input
+  claims=$(printf '{"iss":"%s","aud":%s,"repository_id":%s,"repository":"%s","job_workflow_ref":"%s/%s@%s","ref":"%s","sha":"%s","event_name":"%s","environment":"%s","jti":"%s","iat":%s,"nbf":%s,"exp":%s%s}' \
+    "$iss" "$aud" "$repoid" "$repo" "$repo" "$workflow" "$ref" "$ref" "$sha" "$event" "$environment" "$jti" "$iat" "$nbf" "$exp" "$extra")
+  input="$(printf '%s' "$header" | b64url).$(printf '%s' "$claims" | b64url)"
+  printf '%s.%s' "$input" "$(printf '%s' "$input" | openssl dgst -sha256 -sign "$ca/oidc.key" | b64url)" > "$out/oidc-$name.jwt"
+}
+oidc good
+oidc replayed
+oidc listed aud='["https://packages.example.test"]'
+oidc audience aud='"https://other.example.test"'
+oidc issuer iss=https://evil.example
+oidc repoid repoid='"0042"'
+oidc numeric repoid=4242
+oidc sha sha=aaaa
+oidc jti jti=''
+oidc expired iat=1796082000 nbf=1796082000 exp=1796082300
+oidc lifetime exp=1796083861
+oidc early iat=1796083400 nbf=1796083400 exp=1796083700
+oidc notyet nbf=1796083400
+oidc unbounded nbf=0 exp=1796083260
+oidc trigger event=pull_request
+oidc fork extra=',"head_ref":"feature"'
+oidc pull ref=refs/pull/1/merge
+oidc workflow workflow=.github/workflows/other.yml
+oidc dev ref=refs/heads/dev
+oidc stranger repo=evil/net
+oidc prod environment=prod
+oidc kid header='{"alg":"RS256","kid":"other-key","typ":"JWT"}'
+oidc hs256 header='{"alg":"HS256","kid":"oidc-fixture","typ":"JWT"}'
+oidc jku header='{"alg":"RS256","kid":"oidc-fixture","jku":"https://evil.example/jwks"}'
+
 rm -rf -- "$ca"
 printf 'fixture ok\n'

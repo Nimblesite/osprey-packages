@@ -129,20 +129,35 @@ module PublisherSigning {
         use _empty <- andThen(document(body, 0))
         use payload <- andThen(intentPayload(s, intent))
         use challenge <- andThen(WebAuthn::intentChallenge(payload))
+        signedChallenge(s, "release", intent, challenge, payload, "intent")
+    }
+
+    /// Request options for `challenge` over `payload` with the person's enrolled credentials; the parsed payload is shown as `shown`.
+    fn signedChallenge(s, purpose, intent, challenge, payload, shown) = {
         use allowed <- andThen(credentialList(s))
         use signed <- andThen(parsed(payload))
-        issued(s, "release", intent, challenge, payload, [Json::strMember("rpId", s.rpId), Json::member("allowCredentials", allowed), required(), timeout()], [Json::member("intent", signed)])
+        issued(s, purpose, intent, challenge, payload, [Json::strMember("rpId", s.rpId), Json::member("allowCredentials", allowed), required(), timeout()], [Json::member(shown, signed)])
     }
 
     /// The challenge an assertion signed once its client data, authenticator data and signature by `key` verify.
     fn assertionChecked(s, c, key) = andThen(ceremony(s, c, WebAuthn::getType, false), fn(checked) =>
         if key != "" && s.verify(key, WebAuthn::signedBytes(checked.data, checked.client), c.sig) { Success { value: checked.challenge } } else { no(refused) })
 
-    fn authorize(s, intent, body) = {
+    fn authorize(s, intent, body) = andThen(verifyGrantCredential(s, body), fn(a: GrantAssertion) =>
+        recorded(s, "authorize_release", ["uuid", "", "", "", "", ""], [intent, a.challenge, a.credentialId, a.authData, a.clientData, a.sig]))
+
+    export type GrantAssertion = { challenge: string, credentialId: string, authData: string, clientData: string, sig: string }
+
+    export fn withNonce(payload, nonce) = nonced(payload, nonce)
+
+    export fn issueGrantChallenge(s: Signer, challenge, payload) = signedChallenge(s, "workflow-grant", "", challenge, payload, "grant")
+
+    /// The enrolled credential's verified assertion in `body`: its challenge and the evidence to record.
+    export fn verifyGrantCredential(s: Signer, body) = {
         use c <- andThen(credentialOf(body))
         use key <- andThen(s.call("publisher_credential_key", [""], [c.id]))
         use challenge <- andThen(assertionChecked(s, c, key))
-        recorded(s, "authorize_release", ["uuid", "", "", "", "", ""], [intent, challenge, c.id, c.auth, c.client, c.sig])
+        Success { value: GrantAssertion { challenge: challenge, credentialId: c.id, authData: c.auth, clientData: c.client, sig: c.sig } }
     }
 
     /// The JSON reply for one passkey route, or its request or signature refusal.

@@ -158,8 +158,10 @@ function accountParts(panel) {
 
 const oneLine = text => text.replace(/[\r\n\t]/gu, ' ');
 
+// A loader that carries its own fields sends only those, never its form's; a bare loader sends its form's.
 function readFields(element) {
-  const form = element.closest('form');
+  const own = element.matches('[data-console-load]:not(select)') && element.querySelector('[name]');
+  const form = own ? null : element.closest('form');
   const local = element.matches('form') ? [] : [...element.querySelectorAll('[name]')];
   const controls = [...new Set([...(form ? [...form.elements] : []), ...local])];
   const named = controls.filter(control => control.name && !control.disabled
@@ -285,8 +287,15 @@ function bindConsole(parts) {
     const marker = target.querySelector('[data-console-publisher]');
     if (marker) localStorage.setItem('registry-publisher', marker.dataset.consolePublisher);
     if (next) { location.assign(next); return true; }
-    if (fragment) { loadWithin(target); restoreSaved(target); }
+    if (fragment) { element.closest('dialog')?.close('resolved'); loadWithin(target); restoreSaved(target); startAuto(target); }
     return false;
+  }
+  // A fragment's data-console-auto form submits itself once, chaining one tap into the next step (the passkey prompt).
+  function startAuto(target) {
+    const auto = target.querySelector('form[data-console-auto]');
+    if (!auto) return;
+    auto.removeAttribute('data-console-auto');
+    call(auto, auto.dataset.consoleAction).catch(error => showError(auto, error.message));
   }
   // The package editor keeps what is saved: reselect the linked repository, then its branch.
   function restoreSaved(target) {
@@ -330,7 +339,20 @@ function bindConsole(parts) {
     const sent = form.dataset.consoleEach ? callEach(form) : call(form, form.dataset.consoleAction);
     sent.catch(error => showError(form, error.message));
   });
+  // A radio with data-console-dialog opens its modal; cancelling it rechecks the group's first real choice.
+  workspace.addEventListener('click', event => {
+    event.target.closest('[data-console-close]')?.closest('dialog')?.close();
+  });
+  workspace.addEventListener('close', event => {
+    const opener = workspace.querySelector(`[data-console-dialog="${event.target.id}"]`);
+    if (opener?.checked && event.target.returnValue !== 'resolved') {
+      [...opener.form.elements[opener.name]].find(radio => radio.value)?.click();
+    }
+    event.target.returnValue = '';
+  }, true);
   workspace.addEventListener('change', event => {
+    const opener = event.target.closest('[data-console-dialog]');
+    if (opener?.checked) document.getElementById(opener.dataset.consoleDialog)?.showModal();
     const loader = event.target.closest('select[data-console-load]');
     if (loader) call(loader, loader.dataset.consoleLoad).catch(error => showError(loader, error.message));
   });

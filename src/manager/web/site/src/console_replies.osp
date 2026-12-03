@@ -9,6 +9,7 @@ module ConsoleReplies {
     let linkAction = "repository-link"
     let linkEachAction = "link-each"
     let renewAction = "permission-renew"
+    let sources = ["resolve", "latest"]
     fn ok(message, next, fragment) = "ok\n${message}\n${next}\n${fragment}"
     fn error(message) = "error\n${message}"
     fn problem(body) = match Json::parse(body) {
@@ -29,7 +30,7 @@ module ConsoleReplies {
 
     fn requested(body) = match document(body) {
         Success { value } => if ConsoleData::uuid(ConsoleData::text(value, "id")) {
-            ok("Release requested. Sign it with your passkey to send it for review.", "", ConsoleSigning::control(ConsoleData::text(value, "id"), false))
+            ok("Release requested. Confirm it with your passkey.", "", ConsoleSigning::started(ConsoleData::text(value, "id")))
         } else { error(ConsoleData::unavailable) }
         Error => error(ConsoleData::unavailable)
     }
@@ -63,14 +64,16 @@ module ConsoleReplies {
         Error => error(ConsoleData::unavailable)
     }
 
-    fn resolved(path, body) = match document(body) {
-        Success { value } => fragment("Source resolved. Review the exact commit and version.", ConsoleFragments::resolved(path, value))
+    /// The branch head loads silently as the panel's default; the modal's choice says it is ready to sign.
+    fn resolved(action, path, body) = match document(body) {
+        Success { value } => if action == "latest" { fragment("", ConsoleFragments::resolved("Latest on ${ConsoleData::query(path, "branch")}", value)) }
+        else { fragment("", ConsoleFragments::resolved("Chosen commit", value)) }
         Error => error(ConsoleData::unavailable)
     }
 
     fn success(action, code, body, path) = if action == "account" { account(path, body) }
     else if listContains(["invitations", "members", "permissions", "candidates", "branches", "manifest"], action) && code == 200 { loaded(action, path, body) }
-    else if action == "resolve" && code == 200 { resolved(path, body) }
+    else if listContains(sources, action) && code == 200 { resolved(action, path, body) }
     else if action == "publisher-create" && code == 201 { createdPublisher(body, path) }
     else if action == "package-create" && code == 201 { createdPackage(body, path) }
     else if action == "release" && code == 201 { requested(body) }
@@ -90,6 +93,7 @@ module ConsoleReplies {
     else { error(ConsoleData::unavailable) }
 
     let linkDetails = "Check the repository, release branch and subdirectory."
+    let sourceDetails = "Check the release source."
 
     fn badRequest(action) = match action {
         "publisher-create" => "Check the handle and display name."
@@ -97,7 +101,8 @@ module ConsoleReplies {
         "package-create" => "Check the package name."
         "repository-link" => linkDetails
         "link-each" => linkDetails
-        "resolve" => "Check the release source."
+        "resolve" => sourceDetails
+        "latest" => sourceDetails
         "release" => "Check the resolved commit and version."
         "authorize" => "Your passkey could not sign this release. Try again."
         "enrolled" => "Your passkey could not be enrolled. Try again."
@@ -114,7 +119,7 @@ module ConsoleReplies {
         "Only the package administrator can manage package permissions."
     } else if listContains(["authorize", "enrolled"], action) {
         "The registry refused this passkey. Use the passkey you enrolled, and try again."
-    } else if listContains(["resolve", "release", "sign", "manifest"], action) {
+    } else if listContains(["resolve", "latest", "release", "sign", "manifest"], action) {
         "You need the publish-release permission for this package."
     } else { "You do not have permission to change this publisher." }
 
@@ -136,7 +141,7 @@ module ConsoleReplies {
     else if code == 401 { error("Your session has ended. Sign in again.") }
     else if code == 403 { error(forbidden(action)) }
     else if code == 404 { error(if action == "manifest" { "The release branch has no osprey.toml in the package subdirectory." }
-            else if action == "resolve" { "The bound repository has no such commit, tag or branch. Check it was pushed there." } else { "The registry could not find this publisher, package or member." }) }
+            else if listContains(sources, action) { "The bound repository has no such commit, tag or branch. Check it was pushed there." } else { "The registry could not find this publisher, package or member." }) }
     else if code == 409 { error(conflict(action, body, path)) }
     else { error(ConsoleData::unavailable) }
 }

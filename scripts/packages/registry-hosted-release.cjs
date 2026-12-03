@@ -12,6 +12,7 @@ const otherMember = '77777777-7777-4777-8777-777777777777';
 const grant = '66666666-6666-4666-8666-666666666666';
 const invitation = '88888888-8888-4888-8888-888888888888';
 const commit = '0123456789abcdef0123456789abcdef01234567';
+const tagged = 'fedcba9876543210fedcba9876543210fedcba98';
 const installUrl = 'https://github.com/apps/osprey-packages/installations/new';
 const intent = '99999999-9999-4999-8999-999999999999';
 const flashPkg = '77777777-7777-4777-8777-777777777777';
@@ -65,6 +66,7 @@ function controlReply(state, call) {
   if (/^\/v1\/organizations\/[0-9a-f-]+\/packages\/[0-9a-f-]+\/repository-candidates$/.test(path)) return [200, {installUrl, repositories:[{id:'4242', fullName:'acme/net', defaultBranch:'main', private:false}]}];
   if (/\/repository-candidates\/4242\/branches$/.test(path)) return [200, {defaultBranch:'main', branches:['develop', 'main']}];
   if (path === `${scope}/source-resolutions?ref=branch:main`) return [200, sourceResolution()];
+  if (path === `${scope}/source-resolutions?ref=tag:v2.0.0`) return [200, {...sourceResolution(), commit:tagged, message:'Tagged v2'}];
   if (path === `${scope}/manifest-preview`) return [200, {commit, name:'@acme/web', license:'MIT', summary:'Network <tools>', keywords:['http', 'web'],
     problem:'osprey.toml names @acme/web, not @acme/net, so a release would be refused.'}];
   return null;
@@ -118,7 +120,8 @@ async function routeApi(page, api, website, state, session) {
     }
     if (call.path === '/v1/auth/session') return reply(route, website, session.value,
       {authenticated:session.value === 200, csrfToken, githubLogin:'ada'});
-    if (state.override) {
+    // An override answers the next call, or the next call to its `path` when it names one.
+    if (state.override && (!state.override.path || state.override.path === call.path)) {
       const override = state.override;
       state.override = null;
       return reply(route, website, override.status, override.body);
@@ -210,29 +213,42 @@ async function linkRepository(page, state, website) {
   await submitTo(page, state, website, 'repository-link', 'Link repository', packagePath + '/release/', 'POST', `/v1/packages/${pkg}/repository`, '{"branch":"main","repositoryId":"4242","subdirectory":"packages/net"}');
 }
 
+// [PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE-PANEL]: one panel, the branch head preselected with no input, one tap to the passkey step.
 async function releaseLatest(page, state, website) {
-  await page.getByRole('button', {name:'Release latest from main', exact:true}).waitFor();
+  const latest = await latestChecked(page);
+  lastCall(state, 'GET', `${scope}/source-resolutions?ref=branch:main`);
   assert.equal(await page.getByLabel('Release branch', {exact:true}).count(), 0, 'the release page has no branch picker');
   assert.match(await page.getByRole('link', {name:'Change the release branch in settings'}).getAttribute('href'), /\/settings\/$/);
-  await checkControls(page);
-  assert.equal(await page.getByRole('button', {name:'Request release', exact:true}).isDisabled(), true);
-  assert.equal(await page.getByText('Resolve a source to enable release.').isVisible(), true);
-  await follow(page, 'button', 'Release latest from main', 'Resolved commit');
+  for (const gone of ['Resolve', 'Release latest from main']) assert.equal(await page.getByRole('button', {name:gone, exact:true}).count(), 0, gone);
+  assert.equal(await page.getByLabel('Source value', {exact:true}).isVisible(), false, 'the source field lives only in the modal');
+  assert.equal(await page.getByRole('button', {name:'Request release', exact:true}).isDisabled(), false);
+  assert.equal(await page.locator('form[data-console-action="release"] button').count(), 1, 'Request release is the only button');
   assert.equal(await page.locator('.console-resolution ready').count(), 0);
-  assert.match(await page.locator('.console-resolution').innerText(), /Network tools <ready>/);
-  assert.equal(await page.getByLabel('Version', {exact:true}).inputValue(), 'e1.r1');
-  await submit(page, 'release', 'Request release');
-  await page.getByText('Release requested. Sign it with your passkey to send it for review.', {exact:true}).waitFor();
+  assert.match(await page.locator('.console-resolution').first().innerText(), /Network tools <ready>/);
+  assert.match(await latest.locator('xpath=..').innerText(), /0123456/);
+  await page.getByText('Version e1.r1', {exact:true}).waitFor();
+  await checkControls(page);
+  // One tap requests the intent and goes straight on to the passkey challenge; a refused challenge keeps the retry button.
+  state.override = {status:403, body:{code:'forbidden'}, path:`/v1/releases/${intent}/challenges`};
+  await submitSeeing(page, 'release', 'Request release', 'You need the publish-release permission for this package.');
   lastCall(state, 'POST', `/v1/packages/${pkg}/releases`, `{"commit":"${commit}","epoch":1,"ordinal":1}`);
+  const requested = state.calls.findLastIndex(call => call.path === `/v1/packages/${pkg}/releases`);
+  assert.deepEqual(state.calls.slice(requested + 1).map(call => call.method + ' ' + call.path), [`POST /v1/releases/${intent}/challenges`]);
   assert.equal(await page.locator('form[data-console-action="sign"] input[name="intent"]').inputValue(), intent);
   assert.equal(page.url(), website + packagePath + '/release/');
   await signRefusals(page, state);
 }
 
-// Signing without the permission is refused in words; with no passkey on file the page offers enrolment.
+// The panel's preselected Latest on main radio, once the branch head has loaded into it.
+async function latestChecked(page) {
+  const latest = page.getByRole('radio', {name:/^Latest on main 0123456$/});
+  await latest.waitFor();
+  assert.equal(await latest.isChecked(), true, 'the branch head is preselected');
+  return latest;
+}
+
+// With no passkey on file the retry offers enrolment.
 async function signRefusals(page, state) {
-  state.override = {status:403, body:{code:'forbidden'}};
-  await submitSeeing(page, 'sign', 'Sign with your passkey', 'You need the publish-release permission for this package.');
   await submitSeeing(page, 'sign', 'Sign with your passkey', 'Enrol a passkey to sign releases. It stays on your device.');
   lastCall(state, 'POST', `/v1/releases/${intent}/challenges`, '{}');
   assert.equal(await page.locator('form[data-console-action="sign"]').count(), 0, await page.locator('main').innerHTML());
@@ -267,14 +283,50 @@ async function manifestPreview(page, state, website) {
   await checkControls(page);
 }
 
-async function outsideBranch(page, state, website) {
+// [PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE-MODAL]: another commit, tag or branch is named and resolved only in the modal.
+async function sourceDialog(page) {
+  await page.getByRole('radio', {name:'Another commit, tag or branch…', exact:true}).check();
+  const dialog = page.getByRole('dialog', {name:'Another commit, tag or branch'});
+  await dialog.waitFor();
+  return dialog;
+}
+
+// The dialog's close event is queued after it hides; wait for its handler to recheck `latest`.
+async function rechecked(latest, message) {
+  await latest.page().waitForFunction(radio => radio.checked, await latest.elementHandle(), {timeout:5000}).catch(() => {});
+  assert.equal(await latest.isChecked(), true, message);
+}
+
+async function otherSource(page, state, website) {
   await page.goto(website + packagePath + '/release/');
-  await page.getByRole('radio', {name:'Tag', exact:true}).check();
-  await fill(page, 'Source value', 'v1.0.0');
+  const latest = await latestChecked(page);
+  let dialog = await sourceDialog(page);
+  assert.equal(await dialog.getByLabel('Source value', {exact:true}).isVisible(), true);
+  await checkControls(page);
+  await dialog.getByRole('button', {name:'Cancel', exact:true}).click();
+  await dialog.waitFor({state:'hidden'});
+  await rechecked(latest, 'Cancel rechecks the latest');
+  dialog = await sourceDialog(page);
+  await page.keyboard.press('Escape');
+  await dialog.waitFor({state:'hidden'});
+  await rechecked(latest, 'Escape rechecks the latest');
+  dialog = await sourceDialog(page);
+  await dialog.getByRole('radio', {name:'Tag', exact:true}).check();
+  await dialog.getByLabel('Source value', {exact:true}).fill('v1.0.0');
   state.override = {status:409, body:{code:'source.outside-branch'}};
-  await submit(page, 'resolve', 'Resolve');
-  await page.getByText('That tag/commit is not on the release branch main.', {exact:true}).waitFor();
+  await submit(page, 'resolve', 'Use this commit');
+  await dialog.getByText('That tag/commit is not on the release branch main.', {exact:true}).waitFor();
+  assert.equal(await dialog.isVisible(), true, 'a refusal stays in the modal');
   lastCall(state, 'GET', `${scope}/source-resolutions?ref=tag:v1.0.0`);
+  await dialog.getByLabel('Source value', {exact:true}).fill('v2.0.0');
+  await submit(page, 'resolve', 'Use this commit');
+  await dialog.waitFor({state:'hidden'});
+  const chosen = page.getByRole('radio', {name:/^Chosen commit fedcba9$/});
+  assert.equal(await chosen.isChecked(), true, 'the resolved commit joins the panel checked');
+  assert.equal(await latest.isChecked(), false);
+  assert.match(await page.locator('#chosen-commit').innerText(), /Tagged v2/);
+  await submitSeeing(page, 'release', 'Request release', 'Enrol a passkey to sign releases. It stays on your device.');
+  lastCall(state, 'POST', `/v1/packages/${pkg}/releases`, `{"commit":"${tagged}","epoch":1,"ordinal":1}`);
 }
 
 // Link every unlinked package: one repository, branch and folder pattern, one ordinary bind per package.
@@ -425,9 +477,10 @@ function controlFaults() {
   return faults;
 }
 
-// The keyboard focus ring on the first field and the first button or switcher link the page has.
+// The keyboard focus ring on the first visible field and the first visible button or switcher link the page has
+// (a closed modal's fields cannot take focus).
 async function focusRing(page) {
-  const kinds = ['.console-field :is(input, select)', ':is(.console-button, .console-card nav a)'];
+  const kinds = ['.console-field :is(input, select):visible', ':is(.console-button, .console-card nav a):visible'];
   const present = (await Promise.all(kinds.map(async selector => await page.locator(selector).count() ? selector : ''))).filter(Boolean);
   assert.ok(present.length > 0, 'a focusable console control');
   for (const selector of present) {
@@ -463,7 +516,7 @@ const checkHostedRelease = browser => withHostedPage(browser, async ({page, webs
   await linkRepository(page, state, website);
   await releaseLatest(page, state, website);
   await manifestPreview(page, state, website);
-  await outsideBranch(page, state, website);
+  await otherSource(page, state, website);
   await linkEvery(page, state, website);
   await publisherSwitcher(page, state, website);
   await publisherControls(page, state, website);

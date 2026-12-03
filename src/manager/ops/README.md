@@ -21,7 +21,8 @@ flowchart LR
 | `supabase/roles.sql` | Restricted runtime logins and their exact column grants; idempotent, passwords through `\getenv` |
 | `supabase/supabase-root-2021.crt` | Supabase's public root CA (SHA-256 `700723581420dd1ac98fd7e9ac529f0ef210eadcaf87fc868a3ad7d114c2f3b7`), mounted as `/run/catalog-ca/ca.pem` |
 | `deploy.sh` | The operator command behind `make deploy` |
-| `Dockerfile` | Native linux/amd64 API image, non-root, PostgreSQL client 17 |
+| `Dockerfile` | Native linux/amd64 API image, non-root, PostgreSQL client 17, PgBouncer |
+| `scripts/packages/registry-pool.sh` | Entrypoint: starts the instance's PgBouncer from the mounted service file, then the API |
 
 ## Generated, never typed
 
@@ -29,7 +30,9 @@ Terraform generates the edge secret and every database login password, and write
 
 - `/run/registry/runtime.json`: `apiHost`, `websiteOrigin`, `contentHost`, `edgeSecret`, `supabaseOrigin`, `supabasePublishableKey`, `loginKmsKey`, `sessionKmsKey`.
 - `/run/catalog-service/pg_service.conf`: `[catalog]`, `[login]`, `[session-issuer]`, `[session-runtime]` and `[session-revoker]`, each a distinct login on the transaction pooler (port 6543).
-- `/run/catalog-ca/ca.pem`: the Supabase root CA. The API connects with `sslmode=verify-full`.
+- `/run/catalog-ca/ca.pem`: the Supabase root CA. PgBouncer connects upstream with `sslmode=verify-full`.
+
+`scripts/packages/registry-pool.sh` is the image entrypoint [PACKAGE-HOSTED-DB-POOL]: it turns the mounted service file into a PgBouncer config (transaction pooling, one warm connection per login, verified TLS upstream) and a `/tmp/registry-pool/pg_service.conf` whose services point at PgBouncer's private Unix socket, then execs the API. Each psql transaction reuses an open upstream connection instead of a fresh TLS handshake.
 
 The only operator-held credentials are the Cloudflare tokens, the Supabase access token and the GitHub OAuth client. `deploy.sh` generates the Supabase owner password and stores it in Secret Manager as `osprey-registry-<env>-db-owner`; it is used only for migrations. Terraform provisions separate image and migration build accounts, each with logging access and its own private source bucket with one-day object expiry. The operator needs permission to act as each account. The image builder compiles the migrator and receives writer access on the registry repository. The migration account pulls the verified image digest and runs the schema application as its sole step. The database step resolves one numeric owner-secret version for both migration and login provisioning. The database step removes the historical direct owner-secret grant from the default Compute service account before submitting the build. Read access to the Terraform state bucket is secret access.
 

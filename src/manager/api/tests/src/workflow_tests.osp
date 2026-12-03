@@ -1,8 +1,15 @@
 namespace registry_api_tests;
 import registry::Bytes
+import registry::Checked
 import registry::Der
+import registry::Dsse
+import registry::Sha256
+import registry_api::HostedHeaders
+import registry_api::HostedRepositories
 import registry_api::WorkflowBundle
 import registry_api::WorkflowClaims
+import registry_api::WorkflowOidc
+import registry_api::WorkflowRoutes
 import registry_api::WorkflowSignature
 
 /// Workflow release signatures [PACKAGE-HOSTED-PUBLISH-CI-SIGNATURE] against the throwaway Fulcio-style PKI
@@ -16,15 +23,14 @@ module WorkflowTests {
     let tagPattern = "refs/tags/v*"
     /// 2026-12-01 00:01:00 UTC: one minute into every fixture leaf's ten-minute validity.
     let loggedAt = 1796083260
+    let otherCommit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let dbDown = "db.unavailable"
 
     fn hexFile(name) = Bytes::fromHex(trim(readFile(dir + name) ?: ""))
 
     fn leaf(name) = hexFile("leaf-${name}.hex")
 
-    fn code(result) = match result {
-        Success => ""
-        Error { message } => message
-    }
+    fn code(result) = Fixture::code(result)
 
     fn grant() = WorkflowClaims::Grant { repositoryId: "4242", fullName: "acme/net", workflowPath: ".github/workflows/release.yml", ref: mainRef }
 
@@ -60,8 +66,12 @@ module WorkflowTests {
     fn claimPermutations() = {
         let cases = [["good", ""], ["issuer", "ci.issuer"], ["signer", "ci.workflow"], ["repoid", repositoryRefused], ["ref", "ci.ref"],
             ["digest", "ci.commit"], ["trigger", "ci.trigger"], ["expired", ""], ["foreign", ""]]
-        let expected = join(mapList(cases, fn(c) => (listGet(c, 0) ?: "") + "=" + (listGet(c, 1) ?: "")), "|")
-        let actual = join(mapList(cases, fn(c) => (listGet(c, 0) ?: "") + "=" + code(WorkflowClaims::check(leaf(listGet(c, 0) ?: ""), grant(), commit))), "|")
+        let named = fn(answer) => join(mapList(cases, fn(c) => {
+                    let name = listGet(c, 0) ?: ""
+                    name + "=" + answer(name, listGet(c, 1) ?: "")
+            }), "|")
+        let expected = named(fn(_name, wanted) => wanted)
+        let actual = named(fn(name, _wanted) => code(WorkflowClaims::check(leaf(name), grant(), commit)))
         check("claims: each leaf is refused for exactly the claim it changes", expected, actual)
     }
 
@@ -78,7 +88,7 @@ module WorkflowTests {
                 refused(base { workflowPath: "release.yml" }, "ci.workflow"),
                 refused(base { ref: "refs/heads/dev" }, "ci.ref"), refused(base { ref: "refs/heads/*" }, "ci.ref"),
                 refused(base { ref: tagPattern }, "ci.ref"), refused(base { ref: "" }, "ci.ref"),
-                code(WorkflowClaims::check(good, base, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")) == "ci.commit",
+                code(WorkflowClaims::check(good, base, otherCommit)) == "ci.commit",
                 code(WorkflowClaims::check(good, base, "")) == "ci.commit"
         ])
     }
@@ -96,21 +106,27 @@ module WorkflowTests {
         ])
     }
 
-    fn trust() = WorkflowSignature::Trust {
-        root: dir + "root.pem",
+    /// The fixture trust anchored at the root PEM `root`.
+    fn trustAt(root) = WorkflowSignature::Trust {
+        root: dir + root,
         intermediate: dir + "intermediate.pem",
         rekorKey: dir + "rekor.pub.pem",
         rekorLogId: trim(readFile(dir + "rekor.logid") ?: "")
     }
+
+    fn trust() = trustAt("root.pem")
+    fn bytesAt(name) = Bytes::ofString(readFile(dir + name) ?: "")
+    fn payload() = bytesAt("payload.bin")
+    fn tamperedPayload() = bytesAt("payload.tampered.bin")
 
     fn verified(name, at, sig, message) = code(WorkflowSignature::verify(trust(), leaf(name), at, sig, message))
 
     /// The chain at the logged time, then the signature over the exact payload.
     fn signaturePermutations() = {
         let sig = hexFile("payload.good.sig.hex")
-        let payload = Bytes::ofString(readFile(dir + "payload.bin") ?: "")
-        let tampered = Bytes::ofString(readFile(dir + "payload.tampered.bin") ?: "")
-        let foreignTrust = WorkflowSignature::Trust { root: dir + "foreign-root.pem", intermediate: dir + "intermediate.pem", rekorKey: dir + "rekor.pub.pem", rekorLogId: trim(readFile(dir + "rekor.logid") ?: "") }
+        let payload = payload()
+        let tampered = tamperedPayload()
+        let foreignTrust = trustAt("foreign-root.pem")
         checkAll("signature: only the good leaf, chained at its logged time, over the exact payload verifies", [
                 verified("good", loggedAt, sig, payload) == "",
                 verified("good", loggedAt + 539, sig, payload) == "",
@@ -133,8 +149,8 @@ module WorkflowTests {
 
     /// Complete Sigstore v0.3 bundle: Rekor SET, hashedrekord body, Fulcio chain at logged time, PAE signature and claims.
     fn bundlePermutations() = {
-        let payload = Bytes::ofString(readFile(dir + "payload.bin") ?: "")
-        let tampered = Bytes::ofString(readFile(dir + "payload.tampered.bin") ?: "")
+        let payload = payload()
+        let tampered = tamperedPayload()
         let good = bundleText("good")
         let noTlog = replace(good, "\"tlogEntries\":[", "\"tlogEntries\":[],\"ignored\":[") ?: ""
         let badMedia = replace(good, "v0.3+json", "v9.9+json") ?: ""
@@ -143,20 +159,201 @@ module WorkflowTests {
         let prod = WorkflowSignature::productionTrust("src/manager/api/trust/sigstore")
         checkAll("bundle: only a Rekor-logged, Fulcio-chained, matching-claim bundle over the exact PAE verifies", [
                 checkBundle(good) == "",
-                checkBundle(bundleText("expired-time")) == WorkflowSignature::chainRefused,
-                checkBundle(bundleText("foreign-rekor")) == WorkflowSignature::rekorRefused,
-                checkBundle(bundleText("wrong-logid")) == WorkflowBundle::rekorKeyRefused,
-                checkBundle(bundleText("wrong-hash")) == WorkflowBundle::rekorBodyRefused,
-                checkBundle(bundleText("foreign-leaf")) == WorkflowSignature::chainRefused,
+                foldList([["expired-time", WorkflowSignature::chainRefused], ["foreign-rekor", WorkflowSignature::rekorRefused],
+                        ["wrong-logid", WorkflowBundle::rekorKeyRefused], ["wrong-hash", WorkflowBundle::rekorBodyRefused],
+                        ["foreign-leaf", WorkflowSignature::chainRefused]], true,
+                    fn(ok, c) => ok && checkBundle(bundleText(listGet(c, 0) ?: "")) == (listGet(c, 1) ?: "")),
                 checkBundle(noTlog) == WorkflowBundle::rekorMissing,
                 checkBundle(badMedia) == WorkflowBundle::bundleRefused,
                 checkBundle("") == WorkflowBundle::bundleRefused,
                 checkBundle("{}") == WorkflowBundle::bundleRefused,
                 code(WorkflowBundle::verify(trust(), base, commit, tampered, good)) == WorkflowBundle::rekorBodyRefused,
-                code(WorkflowBundle::verify(trust(), base, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", payload, good)) == "ci.commit",
+                code(WorkflowBundle::verify(trust(), base, otherCommit, payload, good)) == "ci.commit",
                 code(WorkflowBundle::verify(trust(), base { workflowPath: ".github/workflows/other.yml" }, commit, payload, good)) == "ci.workflow",
                 (readFile(prod.root) ?: "") != "", (readFile(prod.intermediate) ?: "") != "", (readFile(prod.rekorKey) ?: "") != ""
         ])
+    }
+
+    // ---- GitHub Actions CI routes [PACKAGE-HOSTED-PUBLISH-CI-IDENTITY] [PACKAGE-HOSTED-PUBLISH-CI-SIGNATURE] ----
+
+    let audience = "https://packages.example.test"
+    let intentId = "44444444-4444-4444-8444-444444444444"
+    let grantId = "33333333-3333-4333-8333-333333333333"
+    let otherGrant = "66666666-6666-4666-8666-666666666666"
+    let unrecorded = "77777777-7777-4777-8777-777777777777"
+    let foreignCommit = "88888888-8888-4888-8888-888888888888"
+    let unstated = "99999999-9999-4999-8999-999999999999"
+    let netIntents = "/v1/ci/packages/@acme/net/intents"
+    let version = "{\"epoch\":1,\"ordinal\":2}"
+    let jwksOk = "https://jwks.example.test"
+
+    fn token(name) = readFile(dir + "oidc-${name}.jwt") ?: ""
+
+    /// One grant row as `match_workflow_grants` answers it.
+    fn grantRow(id, branch, environment) = "{\"id\":\"${id}\",\"packageId\":\"22222222-2222-4222-8222-222222222222\",\"principalId\":\"p\",\"repositoryId\":\"4242\",\"repositoryFullName\":\"acme/net\",\"workflowPath\":\".github/workflows/release.yml\",\"refPattern\":\"refs/heads/main\",\"environment\":\"${environment}\",\"branch\":\"${branch}\",\"subdirectory\":\"packages/net\",\"package\":\"@acme/net\"}"
+
+    /// Each `[value, "key key ..."]` group as one `[key, value]` pair per key.
+    fn grouped(groups) = foldList(groups, [], fn(pairs, g) =>
+        listConcat(pairs, mapList(split(listGet(g, 1) ?: "", " ") ?: [], fn(key) => [key, listGet(g, 0) ?: ""])))
+
+    /// The active grants for package `name`: one, two identical, none, unparsable, an unreachable branch, an environment, an outage.
+    fn grantsFor(name) = {
+        let one = fn(id, branch, environment) => "[${grantRow(id, branch, environment)}]"
+        let answers = [["net", one(grantId, "main", "")], ["twin", "[${grantRow(grantId, "main", "")},${grantRow(otherGrant, "main", "")}]"],
+            ["none", "[]"], ["broken", "not-json"], ["stale", one(grantId, "stale", "")], ["env", one(grantId, "main", "prod")],
+            ["mute", one(otherGrant, "main", "")]]
+        Checked::mapError(Fixture::lookup(answers, name), fn(_r) => dbDown)
+    }
+
+    /// The stored intent details `workflow_intent_details` answers: the signed intent plus its grant's pins.
+    fn details() = replace(readFile(dir + "intent.json") ?: "", "}", ",\"refPattern\":\"refs/heads/main\",\"repositoryFullName\":\"acme/net\",\"workflowPath\":\".github/workflows/release.yml\"}") ?: ""
+
+    fn detailsFor(intent) = if intent == intentId || intent == unrecorded { Success { value: details() } }
+    else if intent == foreignCommit { Success { value: replace(details(), commit, otherCommit) ?: "" } }
+    else if intent == unstated { Success { value: "not-json" } }
+    else { Error { message: dbDown } }
+
+    /// The CI operations as the database and GitHub answer them, fetching keys from `jwksOrigin`.
+    fn ops(jwksOrigin) = WorkflowRoutes::CiOperations {
+        audience: audience, jwksOrigin: jwksOrigin, trust: trust(),
+        now: fn() => Success { value: loggedAt },
+        claimJti: fn(digest, exp) => Success { value: digest != Sha256::ofString("replayed") && exp == 1796083560 },
+        matchGrants: fn(repositoryId, scope, name) => if repositoryId == "4242" && scope == "acme" { grantsFor(name) } else { Success { value: "[]" } },
+        commitReachable: fn(repositoryId, branch, sha) => Success { value: repositoryId == "4242" && branch == "main" && sha == commit },
+        requestIntent: fn(grant, sha, epoch, ordinal) => if grant == grantId && sha == commit && epoch == 1 && ordinal == 2 {
+            Success { value: readFile(dir + "intent.json") ?: "" }
+        } else { Success { value: "not-json" } },
+        intentDetails: fn(intent, grant) => if grant == grantId { detailsFor(intent) } else { Error { message: dbDown } },
+        authorizeIntent: fn(intent, grant, _bundle) => Success { value: if intent == intentId && grant == grantId { intent } else { "no" } }
+    }
+
+    /// GitHub's key set at each origin: the fixture key, an EC key under the same id, unparsable, and an outage.
+    fn jwks() = handler WorkflowOidc::Jwks {
+        fetch origin path => if path != WorkflowOidc::jwksPath { Error { message: "fixture.path" } }
+        else if origin == jwksOk { Success { value: readFile(dir + "oidc-jwks.json") ?: "" } }
+        else if origin == "https://ec.example.test" { Success { value: "{\"keys\":[{\"kty\":\"EC\",\"kid\":\"oidc-fixture\",\"crv\":\"P-256\",\"x\":\"AA\",\"y\":\"AA\"}]}" } }
+        else if origin == "https://broken.example.test" { Success { value: "not-json" } }
+        else { Error { message: WorkflowOidc::keyFailed } }
+    }
+
+    fn bearer(value) = [HostedHeaders::Header { name: "Authorization", value: value }]
+
+    fn ciAt(origin, headers, path, body) = jwks()(fn() => WorkflowRoutes::routeCi(ops(origin), headers, path, body))
+    fn ciReply(origin, headers, path, body) = Fixture::answer(ciAt(origin, headers, path, body))
+    fn create(name) = ciReply(jwksOk, bearer("Bearer " + token(name)), netIntents, version)
+    fn createFor(pkg, name) = ciReply(jwksOk, bearer("Bearer " + token(name)), "/v1/ci/packages/@acme/${pkg}/intents", version)
+    fn refusedWith(code) = "!" + code
+
+    /// A token signed for a workflow run becomes one intent whose PAE is the exact bytes the workflow must sign.
+    fn ciIntentIssued() = {
+        let intent = readFile(dir + "intent.json") ?: ""
+        let pae = Dsse::base64(Bytes::ofString(readFile(dir + "intent.pae") ?: ""))
+        let expected = "{\"grantId\":\"${grantId}\",\"intent\":\"${intentId}\",\"paeBase64\":\"${pae}\",\"payload\":${intent}}"
+        checkAll("CI: a verified OIDC token for the one matching grant issues the intent and its exact PAE", [
+                create("good") == expected, create("listed") == expected,
+                Dsse::base64(WorkflowBundle::intentPae(intent)) == pae,
+                WorkflowRoutes::ownsCi(netIntents), WorkflowRoutes::ownsCi("/v1/ci/intents/${intentId}/authorize"),
+                !WorkflowRoutes::ownsCi("/v1/ci/packages/@acme/net"), !WorkflowRoutes::ownsCi("/v1/packages/@acme/net/intents")
+        ])
+    }
+
+    /// Every token a workflow run must not use is refused with its own code.
+    fn ciTokenPermutations() = {
+        let cases = grouped([[WorkflowOidc::invalid, "audience issuer repoid numeric sha jti lifetime early notyet unbounded hs256 jku"],
+                [WorkflowRoutes::jtiReplayed, "replayed"], [WorkflowOidc::expired, "expired"], [WorkflowOidc::triggerRefused, "trigger"],
+                [WorkflowOidc::forkRefused, "fork pull"], [WorkflowOidc::grantRefused, "workflow dev stranger"], ["", "prod"], [WorkflowOidc::keyFailed, "kid"]])
+        let named = fn(answer) => join(mapList(cases, fn(c) => (listGet(c, 0) ?: "") + "=" + answer(c)), "|")
+        let expected = named(fn(c) => refusedWith(listGet(c, 1) ?: ""))
+        let actual = named(fn(c) => {
+                let reply = create(listGet(c, 0) ?: "")
+                if startsWith(reply, "!") { reply } else { "!" }
+        })
+        check("CI: each token permutation is refused for exactly the claim it breaks", expected, actual)
+    }
+
+    /// Forged signatures, unusable key sets and malformed tokens or requests never issue an intent.
+    fn ciRequestPermutations() = {
+        let good = token("good")
+        let part = fn(i) => listGet(split(good, ".") ?: [], i) ?: ""
+        let header = part(0)
+        let claims = part(1)
+        let sig = part(2)
+        let prodSig = listGet(split(token("prod"), ".") ?: [], 2) ?: ""
+        let withBearer = fn(value) => ciReply(jwksOk, bearer(value), netIntents, version)
+        let at = fn(origin) => ciReply(origin, bearer("Bearer " + good), netIntents, version)
+        let verify = fn(aud, now, t) => match jwks()(fn() => WorkflowOidc::verify(jwksOk, aud, now, t)) {
+            Success => ""
+            Error { message } => message
+        }
+        let invalid = refusedWith(WorkflowOidc::invalid)
+        let keyless = refusedWith(WorkflowOidc::keyFailed)
+        let bad = refusedWith(WorkflowRoutes::badRequest)
+        let posted = fn(path, body) => ciReply(jwksOk, bearer("Bearer " + good), path, body)
+        Fixture::table("CI: forged, keyless, malformed and unauthenticated requests are refused", [
+                [withBearer("Bearer " + header + "." + claims + "." + Dsse::base64Url(Bytes::ofString("forged"))), invalid],
+                [withBearer("Bearer " + header + "." + claims + "."), invalid], [withBearer("Bearer " + header + "." + claims), invalid],
+                [withBearer("Bearer " + header + "." + Dsse::base64Url(Bytes::ofString("{\"iss\":1")) + "." + sig), invalid],
+                [withBearer("Bearer !!." + claims + "." + sig), invalid], [withBearer("Basic " + good), invalid], [withBearer(""), invalid],
+                [ciReply(jwksOk, [], netIntents, version), invalid], [at("https://ec.example.test"), keyless],
+                [at("https://broken.example.test"), keyless], [at("https://down.example.test"), keyless],
+                [verify(audience, loggedAt, good), ""], [verify("", loggedAt, good), WorkflowOidc::invalid],
+                [verify(audience, 0, good), WorkflowOidc::invalid], [verify(audience, loggedAt, good + (repeat("A", 16384) ?: "")), WorkflowOidc::invalid],
+                [verify(audience, loggedAt, header + "." + claims + "." + prodSig), WorkflowOidc::invalid],
+                [posted(netIntents, "{\"epoch\":0,\"ordinal\":2}"), bad], [posted(netIntents, "{\"epoch\":1}"), bad], [posted(netIntents, "not-json"), bad],
+                [posted("/v1/ci/packages/acme/net/intents", version), bad], [posted("/v1/ci/packages/@Acme/net/intents", version), bad],
+                [posted("/v1/ci/other", version), bad]
+        ])
+    }
+
+    /// The one grant must match, its branch must contain the commit, and the database must state the intent.
+    fn ciGrantPermutations() = {
+        let grantRefused = refusedWith(WorkflowOidc::grantRefused)
+        let issued = "{\"grantId\":\"${grantId}\""
+        Fixture::table("CI: ambiguous, missing, unreachable or unstated grants never issue an intent", [
+                [createFor("twin", "good"), grantRefused], [createFor("none", "good"), grantRefused], [createFor("broken", "good"), grantRefused],
+                [createFor("stale", "good"), refusedWith(HostedRepositories::outsideBranch)], [createFor("env", "good"), grantRefused],
+                [take(createFor("env", "prod"), byteLength(issued)), issued],
+                [createFor("mute", "good"), refusedWith(WorkflowRoutes::intentRefused)], [createFor("down", "good"), refusedWith(dbDown)]
+        ])
+    }
+
+    fn authorize(intent, body) = ciReply(jwksOk, [], "/v1/ci/intents/${intent}/authorize", body)
+    fn authorizeBody(grant, bundle) = "{\"grantId\":\"${grant}\",\"bundle\":${bundle}}"
+
+    /// A Sigstore bundle over the intent's exact PAE, by the granted workflow, authorizes it; nothing else does.
+    fn ciAuthorization() = {
+        let bundle = trim(bundleText("intent"))
+        let good = authorizeBody(grantId, bundle)
+        let refused = refusedWith(WorkflowRoutes::intentRefused)
+        let bad = refusedWith(WorkflowRoutes::badRequest)
+        Fixture::table("CI: only the granted workflow's logged signature over the stored intent authorizes it", [
+                [authorize(intentId, good), "{\"id\":\"${intentId}\",\"status\":\"authorized\"}"], [authorize(unrecorded, good), refused],
+                [authorize(foreignCommit, good), refusedWith(WorkflowBundle::rekorBodyRefused)], [authorize(unstated, good), refused],
+                [authorize(intentId, authorizeBody(otherGrant, bundle)), refusedWith(dbDown)],
+                [authorize(intentId, authorizeBody(grantId, trim(bundleText("good")))), refusedWith(WorkflowBundle::rekorBodyRefused)],
+                [authorize(intentId, authorizeBody(grantId, "{}")), refusedWith(WorkflowBundle::bundleRefused)],
+                [authorize(intentId, authorizeBody("not-a-uuid", bundle)), bad], [authorize("not-a-uuid", good), bad], [authorize(intentId, "not-json"), bad]
+        ])
+    }
+
+    /// Each refusal maps to the status a workflow can act on.
+    fn ciStatuses() = {
+        let codes = fn(list) => join(list, " ")
+        let cases = grouped([["400", WorkflowRoutes::badRequest],
+                ["401", codes([WorkflowOidc::invalid, WorkflowOidc::expired, WorkflowOidc::keyFailed, WorkflowRoutes::jtiReplayed])],
+                ["403", codes([WorkflowRoutes::grantDenied, WorkflowOidc::triggerRefused, WorkflowOidc::forkRefused, WorkflowOidc::grantRefused, WorkflowBundle::bundleRefused])],
+                ["409", codes([HostedRepositories::outsideBranch, WorkflowRoutes::intentRefused])], ["503", dbDown]])
+        Fixture::table("CI: each refusal has its status", mapList(cases, fn(c) => [toString(WorkflowRoutes::errorStatus(listGet(c, 0) ?: "")), listGet(c, 1) ?: ""]))
+    }
+
+    /// One workflow run's journey through the CI routes, then every way each step refuses.
+    fn ciRoutes() = {
+        ciIntentIssued()
+        ciTokenPermutations()
+        ciRequestPermutations()
+        ciGrantPermutations()
+        ciAuthorization()
+        ciStatuses()
     }
 
     export fn run() = {
@@ -167,5 +364,6 @@ module WorkflowTests {
         test("workflow: ref grants", refPermutations)
         test("workflow: chain, validity and signature", signaturePermutations)
         test("workflow: Rekor SET and complete Sigstore bundle", bundlePermutations)
+        test("workflow: CI intents and authorization over every token, grant, bundle and status", ciRoutes)
     }
 }

@@ -1,19 +1,28 @@
 namespace registry_collect;
 import registry::Bundle
 import registry::Bytes
+import registry::Json
 import registry::JsonRead
+import registry::Manifest
 import registry::Release
 import registry::ReleaseFiles
 import registry::Surface
 import registry::FrozenListing
 import registry_api::Forge
 import registry_api::PublisherSigning
+import registry_api::WorkflowBundle
+import registry_api::WorkflowClaims
+import registry_api::WorkflowSignature
 import registry_host::Database
 
 /// The collector [PACKAGE-HOSTED-PUBLISH-FLOW] steps 5 and 6: take the oldest unfrozen release intent,
 /// read exactly its commit from the bound repository, assemble and freeze the canonical bundle into
 /// quarantine, then submit the frozen version under the intent's id. Nothing comes from the publisher.
 module CollectJob {
+    /// The pinned Fulcio and Rekor trust the image copies in; never read from the request or the environment.
+    let sigstoreTrust = "/etc/osprey-registry/trust/sigstore"
+    let subdirectoryKey = "subdirectory"
+    let repositoryIdKey = "repositoryId"
     export effect Inputs {
         query: fn(string) -> Result<string, string>
         dispatch: fn(string) -> Result<string, string>
@@ -38,15 +47,37 @@ module CollectJob {
         let account = JsonRead::textOf(doc, "bindingAccount")
         if !Forge::repositoryOk(account) { refused() }
         else { andThen(perform Forge::Repository.admin(repository, account), fn(admin) =>
-                if admin { perform Forge::Repository.files(repository, JsonRead::textOf(doc, "branch"), commit, JsonRead::textOf(doc, "subdirectory")) }
+                if admin { perform Forge::Repository.files(repository, JsonRead::textOf(doc, "branch"), commit, JsonRead::textOf(doc, subdirectoryKey)) }
                 else { Error { message: "publication.repository-authority" } }) }
     }
 
-    /// Nothing is fetched until the publisher's recorded passkey signature over this exact intent verifies here.
-    fn signed(doc) = match PublisherSigning::signedIntent(perform Inputs.origin(), PublisherSigning::openssl, doc) {
-        Success => Success { value: doc }
-        Error => Error { message: "publication.intent-signature" }
+    fn workflowIntentJson(doc) = {
+        let number = fn(key) => Json::num(parseInt(JsonRead::textOf(doc, key)) ?: 0)
+        WorkflowBundle::intentJson(doc, JsonRead::textOf(doc, "id"), Bytes::before(JsonRead::textOf(doc, "dir"), "/" + JsonRead::textOf(doc, "epoch") + "."),
+            number("epoch"), number("ordinal")) ?: ""
     }
+
+    fn workflowSigned(doc) = {
+        let trust = WorkflowSignature::productionTrust(sigstoreTrust)
+        let grant = WorkflowClaims::Grant {
+            repositoryId: JsonRead::textOf(doc, repositoryIdKey),
+            fullName: JsonRead::textOf(doc, "workflowFullName"),
+            workflowPath: JsonRead::textOf(doc, "workflowPath"),
+            ref: JsonRead::textOf(doc, "workflowRef")
+        }
+        let pae = WorkflowBundle::intentPae(workflowIntentJson(doc))
+        match WorkflowBundle::verify(trust, grant, JsonRead::textOf(doc, "commit"), pae, JsonRead::textOf(doc, "sigstoreBundle")) {
+            Success => Success { value: doc }
+            Error => Error { message: "publication.intent-signature" }
+        }
+    }
+
+    /// Nothing is fetched until the publisher's recorded passkey or workflow Sigstore signature over this exact intent verifies here.
+    fn signed(doc) = if JsonRead::textOf(doc, "signatureKind") == "workflow" { workflowSigned(doc) }
+    else { match PublisherSigning::signedIntent(perform Inputs.origin(), PublisherSigning::openssl, doc) {
+            Success => Success { value: doc }
+            Error => Error { message: "publication.intent-signature" }
+        } }
 
     /// The log line for a refused tree: the bound subdirectory, its file count and the first files the scan cannot classify.
     export fn refusalLine(code, subdirectory, files) = "collect: ${code} subdirectory '${Bytes::printable(take(subdirectory, 255))}' files ${toString(length(files))}"
@@ -59,10 +90,21 @@ module CollectJob {
         andThen(query(Database::routine("reject_collection", ["uuid"]), [id]), fn(_) => Error { message: code })
     } else { Error { message: code } }
 
-    fn assembled(doc, files) = match ReleaseFiles::assemble(JsonRead::textOf(doc, "dir"), files) {
+    /// The commit's files the package ships under its own `osprey.toml`, as `osprey-pkg publish` selects them;
+    /// repository-only files outside `source_roots` are never frozen, served or trusted [PACKAGE-HOSTED-PUBLISH-FLOW].
+    export fn shippedFiles(files) = {
+        let manifests = filterList(files, fn(file) => file.relPath == "osprey.toml")
+        match listGet(manifests, 0) {
+            Error => Error { message: "release.manifest-missing" }
+            Success { value: file } => andThen(Manifest::accepted(Manifest::parse(file.content)), fn(mf) =>
+                Success { value: filterList(files, fn(f) => ReleaseFiles::shipped(mf, f.relPath)) })
+        }
+    }
+
+    fn assembled(doc, tree) = match andThen(shippedFiles(tree), fn(files) => ReleaseFiles::assemble(JsonRead::textOf(doc, "dir"), files)) {
         Success { value } => Success { value: value }
         Error { message } => {
-            print(refusalLine(message, JsonRead::textOf(doc, "subdirectory"), files))
+            print(refusalLine(message, JsonRead::textOf(doc, subdirectoryKey), tree))
             rejectUnclassified(JsonRead::textOf(doc, "id"), message)
         }
     }
@@ -70,7 +112,7 @@ module CollectJob {
     fn collect(doc) = {
         let id = JsonRead::textOf(doc, "id")
         let commit = JsonRead::textOf(doc, "commit")
-        let repository = JsonRead::textOf(doc, "repositoryId")
+        let repository = JsonRead::textOf(doc, repositoryIdKey)
         if !Bytes::canonicalUuid(id) || !Forge::commitOk(commit) || !Forge::repositoryOk(repository) { refused() }
         else { andThen(signed(doc), fn(_) => andThen(authorizedFiles(repository, doc, commit), fn(files) =>
                     andThen(assembled(doc, files), fn(release) => frozen(id, doc, release)))) }
