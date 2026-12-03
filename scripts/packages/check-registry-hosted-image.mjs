@@ -49,7 +49,8 @@ async function ready(container, management) {
     if (docker(['inspect', '--format', '{{.State.Running}}', container]) !== 'true') break;
     await delay(250);
   }
-  assert.fail('The registry management port never became ready');
+  const logs = spawnSync('docker', ['logs', container], { encoding: 'utf8', timeout: 30000 });
+  assert.fail(`The registry management port never became ready:\n${logs.stdout}${logs.stderr}`);
 }
 
 function prepareMount() {
