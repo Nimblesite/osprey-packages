@@ -93,16 +93,17 @@ module MountedSessions {
     /// The backend that answered one production session-runtime transaction, or "".
     fn backend() = Database::sessionRuntime(Database::sessionRuntimeScript(["", "", "", ""], "SELECT pg_backend_pid()", [])) ?: ""
 
-    /// Sequential transactions reuse held upstream backends instead of opening one each: eight transactions are
-    /// answered by at most two backends (the first client's and the pool's warm one), and every one stays connected.
-    fn reused() = {
-        let pids = mapList([1, 2, 3, 4, 5, 6, 7, 8], fn(_n) => backend())
-        let distinct = foldList(pids, [], fn(seen, pid) => if listContains(seen, pid) { seen } else { listAppend(seen, pid) })
-        let held = "SELECT count(*) FROM pg_stat_activity WHERE usename='registry_session_runtime' AND pid IN (" + join(distinct, ",") + ")"
-        checkAll("every pooled transaction answers from a real backend", [length(pids) == 8,
-                foldList(pids, true, fn(ok, pid) => ok && byteLength(pid) > 0 && Bytes::everyByte(pid, Bytes::isDigit))])
-        check("pooled transactions reuse at most two held backends: " + join(pids, ","), true, length(distinct) <= 2)
-        check("the reused backends stay connected between transactions", toString(length(distinct)), trim(Ownership::owner(held).stdout))
+    /// The backends that answered eight sequential production session-runtime transactions through the pool.
+    fn backends() = mapList([1, 2, 3, 4, 5, 6, 7, 8], fn(_n) => backend())
+
+    /// Sequential transactions reuse one held upstream backend instead of opening one each, and it stays connected.
+    /// The owner's view of the backend runs outside the mounted handler, which only admits pooled service calls.
+    fn reused(pids) = {
+        let first = listGet(pids, 0) ?: ""
+        let held = "SELECT count(*) FROM pg_stat_activity WHERE usename='registry_session_runtime' AND pid=" + first
+        checkAll("every pooled transaction answers from a real backend", [length(pids) == 8, byteLength(first) > 0, Bytes::everyByte(first, Bytes::isDigit)])
+        check("every pooled transaction reuses the same held backend", join(mapList(pids, fn(_p) => first), ","), join(pids, ","))
+        check("the reused backend stays connected between transactions", "1", trim(Ownership::owner(held).stdout))
     }
 
     /// The pool's files are private, the local services carry no credential, and a malformed mount starts nothing.
@@ -123,7 +124,7 @@ module MountedSessions {
         check("pooled service files written and pooler started", 0, configure().status)
         hardened()
         mounted()(journey)
-        mounted()(reused)
+        reused(mounted()(backends))
         check("temporary session journey cleaned up", 0, cleanup().status)
         check("pooler stopped", 0, stopPool().status)
     }
