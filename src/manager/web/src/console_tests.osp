@@ -30,6 +30,7 @@ module ConsoleTests {
 
     let minePath = "/publishers/mine/"
     let packagesMinePath = "/packages/mine/"
+    let chooseCommit = "Choose the commit to release."
     let versionHint = "Write the version as e<epoch>.r<release>, for example e1.r1."
     let sessionEnded = "error\nYour session has ended. Sign in again."
     let passkeySaved = "passkey-saved"
@@ -49,6 +50,7 @@ module ConsoleTests {
             request(repositoryLink, packagePath, ["4242", "main", "src"]) == "POST\n/v1/packages/${pkg}/repository\n{\"branch\":\"main\",\"repositoryId\":\"4242\",\"subdirectory\":\"src\"}",
             request("resolve", releasePath, ["commit", commit]) == "GET\n/v1/organizations/${org}/packages/${pkg}/source-resolutions?ref=commit:${commit}\n",
             request("resolve", releasePath, ["branch", "main"]) == "GET\n/v1/organizations/${org}/packages/${pkg}/source-resolutions?ref=branch:main\n",
+            request("latest", releasePath, ["branch", "main"]) == "GET\n/v1/organizations/${org}/packages/${pkg}/source-resolutions?ref=branch:main\n",
             request("release", releasePath, [commit, "e2.r7"]) == "POST\n/v1/packages/${pkg}/releases\n{\"commit\":\"${commit}\",\"epoch\":2,\"ordinal\":7}",
             request("invite", publisherPath, ["octocat"]) == "POST\n/v1/organizations/${org}/invitations\n{\"githubLogin\":\"octocat\"}",
             request("member-role", publisherPath, [member, "custodian"]) == "POST\n/v1/organizations/${org}/memberships/${member}/role\n{\"role\":\"custodian\"}",
@@ -71,7 +73,9 @@ module ConsoleTests {
             invalid("resolve", releasePath, ["commit", "abc"], "Enter the full 40-character lowercase commit hash."),
             invalid("resolve", releasePath, ["tag", "../bad"], "Enter a valid Git tag name."),
             invalid("resolve", releasePath, ["branch", "release..one"], "Enter a valid Git branch name."),
-            invalid("release", releasePath, ["abc", "e2.r7"], "Resolve a source to its exact commit first."),
+            invalid("release", releasePath, ["abc", "e2.r7"], chooseCommit),
+            invalid("release", releasePath, ["", "e2.r7"], chooseCommit),
+            invalid("release", releasePath, ["branch", "main", "e2.r7"], chooseCommit),
             invalid("release", releasePath, [commit, "2.7"], versionHint),
             invalid(publisherEdit, "/publishers/ghost/settings/", ["Ghost", ""], "You have no publisher @ghost."),
             invalid(repositoryLink, ghostPackagePath, ["4242", "main", ""], "You do not administer @ghost/nope."),
@@ -89,6 +93,10 @@ module ConsoleTests {
             replyEq(publisherEdit, 204, "", publisherPath, "ok\nPublisher settings saved.\n\n"),
             replyEq("resolve", 409, "{\"code\":\"source.outside-branch\"}", releasePath + "?branch=main", "error\nThat tag/commit is not on the release branch main."),
             replyEq("resolve", 404, "{\"code\":\"source.unknown-ref\"}", releasePath + "?branch=history", "error\nThe bound repository has no such commit, tag or branch. Check it was pushed there."),
+            replyEq("latest", 404, "{\"code\":\"source.unknown-ref\"}", releasePath + "?branch=main", "error\nThe bound repository has no such commit, tag or branch. Check it was pushed there."),
+            replyEq("latest", 403, "", releasePath, "error\nYou need the publish-release permission for this package."),
+            replyEq("latest", 400, "", releasePath, "error\nCheck the release source."),
+            replyEq("latest", 503, "", releasePath, unavailable),
             replyEq("repository-link", 409, "{\"code\":\"ownership.refused\"}", "/packages/@acme/net/settings/", "error\nOnly an admin of that GitHub repository can link it."),
             replyEq("member-remove", 409, "{\"code\":\"organization.last-custodian\"}", publisherPath, "error\nA publisher must keep at least one custodian. Hand over custodianship first."),
             replyEq(publisherEdit, 400, "", publisherPath, "error\nCheck the display name and description."),
@@ -138,8 +146,13 @@ module ConsoleTests {
                 contains(packages, "href=\"/packages/@acme/net/settings/\""),
                 contains(packages, "href=\"/packages/@acme/net/release/\""),
                 contains(packages, "href=\"/publishers/atlas/packages/new/\""),
-                contains(release, "value=\"e2.r7\""),
-                contains(release, "Release latest from main"),
+                contains(release, "<input type=\"hidden\" name=\"version\" value=\"e2.r7\">"), contains(release, "Version <strong>e2.r7</strong>"),
+                contains(release, "data-console-load=\"latest\" data-console-target=\"latest-commit\"><input type=\"hidden\" name=\"source\" value=\"branch\"><input type=\"hidden\" name=\"reference\" value=\"main\">"),
+                contains(release, "<input type=\"radio\" name=\"commit\" value=\"\" data-console-dialog=\"source-dialog\"> Another commit, tag or branch…"),
+                contains(release, "<dialog id=\"source-dialog\""), before(release, "<dialog", "Source value"), before(release, "<dialog", "name=\"source\" value=\"commit\""),
+                contains(release, "data-console-action=\"resolve\" data-console-target=\"chosen-commit\""), contains(release, "Use this commit"),
+                before(release, "data-console-action=\"release\"", "Request release</button>"),
+                !contains(release, ">Resolve<") && !contains(release, "Release latest from") && !contains(release, "disabled") && !contains(release, "Resolve a source"),
                 !contains(release, "release-branches") && !contains(release, "<select"),
                 contains(release, "href=\"/packages/@acme/net/settings/\">Change the release branch in settings</a>"),
                 contains(Console::reply("account", 200, account, "/publishers/ghost/settings/"), "You have no publisher @ghost"),
@@ -176,13 +189,13 @@ module ConsoleTests {
         let enrolFirst = Console::reply("sign", 200, "{\"publicKey\":{\"allowCredentials\":[],\"challenge\":\"abc\"}}", signPath)
         let enrolled = Console::reply("enrolled", 200, "{\"id\":\"k\"}", signPath)
         checkAll("console: a requested release is signed with a passkey, enrolling one first when needed", [
-                startsWith(requested, "ok\nRelease requested. Sign it with your passkey to send it for review.\n\n"),
-                contains(requested, "data-console-action=\"sign\" data-console-target=\"resolved-source\""), contains(requested, "value=\"${intent}\""), contains(requested, "Sign with your passkey"),
-                startsWith(enrolFirst, "ok\nEnrol a passkey to sign releases. It stays on your device.\n\n"), contains(enrolFirst, "data-console-action=\"enrol\" data-console-target=\"resolved-source\""),
+                startsWith(requested, "ok\nRelease requested. Confirm it with your passkey.\n\n"),
+                contains(requested, "<form data-console-auto class=\"console-form\" data-console-action=\"sign\" data-console-target=\"resolved-source\""), contains(requested, "value=\"${intent}\""), contains(requested, "Sign with your passkey"),
+                startsWith(enrolFirst, "ok\nEnrol a passkey to sign releases. It stays on your device.\n\n"), contains(enrolFirst, "data-console-action=\"enrol\" data-console-target=\"resolved-source\""), !contains(enrolFirst, "data-console-auto"),
                 replyEq("sign", 200, "{\"publicKey\":{\"allowCredentials\":[{\"id\":\"k\",\"type\":\"public-key\"}],\"challenge\":\"abc\"}}", signPath,
                     "webauthn\nget\n{\"allowCredentials\":[{\"id\":\"k\",\"type\":\"public-key\"}],\"challenge\":\"abc\"}\nauthorize\n${intent}\nThe passkey step was cancelled or failed. Try again."),
                 replyEq("enrol", 200, "{\"publicKey\":${options}}", signPath, "webauthn\ncreate\n${options}\nenrolled\n${intent}\nThe passkey step was cancelled or failed. Try again."),
-                startsWith(enrolled, "ok\nPasskey enrolled. Sign the release with it.\n\n"), contains(enrolled, "data-console-action=\"sign\""),
+                startsWith(enrolled, "ok\nPasskey enrolled. Confirm the release with it.\n\n"), contains(enrolled, "<form data-console-auto class=\"console-form\" data-console-action=\"sign\""),
                 replyEq("authorize", 200, "{\"id\":\"${intent}\"}", signPath, "ok\nRelease signed. The registry now fetches, scans and reviews it.\n/packages/@acme/net/\n"),
                 replyEq("authorize", 403, "{\"code\":\"publication.signature-refused\"}", signPath, "error\nThe registry refused this passkey. Use the passkey you enrolled, and try again."),
                 replyEq("enrolled", 400, "", signPath, "error\nYour passkey could not be enrolled. Try again."),
@@ -268,7 +281,9 @@ module ConsoleTests {
         let membersDoc = "{\"members\":[{\"id\":\"${member}\",\"githubLogin\":\"ada\",\"role\":\"custodian\",\"state\":\"active\"},{\"id\":\"bad\",\"githubLogin\":\"eve\"}]}"
         let membersReply = Console::reply("members", 200, membersDoc, publisherPath)
         let branchesReply = Console::reply("branches", 200, "{\"defaultBranch\":\"release/v1\",\"branches\":[\"main\",{\"name\":\"release/v1\"},\"..bad\",null]}", packagePath)
-        let resolvedReply = Console::reply("resolve", 200, "{\"commit\":\"${commit}\",\"message\":\"Ship <it>\",\"author\":\"Ada\",\"date\":\"2026-11-30\"}", releasePath + "?version=e2%2Er7&x=%zz")
+        let resolution = "{\"commit\":\"${commit}\",\"message\":\"Ship <it>\",\"author\":\"Ada\",\"date\":\"2026-11-30\"}"
+        let resolvedReply = Console::reply("resolve", 200, resolution, releasePath + "?version=e2%2Er7&x=%zz")
+        let latestReply = Console::reply("latest", 200, resolution, releasePath + "?branch=main")
         let editor = Console::reply("account", 200, account, publisherPath)
         let orphan = "{\"organizations\":[],\"packages\":[{\"id\":\"${pkg}\",\"key\":\"not a key\",\"organizationId\":\"${org}\",\"bound\":\"yes\"}]}"
         checkAll("console: publisher editor, loaders and refusals", [
@@ -276,8 +291,12 @@ module ConsoleTests {
                 contains(Console::reply("members", 200, "{\"members\":[]}", publisherPath), "No members found."),
                 hasAll(branchesReply, ["<option value=\"main\"", "<option value=\"release/v1\" selected>"]), !contains(branchesReply, "..bad"),
                 contains(Console::reply("branches", 200, "{\"branches\":[]}", packagePath), "No branches were returned for this repository."),
-                hasAll(resolvedReply, ["Source resolved. Review the exact commit and version.", "<code>${commit}</code>", "Ship &lt;it&gt;", "value=\"e2.r7\""]),
+                hasAll(resolvedReply, ["ok\n\n\n", "<input type=\"radio\" name=\"commit\" value=\"${commit}\" checked> Chosen commit <code>0123456</code>", "<code>${commit}</code>", "Ship &lt;it&gt;", "Ada", "2026-11-30"]),
+                hasAll(latestReply, ["ok\n\n\n", "<input type=\"radio\" name=\"commit\" value=\"${commit}\" checked> Latest on main <code>0123456</code>", "Ship &lt;it&gt;"]),
+                !contains(resolvedReply, "<form") && !contains(latestReply, "<form") && !contains(latestReply, "Version"),
                 contains(Console::reply("resolve", 200, "{\"commit\":\"abc\"}", releasePath), "The registry returned an invalid commit."),
+                contains(Console::reply("latest", 200, "{\"commit\":\"abc\"}", releasePath), "The registry returned an invalid commit."),
+                !contains(Console::reply("latest", 200, "{\"commit\":\"abc\"}", releasePath), "type=\"radio\""),
                 hasAll(editor, ["data-console-publisher=\"acme\"", "<textarea", "data-console-load=\"members\"", "data-console-load=\"permissions\""]),
                 contains(Console::reply("account", 200, account, "/publishers/new/"), "Create a publisher"),
                 contains(Console::reply("account", 200, account, newPackagePath), "Create a package under @acme"),

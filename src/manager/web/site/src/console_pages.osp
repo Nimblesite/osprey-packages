@@ -27,11 +27,16 @@ module ConsolePages {
     export fn field(id, label, name, value, hint, rules) = control(id, label, name, "input value=\"${esc(value)}\"", " ${rules}>", hint)
     export fn area(id, label, name, value, hint, rules) = control(id, label, name, "textarea", " ${rules}>${esc(value)}</textarea>", hint)
 
-    export fn form(action, body, button) = {
-        // Release-page forms answer into the source panel, so a reply never nests a form inside its own.
-        let target = if action == "resolve" || action == "release" || action == "sign" || action == "enrol" { " data-console-target=\"resolved-source\"" } else { "" }
-        "<form class=\"console-form\" data-console-action=\"${action}\"${target}>${body}<button class=\"console-button\">${esc(button)}</button></form>"
-    }
+    /// Where a release-page form's reply lands: the modal's resolution joins the panel's commits; release and
+    /// signing replace the panel, so a reply never nests a form inside its own.
+    fn targetOf(action) = if action == "resolve" { " data-console-target=\"chosen-commit\"" }
+    else if listContains(["release", "sign", "enrol"], action) { " data-console-target=\"resolved-source\"" } else { "" }
+
+    /// A console form; `opening` is extra markup inside its opening tag.
+    export fn formWith(opening, action, body, button) =
+    "<form ${opening}class=\"console-form\" data-console-action=\"${action}\"${targetOf(action)}>${body}<button class=\"console-button\">${esc(button)}</button></form>"
+
+    export fn form(action, body, button) = formWith("", action, body, button)
     export fn loader(action, target, fields) = "<div data-console-load=\"${action}\" data-console-target=\"${target}\">${fields}</div>"
     export fn select(id, label, name, hint, options, load) = control(id, label, name, "select",
         (if load == "" { "" } else { " data-console-load=\"${load}\" data-console-target=\"branch-fields\"" }) + ">${options}</select>", hint)
@@ -183,13 +188,21 @@ module ConsolePages {
         let key = ConsoleData::text(pkg, "key")
         let branch = ConsoleData::text(pkg, "branch")
         let version = nextVersion(pkg)
-        let latest = form("resolve", hidden("source", "branch") + hidden("reference", branch) + hidden("version", version), "Release latest from ${branch}")
-        back(packagesPath, packagesHeading) + heading("Release ${key}", "Resolve a source to one exact commit before requesting the release.") +
-        "<p>Release branch: <strong>${esc(branch)}</strong>. <a href=\"/packages/${esc(key)}/settings/\">Change the release branch in settings</a></p>" + latest +
-        form("resolve", sourceChoices() + field("source-reference", "Source value", "reference", "", "Commit: 40 lowercase hex characters. Tag or branch: a valid Git ref.", "required maxlength=\"255\" autocomplete=\"off\"")
-            + hidden("version", version), "Resolve") +
-        "<div id=\"resolved-source\"><button class=\"console-button\" disabled aria-describedby=\"release-disabled\">Request release</button><p id=\"release-disabled\">Resolve a source to enable release.</p></div>"
+        back(packagesPath, packagesHeading) + heading("Release ${key}", "Tap Request release, then confirm with your passkey.") +
+        "<p>Release branch: <strong>${esc(branch)}</strong>. <a href=\"/packages/${esc(key)}/settings/\">Change the release branch in settings</a></p>" +
+        "<div id=\"resolved-source\">${releasePanel(branch, version)}</div>${sourceDialog()}"
     }
+
+    /// [PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE-PANEL]: the branch head resolves itself into a checked radio; the one button requests and signs.
+    fn releasePanel(branch, version) = form("release", "<fieldset class=\"console-source\"><legend>Commit</legend>" +
+        "<div id=\"latest-commit\" data-console-load=\"latest\" data-console-target=\"latest-commit\">${hidden("source", "branch")}${hidden("reference", branch)}<p>Reading the head of ${esc(branch)}.</p></div>" +
+        "<div id=\"chosen-commit\"></div><label><input type=\"radio\" name=\"commit\" value=\"\" data-console-dialog=\"source-dialog\"> Another commit, tag or branch…</label></fieldset>" +
+        "<p>Version <strong>${esc(version)}</strong></p>${hidden("version", version)}${error("release")}", "Request release")
+
+    /// [PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE-MODAL]: the only place a commit, tag or branch is named and resolved.
+    fn sourceDialog() = "<dialog id=\"source-dialog\" aria-labelledby=\"source-dialog-title\"><h2 id=\"source-dialog-title\">Another commit, tag or branch</h2>" +
+    form("resolve", sourceChoices() + field("source-reference", "Source value", "reference", "", "Commit: 40 lowercase hex characters. Tag or branch: a valid Git ref.", "required maxlength=\"255\" autocomplete=\"off\""), "Use this commit") +
+    "<button type=\"button\" class=\"console-button\" data-console-close>Cancel</button></dialog>"
 
     export fn account(path, account) = match ConsoleData::pathOnly(path) {
         "/publishers/mine/" => publishers(path, account)
