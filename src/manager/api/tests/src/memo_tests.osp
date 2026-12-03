@@ -7,8 +7,8 @@ import registry_api::CatalogMemo
 module MemoTests {
     let body = "{\"packages\":[]}"
     let dbFailure = "database.transaction-failed"
-    let dbFailed = "error:" + dbFailure
-    let invalidProjection = "error:" + CatalogMemo::invalid
+    let dbFailed = "!" + dbFailure
+    let invalidProjection = "!" + CatalogMemo::invalid
     /// A read made without a clock, so the database is read directly.
     let blindRead = -1
     fn row(expiry) = "${expiry} ${body}"
@@ -25,10 +25,6 @@ module MemoTests {
         let n = recv(count)
         send(count, n)
         n
-    }
-    fn answered(result) = match result {
-        Success { value } => value
-        Error { message } => "error:" + message
     }
 
     export fn counter(run) = match Channel(1) {
@@ -54,11 +50,11 @@ module MemoTests {
                         bump(count)
                         rows(seen(count))
                     }
-                    run(fn(now) => answered(readAt(memo, fetch, renewed, renew, fn() => Success { value: now })), fn() => seen(count),
-                        fn() => answered(readAt(memo, fetch, renewed, renew, fn() => Error { message: "host.clock-unavailable" })), fn() => seen(renewed))
+                    run(fn(now) => Fixture::answer(readAt(memo, fetch, renewed, renew, fn() => Success { value: now })), fn() => seen(count),
+                        fn() => Fixture::answer(readAt(memo, fetch, renewed, renew, fn() => Error { message: "host.clock-unavailable" })), fn() => seen(renewed))
         }))
     }
-    let refreshFailed = "error:database.refresh-failed"
+    let refreshFailed = "!database.refresh-failed"
     fn successfulRenewal() = Success { value: "" }
     fn fixedRow(expiry) = fn(_read) => Success { value: row(expiry) }
     fn firstThen(first, following) = fn(read) => if read == 1 { first } else { following }
@@ -88,7 +84,7 @@ module MemoTests {
         { name: "memo: clock and upstream outage", rows: firstThen(Error { message: dbFailure }, Success { value: "bad-row" }), renew: failedRenewal,
             reads: [blindRead, blindRead], expected: "${dbFailed}|1|0;${invalidProjection}|2|0" },
         { name: "memo: expired renewal is refused", rows: fn(n) => Success { value: if n <= 2 { row(1000) } else { row(5000) } }, renew: successfulRenewal,
-            reads: [1000, 1001, 1002], expected: "error:catalog.expired|2|1;${body}|3|1;${body}|3|1" },
+            reads: [1000, 1001, 1002], expected: "!catalog.expired|2|1;${body}|3|1;${body}|3|1" },
         { name: "memo: one read per refresh interval", rows: fixedRow(5000), renew: failedRenewal,
             reads: [1000, 1000, 1030, 1059, 1060, 1119, 999], expected: "${body}|1|0;${body}|1|0;${body}|1|0;${body}|1|0;${body}|2|0;${body}|2|0;${body}|3|0" },
         { name: "memo: never past expires_at", rows: firstThen(Success { value: row(1010) }, Error { message: dbFailure }), renew: failedRenewal,

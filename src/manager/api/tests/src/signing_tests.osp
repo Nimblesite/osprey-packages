@@ -6,6 +6,7 @@ import registry::Json
 import registry::Sha256
 import registry::WebAuthn
 import registry_api::PublisherSigning
+import registry_api::WorkflowRoutes
 import registry_host::Host
 
 /// Publisher passkey routes [PACKAGE-PUBLISH] [PACKAGE-HOSTED-PUBLISH-FLOW] over a session routine fixture: creation
@@ -30,6 +31,8 @@ module SigningTests {
     let payloadRoutine = "release_intent_payload"
     let credentialText = "publisher-credential-1"
     let userId = "Z2l0aHViOm9jdG9jYXQ"
+    let assertionSig = "c2lnbmF0dXJl"
+    let workflowFile = ".github/workflows/release.yml"
 
     // ---- WebAuthn fixture bytes ----
 
@@ -67,7 +70,9 @@ module SigningTests {
     fn session(routine) = if routine == "publisher_credential_ids" { Success { value: "[\"${credentialId()}\"]" } }
     else if routine == payloadRoutine { Success { value: payload } }
     else if routine == "publisher_credential_key" { Success { value: spki() } }
-    else if listContains(["issue_webauthn_challenge", "enroll_publisher_credential", "authorize_release"], routine) { Success { value: row } }
+    else if listContains(["issue_webauthn_challenge", "enroll_publisher_credential", "authorize_release", "create_workflow_publisher",
+            "revoke_workflow_publisher"], routine) { Success { value: row } }
+    else if routine == "list_workflow_publishers" { Success { value: "[{\"id\":\"${row}\"}]" } }
     else { Error { message: "fixture.unexpected-routine" } }
 
     /// The session with `routine` answering `answer` instead.
@@ -78,6 +83,8 @@ module SigningTests {
         call: fn(name, _casts, _values) => routine(name), nonce: fn() => nonce, verify: fn(_key, _data, _sig) => accepted }
 
     fn standard() = signer(session, true)
+    /// A verifying signer whose session answers `value` for `routine`.
+    fn answering(routine, value) = signer(answered(routine, Success { value: value }), true)
     fn route(s, path, body) = Fixture::code(PublisherSigning::route(s, path, body))
     fn reply(s, path, body) = PublisherSigning::route(s, path, body) ?: ""
 
@@ -101,7 +108,7 @@ module SigningTests {
 
     fn enrolment() = {
         let body = credential(create, nonce, "")
-        let unrecorded = signer(answered("enroll_publisher_credential", Success { value: noRow }), true)
+        let unrecorded = answering("enroll_publisher_credential", noRow)
         checkAll("an enrolment keeps the credential whose attested key is the one presented", [
                 reply(standard(), PublisherSigning::enrollments, body) == "{\"id\":\"${row}\"}",
                 route(standard(), PublisherSigning::enrollments, "{}") == bad,
@@ -128,14 +135,14 @@ module SigningTests {
     }
 
     fn assertion() = {
-        let body = credential(get, challenge(), "c2lnbmF0dXJl")
+        let body = credential(get, challenge(), assertionSig)
         let unsigned = signer(session, false)
-        let noKey = signer(answered("publisher_credential_key", Success { value: "" }), true)
-        let unrecorded = signer(answered("authorize_release", Success { value: noRow }), true)
+        let noKey = answering("publisher_credential_key", "")
+        let unrecorded = answering("authorize_release", noRow)
         checkAll("an assertion is recorded only when the enrolled key verifies it over the ceremony", [
                 reply(standard(), authorizations, body) == "{\"id\":\"${row}\"}",
                 isEmpty(filterList([unsigned, noKey, unrecorded], fn(s) => route(s, authorizations, body) != refused)),
-                route(standard(), authorizations, credential(create, challenge(), "c2lnbmF0dXJl")) == refused,
+                route(standard(), authorizations, credential(create, challenge(), assertionSig)) == refused,
                 route(standard(), authorizations, "[]") == bad
         ])
     }
@@ -186,6 +193,57 @@ module SigningTests {
         Error => check("OpenSSL fixture output", "key and signature", "unseparated")
     }
 
+    // ---- workflow publisher grants [PACKAGE-HOSTED-PUBLISH-CI-GRANT] ----
+
+    let packageId = "22222222-2222-4222-8222-222222222222"
+    let grants = WorkflowRoutes::packagesPrefix + packageId + WorkflowRoutes::grantsSuffix
+    let grantChallenges = WorkflowRoutes::packagesPrefix + packageId + WorkflowRoutes::challengesSuffix
+    let revoke = grants + "/" + row + "/revoke"
+    let grantFields = "\"refPattern\":\"refs/heads/main\",\"repositoryFullName\":\"acme/net\",\"repositoryId\":\"4242\",\"workflowPath\":\"${workflowFile}\""
+
+    /// A grant request with `extra` fields first; the expiry is the last field.
+    fn grantRequest(extra, days) = "{${extra}\"environment\":\"\",${grantFields},\"expiresDays\":${days}}"
+
+    /// The grant a package admin's passkey signs: the request in canonical form, the package and the API's nonce.
+    let grantSigned = "{\"environment\":\"\",\"expiresDays\":30,\"nonce\":\"${nonce}\",\"packageId\":\"${packageId}\",${grantFields}}"
+
+    fn admin(s, method, path, body) = Fixture::answer(WorkflowRoutes::routeAdmin(s, method, path, body))
+
+    fn grantCreation(grant) = "{\"credential\":${credential(get, WebAuthn::intentChallenge(grantSigned) ?: "", assertionSig)},\"grant\":${grant}}"
+
+    /// A package admin lists, signs, creates and revokes workflow grants; malformed grants and unrecorded rows never land.
+    fn workflowGrants() = {
+        let s = standard()
+        let unrecorded = answering("create_workflow_publisher", noRow)
+        let unrevoked = answering("revoke_workflow_publisher", noRow)
+        let unlisted = answering("list_workflow_publishers", "not-json")
+        let good = grantRequest("", "30")
+        let mutations = [["\"4242\"", "\"0042\""], ["acme/net", "acme"], ["acme/net", "acme//net"], ["acme/net", "/acme/net"],
+            [workflowFile, ".github/workflows/../x.yml"], [workflowFile, ".github/workflows/release.txt"], [workflowFile, "workflows/release.yml"],
+            ["refs/heads/main", "main"], ["refs/heads/main", "refs/heads/a b"], ["\"environment\":\"\"", "\"environment\":\"${repeat("e", 256) ?: ""}\""]]
+        let refusedGrants = listConcat([grantRequest("", "0"), grantRequest("", "366"), grantRequest("", "\"30\""), "{}", "[]", "not-json"],
+            mapList(mutations, fn(m) => replace(good, listGet(m, 0) ?: "", listGet(m, 1) ?: "") ?: ""))
+        let bad = "!" + WorkflowRoutes::badRequest
+        checkAll("workflow grants: an admin's passkey signs exactly the grant created; malformed grants are refused", [
+                admin(s, "GET", grants, "") == "{\"workflows\":[{\"id\":\"${row}\"}]}",
+                admin(unlisted, "GET", grants, "") == bad,
+                contains(admin(s, "POST", grantChallenges, good), "\"grant\":${grantSigned}"),
+                contains(admin(s, "POST", grantChallenges, good), "\"challenge\":\"${WebAuthn::intentChallenge(grantSigned) ?: ""}\""),
+                isEmpty(filterList(refusedGrants, fn(g) => admin(s, "POST", grantChallenges, g) != bad)),
+                admin(s, "POST", grants, grantCreation(good)) == "{\"id\":\"${row}\"}",
+                admin(unrecorded, "POST", grants, grantCreation(good)) == "!" + WorkflowRoutes::grantDenied,
+                admin(signer(session, false), "POST", grants, grantCreation(good)) == "!" + refused,
+                admin(s, "POST", grants, grantCreation(grantRequest("", "0"))) == bad,
+                admin(s, "POST", revoke, "") == "{\"id\":\"${row}\"}",
+                admin(unrevoked, "POST", revoke, "") == "!" + WorkflowRoutes::grantDenied,
+                admin(s, "POST", grants + "/not-a-uuid/revoke", "") == bad,
+                admin(s, "DELETE", grants, "") == bad, admin(s, "GET", grantChallenges, "") == bad,
+                WorkflowRoutes::ownsAdmin(grants), WorkflowRoutes::ownsAdmin(grantChallenges), WorkflowRoutes::ownsAdmin(revoke),
+                !WorkflowRoutes::ownsAdmin(WorkflowRoutes::packagesPrefix + "not-a-uuid" + WorkflowRoutes::grantsSuffix),
+                !WorkflowRoutes::ownsAdmin(grants + "/" + row), !WorkflowRoutes::ownsAdmin(WorkflowRoutes::packagesPrefix + packageId)
+        ])
+    }
+
     export fn run() = {
         test("publisher passkey: creation options", creation)
         test("publisher passkey: enrolment", enrolment)
@@ -193,5 +251,6 @@ module SigningTests {
         test("publisher passkey: assertion", assertion)
         test("publisher passkey: the collector's recorded signature check", collectorCheck)
         test("publisher passkey: host OpenSSL verification", verifier)
+        test("publisher passkey: workflow publisher grants", workflowGrants)
     }
 }
