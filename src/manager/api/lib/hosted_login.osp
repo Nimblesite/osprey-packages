@@ -274,6 +274,35 @@ module HostedLogin {
         Success { value: id }
     }
 
+    fn ciAudience(oauth: OAuth::Config) = Bytes::before(drop(oauth.callback, byteLength("https://")), "/")
+
+    fn jwksFetcher() = handler WorkflowOidc::Jwks {
+        fetch origin path => andThen(perform Supabase::Provider.request("GET", origin, path, "", ""), fn(reply) =>
+            if reply.status == 200 { Success { value: reply.body } } else { Error { message: WorkflowOidc::keyFailed } })
+    }
+
+    fn ciOps(config: Settings) = WorkflowRoutes::CiOperations {
+        audience: ciAudience(config.oauth),
+        jwksOrigin: WorkflowOidc::issuer,
+        trust: WorkflowSignature::productionTrust("/etc/osprey-registry/trust/sigstore"),
+        now: now,
+        claimJti: fn(digest, exp) => andThen(BrowserSessions::workflowRoutine("claim_workflow_oidc_jti", ["", "bigint"], [digest, toString(exp)]),
+            fn(r) => Success { value: r == "t" || r == "true" }),
+        matchGrants: fn(repoId, scopeName, name) => BrowserSessions::workflowRoutine("match_workflow_grants", ["bigint", "", ""], [repoId, scopeName, name]),
+        commitReachable: fn(repoId, branch, sha) => match perform HostedRepositories::Gateway.resolve(repoId, branch, "commit", sha) {
+            Success => Success { value: true }
+            Error { message } => if message == HostedRepositories::outsideBranch { Success { value: false } } else { Error { message: message } }
+        },
+        requestIntent: fn(grantId, sha, epoch, ordinal) => BrowserSessions::workflowRoutine("request_workflow_release", ["uuid", "", "bigint", "bigint"], [grantId, sha, toString(epoch), toString(ordinal)]),
+        intentDetails: fn(intentId, grantId) => BrowserSessions::workflowRoutine("workflow_intent_details", ["uuid", "uuid"], [intentId, grantId]),
+        authorizeIntent: fn(intentId, grantId, bundle) => BrowserSessions::workflowRoutine("authorize_workflow_release", ["uuid", "uuid", ""], [intentId, grantId, bundle])
+    }
+
+    fn workflowCiCall(config, headers, path, body) =
+    ProviderNative::transport()(fn() => consoleForge(config)(fn() => jwksFetcher()(fn() =>
+                andThen(WorkflowRoutes::routeCi(ciOps(config), headers, path, body), fn(reply) =>
+                    if endsWith(path, "/authorize") { collected(reply) } else { Success { value: reply } }))))
+
     export fn reviewOperations(config) = HostedReview::Operations {
         approve: fn(token, id, digest) => approve(config, token, id, digest),
         receipt: fn(token, id) => owned1(config, token, BrowserSessions::receipt, id),
@@ -291,7 +320,10 @@ module HostedLogin {
             BrowserSessions::publisherRoutine(cookie, issuer, subject, github, routine, casts, values)),
         publisher: fn(token, path, body) => andThen(owned(config, token, fn(cookie, issuer, subject, github) =>
                 PublisherSigning::route(signer(config, cookie, issuer, subject, github), path, body)), fn(reply) =>
-            if endsWith(path, PublisherSigning::authorizationsSuffix) { collected(reply) } else { Success { value: reply } })
+            if endsWith(path, PublisherSigning::authorizationsSuffix) { collected(reply) } else { Success { value: reply } }),
+        workflowAdmin: fn(token, method, path, body) => owned(config, token, fn(cookie, issuer, subject, github) =>
+            WorkflowRoutes::routeAdmin(signer(config, cookie, issuer, subject, github), method, path, body)),
+        workflowCi: fn(headers, path, body) => workflowCiCall(config, headers, path, body)
     }
 
     fn releaseSource(config, token, pkg) = owned1(config, token, BrowserSessions::releaseSource, pkg)
@@ -352,7 +384,9 @@ module HostedLogin {
         bind: fn(_token, _pkg, _repo, _branch, _dir) => unavailable(), release: fn(_token, _pkg, _commit, _epoch, _ordinal) => unavailable(),
         releaseRef: fn(_token, _pkg, _ref, _epoch, _ordinal) => unavailable(), repositoryAdmin: fn(_token, _org, _pkg) => unavailable(),
         releaseSource: fn(_token, _pkg) => unavailable(), account: fn(_token) => unavailable(), publisher: fn(_token, _path, _body) => unavailable(),
-        publishers: fn(_token, _routine, _casts, _values) => unavailable() }
+        publishers: fn(_token, _routine, _casts, _values) => unavailable(),
+        workflowAdmin: fn(_token, _method, _path, _body) => unavailable(),
+        workflowCi: fn(_headers, _path, _body) => unavailable() }
 
     /// No passkey provider: every request is refused.
     export fn noPasskeys() = Passkeys { options: unavailable, verify: fn(_challenge, _body) => unavailable(),

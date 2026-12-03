@@ -1,0 +1,156 @@
+namespace registry_api;
+import registry::Bytes
+import registry::Checked
+import registry::Dsse
+import registry::Json
+import registry::JsonRead
+import registry::Sha256
+
+/// GitHub Actions OIDC JWT verification and workflow-grant matching
+/// [PACKAGE-HOSTED-PUBLISH-CI-IDENTITY]: pinned issuer, RS256 over fetched JWKS,
+/// audience, nbf/exp (<=10 min), single-use jti digest, non-PR/non-fork, and exact unique grant match.
+module WorkflowOidc {
+    export let issuer = "https://token.actions.githubusercontent.com"
+    export let jwksPath = "/.well-known/jwks"
+    export let invalid = "ci.oidc-invalid"
+    export let expired = "ci.oidc-expired"
+    export let keyFailed = "ci.oidc-key"
+    export let triggerRefused = "ci.trigger"
+    export let forkRefused = "ci.fork"
+    export let grantRefused = "ci.grant"
+
+    let clockSkew = 30
+    let maxLifetime = 600
+
+    export effect Jwks {
+        fetch: fn(string, string) -> Result<string, string>
+    }
+
+    export type Claims = {
+        repositoryId: string, repository: string, jobWorkflowRef: string,
+        ref: string, sha: string, eventName: string, environment: string,
+        jtiDigest: string, expiresAt: int
+    }
+
+    export type GrantRow = {
+        grantId: string, packageId: string, principalId: string,
+        repositoryId: string, repositoryFullName: string, workflowPath: string,
+        refPattern: string, environment: string, branch: string,
+        subdirectory: string, package: string
+    }
+
+    fn has(doc, name) = match Json::get(doc, name) { Success => true Error => false }
+
+    fn section(text) = andThen(Dsse::decodeBase64Url(text), fn(bytes) => JsonRead::parsed(Bytes::ascii(bytes), invalid))
+
+    fn keyIdOk(ident) = AuthText::bounded(ident, 128, [Bytes::hyphen, Bytes::underscore, Bytes::dot])
+
+    fn validHeader(header) = AuthText::field(header, "alg") == "RS256" && keyIdOk(AuthText::field(header, "kid"))
+    && !foldList(["crit", "b64", "jku", "jwk", "x5u", "x5c"], false, fn(found, name) => found || has(header, name))
+
+    fn selectKey(header, doc) = {
+        let ident = AuthText::field(header, "kid")
+        let keys = JsonRead::items(JsonRead::field(doc, "keys"))
+        let selected = filterList(keys, fn(k) => AuthText::field(k, "kid") == ident)
+        let key = listGet(selected, 0) ?: Json::Null
+        if length(selected) != 1 || length(keys) > 64 || AuthText::field(key, "kty") != "RSA"
+        || (has(key, "alg") && AuthText::field(key, "alg") != "RS256")
+        || (has(key, "use") && AuthText::field(key, "use") != "sig") {
+            Error { message: keyFailed }
+        } else { Success { value: key } }
+    }
+
+    fn audienceOk(doc, expected) = {
+        let aud = JsonRead::field(doc, "aud")
+        JsonRead::text(aud) == expected || structuralEquals(JsonRead::texts(aud), [expected])
+    }
+
+    fn checkTimes(doc, now) = {
+        let iat = JsonRead::number(JsonRead::field(doc, "iat"))
+        let nbf = match Json::get(doc, "nbf") { Success { value } => JsonRead::number(value) Error => iat }
+        let exp = JsonRead::number(JsonRead::field(doc, "exp"))
+        if iat < 1 || exp <= iat || exp - iat > maxLifetime || nbf > now + clockSkew || iat > now + clockSkew {
+            Error { message: invalid }
+        } else if exp <= now - clockSkew { Error { message: expired } }
+        else { Success { value: exp } }
+    }
+
+    fn checkEventAndFork(doc) = {
+        let event = AuthText::field(doc, "event_name")
+        let headRef = AuthText::field(doc, "head_ref")
+        let ref = AuthText::field(doc, "ref")
+        if !listContains(WorkflowClaims::triggers, event) { Error { message: triggerRefused } }
+        else if headRef != "" || startsWith(ref, "refs/pull/") { Error { message: forkRefused } }
+        else { Success { value: event } }
+    }
+
+    fn extractClaims(doc, expectedAudience, now) = {
+        let iss = AuthText::field(doc, "iss")
+        let repoId = AuthText::field(doc, "repository_id")
+        let repo = AuthText::field(doc, "repository")
+        let wfRef = AuthText::field(doc, "job_workflow_ref")
+        let ref = AuthText::field(doc, "ref")
+        let sha = AuthText::field(doc, "sha")
+        let jti = AuthText::field(doc, "jti")
+        if iss != issuer || !audienceOk(doc, expectedAudience) || !Forge::repositoryOk(repoId)
+        || repo == "" || !Forge::commitOk(sha) || jti == "" || byteLength(jti) > 256 {
+            Error { message: invalid }
+        } else { andThen(checkTimes(doc, now), fn(exp) => andThen(checkEventAndFork(doc), fn(event) => Success { value: Claims {
+                            repositoryId: repoId, repository: repo, jobWorkflowRef: wfRef, ref: ref, sha: sha,
+                            eventName: event, environment: AuthText::field(doc, "environment"),
+                            jtiDigest: Bytes::hex(Sha256::digest(Bytes::ofString(jti))), expiresAt: exp
+                        } })) }
+    }
+
+    fn verifySignature(jwksOrigin, header, signingInput, sigB64) = andThen(perform Jwks.fetch(jwksOrigin, jwksPath), fn(jwksJson) =>
+        andThen(JsonRead::parsed(jwksJson, keyFailed), fn(doc) => andThen(selectKey(header, doc), fn(key) =>
+                andThen(Checked::mapError(Dsse::decodeBase64Url(sigB64), fn(_r) => invalid), fn(sig) =>
+                    Checked::mapError(JwtKeys::verify("RS256", key, sig, Sha256::digest(Bytes::ofString(signingInput))), fn(_r) => invalid)))))
+
+    /// The claims of a token split into its `h`.`p`.`s` sections, once its header, claims and RS256 signature all hold.
+    fn verifiedParts(jwksOrigin, expectedAudience, now, h, p, s) = andThen(section(h), fn(header) =>
+        if !validHeader(header) || s == "" { Error { message: invalid } }
+        else { andThen(section(p), fn(claimsDoc) => andThen(extractClaims(claimsDoc, expectedAudience, now), fn(claims) =>
+                    andThen(verifySignature(jwksOrigin, header, h + "." + p, s), fn(_ok) => Success { value: claims }))) })
+
+    fn part(parts, i) = listGet(parts, i) ?: ""
+
+    /// Verify a GitHub Actions OIDC JWT using the `Jwks` effect.
+    export fn verify(jwksOrigin, expectedAudience, now, token) =
+    if now <= 0 || byteLength(token) > 16384 || expectedAudience == "" { Error { message: invalid } }
+    else { match split(token, ".") {
+            Error => Error { message: invalid }
+            Success { value } => if length(value) != 3 { Error { message: invalid } }
+            else { verifiedParts(jwksOrigin, expectedAudience, now, part(value, 0), part(value, 1), part(value, 2)) }
+        } }
+
+    fn rowOf(doc) = GrantRow {
+        grantId: JsonRead::textOf(doc, "id"),
+        packageId: JsonRead::textOf(doc, "packageId"),
+        principalId: JsonRead::textOf(doc, "principalId"),
+        repositoryId: JsonRead::textOf(doc, "repositoryId"),
+        repositoryFullName: JsonRead::textOf(doc, "repositoryFullName"),
+        workflowPath: JsonRead::textOf(doc, "workflowPath"),
+        refPattern: JsonRead::textOf(doc, "refPattern"),
+        environment: JsonRead::textOf(doc, "environment"),
+        branch: JsonRead::textOf(doc, "branch"),
+        subdirectory: JsonRead::textOf(doc, "subdirectory"),
+        package: JsonRead::textOf(doc, "package")
+    }
+
+    export fn parseGrants(raw) = andThen(JsonRead::parsed(raw, grantRefused), fn(doc) =>
+        Success { value: mapList(JsonRead::items(doc), rowOf) })
+
+    fn matches(claims: Claims, g: GrantRow) = g.repositoryId == claims.repositoryId
+    && g.repositoryFullName == claims.repository
+    && WorkflowClaims::refAllowed(g.refPattern, claims.ref)
+    && claims.jobWorkflowRef == "${g.repositoryFullName}/${g.workflowPath}@${claims.ref}"
+    && (g.environment == "" || g.environment == claims.environment)
+
+    /// Exactly one active grant must match the verified OIDC claims.
+    export fn matchGrant(claims: Claims, grants: List<GrantRow>) = {
+        let matched = filterList(grants, fn(g) => matches(claims, g))
+        if length(matched) != 1 { Error { message: grantRefused } }
+        else { match listGet(matched, 0) { Success { value } => Success { value: value } Error => Error { message: grantRefused } } }
+    }
+}

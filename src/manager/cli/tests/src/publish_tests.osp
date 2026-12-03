@@ -198,6 +198,67 @@ module PublishTests {
         ])
     }
 
+    /// `publish --ci` requests OIDC JWT, creates intent, signs PAE with cosign and posts Sigstore bundle [PACKAGE-HOSTED-PUBLISH-CI].
+    fn ciPublish() = {
+        let grantId = "55555555-5555-4555-8555-555555555555"
+        let runCase = fn(args, oidcOk, signOk, intentStatus, authStatus) => {
+            mut posted: List<string> = []
+            let files = handler registry_host::Host::Files {
+                read path => if path == "${project}/osprey.toml" { Success { value: manifestText() } } else { Error { message: "enoent" } }
+                exists path => path == "${project}/osprey.toml"
+                remove _path => Error { message: "unexpected" }
+                write _path _text => Error { message: "unexpected" }
+            }
+            let tree = handler registry_host::Host::Tree {
+                ensure _path => Error { message: "unexpected" }
+                walk _path => Error { message: "unexpected" }
+            }
+            let web = handler registry_host::Host::Web {
+                get _base _path => Error { message: "404" }
+            }
+            let process = handler registry_host::Host::Process {
+                run cmd => if contains(cmd, "ACTIONS_ID_TOKEN_REQUEST_URL") {
+                    if oidcOk { registry_host::Host::Run { status: 0, stdout: "{\"value\":\"gh-oidc-jwt\"}", stderr: "" } }
+                    else { registry_host::Host::Run { status: 1, stdout: "", stderr: "no oidc" } }
+                } else {
+                    if signOk { registry_host::Host::Run { status: 0, stdout: "{\"mediaType\":\"application/vnd.dev.sigstore.bundle.v0.3+json\"}", stderr: "" } }
+                    else { registry_host::Host::Run { status: 1, stdout: "", stderr: "cosign failed" } }
+                }
+            }
+            let auth = handler registry_host::Host::Auth {
+                post base path body headers => {
+                    posted = listAppend(posted, "${base}${path}\n${headers}${body}")
+                    if endsWith(path, "/intents") {
+                        Success { value: registry_host::Host::Reply { status: intentStatus, etag: "", body: "{\"grantId\":\"${grantId}\",\"intent\":\"${intentId}\",\"paeBase64\":\"RFNTRXYx\"}" } }
+                    } else {
+                        Success { value: registry_host::Host::Reply { status: authStatus, etag: "", body: "{\"id\":\"${intentId}\",\"status\":\"authorized\"}" } }
+                    }
+                }
+                callback _port => Error { message: "unused" }
+            }
+            let report = files(fn() => tree(fn() => web(fn() => process(fn() => auth(fn() => registry_cli::Publish::run(args))))))
+            { report: report, posted: posted }
+        }
+        let ok = runCase(["--ci", "--registry", apiOrigin, "--project", project], true, true, 201, 200)
+        let badMix = runCase(["--ci", "--branch", "main", "--project", project], true, true, 201, 200)
+        let noOidc = runCase(["--ci", "--registry", apiOrigin, "--project", project], false, true, 201, 200)
+        let noSign = runCase(["--ci", "--registry", apiOrigin, "--project", project], true, false, 201, 200)
+        let intentPost = listGet(ok.posted, 0) ?: ""
+        let authPost = listGet(ok.posted, 1) ?: ""
+        checkAll("publish --ci creates intent with OIDC, signs with cosign and authorizes", [
+                ok.report.status == 0,
+                (listGet(ok.report.lines, 0) ?: "") == "release authorized @demo/one e1.r1",
+                (listGet(ok.report.lines, 1) ?: "") == "intent: ${intentId}",
+                contains(intentPost, "${apiOrigin}/v1/ci/packages/@demo/one/intents"),
+                contains(intentPost, "Authorization: Bearer gh-oidc-jwt\r\n"),
+                contains(authPost, "${apiOrigin}/v1/ci/intents/${intentId}/authorize"),
+                contains(authPost, "\"grantId\":\"${grantId}\""),
+                badMix.report.status == 2 && isEmpty(badMix.posted),
+                noOidc.report.status == 1 && (listGet(noOidc.report.lines, 0) ?: "") == "publish.ci-oidc",
+                noSign.report.status == 1 && (listGet(noSign.report.lines, 0) ?: "") == "publish.ci-sign"
+        ])
+    }
+
     /// Every publish test.
     export fn run() = {
         test("publish: the next ordinal", nextOrdinal)
@@ -207,5 +268,6 @@ module PublishTests {
         test("publish: licenses survive publication", licenses)
         test("publish: hosted --commit, --tag and --branch", hostedSources)
         test("publish: hosted refusals", hostedRefusals)
+        test("publish: --ci OIDC + cosign workflow release", ciPublish)
     }
 }

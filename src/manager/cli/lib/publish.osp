@@ -22,18 +22,22 @@ module Publish {
     let usageCode = "publish.usage"
     let noPackageCode = "publish.no-package"
     let loginCode = "publish.login-required"
+    let ciOidcCode = "publish.ci-oidc"
+    let ciSignCode = "publish.ci-sign"
     let replyCode = "publish.reply"
     let folderFlag = "--folder"
     let commitFlag = "--commit"
     let tagFlag = "--tag"
     let branchFlag = "--branch"
     let breakingFlag = "--breaking"
+    let ciFlag = "--ci"
     let usageText = [
         "usage: osprey-pkg publish --folder <registry-root> [--breaking] [--project <dir>]",
-        "       osprey-pkg publish --registry <api-origin> (--commit <sha> | --tag <name> | --branch <name>) [--breaking] [--project <dir>]"
+        "       osprey-pkg publish --registry <api-origin> (--commit <sha> | --tag <name> | --branch <name>) [--breaking] [--project <dir>]",
+        "       osprey-pkg publish --ci [--registry <api-origin>] [--breaking] [--project <dir>]"
     ]
 
-    type CommandLine = { folder: string, registry: string, commit: string, tag: string, branch: string, project: string, breaking: bool }
+    type CommandLine = { folder: string, registry: string, commit: string, tag: string, branch: string, project: string, breaking: bool, ci: bool }
 
     fn commandLine(parsed) = CommandLine {
         folder: Flags::given(parsed, folderFlag, ""),
@@ -42,7 +46,8 @@ module Publish {
         tag: Flags::given(parsed, tagFlag, ""),
         branch: Flags::given(parsed, branchFlag, ""),
         project: Flags::project(parsed),
-        breaking: Flags::has(parsed, breakingFlag)
+        breaking: Flags::has(parsed, breakingFlag),
+        ci: Flags::has(parsed, ciFlag)
     }
 
     // Implements [PACKAGE-LICENSE-DISTRIBUTION] alongside source and asset selection.
@@ -194,10 +199,101 @@ module Publish {
         else { Project::withManifestAt(cmd.project, fn(mf) => withHostedManifest(cmd, source, mf)) }
     }
 
-    fn withCommand(cmd) = if cmd.folder != "" {
+    // ---- GitHub Actions CI release ([PACKAGE-HOSTED-PUBLISH-CI]) ----
+
+    fn ciAudience(origin) = {
+        let stripped = if startsWith(origin, "https://") { drop(origin, 8) } else if startsWith(origin, "http://") { drop(origin, 7) } else { origin }
+        Bytes::before(stripped, "/")
+    }
+
+    fn oidcScript(audience) = "test -n \"$ACTIONS_ID_TOKEN_REQUEST_URL\" && test -n \"$ACTIONS_ID_TOKEN_REQUEST_TOKEN\" && curl -fsSL -H \"Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN\" \"$ACTIONS_ID_TOKEN_REQUEST_URL&audience=" + audience + "\""
+
+    fn fetchOidcToken(origin) = {
+        let run = perform Host::Process.run("sh -c " + Host::shellWord(oidcScript(ciAudience(origin))))
+        if run.status != 0 { Error { message: ciOidcCode } }
+        else { match Json::parse(trim(run.stdout)) {
+                Success { value } => {
+                    let jwt = JsonRead::textOf(value, "value")
+                    if jwt != "" { Success { value: jwt } } else { Error { message: ciOidcCode } }
+                }
+                Error => Error { message: ciOidcCode }
+            } }
+    }
+
+    fn signScript(paeBase64) = "umask 077; dir=$(mktemp -d /tmp/osprey-ci-sign.XXXXXXXX) || exit 1; trap 'rm -rf -- \"$dir\"' EXIT; printf '%s' "
+    + Host::shellWord(paeBase64) + " | openssl base64 -d -A > \"$dir/pae.bin\" && cosign sign-blob --yes --bundle \"$dir/bundle.json\" \"$dir/pae.bin\" >/dev/null && cat \"$dir/bundle.json\""
+
+    fn signPae(paeBase64) = {
+        let run = perform Host::Process.run("sh -c " + Host::shellWord(signScript(paeBase64)))
+        if run.status != 0 { Error { message: ciSignCode } }
+        else { match Json::parse(trim(run.stdout)) {
+                Success { value } => Success { value: value }
+                Error => Error { message: ciSignCode }
+            } }
+    }
+
+    fn ciVersionBody(epoch, ordinal) = Canonical::serialize(Json::obj([
+                Json::member("epoch", Json::num(epoch)), Json::member("ordinal", Json::num(ordinal))
+    ])) ?: ""
+
+    fn ciAuthorizeBody(grantId, bundleDoc) = Canonical::serialize(Json::obj([
+                Json::member("bundle", bundleDoc), Json::strMember("grantId", grantId)
+    ])) ?: ""
+
+    fn ciAuthorizedReply(key, epoch, ordinal, intentId, reply: Host::Reply) = if reply.status != 200 {
+        Reports::failure([problemCode(reply.body, reply.status)])
+    } else {
+        Reports::success([
+                "release authorized ${Names::display(key)} e${epoch}.r${ordinal}",
+                Reports::field("intent", intentId)
+        ])
+    }
+
+    fn ciAuthorize(origin, key, epoch, ordinal, intentId, grantId, paeBase64) =
+    Reports::checked(signPae(paeBase64), fn(bundleDoc) => {
+            let headers = "Content-Type: application/json\r\nAccept: application/json\r\n"
+            Reports::checked(perform Host::Auth.post(origin, "/v1/ci/intents/${intentId}/authorize", ciAuthorizeBody(grantId, bundleDoc), headers),
+                fn(reply) => ciAuthorizedReply(key, epoch, ordinal, intentId, reply))
+    })
+
+    fn ciIntentReply(origin, key, epoch, ordinal, reply: Host::Reply) = if reply.status != 201 {
+        Reports::failure([problemCode(reply.body, reply.status)])
+    } else { match Json::parse(reply.body) {
+            Success { value } => {
+                let intentId = JsonRead::textOf(value, "intent")
+                let grantId = JsonRead::textOf(value, "grantId")
+                let paeBase64 = JsonRead::textOf(value, "paeBase64")
+                if Bytes::canonicalUuid(intentId) && Bytes::canonicalUuid(grantId) && paeBase64 != "" {
+                    ciAuthorize(origin, key, epoch, ordinal, intentId, grantId, paeBase64)
+                } else { Reports::failure(["${replyCode} ${reply.status}"]) }
+            }
+            Error => Reports::failure(["${replyCode} ${reply.status}"])
+        } }
+
+    fn runCiKey(cmd, origin, key) = {
+        let ver = hostedVersion(cmd { registry: origin }, key)
+        let epoch = listGet(ver, 0) ?: 1
+        let ordinal = listGet(ver, 1) ?: 1
+        Reports::checked(fetchOidcToken(origin), fn(jwt) => {
+                let headers = "Authorization: Bearer ${jwt}\r\nContent-Type: application/json\r\nAccept: application/json\r\n"
+                Reports::checked(perform Host::Auth.post(origin, "/v1/ci/packages/${Names::display(key)}/intents", ciVersionBody(epoch, ordinal), headers),
+                    fn(reply) => ciIntentReply(origin, key, epoch, ordinal, reply))
+        })
+    }
+
+    fn ciOrigin(cmd: CommandLine) = if cmd.registry != "" { cmd.registry } else { Fetch::defaultRegistry }
+
+    fn runCi(cmd) = if cmd.folder != "" || cmd.commit != "" || cmd.tag != "" || cmd.branch != "" {
+        Reports::usageFor(usageCode, usageText)
+    } else {
+        Project::withManifestAt(cmd.project, fn(mf) => Reports::checked(ManifestEdit::publicationKey(mf, noPackageCode), fn(key) => runCiKey(cmd, ciOrigin(cmd), key)))
+    }
+
+    fn withCommand(cmd) = if cmd.ci { runCi(cmd) }
+    else if cmd.folder != "" {
         if hasHostedFlag(cmd) { Reports::usageFor(usageCode, usageText) } else { Project::withCommand(cmd, withManifest) }
     } else if cmd.registry != "" { runHosted(cmd) } else { Reports::usageFor(usageCode, usageText) }
 
     /// The whole command.
-    export fn run(args) = Flags::dispatchWith(args, [folderFlag, Fetch::registryFlag, commitFlag, tagFlag, branchFlag, Flags::projectFlag], [breakingFlag], usageCode, usageText, commandLine, withCommand)
+    export fn run(args) = Flags::dispatchWith(args, [folderFlag, Fetch::registryFlag, commitFlag, tagFlag, branchFlag, Flags::projectFlag], [breakingFlag, ciFlag], usageCode, usageText, commandLine, withCommand)
 }
