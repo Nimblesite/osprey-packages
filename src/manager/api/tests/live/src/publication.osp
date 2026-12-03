@@ -102,8 +102,8 @@ module Publication {
         let strangerBinds = bind(eve, pkg, 4242, "main") == ""
         let bound = bind(ada, pkg, 4242, "main") == pkg
         let noOpRebind = bind(ada, pkg, 4242, "main") == ""
-        let rebindPkg = packageOf(ada, org, "rebind-check")
-        let rebindInitial = bind(ada, rebindPkg, 4242, "main") == rebindPkg
+        let rebindPkg = boundRoot(ada, org, "rebind-check")
+        let rebindInitial = registry::Bytes::canonicalUuid(rebindPkg)
         let staleIntent = requestRelease(ada, rebindPkg)
         let rebound = bind(ada, rebindPkg, 4243, "release") == rebindPkg
         && Ownership::answers("SELECT count(*) FROM registry.repository_binding_events WHERE package_id='${rebindPkg}'", "2")
@@ -140,11 +140,39 @@ module Publication {
         let replayed = unpublishable(job, digest, bytes, "Other")
         let listed = CatalogWriter::refreshed() && catalogLists(digest, adaId)
         let downloaded = consumed(digest)
+        let rejected = rejectedBeforeValid(ada, eve, org)
         let secondRepository = nativeRelease(ada, rex, org) && refusalNamed()
         let clean = cleaned()
         checkAll("an approved version reaches the public catalog", [ada.digest != "", rex.digest != "", eve.digest != "", reviewer, unbound, strangerBinds, bound, noOpRebind, rebindInitial, rebound,
                 strangerRequests, registry::Bytes::canonicalUuid(job), duplicate, lostForgeAuthority, forgeOffline, stillPending, submitted, accounted, private, scanned,
-                early, strangerDenied, substituted, approved, forged, published, replayed, listed, downloaded, secondRepository, clean])
+                early, strangerDenied, substituted, approved, forged, published, replayed, listed, downloaded, rejected, secondRepository, clean])
+    }
+
+    fn boundRoot(ada, org, name) = {
+        let pkg = packageOf(ada, org, name)
+        if bind(ada, pkg, 4242, "main") == pkg { pkg } else { "" }
+    }
+
+    fn signedJob(ada, pkg, key) = {
+        let job = requestRelease(ada, pkg)
+        if Passkeys::signAgain(ada, job, key) { job } else { "" }
+    }
+
+    fn rejectedBeforeValid(ada, eve, org) = {
+        let rejected = boundRoot(ada, org, "blocked")
+        let bound = registry::Bytes::canonicalUuid(rejected)
+        let job = signedJob(ada, rejected, "@atlas/blocked")
+        let signed = registry::Bytes::canonicalUuid(job)
+        let forge = handler Forge::Repository {
+            admin _repository _account => Success { value: true }
+            files _repository _branch _commit _dir => Success { value: filesFor("extern fn hostSlice(value: string) -> string") }
+        }
+        let refusal = forge(fn() => collected("", "", false)(CollectJob::run))
+        let remembered = Ownership::answers("SELECT count(*) FROM registry.collection_rejections WHERE intent_id='${job}' AND reason='source.unclassified-builtin'", "1")
+        let denied = Ownership::asSession(eve, "1; SELECT registry.reject_collection('${job}')") == "error"
+        eachStep("a terminal source refusal clears the queue without taking review authority",
+            [bound, signed, match refusal { Error { message } => message == "source.unclassified-builtin" Success => false },
+                remembered, denied, Ownership::collector("registry.pending_release_intent()") == ""])
     }
 
     /// `@atlas/native`, bound to repository 5151's `main` at `src/osprey/packages/native`, goes from bind to an `osprey-pkg` download.
@@ -155,8 +183,8 @@ module Publication {
             let bytes = Bundle::encode(value) ?: ""
             let pkg = packageOf(ada, org, "native")
             let bound = Ownership::asSession(ada, "registry.bind_repository('${pkg}',${nativeRepository},'main','${nativeDirectory}')") == pkg
-            let job = requestRelease(ada, pkg)
-            let signed = Passkeys::signAgain(ada, job, "@atlas/native")
+            let job = signedJob(ada, pkg, "@atlas/native")
+            let signed = registry::Bytes::canonicalUuid(job)
             let steps = [bound, signed, (collectAs(digest, bytes, "7201") ?: "error") == job, scannedAs(job, digest, bytes), approval(rex, job, digest) == job,
                 publishing(job, digest, bytes) == job, CatalogWriter::refreshed(),
                 Consume::fromPublished(fn() => Success { value: CatalogWriter::readerBody() }, "@atlas/native", "e1.r1", digest, unknownDigest())]

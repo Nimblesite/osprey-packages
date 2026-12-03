@@ -844,12 +844,38 @@ tables:
           roles: [registry_publication_collector]
           withCheck: >-
             current_setting('session_authorization') = 'registry_publication_collector'
+            AND NOT EXISTS (SELECT 1 FROM registry.collection_rejections rejected WHERE rejected.intent_id = review_submissions.id)
             AND listing_hash ~ '^[0-9a-f]{64}$' AND registry.can_submit_version(publisher_id,package_id)
             AND EXISTS (SELECT 1 FROM registry.release_intents i WHERE
             (i.id,i.package_id,i.publisher_id,i.epoch,i.ordinal) =
             (review_submissions.id,review_submissions.package_id,review_submissions.publisher_id,review_submissions.epoch,review_submissions.ordinal))
         - { name: reviewer_candidate, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND EXISTS (SELECT 1 FROM registry.release_reviewers)" }
         - { name: scanner_queue, permissive: true, operations: [Select], roles: [registry_scan_worker], using: "current_setting('session_authorization') = 'registry_scan_worker'" }
+
+  # [PACKAGE-HOSTED-PUBLISH-FLOW] An immutable source refusal retires only that intent.
+  - name: collection_rejections
+    schema: registry
+    columns:
+      - { name: intent_id, type: Uuid, isNullable: false }
+      - { name: reason, type: Text, isNullable: false, checkConstraint: "reason = 'source.unclassified-builtin'" }
+    primaryKey: { columns: [intent_id] }
+    foreignKeys:
+      - { columns: [intent_id], referencedSchema: registry, referencedTable: release_intents, referencedColumns: [id], onDelete: Cascade }
+    rowLevelSecurity:
+      enabled: true
+      forced: true
+      policies:
+        - { name: collector_reads_rejection, permissive: true, operations: [Select], roles: [registry_publication_collector], using: "current_setting('session_authorization') = 'registry_publication_collector'" }
+        - name: collector_rejects_source
+          permissive: true
+          operations: [Insert]
+          roles: [registry_publication_collector]
+          withCheck: >-
+            current_setting('session_authorization') = 'registry_publication_collector'
+            AND EXISTS (SELECT 1 FROM registry.release_intents i WHERE i.id = collection_rejections.intent_id
+            AND i.authorized_at IS NOT NULL AND i.invalidated_at IS NULL
+            AND registry.can_submit_version(i.publisher_id,i.package_id)
+            AND registry.intent_is_frozen(i.id,i.publisher_id) = false)
 
   # Cloud Run accepted a wakeup. Only review_scans records what the agent decided.
   - name: scan_dispatches
@@ -1133,6 +1159,7 @@ grants:
   - { schema: registry, target: Table, objectName: review_submissions, privileges: [SELECT, INSERT], roles: [registry_publication_collector] }
   - { schema: registry, target: Table, objectName: review_submissions, privileges: [SELECT], roles: [registry_scan_worker, registry_session_runtime] }
   - { schema: registry, target: Table, objectName: scan_configuration, privileges: [SELECT], roles: [registry_scan_worker] }
+  - { schema: registry, target: Table, objectName: collection_rejections, privileges: [SELECT, INSERT], roles: [registry_publication_collector] }
   - { schema: registry, target: Table, objectName: scan_dispatches, privileges: [SELECT, INSERT], roles: [registry_publication_collector] }
   - { schema: registry, target: Table, objectName: scan_claims, privileges: [SELECT, INSERT, UPDATE], roles: [registry_scan_worker] }
   - { schema: registry, target: Table, objectName: review_scans, privileges: [INSERT, SELECT], roles: [registry_scan_worker] }
@@ -1699,6 +1726,16 @@ functions:
 
   # The oldest release intent not yet frozen whose publisher still holds the grant, with its bound repository and release directory, or NULL.
   - schema: registry
+    name: reject_collection
+    arguments: [{name: rejected_intent, type: uuid}]
+    returns: uuid
+    volatility: volatile
+    executeRoles: [registry_publication_collector]
+    body: >-
+      INSERT INTO registry.collection_rejections(intent_id,reason) VALUES(rejected_intent,'source.unclassified-builtin')
+      ON CONFLICT DO NOTHING RETURNING intent_id
+
+  - schema: registry
     name: pending_release_intent
     volatility: volatile
     returns: text
@@ -1714,6 +1751,7 @@ functions:
       JOIN registry.publisher_credentials k ON k.id=i.credential_id AND k.principal_id=i.publisher_id AND k.revoked_at IS NULL
       JOIN registry.packages p ON p.id=i.package_id JOIN registry.organizations o ON o.id=p.organization_id
       WHERE i.authorized_at IS NOT NULL AND i.invalidated_at IS NULL AND (r.quarantine_until IS NULL OR r.quarantine_until<=statement_timestamp()) AND registry.can_submit_version(i.publisher_id,i.package_id) AND NOT registry.intent_is_frozen(i.id,i.publisher_id)
+      AND NOT EXISTS (SELECT 1 FROM registry.collection_rejections rejected WHERE rejected.intent_id = i.id)
       ORDER BY i.requested_at,i.id LIMIT 1
 
   # The live members of `org` with their current GitHub login, as a JSON array; RLS shows them only to a
