@@ -3,6 +3,10 @@ namespace registry_web;
 /// Guest contract for the publisher, package and release console. The browser adapter has no route,
 /// validation or wording policy of its own [PACKAGE-HOSTED-ROUTES-CONSOLE].
 module ConsoleTests {
+    let mainBranch = "?branch=main"
+    let unknownRef = "{\"code\":\"source.unknown-ref\"}"
+    let publishRequired = "error\nYou need the publish-release permission for this package."
+    let shortCommit = "{\"commit\":\"abc\"}"
     let org = "22222222-2222-4222-8222-222222222222"
     let otherOrg = "55555555-5555-4555-8555-555555555555"
     let pkg = "33333333-3333-4333-8333-333333333333"
@@ -91,10 +95,10 @@ module ConsoleTests {
             replyEq(packageCreate, 201, "{\"id\":\"${pkg}\",\"name\":\"net\"}", newPackagePath, "ok\nPackage created. Link its GitHub repository.\n/packages/@acme/net/settings/\n"),
             replyEq("release", 201, "{}", releasePath, unavailable),
             replyEq(publisherEdit, 204, "", publisherPath, "ok\nPublisher settings saved.\n\n"),
-            replyEq("resolve", 409, "{\"code\":\"source.outside-branch\"}", releasePath + "?branch=main", "error\nThat tag/commit is not on the release branch main."),
-            replyEq("resolve", 404, "{\"code\":\"source.unknown-ref\"}", releasePath + "?branch=history", "error\nThe bound repository has no such commit, tag or branch. Check it was pushed there."),
-            replyEq("latest", 404, "{\"code\":\"source.unknown-ref\"}", releasePath + "?branch=main", "error\nThe bound repository has no such commit, tag or branch. Check it was pushed there."),
-            replyEq("latest", 403, "", releasePath, "error\nYou need the publish-release permission for this package."),
+            replyEq("resolve", 409, "{\"code\":\"source.outside-branch\"}", releasePath + mainBranch, "error\nThat tag/commit is not on the release branch main."),
+            replyEq("resolve", 404, unknownRef, releasePath + "?branch=history", "error\nThe bound repository has no such commit, tag or branch. Check it was pushed there."),
+            replyEq("latest", 404, unknownRef, releasePath + mainBranch, "error\nThe bound repository has no such commit, tag or branch. Check it was pushed there."),
+            replyEq("latest", 403, "", releasePath, publishRequired),
             replyEq("latest", 400, "", releasePath, "error\nCheck the release source."),
             replyEq("latest", 503, "", releasePath, unavailable),
             replyEq("repository-link", 409, "{\"code\":\"ownership.refused\"}", "/packages/@acme/net/settings/", "error\nOnly an admin of that GitHub repository can link it."),
@@ -200,7 +204,7 @@ module ConsoleTests {
                 replyEq("authorize", 403, "{\"code\":\"publication.signature-refused\"}", signPath, "error\nThe registry refused this passkey. Use the passkey you enrolled, and try again."),
                 replyEq("enrolled", 400, "", signPath, "error\nYour passkey could not be enrolled. Try again."),
                 replyEq("authorize", 400, "", signPath, "error\nYour passkey could not sign this release. Try again."),
-                replyEq("sign", 403, "", signPath, "error\nYou need the publish-release permission for this package."),
+                replyEq("sign", 403, "", signPath, publishRequired),
                 standardRefusals("sign", signPath)
         ])
     }
@@ -270,8 +274,8 @@ module ConsoleTests {
                 contains(other, "<p role=\"alert\">osprey.toml names @acme/web, not @acme/net, so a release would be refused.</p>"), !contains(other, "would accept"),
                 contains(bare, "no [package] table"), !contains(bare, "<dl>"),
                 contains(Console::reply("manifest", 200, "{\"commit\":\"abc\",${fields}}", packagePath), "invalid commit"),
-                replyEq("manifest", 404, "{\"code\":\"source.unknown-ref\"}", packagePath, "error\nThe release branch has no osprey.toml in the package subdirectory."),
-                replyEq("manifest", 403, "{\"code\":\"source.publish-required\"}", packagePath, "error\nYou need the publish-release permission for this package."),
+                replyEq("manifest", 404, unknownRef, packagePath, "error\nThe release branch has no osprey.toml in the package subdirectory."),
+                replyEq("manifest", 403, "{\"code\":\"source.publish-required\"}", packagePath, publishRequired),
                 replyEq("manifest", 503, "{}", packagePath, unavailable)
         ])
     }
@@ -283,7 +287,7 @@ module ConsoleTests {
         let branchesReply = Console::reply("branches", 200, "{\"defaultBranch\":\"release/v1\",\"branches\":[\"main\",{\"name\":\"release/v1\"},\"..bad\",null]}", packagePath)
         let resolution = "{\"commit\":\"${commit}\",\"message\":\"Ship <it>\",\"author\":\"Ada\",\"date\":\"2026-11-30\"}"
         let resolvedReply = Console::reply("resolve", 200, resolution, releasePath + "?version=e2%2Er7&x=%zz")
-        let latestReply = Console::reply("latest", 200, resolution, releasePath + "?branch=main")
+        let latestReply = Console::reply("latest", 200, resolution, releasePath + mainBranch)
         let editor = Console::reply("account", 200, account, publisherPath)
         let orphan = "{\"organizations\":[],\"packages\":[{\"id\":\"${pkg}\",\"key\":\"not a key\",\"organizationId\":\"${org}\",\"bound\":\"yes\"}]}"
         checkAll("console: publisher editor, loaders and refusals", [
@@ -294,9 +298,9 @@ module ConsoleTests {
                 hasAll(resolvedReply, ["ok\n\n\n", "<input type=\"radio\" name=\"commit\" value=\"${commit}\" checked> Chosen commit <code>0123456</code>", "<code>${commit}</code>", "Ship &lt;it&gt;", "Ada", "2026-11-30"]),
                 hasAll(latestReply, ["ok\n\n\n", "<input type=\"radio\" name=\"commit\" value=\"${commit}\" checked> Latest on main <code>0123456</code>", "Ship &lt;it&gt;"]),
                 !contains(resolvedReply, "<form") && !contains(latestReply, "<form") && !contains(latestReply, "Version"),
-                contains(Console::reply("resolve", 200, "{\"commit\":\"abc\"}", releasePath), "The registry returned an invalid commit."),
-                contains(Console::reply("latest", 200, "{\"commit\":\"abc\"}", releasePath), "The registry returned an invalid commit."),
-                !contains(Console::reply("latest", 200, "{\"commit\":\"abc\"}", releasePath), "type=\"radio\""),
+                contains(Console::reply("resolve", 200, shortCommit, releasePath), "The registry returned an invalid commit."),
+                contains(Console::reply("latest", 200, shortCommit, releasePath), "The registry returned an invalid commit."),
+                !contains(Console::reply("latest", 200, shortCommit, releasePath), "type=\"radio\""),
                 hasAll(editor, ["data-console-publisher=\"acme\"", "<textarea", "data-console-load=\"members\"", "data-console-load=\"permissions\""]),
                 contains(Console::reply("account", 200, account, "/publishers/new/"), "Create a publisher"),
                 contains(Console::reply("account", 200, account, newPackagePath), "Create a package under @acme"),
