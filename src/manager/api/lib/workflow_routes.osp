@@ -1,6 +1,7 @@
 namespace registry_api;
 import registry::Bytes
 import registry::Canonical
+import registry::Checked
 import registry::Dsse
 import registry::Json
 import registry::JsonRead
@@ -35,6 +36,9 @@ module WorkflowRoutes {
         intentDetails: fn(string, string) -> Result<string, string>,
         authorizeIntent: fn(string, string, string) -> Result<string, string>
     }
+
+    /// The text of `path` between `prefix` and a trailing `suffix` of `suffixBytes` bytes.
+    fn between(path, prefix, suffixBytes) = take(drop(path, byteLength(prefix)), byteLength(path) - byteLength(prefix) - suffixBytes)
 
     fn pkgId(path) = Bytes::before(drop(path, byteLength(packagesPrefix)), "/")
 
@@ -127,7 +131,7 @@ module WorkflowRoutes {
         else if method == "POST" && rest == challengesSuffix { grantChallenge(s, pkg, body) }
         else if method == "POST" && rest == grantsSuffix { createGrant(s, pkg, body) }
         else if method == "POST" && startsWith(rest, grantsSuffix + "/") && endsWith(rest, "/revoke") {
-            revokeGrant(s, pkg, take(drop(rest, byteLength(grantsSuffix) + 1), byteLength(rest) - byteLength(grantsSuffix) - 8))
+            revokeGrant(s, pkg, between(rest, grantsSuffix + "/", byteLength("/revoke")))
         } else { Error { message: badRequest } }
     }
 
@@ -136,13 +140,7 @@ module WorkflowRoutes {
         Success { value } => if startsWith(value, "Bearer ") { drop(value, 7) } else { "" }
     }
 
-    fn parseCiPackagePath(path) = {
-        let inner = take(drop(path, byteLength(ciPackagesPrefix)), byteLength(path) - byteLength(ciPackagesPrefix) - 8)
-        match Names::parse(inner) {
-            Success { value } => Success { value: value }
-            Error => Error { message: badRequest }
-        }
-    }
+    fn parseCiPackagePath(path) = Checked::mapError(Names::parse(between(path, ciPackagesPrefix, byteLength("/intents"))), fn(_r) => badRequest)
 
     fn parseVersion(body) = {
         use doc <- andThen(JsonRead::parsed(body, badRequest))
@@ -216,7 +214,7 @@ module WorkflowRoutes {
     }
 
     fn authorizeCiIntent(ops, path, body) = {
-        let intentId = take(drop(path, byteLength(ciIntentsPrefix)), byteLength(path) - byteLength(ciIntentsPrefix) - 10)
+        let intentId = between(path, ciIntentsPrefix, byteLength("/authorize"))
         if !Bytes::canonicalUuid(intentId) { Error { message: badRequest } }
         else { andThen(JsonRead::parsed(body, badRequest), fn(doc) => authorizeCiParsed(ops, intentId, doc)) }
     }

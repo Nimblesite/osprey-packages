@@ -53,29 +53,26 @@ module WorkflowOidc {
         else { Success { value: exp } }
     }
 
+    /// The triggering event, refused unless it is an allowed trigger on a non-pull-request, non-fork ref.
     fn checkEventAndFork(doc) = {
         let event = AuthText::field(doc, "event_name")
-        let headRef = AuthText::field(doc, "head_ref")
-        let ref = AuthText::field(doc, "ref")
         if !listContains(WorkflowClaims::triggers, event) { Error { message: triggerRefused } }
-        else if headRef != "" || startsWith(ref, "refs/pull/") { Error { message: forkRefused } }
+        else if AuthText::field(doc, "head_ref") != "" || startsWith(AuthText::field(doc, "ref"), "refs/pull/") { Error { message: forkRefused } }
         else { Success { value: event } }
     }
 
     fn extractClaims(doc, expectedAudience, now) = {
-        let iss = AuthText::field(doc, "iss")
-        let repoId = AuthText::field(doc, "repository_id")
-        let repo = AuthText::field(doc, "repository")
-        let wfRef = AuthText::field(doc, "job_workflow_ref")
-        let ref = AuthText::field(doc, "ref")
-        let sha = AuthText::field(doc, "sha")
-        let jti = AuthText::field(doc, "jti")
-        if iss != issuer || !Jwt::audienceIs(doc, expectedAudience) || !Forge::repositoryOk(repoId)
+        let claim = fn(name) => AuthText::field(doc, name)
+        let repoId = claim("repository_id")
+        let repo = claim("repository")
+        let sha = claim("sha")
+        let jti = claim("jti")
+        if claim("iss") != issuer || !Jwt::audienceIs(doc, expectedAudience) || !Forge::repositoryOk(repoId)
         || repo == "" || !Forge::commitOk(sha) || jti == "" || byteLength(jti) > 256 {
             Error { message: invalid }
         } else { andThen(checkTimes(doc, now), fn(exp) => andThen(checkEventAndFork(doc), fn(event) => Success { value: Claims {
-                            repositoryId: repoId, repository: repo, jobWorkflowRef: wfRef, ref: ref, sha: sha,
-                            eventName: event, environment: AuthText::field(doc, "environment"),
+                            repositoryId: repoId, repository: repo, jobWorkflowRef: claim("job_workflow_ref"), ref: claim("ref"), sha: sha,
+                            eventName: event, environment: claim("environment"),
                             jtiDigest: Bytes::hex(Sha256::digest(Bytes::ofString(jti))), expiresAt: exp
                         } })) }
     }
