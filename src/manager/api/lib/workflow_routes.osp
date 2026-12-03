@@ -6,6 +6,7 @@ import registry::Dsse
 import registry::Json
 import registry::JsonRead
 import registry::Names
+import registry::Order
 import registry::WebAuthn
 
 /// HTTP routing for workflow publisher grants [PACKAGE-HOSTED-PUBLISH-CI-GRANT]
@@ -53,18 +54,15 @@ module WorkflowRoutes {
     export fn ownsCi(path) = (startsWith(path, ciPackagesPrefix) && endsWith(path, "/intents"))
     || (startsWith(path, ciIntentsPrefix) && endsWith(path, "/authorize"))
 
-    fn validWorkflowPath(path) = byteLength(path) >= 23 && byteLength(path) <= 255
-    && startsWith(path, ".github/workflows/") && (endsWith(path, ".yml") || endsWith(path, ".yaml"))
-    && !contains(path, "..") && !contains(path, "//")
+    /// `text` is `low` to 255 bytes, starts with one of `prefixes` and never contains any of `banned`.
+    fn shaped(text, low, prefixes, banned) = byteLength(text) >= low && byteLength(text) <= 255
+    && Order::anyString(prefixes, fn(prefix) => startsWith(text, prefix)) && !Order::anyString(banned, fn(part) => contains(text, part))
 
-    fn validRefPattern(ref) = byteLength(ref) >= 6 && byteLength(ref) <= 255
-    && (startsWith(ref, "refs/heads/") || startsWith(ref, "refs/tags/"))
-    && !contains(ref, "..") && !contains(ref, " ")
+    fn validWorkflowPath(path) = shaped(path, 23, [".github/workflows/"], ["..", "//"]) && (endsWith(path, ".yml") || endsWith(path, ".yaml"))
 
-    fn validRepoName(name) = {
-        let parts = split(name, "/") ?: []
-        length(parts) == 2 && byteLength(listGet(parts, 0) ?: "") >= 1 && byteLength(listGet(parts, 1) ?: "") >= 1 && byteLength(name) <= 255
-    }
+    fn validRefPattern(ref) = shaped(ref, 6, ["refs/heads/", "refs/tags/"], ["..", " "])
+
+    fn validRepoName(name) = shaped(name, 3, [""], ["//"]) && length(split(name, "/") ?: []) == 2 && !startsWith(name, "/") && !endsWith(name, "/")
 
     type GrantRequest = { repositoryId: string, fullName: string, workflowPath: string, refPattern: string, environment: string, days: int }
 
