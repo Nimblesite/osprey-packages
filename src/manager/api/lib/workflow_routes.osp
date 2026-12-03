@@ -109,13 +109,15 @@ module WorkflowRoutes {
                     JsonRead::textOf(grantDoc, workflowPathKey), JsonRead::textOf(grantDoc, "refPattern"),
                     JsonRead::textOf(grantDoc, "environment"), days, verified.challenge, verified.credentialId,
                     verified.authData, verified.clientData, verified.sig
-            ]), fn(id) => if Bytes::canonicalUuid(id) { Canonical::serialize(Json::obj([Json::strMember("id", id)])) } else { Error { message: grantDenied } })
+            ]), idReply)
     }
+
+    /// `{"id": id}` for a grant routine that answered a UUID; the denial otherwise.
+    fn idReply(id) = if Bytes::canonicalUuid(id) { Canonical::serialize(Json::obj([Json::strMember("id", id)])) } else { Error { message: grantDenied } }
 
     fn revokeGrant(s: PublisherSigning::Signer, pkg, grantId) =
     if !Bytes::canonicalUuid(grantId) { Error { message: badRequest } }
-    else { andThen(s.call("revoke_workflow_publisher", ["uuid", "uuid"], [pkg, grantId]), fn(id) =>
-            if Bytes::canonicalUuid(id) { Canonical::serialize(Json::obj([Json::strMember("id", id)])) } else { Error { message: grantDenied } }) }
+    else { andThen(s.call("revoke_workflow_publisher", ["uuid", "uuid"], [pkg, grantId]), idReply) }
 
     /// Route package-admin workflow grant operations.
     export fn routeAdmin(s: PublisherSigning::Signer, method, path, body) = {
@@ -185,17 +187,8 @@ module WorkflowRoutes {
         ]))
     }
 
-    fn canonicalIntentOf(doc) = Canonical::serialize(Json::obj([
-                Json::strMember("branch", JsonRead::textOf(doc, "branch")),
-                Json::strMember("commit", JsonRead::textOf(doc, "commit")),
-                Json::member("epoch", JsonRead::field(doc, "epoch")),
-                Json::strMember("intent", JsonRead::textOf(doc, "intent")),
-                Json::member("ordinal", JsonRead::field(doc, "ordinal")),
-                Json::strMember("package", JsonRead::textOf(doc, "package")),
-                Json::strMember("packageId", JsonRead::textOf(doc, "packageId")),
-                Json::strMember(repositoryIdKey, JsonRead::textOf(doc, repositoryIdKey)),
-                Json::strMember("subdirectory", JsonRead::textOf(doc, "subdirectory"))
-    ]))
+    fn canonicalIntentOf(doc) = WorkflowBundle::intentJson(fn(key) => JsonRead::textOf(doc, key), JsonRead::textOf(doc, "intent"),
+        JsonRead::textOf(doc, "package"), JsonRead::field(doc, "epoch"), JsonRead::field(doc, "ordinal"))
 
     fn verifyAndAuthorize(ops: CiOperations, intentId, grantId, bundleJson, details) =
     andThen(canonicalIntentOf(details), fn(intentJson) => {

@@ -39,27 +39,47 @@ module Jwt {
         else { Error { message: invalid } }
     }
 
-    fn section(text) = andThen(Dsse::decodeBase64Url(text), json)
+    /// One base64url JWS section as strict UTF-8 JSON. Shared JWS rules for [PACKAGE-HOSTED-AUTH] and
+    /// GitHub Actions OIDC [PACKAGE-HOSTED-PUBLISH-CI-IDENTITY].
+    export fn section(text) = andThen(Dsse::decodeBase64Url(text), json)
 
     fn keyId(ident) = AuthText::bounded(ident, 128, [Bytes::hyphen, Bytes::underscore, Bytes::dot])
 
-    fn validHeader(header) = {
-        let alg = AuthText::field(header, "alg")
-        (alg == "ES256" || alg == "RS256") && keyId(AuthText::field(header, "kid"))
-        && !foldList(["crit", "b64", "jku", "jwk", "x5u", "x5c"], false, fn(found, name) => found || has(header, name))
-    }
+    /// A header naming one of `algs` and a bounded key ID, with no key-supplying or critical parameter.
+    export fn safeHeader(header, algs) = listContains(algs, AuthText::field(header, "alg")) && keyId(AuthText::field(header, "kid"))
+    && !foldList(["crit", "b64", "jku", "jwk", "x5u", "x5c"], false, fn(found, name) => found || has(header, name))
 
-    fn keyFor(header, doc) = {
-        let ident = AuthText::field(header, "kid")
+    /// The one signing key in a set of at most `maxKeys` whose `kid` the header names; its algorithm, when
+    /// given (or always, under `algRequired`), must be the header's; any `use` or `key_ops` must allow verifying.
+    export fn uniqueKey(header, doc, maxKeys, algRequired, code) = {
         let keys = JsonRead::items(JsonRead::field(doc, "keys"))
-        let selected = filterList(keys, fn(key) => AuthText::field(key, "kid") == ident)
+        let selected = filterList(keys, fn(key) => AuthText::field(key, "kid") == AuthText::field(header, "kid"))
         let key = listGet(selected, 0) ?: Json::Null
-        if length(selected) != 1 || length(keys) > 32 || AuthText::field(key, "alg") != AuthText::field(header, "alg")
+        if length(selected) != 1 || length(keys) > maxKeys
+        || ((algRequired || has(key, "alg")) && AuthText::field(key, "alg") != AuthText::field(header, "alg"))
         || (has(key, "use") && AuthText::field(key, "use") != "sig")
         || (has(key, "key_ops") && !listContains(JsonRead::texts(JsonRead::field(key, "key_ops")), "verify")) {
-            Error { message: "auth.jwt-key" }
+            Error { message: code }
         } else { Success { value: key } }
     }
+
+    /// `aud` is exactly `expected`, as a string or a one-element list.
+    export fn audienceIs(doc, expected) = {
+        let aud = JsonRead::field(doc, "aud")
+        JsonRead::text(aud) == expected || structuralEquals(JsonRead::texts(aud), [expected])
+    }
+
+    /// The token's header, claims and signature sections, or `invalid` unless there are exactly three.
+    export fn sections(token) = match split(token, ".") {
+        Success { value } => if length(value) != 3 { Error { message: invalid } } else { Success { value: value } }
+        Error => Error { message: invalid }
+    }
+
+    /// The header's algorithm verifies the base64url `encoded` signature over `signingInput` with `key`.
+    export fn signedBy(header, key, encoded, signingInput) = andThen(Dsse::decodeBase64Url(encoded), fn(signed) =>
+        JwtKeys::verify(AuthText::field(header, "alg"), key, signed, Sha256::digest(Bytes::ofString(signingInput))))
+
+    fn keyFor(header, doc) = uniqueKey(header, doc, 32, true, "auth.jwt-key")
 
     fn fetchKey(config, header) = andThen(perform Supabase::Provider.request("GET", config.supabaseOrigin,
             "/auth/v1/.well-known/jwks.json", "", ""), fn(reply) =>
@@ -76,34 +96,28 @@ module Jwt {
 
     fn claims(config, now, doc) = {
         let subject = AuthText::field(doc, "sub")
-        let aud = JsonRead::field(doc, "aud")
         let starts = JsonRead::number(JsonRead::field(doc, "iat"))
         let expires = JsonRead::number(JsonRead::field(doc, "exp"))
         if !Bytes::canonicalUuid(subject) || AuthText::field(doc, "iss") != config.supabaseOrigin + "/auth/v1"
-        || (JsonRead::text(aud) != audience && !structuralEquals(JsonRead::texts(aud), [audience]))
+        || !audienceIs(doc, audience)
         || starts < 1 || starts > now + clockSkew || expires <= now - clockSkew - refreshWindow || expires <= starts
         || expires - starts > tokenLife || !beforeWindow(doc, now) { Error { message: invalid } }
         else { Success { value: subject } }
     }
 
     fn verifyParts(config, now, encodedHeader, encodedClaims, encodedSignature) = andThen(section(encodedHeader), fn(header) =>
-        if !validHeader(header) || encodedSignature == "" { Error { message: invalid } }
+        if !safeHeader(header, ["ES256", "RS256"]) || encodedSignature == "" { Error { message: invalid } }
         else { andThen(section(encodedClaims), fn(doc) => checked(config, now, header, doc, encodedHeader + "." + encodedClaims, encodedSignature)) })
 
     fn checked(config, now, header, doc, signingInput, encodedSignature) = andThen(claims(config, now, doc), fn(subject) =>
-        andThen(Dsse::decodeBase64Url(encodedSignature), fn(signed) => andThen(fetchKey(config, header), fn(key) =>
-                andThen(JwtKeys::verify(AuthText::field(header, "alg"), key, signed, Sha256::digest(Bytes::ofString(signingInput))),
-                    fn(_) => if JsonRead::number(JsonRead::field(doc, "exp")) <= now - clockSkew { Error { message: expired } }
-                    else { Success { value: subject } }))))
+        andThen(fetchKey(config, header), fn(key) => andThen(signedBy(header, key, encodedSignature, signingInput),
+                fn(_) => if JsonRead::number(JsonRead::field(doc, "exp")) <= now - clockSkew { Error { message: expired } }
+                else { Success { value: subject } })))
 
     /// Each verification obtains one fresh key set, so a rotated key needs no stale local cache.
     export fn verify(config, now, token) = if OAuth::configCode(config) != "" || now <= 0 || now > 253402300799 || byteLength(token) > 16384 {
         Error { message: invalid }
-    } else { match split(token, ".") {
-            Success { value } => if length(value) != 3 { Error { message: invalid } }
-            else { verifyParts(config, now, listGet(value, 0) ?: "", listGet(value, 1) ?: "", listGet(value, 2) ?: "") }
-            Error => Error { message: invalid }
-        } }
+    } else { andThen(sections(token), fn(parts) => verifyParts(config, now, listGet(parts, 0) ?: "", listGet(parts, 1) ?: "", listGet(parts, 2) ?: "")) }
 
     /// The signed subject must match the immutable identity returned by Supabase /user.
     export fn verifySession(config, now, session: Supabase::Session) = andThen(verify(config, now, session.accessToken), fn(subject) =>
