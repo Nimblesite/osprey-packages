@@ -60,8 +60,12 @@ module WorkflowTests {
     fn claimPermutations() = {
         let cases = [["good", ""], ["issuer", "ci.issuer"], ["signer", "ci.workflow"], ["repoid", repositoryRefused], ["ref", "ci.ref"],
             ["digest", "ci.commit"], ["trigger", "ci.trigger"], ["expired", ""], ["foreign", ""]]
-        let expected = join(mapList(cases, fn(c) => (listGet(c, 0) ?: "") + "=" + (listGet(c, 1) ?: "")), "|")
-        let actual = join(mapList(cases, fn(c) => (listGet(c, 0) ?: "") + "=" + code(WorkflowClaims::check(leaf(listGet(c, 0) ?: ""), grant(), commit))), "|")
+        let named = fn(answer) => join(mapList(cases, fn(c) => {
+                    let name = listGet(c, 0) ?: ""
+                    name + "=" + answer(name, listGet(c, 1) ?: "")
+            }), "|")
+        let expected = named(fn(_name, wanted) => wanted)
+        let actual = named(fn(name, _wanted) => code(WorkflowClaims::check(leaf(name), grant(), commit)))
         check("claims: each leaf is refused for exactly the claim it changes", expected, actual)
     }
 
@@ -149,11 +153,10 @@ module WorkflowTests {
         let prod = WorkflowSignature::productionTrust("src/manager/api/trust/sigstore")
         checkAll("bundle: only a Rekor-logged, Fulcio-chained, matching-claim bundle over the exact PAE verifies", [
                 checkBundle(good) == "",
-                checkBundle(bundleText("expired-time")) == WorkflowSignature::chainRefused,
-                checkBundle(bundleText("foreign-rekor")) == WorkflowSignature::rekorRefused,
-                checkBundle(bundleText("wrong-logid")) == WorkflowBundle::rekorKeyRefused,
-                checkBundle(bundleText("wrong-hash")) == WorkflowBundle::rekorBodyRefused,
-                checkBundle(bundleText("foreign-leaf")) == WorkflowSignature::chainRefused,
+                foldList([["expired-time", WorkflowSignature::chainRefused], ["foreign-rekor", WorkflowSignature::rekorRefused],
+                        ["wrong-logid", WorkflowBundle::rekorKeyRefused], ["wrong-hash", WorkflowBundle::rekorBodyRefused],
+                        ["foreign-leaf", WorkflowSignature::chainRefused]], true,
+                    fn(ok, c) => ok && checkBundle(bundleText(listGet(c, 0) ?: "")) == (listGet(c, 1) ?: "")),
                 checkBundle(noTlog) == WorkflowBundle::rekorMissing,
                 checkBundle(badMedia) == WorkflowBundle::bundleRefused,
                 checkBundle("") == WorkflowBundle::bundleRefused,

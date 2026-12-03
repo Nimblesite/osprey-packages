@@ -66,53 +66,50 @@ module WorkflowRoutes {
         length(parts) == 2 && byteLength(listGet(parts, 0) ?: "") >= 1 && byteLength(listGet(parts, 1) ?: "") >= 1 && byteLength(name) <= 255
     }
 
-    fn grantPayload(pkg, doc) = {
-        let repoId = JsonRead::textOf(doc, repositoryIdKey)
-        let fullName = JsonRead::textOf(doc, fullNameKey)
-        let wfPath = JsonRead::textOf(doc, workflowPathKey)
-        let refPat = JsonRead::textOf(doc, "refPattern")
-        let envName = JsonRead::textOf(doc, "environment")
-        let days = JsonRead::number(JsonRead::field(doc, "expiresDays"))
-        if !Forge::repositoryOk(repoId) || !validRepoName(fullName) || !validWorkflowPath(wfPath)
-        || !validRefPattern(refPat) || byteLength(envName) > 255 || days < 1 || days > 365 {
+    type GrantRequest = { repositoryId: string, fullName: string, workflowPath: string, refPattern: string, environment: string, days: int }
+
+    /// The requested grant once every field is in bounds, else `badRequest`.
+    fn grantOf(doc) = {
+        let g = GrantRequest { repositoryId: JsonRead::textOf(doc, repositoryIdKey), fullName: JsonRead::textOf(doc, fullNameKey),
+            workflowPath: JsonRead::textOf(doc, workflowPathKey), refPattern: JsonRead::textOf(doc, "refPattern"),
+            environment: JsonRead::textOf(doc, "environment"), days: JsonRead::number(JsonRead::field(doc, "expiresDays")) }
+        if !Forge::repositoryOk(g.repositoryId) || !validRepoName(g.fullName) || !validWorkflowPath(g.workflowPath)
+        || !validRefPattern(g.refPattern) || byteLength(g.environment) > 255 || g.days < 1 || g.days > 365 {
             Error { message: badRequest }
-        } else {
-            Canonical::serialize(Json::obj([
-                        Json::strMember("environment", envName),
-                        Json::member("expiresDays", Json::num(days)),
-                        Json::strMember("packageId", pkg),
-                        Json::strMember("refPattern", refPat),
-                        Json::strMember(fullNameKey, fullName),
-                        Json::strMember(repositoryIdKey, repoId),
-                        Json::strMember(workflowPathKey, wfPath)
-            ]))
-        }
+        } else { Success { value: g } }
     }
+
+    fn grantPayload(pkg, g: GrantRequest) = Canonical::serialize(Json::obj([
+                Json::strMember("environment", g.environment),
+                Json::member("expiresDays", Json::num(g.days)),
+                Json::strMember("packageId", pkg),
+                Json::strMember("refPattern", g.refPattern),
+                Json::strMember(fullNameKey, g.fullName),
+                Json::strMember(repositoryIdKey, g.repositoryId),
+                Json::strMember(workflowPathKey, g.workflowPath)
+    ]))
+
+    fn requestDoc(body) = JsonRead::parsed(body, badRequest)
 
     fn listGrants(s: PublisherSigning::Signer, pkg) = andThen(s.call("list_workflow_publishers", ["uuid"], [pkg]), fn(rows) =>
         andThen(JsonRead::parsed(rows, badRequest), fn(arr) => Canonical::serialize(Json::obj([Json::member("workflows", arr)]))))
 
     fn grantChallenge(s, pkg, body) = {
-        use doc <- andThen(JsonRead::parsed(body, badRequest))
-        use payload <- andThen(grantPayload(pkg, doc))
+        use g <- andThen(andThen(requestDoc(body), grantOf))
+        use payload <- andThen(grantPayload(pkg, g))
         use nonced <- andThen(PublisherSigning::withNonce(payload, s.nonce()))
         use challenge <- andThen(WebAuthn::intentChallenge(nonced))
         PublisherSigning::issueGrantChallenge(s, challenge, nonced)
     }
 
     fn createGrant(s, pkg, body) = {
-        use doc <- andThen(JsonRead::parsed(body, badRequest))
-        let grantDoc = JsonRead::field(doc, "grant")
-        let credDoc = JsonRead::field(doc, "credential")
-        use _checked <- andThen(grantPayload(pkg, grantDoc))
-        use credJson <- andThen(Canonical::serialize(credDoc))
-        use verified <- andThen(PublisherSigning::verifyGrantCredential(s, credJson))
-        let days = toString(JsonRead::number(JsonRead::field(grantDoc, "expiresDays")))
+        use doc <- andThen(requestDoc(body))
+        use g <- andThen(grantOf(JsonRead::field(doc, "grant")))
+        use credJson <- andThen(Canonical::serialize(JsonRead::field(doc, "credential")))
+        use a <- andThen(PublisherSigning::verifyGrantCredential(s, credJson))
         andThen(s.call("create_workflow_publisher", ["uuid", "bigint", "", "", "", "", "integer", "", "", "", "", ""], [
-                    pkg, JsonRead::textOf(grantDoc, repositoryIdKey), JsonRead::textOf(grantDoc, fullNameKey),
-                    JsonRead::textOf(grantDoc, workflowPathKey), JsonRead::textOf(grantDoc, "refPattern"),
-                    JsonRead::textOf(grantDoc, "environment"), days, verified.challenge, verified.credentialId,
-                    verified.authData, verified.clientData, verified.sig
+                    pkg, g.repositoryId, g.fullName, g.workflowPath, g.refPattern, g.environment, toString(g.days),
+                    a.challenge, a.credentialId, a.authData, a.clientData, a.sig
             ]), idReply)
     }
 
@@ -143,7 +140,7 @@ module WorkflowRoutes {
     fn parseCiPackagePath(path) = Checked::mapError(Names::parse(between(path, ciPackagesPrefix, byteLength("/intents"))), fn(_r) => badRequest)
 
     fn parseVersion(body) = {
-        use doc <- andThen(JsonRead::parsed(body, badRequest))
+        use doc <- andThen(requestDoc(body))
         let epoch = JsonRead::number(JsonRead::field(doc, "epoch"))
         let ordinal = JsonRead::number(JsonRead::field(doc, "ordinal"))
         if epoch < 1 || ordinal < 1 { Error { message: badRequest } } else { Success { value: [epoch, ordinal] } }
@@ -185,8 +182,8 @@ module WorkflowRoutes {
         ]))
     }
 
-    fn canonicalIntentOf(doc) = WorkflowBundle::intentJson(fn(key) => JsonRead::textOf(doc, key), JsonRead::textOf(doc, "intent"),
-        JsonRead::textOf(doc, "package"), JsonRead::field(doc, "epoch"), JsonRead::field(doc, "ordinal"))
+    fn canonicalIntentOf(doc) = WorkflowBundle::intentJson(doc, JsonRead::textOf(doc, "intent"), JsonRead::textOf(doc, "package"),
+        JsonRead::field(doc, "epoch"), JsonRead::field(doc, "ordinal"))
 
     fn verifyAndAuthorize(ops: CiOperations, intentId, grantId, bundleJson, details) =
     andThen(canonicalIntentOf(details), fn(intentJson) => {
@@ -216,7 +213,7 @@ module WorkflowRoutes {
     fn authorizeCiIntent(ops, path, body) = {
         let intentId = between(path, ciIntentsPrefix, byteLength("/authorize"))
         if !Bytes::canonicalUuid(intentId) { Error { message: badRequest } }
-        else { andThen(JsonRead::parsed(body, badRequest), fn(doc) => authorizeCiParsed(ops, intentId, doc)) }
+        else { andThen(requestDoc(body), fn(doc) => authorizeCiParsed(ops, intentId, doc)) }
     }
 
     /// Route GitHub Actions CI intent creation and Sigstore bundle authorization.
