@@ -133,7 +133,7 @@ done
   export GCP_REGION=region IMAGE
   export GITHUB_OUTPUT="$scratch/github-output"
   export upstream_sha="${IMAGE##*:}"
-  ruby -ryaml -e 'puts YAML.load_file(ARGV.fetch(0)).fetch("jobs").fetch("api").fetch("steps").find { |s| s["id"] == "push" }.fetch("run")' \
+  ruby -ryaml -e 'puts YAML.load_file(ARGV.fetch(0)).fetch("jobs").fetch("image").fetch("steps").find { |s| s["id"] == "push" }.fetch("run")' \
     "$root/.github/workflows/pages.yml" > "$scratch/push-step"
   cat > "$scratch/gcloud" <<'MOCK'
 #!/usr/bin/env bash

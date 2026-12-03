@@ -6,10 +6,14 @@ OSPREY = $(abspath $(BIN))
 TOOLCHAIN = target/osprey/.release
 MKDIR = mkdir -p
 
-.PHONY: help _toolchain build ci
+.PHONY: help _toolchain build ci audit
 ## help: List this repository's targets.
 help:
 	@grep -h -E '^## ' Makefile | sed 's/^## //'
+
+## audit: Audit the locked browser harness dependencies against the npm advisory registry.
+audit:
+	npm audit --package-lock-only --prefix scripts --audit-level low
 
 # _toolchain: Lay the released Osprey toolchain pinned in scripts/osprey-toolchain.sh into target/osprey.
 _toolchain: $(TOOLCHAIN)
