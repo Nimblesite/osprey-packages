@@ -247,9 +247,19 @@ The signed-in publishing journey is a console of editors, not a single form. A *
 - **Release** is an action on a bound package's page in the console, at `/packages/@{handle}/{name}/release/`.
 - The publisher names the source as a **commit**, a **tag** or a **branch**. A branch means its latest commit at the moment the intent is created; a tag means the commit it points to. The API resolves the name through the GitHub App to one exact 40-character commit. It shows that commit (hash, message, author, date) before signing, and the signed intent always names that exact commit. Moving a branch or tag afterwards changes nothing. The resolved commit must be reachable from the release branch, as for a named commit; a tag outside it is refused.
 - The release page has **no branch picker**. It releases from the package's bound release branch, which it names with a link to the package settings; changing the branch is a rebinding there. A historical branch (e.g. `history`) is never the release branch of an `@osprey` package.
-- When the package has a release branch, the page offers a one-tap **Release latest from `{branch}`**. It still shows the resolved commit inside the signing prompt.
-- The version defaults to the next ordinal in the current epoch; a new epoch is an explicit choice.
-- The first release and every later one use the same page. Once the package is bound, a later release asks only for the source and the signature.
+- **One panel, one tap, one passkey prompt `[PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE-PANEL]`.** The page is a single panel and the common release needs no input but the tap and the passkey:
+  1. On load the page resolves the head of the release branch (`GET P/source-resolutions?ref=branch:{branch}`) without being asked. The panel shows that commit as a **preselected radio**, **Latest on `{branch}`**, with its short hash, message, author and date. The version is shown as text: the next ordinal in the current epoch.
+  2. The publisher taps **Request release**. It is the panel's only button.
+  3. That single tap requests the intent (`POST /v1/packages/{packageId}/releases`) and goes straight on to the passkey challenge. The browser's passkey prompt is the next thing the publisher sees. If no passkey is enrolled, the panel offers **Enrol a passkey** instead. If the prompt is cancelled or fails, the panel keeps **Sign with your passkey** so they can retry.
+- **No Resolve button, no source field, no second panel.** The page has no **Resolve** button and no **Release latest from `{branch}`** button, and it never shows the Commit/Tag/Branch fieldset or the **Source value** field. **Request release** is never shown disabled waiting for a resolution.
+- **Another commit goes through a modal `[PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE-MODAL]`.** The panel's second radio, **Another commit, tag or branch…**, opens a modal dialog with the Commit/Tag/Branch choice, the **Source value** field and **Use this commit**. That dialog is the only place on the page that resolves a source.
+  - A good resolution closes the dialog and adds the commit to the panel as a third, checked radio with its hash, message, author and date. Releasing it is then the same single **Request release** tap.
+  - A refusal (unknown ref, a tag or commit outside the release branch) stays inside the dialog, worded under its field.
+  - Cancelling the dialog rechecks **Latest on `{branch}`**.
+- The signed intent always names the exact 40-character commit the checked radio shows. A request without a checked, resolved commit is refused before anything is sent.
+- If the release branch head cannot be resolved (the branch is gone, or GitHub refuses or fails), the panel says so in words. The modal stays available.
+- The version defaults to the next ordinal in the current epoch. The page never asks for it; a new epoch is an explicit choice made through the CLI (`osprey-pkg publish --breaking`).
+- The first release and every later one use the same panel. Once the package is bound, a later release asks only for the tap and the signature.
 - After signing, the **package's own page** shows the release and follows it through fetch, scan, review and publication. Each pending or refused version is listed there with its state and findings. A reviewer approves from that same page. There is no separate submission-status page and no Submission ID form: to see a release, open the package.
 
 #### Controls `[PACKAGE-HOSTED-ROUTES-CONSOLE-CONTROLS]`
