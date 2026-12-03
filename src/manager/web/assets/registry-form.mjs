@@ -307,11 +307,28 @@ function bindConsole(parts) {
       }
     }
   }
+  // One form, many packages: send the form's action once per key in data-console-each, listing each outcome.
+  async function callEach(form) {
+    const results = form.querySelector('ol');
+    const status = form.querySelector('[data-console-error]');
+    const named = form.elements.package;
+    results.replaceChildren();
+    for (const key of form.dataset.consoleEach.split(' ')) {
+      named.value = key;
+      status.textContent = '';
+      await call(form, form.dataset.consoleAction);
+      const row = document.createElement('li');
+      row.textContent = `${key}: ${status.textContent || 'No answer.'}`;
+      results.append(row);
+    }
+    status.textContent = 'Done. Reload to release the linked packages.';
+  }
   workspace.addEventListener('submit', event => {
     const form = event.target.closest('form[data-console-action]');
     if (!form) return;
     event.preventDefault();
-    call(form, form.dataset.consoleAction).catch(error => showError(form, error.message));
+    const sent = form.dataset.consoleEach ? callEach(form) : call(form, form.dataset.consoleAction);
+    sent.catch(error => showError(form, error.message));
   });
   workspace.addEventListener('change', event => {
     const loader = event.target.closest('select[data-console-load]');

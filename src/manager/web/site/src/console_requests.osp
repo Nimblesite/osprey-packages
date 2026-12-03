@@ -1,10 +1,13 @@
 namespace registry_web;
+import registry::Bytes
 import registry::Canonical
 import registry::Json
 import registry::Names
 
 /// Console forms become method, API path and canonical JSON here; the bridge only sends the result.
 module ConsoleRequests {
+    let chooseRepository = "Choose a repository from the list."
+    let subdirectoryKey = "subdirectory"
     fn invalid(message) = "invalid\n${message}"
     fn empty(method, path) = "${method}\n${path}\n"
     fn body(method, path, members) = match Canonical::serialize(Json::obj(members)) {
@@ -53,19 +56,40 @@ module ConsoleRequests {
     fn createPackage(account, path, fields) = orgForm(account, path, fields, 0, fn(name) => Names::nameCode(name) == "",
         "Use a lowercase package name of letters, digits and interior hyphens.", "/packages", "name")
 
-    fn candidates(account, path) = withPackage(account, path, fn(pkg) => packageGet(pkg, "/repository-candidates"))
-    fn branches(account, path, fields) = {
-        let id = ConsoleData::field(fields, 0)
-        if !ConsoleData::repositoryIdOk(id) { invalid("Choose a repository from the list.") }
-        else { withPackage(account, path, fn(pkg) => packageGet(pkg, "/repository-candidates/${id}/branches")) }
+    fn rest(fields) = range(1, length(fields)) |> map(fn(i) => listGet(fields, i) ?: "") |> toList
+
+    /// The package a repository read is scoped to: the one the page names, else the one the form's first field names
+    /// (the packages page links many at once), with that field dropped from `fields`.
+    fn scoped(account, path, fields, build) = if ConsoleData::packageKey(path) != "" { withPackage(account, path, fn(pkg) => build(pkg, fields)) }
+    else { withNamedPackage(account, ConsoleData::field(fields, 0), fn(pkg) => build(pkg, rest(fields))) }
+
+    fn candidates(account, path, fields) = scoped(account, path, fields, fn(pkg, _rest) => packageGet(pkg, "/repository-candidates"))
+    fn branches(account, path, fields) = scoped(account, path, fields, fn(pkg, rest) => {
+            let id = ConsoleData::field(rest, 0)
+            if !ConsoleData::repositoryIdOk(id) { invalid(chooseRepository) } else { packageGet(pkg, "/repository-candidates/${id}/branches") }
+    })
+
+    /// The bind of `pkg` to `repository`, `branch` and `folder`, once each passes its grammar.
+    fn bind(pkg, repository, branch, folder) = if !ConsoleData::repositoryIdOk(repository) { invalid(chooseRepository) }
+    else if !ConsoleData::gitRefOk(branch) { invalid("Enter a valid Git branch name.") }
+    else if byteLength(folder) > 255 { invalid("Use a subdirectory of at most 255 characters.") }
+    else { body("POST", "/v1/packages/${ConsoleData::text(pkg, "id")}/repository",
+            [Json::member("repositoryId", Json::str(repository)), Json::member("branch", Json::str(branch)), Json::member(subdirectoryKey, Json::str(folder))]) }
+
+    fn link(account, path, fields) = withPackage(account, path, fn(pkg) =>
+        bind(pkg, ConsoleData::field(fields, 0), ConsoleData::field(fields, 1), ConsoleData::field(fields, 2)))
+
+    /// `pattern` with `{name}` as the package's name and `{name_}` as that name with `_` for each `-`.
+    fn folderOf(pattern, key) = {
+        let name = drop(key, byteLength(Bytes::before(key, "/")) + 1)
+        Bytes::replaceBoth(pattern, "{name_}", replace(name, "-", "_") ?: name, "{name}", name)
     }
 
-    fn link(account, path, fields) = pair(fields, fn(repository, branch) =>
-        if !ConsoleData::repositoryIdOk(repository) { invalid("Choose a repository from the list.") }
-        else if !ConsoleData::gitRefOk(branch) { invalid("Enter a valid Git branch name.") }
-        else if byteLength(ConsoleData::field(fields, 2)) > 255 { invalid("Use a subdirectory of at most 255 characters.") }
-        else { withPackage(account, path, fn(pkg) => body("POST", "/v1/packages/${ConsoleData::text(pkg, "id")}/repository",
-                    [member("repositoryId", fields, 0), member("branch", fields, 1), member("subdirectory", fields, 2)])) })
+    /// One bind of the packages page's link-every form: fields are the package key, repository, branch and folder pattern.
+    /// An already linked package is changed only in its own settings, where a rebinding is deliberate.
+    fn linkEach(account, fields) = withNamedPackage(account, ConsoleData::field(fields, 0), fn(pkg) =>
+        if ConsoleData::bool(pkg, "bound") { invalid("${ConsoleData::text(pkg, "key")} is already linked. Change it in its settings.") }
+        else { bind(pkg, ConsoleData::field(fields, 1), ConsoleData::field(fields, 2), folderOf(ConsoleData::field(fields, 3), ConsoleData::text(pkg, "key"))) })
 
     fn sourceRef(kind, value) = if kind == "commit" {
         if ConsoleData::commitOk(value) { "commit:${value}" } else { "" }
@@ -147,10 +171,11 @@ module ConsoleRequests {
         "publisher-edit" => editPublisher(account, path, fields)
         "package-create" => createPackage(account, path, fields)
         "members" => withOrg(account, path, fn(id) => empty("GET", "/v1/organizations/${id}"))
-        "candidates" => candidates(account, path)
+        "candidates" => candidates(account, path, fields)
         "manifest" => withPackage(account, path, fn(pkg) => packageGet(pkg, "/manifest-preview"))
         "branches" => branches(account, path, fields)
         "repository-link" => link(account, path, fields)
+        "link-each" => linkEach(account, fields)
         "resolve" => resolve(account, path, fields)
         "release" => release(account, path, fields)
         "invite" => invite(account, path, fields)

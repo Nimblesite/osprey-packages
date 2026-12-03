@@ -88,7 +88,31 @@ module ConsolePages {
         let ordered = preferredOrgs(account, path)
         let selected = if isEmpty(ordered) { account } else { Json::obj([Json::member("organizations", Json::arr(ordered)), Json::member("packages", Json::arr(ConsoleData::packages(account)))]) }
         heading(packagesHeading, "Create a package, link its repository, or release an exact commit.") +
-        "<p><a class=\"console-button\" href=\"${publishLink(selected)}\">Publish a package</a></p>" + join(mapList(packages(account), packageCard), "")
+        "<p><a class=\"console-button\" href=\"${publishLink(selected)}\">Publish a package</a></p>" + join(mapList(packages(account), packageCard), "") +
+        linkEveryLink(unlinkedKeys(account))
+    }
+
+    let linkEveryPath = "/packages/mine/?link=all"
+    fn unlinkedKeys(account) = mapList(filterList(packages(account), fn(pkg) => !ConsoleData::bool(pkg, "bound")), fn(pkg) => ConsoleData::text(pkg, "key"))
+
+    /// The packages page only links to the link-every page, so it never reads GitHub unasked.
+    fn linkEveryLink(keys) = if isEmpty(keys) { "" } else { "<p><a href=\"${linkEveryPath}\">Link ${counted(keys)} with no repository yet</a></p>" }
+
+    fn linkEveryPage(account) = back(packagesPath, packagesHeading) + heading("Link every unlinked package", "One repository, branch and folder pattern for every package with no repository yet.") +
+    linkEvery(unlinkedKeys(account))
+
+    /// One repository, branch and folder pattern for every package with no repository yet; the adapter sends one
+    /// ordinary bind per key in `data-console-each` [PACKAGE-HOSTED-ROUTES-CONSOLE-PACKAGES].
+    fn linkEvery(keys) = if isEmpty(keys) { "<p>Every package is linked.</p>" } else { linkForm(keys) }
+
+    fn counted(keys) = if length(keys) == 1 { "1 package" } else { "${toString(length(keys))} packages" }
+
+    fn linkForm(keys) = {
+        "<section><p>Link ${counted(keys)} to one GitHub repository. You must administer it on GitHub.</p>" +
+        "<form class=\"console-form\" data-console-action=\"link-each\" data-console-each=\"${esc(join(keys, " "))}\">${hidden("package", listGet(keys, 0) ?: "")}" +
+        "<div id=\"repository-fields\">${loader("candidates", "repository-fields", "")}</div><div id=\"branch-fields\"></div>" +
+        field("package-pattern", "Folder pattern", "pattern", "packages/{name}", "{name} is the package name; {name_} writes _ for each -. Blank means the repository root.", "maxlength=\"255\" autocomplete=\"off\"") +
+        "<button class=\"console-button\">Link ${counted(keys)}</button><ol id=\"link-results\"></ol></form></section>"
     }
 
     fn unknownPublisher(path) = heading("Publisher unavailable", ConsoleData::missingPublisher(path)) + back("/publishers/mine/", "Back to your publishers")
@@ -170,7 +194,7 @@ module ConsolePages {
     export fn account(path, account) = match ConsoleData::pathOnly(path) {
         "/publishers/mine/" => publishers(path, account)
         "/publishers/new/" => newPublisher()
-        "/packages/mine/" => packageList(path, account)
+        "/packages/mine/" => if ConsoleData::query(path, "link") == "all" { linkEveryPage(account) } else { packageList(path, account) }
         _ => if ConsoleData::pathOnly(path) == "/publishers/${ConsoleData::publisherHandle(path)}/packages/new/" { newPackage(path, account) }
         else if ConsoleData::publisherHandle(path) != "" { publisher(path, account) }
         else if endsWith(ConsoleData::pathOnly(path), "/settings/") { packageSettings(path, account) }

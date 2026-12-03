@@ -40,7 +40,7 @@ def read_only(path, permissions=0o444):
 
 
 def command(*words, directory=None):
-    result = subprocess.run([client()], input="--json " + " ".join(map(str, words)) + "\n",
+    result = subprocess.run([client(), "--json", *map(str, words)],
                             cwd=directory, text=True, capture_output=True, check=True, timeout=30)
     return json.loads(result.stdout.splitlines()[0])
 
@@ -95,7 +95,7 @@ def native_registry(work, registry):
 
 @contextmanager
 def installed_package():
-    with tempfile.TemporaryDirectory(prefix="osprey-fetch-integrity-") as path:
+    with tempfile.TemporaryDirectory(prefix="osprey fetch integrity ") as path:
         work = Path(path)
         project, registry, consumer = (work / name for name in ("project", "registry", "consumer"))
         prepare(project)
@@ -113,7 +113,7 @@ def installed_package():
 
 class PackagePublicationTests(unittest.TestCase):
     def test_generated_caches_are_excluded_before_reading(self):
-        with tempfile.TemporaryDirectory(prefix="osprey-publish-proof-") as path:
+        with tempfile.TemporaryDirectory(prefix="osprey publish proof ") as path:
             project, registry = Path(path) / "project", Path(path) / "registry"
             prepare(project)
             registry.mkdir()
