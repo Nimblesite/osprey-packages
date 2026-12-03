@@ -18,6 +18,7 @@ module WorkflowBundle {
     export let rekorBodyRefused = "ci.rekor-body"
     export let intentPayloadType = "application/vnd.osprey.release-intent+json"
     let maxBundleBytes = 65536
+    let integratedTimeKey = "integratedTime"
     let mediaTypes = [
         "application/vnd.dev.sigstore.bundle.v0.3+json",
         "application/vnd.dev.sigstore.bundle.v0.2+json",
@@ -59,18 +60,18 @@ module WorkflowBundle {
         let body = JsonRead::textOf(e, "canonicalizedBody")
         use keyBytes <- andThen(b64(JsonRead::text(JsonRead::at(e, "logId/keyId")), rekorMissing))
         use setSig <- andThen(b64(JsonRead::text(JsonRead::at(e, "inclusionPromise/signedEntryTimestamp")), rekorMissing))
-        use at <- andThen(uintOf(JsonRead::field(e, "integratedTime"), rekorMissing))
+        use at <- andThen(uintOf(JsonRead::field(e, integratedTimeKey), rekorMissing))
         use idx <- andThen(uintOf(JsonRead::field(e, "logIndex"), rekorMissing))
         if body == "" || at <= 0 { Error { message: rekorMissing } }
         else { Success { value: Entry { body: body, logId: Bytes::hex(keyBytes), logIndex: idx, integratedTime: at, setSig: setSig } } }
     }
 
-    fn setPayload(entry: Entry) = Canonical::serialize(Json::obj([
-                Json::strMember("body", entry.body),
-                Json::member("integratedTime", Json::num(entry.integratedTime)),
-                Json::strMember("logID", entry.logId),
-                Json::member("logIndex", Json::num(entry.logIndex))
-    ]))
+    fn setPayload(entry: Entry) = {
+        let content = [Json::strMember("body", entry.body), Json::strMember("logID", entry.logId)]
+        let numbers = mapList([integratedTimeKey, "logIndex"], fn(key) =>
+            Json::member(key, Json::num(if key == integratedTimeKey { entry.integratedTime } else { entry.logIndex })))
+        Canonical::serialize(Json::obj(listConcat(content, numbers)))
+    }
 
     fn stripPem(pem) = {
         let noBegin = replace(pem, "-----BEGIN CERTIFICATE-----", "") ?: pem
@@ -89,10 +90,10 @@ module WorkflowBundle {
         use raw <- andThen(b64(entry.body, rekorBodyRefused))
         use doc <- andThen(JsonRead::parsed(Bytes::ascii(raw), rekorBodyRefused))
         let expectedHash = Bytes::hex(Sha256::digest(paeBytes))
-        let ok = JsonRead::textOf(doc, "kind") == "hashedrekord" && JsonRead::textOf(doc, "apiVersion") == "0.0.1"
-        && JsonRead::text(JsonRead::at(doc, "spec/data/hash/algorithm")) == "sha256"
-        && JsonRead::text(JsonRead::at(doc, "spec/data/hash/value")) == expectedHash
-        && JsonRead::text(JsonRead::at(doc, "spec/signature/content")) == sigB64
+        let expected = [Json::strMember("kind", "hashedrekord"), Json::strMember("apiVersion", "0.0.1"),
+            Json::strMember("spec/data/hash/algorithm", "sha256"), Json::strMember("spec/data/hash/value", expectedHash),
+            Json::strMember("spec/signature/content", sigB64)]
+        let ok = foldList(expected, true, fn(matches, field) => matches && structuralEquals(JsonRead::at(doc, field.key), field.value))
         if !ok { Error { message: rekorBodyRefused } }
         else { pemMatchesLeaf(JsonRead::text(JsonRead::at(doc, "spec/signature/publicKey/content")), leaf) }
     }
