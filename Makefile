@@ -74,7 +74,8 @@ _hunt: $(TOOLCHAIN)
 # any diagnostic it prints, or any warning it fails on, fails.
 LINT_PROJECT = out=$$(nice "$$0" "$$1" --check --warnings-as-errors --quiet 2>&1) && [ -z "$$out" ] || { printf "%s\n%s\n" "$$1" "$$out"; exit 1; }
 # _lint: The analysis gate, phase 1: every project (none skipped) is free of any diagnostic, every source is
-#        osprey-fmt clean, and duplication stays under .deslop.toml's threshold (scripts/deslop.sh).
+#        osprey-fmt clean, duplication stays under .deslop.toml's threshold (scripts/deslop.sh), and the API
+#        image context holds every file its Dockerfile copies.
 LINT_JOBS ?= $(shell getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)
 LINT_PROJECTS = $(sort $(dir $(shell find src/manager -name osprey.toml -not -path '*/fixtures/*' -not -path '*/sample-registry/*' -not -path '*/e2e/consumer*')))
 .PHONY: _lint
@@ -82,6 +83,7 @@ _lint: $(TOOLCHAIN)
 	printf '%s\n' $(LINT_PROJECTS) | xargs -P $(LINT_JOBS) -n 1 sh -c '$(LINT_PROJECT)' $(OSPREY)
 	$(OSPREY) fmt --check src/manager
 	nice scripts/deslop.sh
+	$(MAKE) --no-print-directory _registry-hosted-context-check
 
 # _package-hashing: The package hash rotates machine words with no allocation (the emitted IR of
 #                  bytes.osp, sha256.osp and policy.osp). Expect every unittest to pass.
@@ -288,12 +290,16 @@ target/osprey-registry-scan target/osprey-registry-collect: target/osprey-regist
 
 REGISTRY_HOSTED_IMAGE ?= osprey-registry-hosted:local
 REGISTRY_HOSTED_DOCKERFILE = src/manager/ops/Dockerfile
-REGISTRY_HOSTED_CONTEXT = Makefile scripts/osprey-toolchain.sh scripts/packages/registry-scan-once.sh src/manager/api src/manager/core $(REGISTRY_HOSTED_DOCKERFILE)
+REGISTRY_HOSTED_CONTEXT = Makefile scripts/osprey-toolchain.sh scripts/packages/registry-pool.sh scripts/packages/registry-scan-once.sh src/manager/api src/manager/core $(REGISTRY_HOSTED_DOCKERFILE)
 
-.PHONY: _registry-hosted-image _registry-hosted-image-push _registry-hosted-image-check _registry-hosted-context
+.PHONY: _registry-hosted-image _registry-hosted-image-push _registry-hosted-image-check _registry-hosted-context _registry-hosted-context-check
 # _registry-hosted-context: Print the paths the API image is built from (deploy.sh's Cloud Build archive).
 _registry-hosted-context:
 	@echo $(REGISTRY_HOSTED_CONTEXT)
+
+# _registry-hosted-context-check: Every checkout file the API Dockerfile copies is in that archive.
+_registry-hosted-context-check:
+	node scripts/packages/check-registry-hosted-context.mjs $(REGISTRY_HOSTED_DOCKERFILE) $(REGISTRY_HOSTED_CONTEXT)
 
 # _registry-hosted-image: Build the Cloud Run linux/amd64 image from the checked-out commit.
 _registry-hosted-image: registry_image_export = --load
