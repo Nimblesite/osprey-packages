@@ -4,6 +4,7 @@ import registry::Bytes
 import registry::Canonical
 import registry::Json
 import registry::JsonRead
+import registry::Manifest
 import registry::Release
 import registry::ReleaseFiles
 import registry::Surface
@@ -96,10 +97,21 @@ module CollectJob {
         andThen(query(Database::routine("reject_collection", ["uuid"]), [id]), fn(_) => Error { message: code })
     } else { Error { message: code } }
 
-    fn assembled(doc, files) = match ReleaseFiles::assemble(JsonRead::textOf(doc, "dir"), files) {
+    /// The commit's files the package ships under its own `osprey.toml`, as `osprey-pkg publish` selects them;
+    /// repository-only files outside `source_roots` are never frozen, served or trusted [PACKAGE-HOSTED-PUBLISH-FLOW].
+    export fn shippedFiles(files) = {
+        let manifests = filterList(files, fn(file) => file.relPath == "osprey.toml")
+        match listGet(manifests, 0) {
+            Error => Error { message: "release.manifest-missing" }
+            Success { value: file } => andThen(Manifest::accepted(Manifest::parse(file.content)), fn(mf) =>
+                Success { value: filterList(files, fn(f) => ReleaseFiles::shipped(mf, f.relPath)) })
+        }
+    }
+
+    fn assembled(doc, tree) = match andThen(shippedFiles(tree), fn(files) => ReleaseFiles::assemble(JsonRead::textOf(doc, "dir"), files)) {
         Success { value } => Success { value: value }
         Error { message } => {
-            print(refusalLine(message, JsonRead::textOf(doc, subdirectoryKey), files))
+            print(refusalLine(message, JsonRead::textOf(doc, subdirectoryKey), tree))
             rejectUnclassified(JsonRead::textOf(doc, "id"), message)
         }
     }

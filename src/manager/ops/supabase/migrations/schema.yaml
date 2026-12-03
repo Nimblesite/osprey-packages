@@ -151,7 +151,7 @@ tables:
           permissive: true
           operations: [Select]
           roles: [registry_session_runtime]
-          using: "current_setting('session_authorization') = 'registry_session_runtime' AND state = 'active' AND EXISTS (SELECT 1 FROM registry.packages p JOIN registry.workflow_publishers wp ON wp.package_id = p.id WHERE p.organization_id = organizations.id AND wp.revoked_at IS NULL AND wp.expires_at > statement_timestamp() AND (wp.id = registry.context_uuid('registry.workflow_grant') OR wp.repository_id::text = registry.context_text('registry.workflow_repo')))"
+          using: "current_setting('session_authorization') = 'registry_session_runtime' AND state = 'active' AND EXISTS (SELECT 1 FROM registry.workflow_publishers wp WHERE wp.package_id IN (SELECT p.id FROM registry.packages p WHERE p.organization_id = organizations.id) AND wp.revoked_at IS NULL AND wp.expires_at > statement_timestamp() AND (wp.id = registry.context_uuid('registry.workflow_grant') OR wp.repository_id::text = registry.context_text('registry.workflow_repo')))"
         - name: custodian_updates_organization
           permissive: true
           operations: [Update]
@@ -167,7 +167,6 @@ tables:
         - { name: collector_organizations, permissive: true, operations: [Select], roles: [registry_publication_collector], using: "state = 'active'" }
         - { name: scan_scope, permissive: true, operations: [Select], roles: [registry_scan_worker], using: "current_setting('session_authorization') = 'registry_scan_worker' AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.organization_id = organizations.id)" }
         - { name: catalog_writer_organizations, permissive: true, operations: [Select], roles: [], using: "pg_catalog.\"current_user\"() = 'registry_catalog_writer' AND state = 'active'" }
-        - { name: workflow_repo_organizations, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND state = 'active' AND EXISTS (SELECT 1 FROM registry.packages p JOIN registry.workflow_publishers wp ON wp.package_id = p.id WHERE p.organization_id = organizations.id AND wp.revoked_at IS NULL AND wp.expires_at > statement_timestamp() AND (wp.repository_id::text = registry.context_text('registry.workflow_repo') OR wp.id = registry.context_uuid('registry.workflow_grant')))" }
 
   - name: memberships
     schema: registry
@@ -261,11 +260,10 @@ tables:
       policies:
         - { name: custodian_creates_package, permissive: true, operations: [Insert], roles: [registry_session_runtime], withCheck: "state = 'active' AND authority_epoch = 1 AND created_at = statement_timestamp() AND EXISTS (SELECT 1 FROM registry.memberships m WHERE m.id = admin_membership_id AND m.organization_id = packages.organization_id AND m.role = 'custodian' AND m.state = 'active' AND m.principal_id = registry.review_session_principal())" }
         - { name: review_org_packages, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND EXISTS (SELECT 1 FROM registry.memberships m WHERE m.organization_id = packages.organization_id AND m.principal_id = registry.review_session_principal())" }
-        - { name: workflow_grant_package, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND state IN ('active', 'draft') AND EXISTS (SELECT 1 FROM registry.workflow_publishers wp WHERE wp.package_id = packages.id AND wp.revoked_at IS NULL AND wp.expires_at > statement_timestamp() AND (wp.id = registry.context_uuid('registry.workflow_grant') OR wp.repository_id::text = registry.context_text('registry.workflow_repo')))" }
+        - { name: workflow_grant_package, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND state IN ('active', 'draft') AND registry.workflow_scope_covers(packages.id)" }
         - { name: collector_packages, permissive: true, operations: [Select], roles: [registry_publication_collector], using: "state = 'active' OR state = 'draft'" }
         - { name: scan_package, permissive: true, operations: [Select], roles: [registry_scan_worker], using: "current_setting('session_authorization') = 'registry_scan_worker' AND EXISTS (SELECT 1 FROM registry.review_submissions j WHERE j.package_id = packages.id)" }
         - { name: catalog_writer_packages, permissive: true, operations: [Select], roles: [], using: "pg_catalog.\"current_user\"() = 'registry_catalog_writer' AND state = 'active'" }
-        - { name: workflow_repo_packages, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND state = 'active' AND EXISTS (SELECT 1 FROM registry.workflow_publishers wp WHERE wp.package_id = packages.id AND wp.revoked_at IS NULL AND wp.expires_at > statement_timestamp() AND (wp.repository_id::text = registry.context_text('registry.workflow_repo') OR wp.id = registry.context_uuid('registry.workflow_grant')))" }
 
   # [PACKAGE-HOSTED-PUBLISH-FLOW] step 1: the one GitHub repository a package releases from, by its stable
   # numeric ID, bound once by the package admin after the forge proves their admin authority over it.
@@ -313,6 +311,7 @@ tables:
         - { name: workflow_grant_repository, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND EXISTS (SELECT 1 FROM registry.workflow_publishers wp WHERE wp.package_id = package_repositories.package_id AND wp.repository_id = package_repositories.repository_id AND wp.revoked_at IS NULL AND wp.expires_at > statement_timestamp() AND (wp.id = registry.context_uuid('registry.workflow_grant') OR wp.repository_id::text = registry.context_text('registry.workflow_repo')))" }
         - { name: workflow_sees_repository, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND (repository_id::text = registry.context_text('registry.workflow_repo') OR EXISTS (SELECT 1 FROM registry.workflow_publishers wp WHERE wp.package_id = package_repositories.package_id AND wp.id = registry.context_uuid('registry.workflow_grant')))" }
         - { name: collector_repositories, permissive: true, operations: [Select], roles: [registry_publication_collector], using: "current_setting('session_authorization') = 'registry_publication_collector'" }
+        - { name: scan_repositories, permissive: true, operations: [Select], roles: [registry_scan_worker], using: "current_setting('session_authorization') = 'registry_scan_worker' AND EXISTS (SELECT 1 FROM registry.review_submissions j WHERE j.package_id = package_repositories.package_id)" }
 
   # The exact GitHub account from the binding administrator's verified session.
   # The collector independently checks this account against GitHub before reading source.
@@ -448,9 +447,11 @@ tables:
       - { name: client_data_json, type: Text, isNullable: false, checkConstraint: "length(client_data_json) BETWEEN 20 AND 2800 AND client_data_json ~ '^[A-Za-z0-9_-]+$'" }
       - { name: signature, type: Text, isNullable: false, checkConstraint: "signature ~ '^[A-Za-z0-9_-]{8,200}$'" }
       - { name: created_at, type: DateTimeOffset, isNullable: false }
-      - { name: expires_at, type: DateTimeOffset, isNullable: false, checkConstraint: "expires_at > created_at AND expires_at <= created_at + interval '365 days'" }
+      - { name: expires_at, type: DateTimeOffset, isNullable: false }
       - { name: revoked_at, type: DateTimeOffset, isNullable: true }
     primaryKey: { columns: [id] }
+    checkConstraints:
+      - { name: ck_workflow_publishers_expiry, expression: "expires_at > created_at AND expires_at <= created_at + interval '365 days'" }
     foreignKeys:
       - { columns: [package_id], referencedSchema: registry, referencedTable: packages, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
       - { columns: [principal_id, principal_kind], referencedSchema: registry, referencedTable: principals, referencedColumns: [id, kind], onDelete: Restrict, onUpdate: Restrict }
@@ -459,7 +460,7 @@ tables:
     triggers:
       - name: preserve_workflow_publisher_identity
         events: [Update]
-        raiseWhen: "old.id <> new.id or old.package_id <> new.package_id or old.principal_id <> new.principal_id or old.principal_kind <> new.principal_kind or old.repository_id <> new.repository_id or old.repository_full_name <> new.repository_full_name or old.workflow_path <> new.workflow_path or old.ref_pattern <> new.ref_pattern or old.environment IS DISTINCT FROM new.environment or old.granted_by <> new.granted_by or old.credential_id <> new.credential_id or old.authenticator_data <> new.authenticator_data or old.client_data_json <> new.client_data_json or old.signature <> new.signature or old.created_at <> new.created_at or old.expires_at <> new.expires_at"
+        raiseWhen: "old.id <> new.id or old.package_id <> new.package_id or old.principal_id <> new.principal_id or old.principal_kind <> new.principal_kind or old.repository_id <> new.repository_id or old.repository_full_name <> new.repository_full_name or old.workflow_path <> new.workflow_path or old.ref_pattern <> new.ref_pattern or old.environment <> new.environment or (old.environment is null) <> (new.environment is null) or old.granted_by <> new.granted_by or old.credential_id <> new.credential_id or old.authenticator_data <> new.authenticator_data or old.client_data_json <> new.client_data_json or old.signature <> new.signature or old.created_at <> new.created_at or old.expires_at <> new.expires_at"
         errorMessage: workflow publisher grant identity is immutable
     rowLevelSecurity:
       enabled: true
@@ -481,8 +482,8 @@ tables:
           withCheck: >-
             current_setting('session_authorization') = 'registry_session_runtime'
             AND granted_by = registry.review_session_principal() AND created_at = statement_timestamp() AND revoked_at IS NULL
-            AND EXISTS (SELECT 1 FROM registry.packages p JOIN registry.memberships m ON m.id = p.admin_membership_id
-            WHERE p.id = workflow_publishers.package_id AND p.state = 'active' AND m.state = 'active' AND m.principal_id = workflow_publishers.granted_by)
+            AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = workflow_publishers.package_id AND p.state = 'active'
+            AND p.admin_membership_id IN (SELECT m.id FROM registry.memberships m WHERE m.state = 'active' AND m.principal_id = workflow_publishers.granted_by))
             AND EXISTS (SELECT 1 FROM registry.package_repositories r WHERE r.package_id = workflow_publishers.package_id AND r.repository_id = workflow_publishers.repository_id)
             AND EXISTS (SELECT 1 FROM registry.publisher_credentials c WHERE c.id = workflow_publishers.credential_id AND c.principal_id = workflow_publishers.granted_by AND c.revoked_at IS NULL)
             AND EXISTS (SELECT 1 FROM registry.webauthn_challenges w WHERE w.principal_id = workflow_publishers.granted_by AND w.purpose = 'workflow-grant' AND w.consumed_at = statement_timestamp())
@@ -492,8 +493,8 @@ tables:
           roles: [registry_session_runtime]
           using: >-
             current_setting('session_authorization') = 'registry_session_runtime' AND revoked_at IS NULL
-            AND EXISTS (SELECT 1 FROM registry.packages p JOIN registry.memberships m ON m.id = p.admin_membership_id
-            WHERE p.id = workflow_publishers.package_id AND p.state = 'active' AND m.state = 'active' AND m.principal_id = registry.review_session_principal())
+            AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = workflow_publishers.package_id AND p.state = 'active'
+            AND p.admin_membership_id IN (SELECT m.id FROM registry.memberships m WHERE m.state = 'active' AND m.principal_id = registry.review_session_principal()))
           withCheck: "current_setting('session_authorization') = 'registry_session_runtime' AND revoked_at = statement_timestamp()"
         - { name: workers_read_workflow_publishers, permissive: true, operations: [Select], roles: [registry_publication_collector, registry_scan_worker], using: "current_setting('session_authorization') IN ('registry_publication_collector', 'registry_scan_worker')" }
 
@@ -1284,7 +1285,7 @@ grants:
   - { schema: registry, target: Table, objectName: webauthn_challenges, privileges: [SELECT, INSERT, UPDATE], roles: [registry_session_runtime] }
   - { schema: registry, target: Table, objectName: publisher_credentials, privileges: [SELECT], roles: [registry_publication_collector] }
   - { schema: registry, target: Table, objectName: webauthn_challenges, privileges: [SELECT], roles: [registry_publication_collector] }
-  - { schema: registry, target: Table, objectName: package_repositories, privileges: [SELECT], roles: [registry_publication_collector] }
+  - { schema: registry, target: Table, objectName: package_repositories, privileges: [SELECT], roles: [registry_publication_collector, registry_scan_worker] }
   - { schema: registry, target: Table, objectName: release_intents, privileges: [SELECT], roles: [registry_publication_collector] }
   - { schema: registry, target: Table, objectName: browser_sessions, privileges: [INSERT], roles: [registry_session_issuer] }
   - { schema: registry, target: Table, objectName: browser_sessions, privileges: [UPDATE], roles: [registry_session_revoker] }
@@ -1540,6 +1541,28 @@ functions:
     volatility: stable
     executeRoles: [registry_session_runtime]
     body: SELECT nullif(current_setting(setting, true), '')
+
+  - schema: registry
+    name: workflow_scope_covers
+    arguments: [{ name: pkg, type: uuid }]
+    returns: boolean
+    language: plpgsql
+    volatility: volatile
+    executeRoles: [registry_session_runtime]
+    # True when the transaction's workflow grant or repository holds a live grant on `pkg`. Opaque to the planner and
+    # guarded while it runs, so the packages -> workflow_publishers -> packages policy cycle sees deny, never recursion.
+    body: >-
+      DECLARE hit boolean;
+      BEGIN
+        IF registry.context_text('registry.workflow_grant') IS NULL AND registry.context_text('registry.workflow_repo') IS NULL THEN RETURN false; END IF;
+        IF registry.context_text('registry.workflow_scope_busy') IS NOT NULL THEN RETURN false; END IF;
+        PERFORM set_config('registry.workflow_scope_busy', 't', true);
+        SELECT EXISTS (SELECT 1 FROM registry.workflow_publishers wp WHERE wp.package_id = pkg AND wp.revoked_at IS NULL
+        AND wp.expires_at > statement_timestamp() AND (wp.id = registry.context_uuid('registry.workflow_grant')
+        OR wp.repository_id::text = registry.context_text('registry.workflow_repo'))) INTO hit;
+        PERFORM set_config('registry.workflow_scope_busy', '', true);
+        RETURN hit;
+      END
 
   - schema: registry
     name: context_uuid
