@@ -18,6 +18,7 @@ COPY --from=build /out/osprey-registry-hosted /usr/local/bin/osprey-registry-hos
 COPY --from=build /workspace/target/osprey-registry-scan /usr/local/bin/osprey-registry-scan
 COPY --from=build /workspace/target/osprey-registry-collect /usr/local/bin/osprey-registry-collect
 COPY --from=build /workspace/scripts/packages/registry-scan-once.sh /usr/local/bin/registry-scan-once
+COPY --from=build /workspace/src/manager/api/trust/sigstore /etc/osprey-registry/trust/sigstore
 RUN ln -s registry-scan-once /usr/local/bin/registry-collect-once
 WORKDIR /tmp
 USER 65532:65532

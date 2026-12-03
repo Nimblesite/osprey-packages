@@ -149,5 +149,41 @@ for name in good issuer signer repoid ref digest trigger expired foreign; do
   hex "$ca/leaf.der" > "$out/leaf-$name.hex"
 done
 hex "$out/payload.good.sig" > "$out/payload.good.sig.hex"
+
+# Rekor fixture keys and complete Sigstore v0.3 bundles for Rekor SET + hashedrekord tests.
+openssl ecparam -name prime256v1 -genkey -noout -out "$out/rekor.key"
+openssl pkey -in "$out/rekor.key" -pubout -out "$out/rekor.pub.pem"
+openssl pkey -pubin -in "$out/rekor.pub.pem" -outform DER | openssl dgst -sha256 -binary | od -An -tx1 -v | tr -d ' \n' > "$out/rekor.logid"
+openssl ecparam -name prime256v1 -genkey -noout -out "$out/foreign-rekor.key"
+openssl pkey -in "$out/foreign-rekor.key" -pubout -out "$out/foreign-rekor.pub.pem"
+
+make_bundle() {
+  local name=$1 leaf_name=$2 rekor_key=$3 log_id_hex=$4 int_time=$5 data_file=$6 sig_file=$7
+  local leaf_b64 sig_b64 leaf_pem_b64 data_hash body_json body_b64 set_json set_sig_b64 log_id_b64 digest_b64
+  leaf_b64=$(openssl x509 -in "$out/leaf-$leaf_name.pem" -outform DER | openssl base64 -A)
+  leaf_pem_b64=$(openssl base64 -A -in "$out/leaf-$leaf_name.pem")
+  sig_b64=$(openssl base64 -A -in "$sig_file")
+  data_hash=$(openssl dgst -sha256 -binary "$data_file" | od -An -tx1 -v | tr -d ' \n')
+  digest_b64=$(openssl dgst -sha256 -binary "$data_file" | openssl base64 -A)
+  log_id_b64=$(printf '%s' "$log_id_hex" | xxd -r -p | openssl base64 -A)
+  body_json=$(printf '{"apiVersion":"0.0.1","kind":"hashedrekord","spec":{"data":{"hash":{"algorithm":"sha256","value":"%s"}},"signature":{"content":"%s","publicKey":{"content":"%s"}}}}' "$data_hash" "$sig_b64" "$leaf_pem_b64")
+  body_b64=$(printf '%s' "$body_json" | openssl base64 -A)
+  set_json=$(printf '{"body":"%s","integratedTime":%s,"logID":"%s","logIndex":42}' "$body_b64" "$int_time" "$log_id_hex")
+  printf '%s' "$set_json" > "$ca/set.json"
+  openssl dgst -sha256 -sign "$rekor_key" -out "$ca/set.sig" "$ca/set.json"
+  set_sig_b64=$(openssl base64 -A -in "$ca/set.sig")
+  printf '{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json","verificationMaterial":{"certificate":{"rawBytes":"%s"},"tlogEntries":[{"logIndex":"42","logId":{"keyId":"%s"},"kindVersion":{"kind":"hashedrekord","version":"0.0.1"},"integratedTime":"%s","inclusionPromise":{"signedEntryTimestamp":"%s"},"canonicalizedBody":"%s"}]},"messageSignature":{"messageDigest":{"algorithm":"SHA2_256","digest":"%s"},"signature":"%s"}}\n' \
+    "$leaf_b64" "$log_id_b64" "$int_time" "$set_sig_b64" "$body_b64" "$digest_b64" "$sig_b64" > "$out/bundle-$name.json"
+}
+
+rekor_id=$(cat "$out/rekor.logid")
+foreign_id=$(openssl pkey -pubin -in "$out/foreign-rekor.pub.pem" -outform DER | openssl dgst -sha256 -binary | od -An -tx1 -v | tr -d ' \n')
+make_bundle good good "$out/rekor.key" "$rekor_id" 1796083260 "$out/payload.bin" "$out/payload.good.sig"
+make_bundle expired-time good "$out/rekor.key" "$rekor_id" 1796083900 "$out/payload.bin" "$out/payload.good.sig"
+make_bundle foreign-rekor good "$out/foreign-rekor.key" "$rekor_id" 1796083260 "$out/payload.bin" "$out/payload.good.sig"
+make_bundle wrong-logid good "$out/foreign-rekor.key" "$foreign_id" 1796083260 "$out/payload.bin" "$out/payload.good.sig"
+make_bundle wrong-hash good "$out/rekor.key" "$rekor_id" 1796083260 "$out/payload.tampered.bin" "$out/payload.good.sig"
+make_bundle foreign-leaf foreign "$out/rekor.key" "$rekor_id" 1796083260 "$out/payload.bin" "$out/payload.good.sig"
+
 rm -rf -- "$ca"
 printf 'fixture ok\n'
