@@ -212,7 +212,34 @@ need .github/workflows/pages.yml 'run: test "$GITHUB_REF" = refs/heads/main'
 need .github/workflows/pages.yml 'needs: main-only'
 need .github/workflows/pages.yml 'run: test "$GITHUB_SHA" = "$EXPECTED_SHA"'
 need .github/workflows/pages.yml 'branches: [main]'
-need .github/workflows/pages.yml 'needs: database'
+need .github/workflows/pages.yml 'needs: [image, database]'
 need src/manager/ops/terraform/identity.tf "assertion.ref == 'refs/heads/main'"
 need src/manager/ops/deploy.sh '--ref main'
 echo "deploys run from main only: 11 deploy.sh steps refused, 5 guards present"
+
+# [PACKAGE-HOSTED-RELEASE] No deployment can reach an external mutation until
+# the same workflow run executes the full CI against its own merged revision.
+ruby -ryaml - "$root" <<'RUBY'
+root = ARGV.fetch(0)
+deploy = YAML.safe_load_file("#{root}/.github/workflows/pages.yml").fetch("jobs")
+ci = YAML.safe_load_file("#{root}/.github/workflows/ci.yml", aliases: true)
+triggers = ci.fetch(true) { ci.fetch("on") }
+abort "CI must expose workflow_call" unless triggers.key?("workflow_call")
+audit = deploy.fetch("audit")
+abort "Expected same-SHA reusable CI" unless audit.fetch("uses") == "./.github/workflows/ci.yml" &&
+  audit.fetch("needs") == "main-only" && audit.keys.sort == %w[name needs uses]
+image = deploy.fetch("image")
+abort "Expected an immutable image receipt before migration" unless deploy.fetch("database")["needs"] == "image" &&
+  image.fetch("outputs")["reviewed_image"] == '${{ steps.push.outputs.image }}'
+api = deploy.fetch("api")
+rollout = api.fetch("steps").find { |step| step["id"] == "rollout" }
+abort "Rollout must wait for migration and use the reviewed image" unless api.fetch("needs").sort == %w[database image] &&
+  rollout.fetch("env")["REVIEWED_IMAGE"] == '${{ needs.image.outputs.reviewed_image }}'
+abort "Pages deployment must wait for the API" unless deploy.fetch("deploy").fetch("needs").include?("api")
+depends_on_audit = lambda do |job|
+  job == "audit" || Array(deploy.fetch(job)["needs"]).any? { |parent| depends_on_audit.call(parent) }
+end
+%w[build deploy verify image database api].each do |job|
+  abort "#{job} can proceed without a successful CI audit" if deploy.fetch(job).key?("if") || !depends_on_audit.call(job)
+end
+RUBY

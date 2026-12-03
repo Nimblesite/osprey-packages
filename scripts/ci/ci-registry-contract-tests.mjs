@@ -233,3 +233,24 @@ function withRegistryFixture(body) {
     })
   })
 }
+
+test('deploy verifies the live catalog after Cloud Run rolls [PACKAGE-HOSTED-RELEASE]', () => {
+  const deploy = readFileSync('.github/workflows/pages.yml', 'utf8')
+  const probe = deploy.match(/id: catalog-smoke\n        run: \|\n((?: {10}[^\n]+\n)+)/)?.[1]
+  assert.ok(probe, 'the deploy workflow must probe the public catalog')
+  assert.ok(deploy.indexOf('id: catalog-smoke') > deploy.indexOf('run: scripts/packages/roll-registry-image.sh'))
+  const curl = `curl() {
+    [[ "$*" == *"--fail"* && "$*" == *"https://packages-api.ospreylang.dev/v1/packages"* &&
+       "$*" == *"Cookie: registry-deploy-probe=1"* ]] || return 90
+    printf '%s' "$FIXTURE_REPLY"
+    return "$FIXTURE_EXIT"
+  }`
+  const check = (body, status = 0) => spawnSync('bash', ['-euo', 'pipefail', '-c', curl + '\n' + probe], {
+    env: { ...process.env, FIXTURE_REPLY: body, FIXTURE_EXIT: String(status) }
+  }).status
+  assert.equal(check('{"packages":[]}'), 0)
+  for (const body of ['{"code":"registry.not-ready"}', '[]', '{"packages":null}', '<html>', '{"packages":[]} {}']) {
+    assert.notEqual(check(body), 0, body)
+  }
+  assert.notEqual(check('{"packages":[]}', 22), 0, 'HTTP failure must fail the step even with a valid body')
+})

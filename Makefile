@@ -6,10 +6,14 @@ OSPREY = $(abspath $(BIN))
 TOOLCHAIN = target/osprey/.release
 MKDIR = mkdir -p
 
-.PHONY: help _toolchain build ci
+.PHONY: help _toolchain build ci audit
 ## help: List this repository's targets.
 help:
 	@grep -h -E '^## ' Makefile | sed 's/^## //'
+
+## audit: Audit the locked browser harness dependencies against the npm advisory registry.
+audit:
+	npm audit --package-lock-only --prefix scripts --audit-level low
 
 # _toolchain: Lay the released Osprey toolchain pinned in scripts/osprey-toolchain.sh into target/osprey.
 _toolchain: $(TOOLCHAIN)
@@ -137,6 +141,7 @@ _test_cli:
 	$(MAKE) _package-hashing
 _test_api:
 	$(if $(REGISTRY_COVERAGE),mkdir -p $(REGISTRY_COVERAGE))
+	scripts/packages/sigstore-fixture.sh target/sigstore-fixture >/dev/null
 	$(OSPREY) test src/manager/api/tests --memory=$(API_MEMORY) $(call registry_coverage,api-tests)
 _test_web:
 	$(if $(REGISTRY_COVERAGE),mkdir -p $(REGISTRY_COVERAGE))

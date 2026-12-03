@@ -64,11 +64,9 @@ def assert_manifest_kept(test, directory, content, message):
 
 
 def interrupt_add(directory, port, relocking, dependency="@demo/one"):
-    with subprocess.Popen([client()], cwd=directory, stdin=subprocess.PIPE,
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as child:
+    with subprocess.Popen([client(), "--json", "add", dependency, "--registry", f"http://127.0.0.1:{port}", "--project", "."],
+                          cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as child:
         try:
-            child.stdin.write(f"--json add {dependency} --registry http://127.0.0.1:{port} --project .\n")
-            child.stdin.flush()
             if not relocking.wait(15):
                 raise AssertionError("Add did not reach its relock request")
         finally:
@@ -79,7 +77,7 @@ def interrupt_add(directory, port, relocking, dependency="@demo/one"):
 class PackageInterruptionTests(unittest.TestCase):
     def test_interruption_during_relock_preserves_manifest(self):
         for content in [MANIFEST, "# Existing project — keep exact bytes\r\n" + MANIFEST.replace("\n", "\r\n")]:
-            with self.subTest(manifest=content), tempfile.TemporaryDirectory(prefix="osprey-interruption-") as path:
+            with self.subTest(manifest=content), tempfile.TemporaryDirectory(prefix="osprey interruption ") as path:
                 directory = Path(path)
                 prepare(directory, content)
                 with registry() as (port, relocking):
@@ -87,7 +85,7 @@ class PackageInterruptionTests(unittest.TestCase):
                 assert_manifest_kept(self, directory, content, "Interrupted Add must not leave a dependency without a lock")
 
     def test_interrupted_unpublished_local_add_preserves_manifest(self):
-        with tempfile.TemporaryDirectory(prefix="osprey-local-interruption-") as path:
+        with tempfile.TemporaryDirectory(prefix="osprey local interruption ") as path:
             directory = Path(path)
             prepare(directory)
             local = directory / "local"

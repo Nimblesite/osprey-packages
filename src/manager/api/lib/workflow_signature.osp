@@ -1,0 +1,63 @@
+namespace registry_api;
+import registry::Dsse
+import registry_host::Host
+
+/// The cryptographic half of a workflow signature [PACKAGE-HOSTED-PUBLISH-CI-SIGNATURE]: the Fulcio leaf
+/// chains to the pinned roots at the logged time, and its key signed the exact intent bytes. The claims
+/// half is `WorkflowClaims`; the Rekor half is checked before either is believed.
+module WorkflowSignature {
+    export let chainRefused = "ci.certificate"
+    export let signatureRefused = "ci.signature"
+    export let rekorRefused = "ci.rekor-set"
+    let verifierFailed = "ci.verifier"
+    /// Pinned public-good Rekor v1 log ID (SHA-256 of SPKI DER of `rekor.pub.pem`).
+    export let publicRekorLogId = "c0d23d6ad406973f9559f3ba2d1ca01f84147d8ffc5b8445c224f98b9591801d"
+
+    /// Pinned trust: the Fulcio root, intermediate and Rekor public key PEM files plus Rekor log ID.
+    export type Trust = { root: string, intermediate: string, rekorKey: string, rekorLogId: string }
+
+    export fn productionTrust(dir) = Trust {
+        root: "${dir}/fulcio-root.pem",
+        intermediate: "${dir}/fulcio-intermediate.pem",
+        rekorKey: "${dir}/rekor.pub.pem",
+        rekorLogId: publicRekorLogId
+    }
+
+    fn put(file, bytes) = "printf '%s' " + Host::shellWord(Dsse::base64(bytes)) + " | openssl base64 -d -A > \"$dir/${file}\""
+
+    fn setup() = "umask 077; dir=$(mktemp -d /tmp/osprey-registry-ci.XXXXXXXX) || exit 1; trap 'rm -rf -- \"$dir\"' EXIT; "
+
+    /// The leaf chains to `trust` at unix second `at`: the certificate was valid when the log saw the signature.
+    fn chainScript(trust: Trust, leaf, at) = setup() + put("leaf.der", leaf) +
+    " && openssl x509 -inform DER -in \"$dir/leaf.der\" -out \"$dir/leaf.pem\" && openssl verify -attime ${toString(at)} -trusted " +
+    Host::shellWord(trust.root) + " -untrusted " + Host::shellWord(trust.intermediate) + " \"$dir/leaf.pem\" >/dev/null"
+
+    fn verifyDigest(key, sig, message) = put("sig", sig) + " && " + put("msg", message) +
+    " && openssl dgst -sha256 -verify " + key + " -signature \"$dir/sig\" \"$dir/msg\" >/dev/null"
+
+    /// The leaf's key signed `message` (ECDSA P-256, SHA-256, DER signature).
+    fn signatureScript(leaf, sig, message) = setup() + put("leaf.der", leaf) +
+    " && openssl x509 -inform DER -in \"$dir/leaf.der\" -pubkey -noout > \"$dir/pub\" && " + verifyDigest("\"$dir/pub\"", sig, message)
+
+    /// Rekor's pinned key signed the canonical SET payload (ECDSA P-256, SHA-256, DER signature).
+    fn setScript(trust: Trust, sig, payload) = setup() + verifyDigest(Host::shellWord(trust.rekorKey), sig, payload)
+
+    fn quiet(_pid, _stream, _text) = {}
+
+    fn run(source, refused) = match spawnProcess("sh -c " + Host::shellWord(source), quiet) {
+        Error => Error { message: verifierFailed }
+        Success { value } => {
+            let status = awaitProcess(value)
+            let _released = cleanupProcess(value)
+            if status == 0 { Success { value: true } } else { Error { message: refused } }
+        }
+    }
+
+    /// Rekor's pinned public key signed the canonical SET payload.
+    export fn verifySet(trust: Trust, setPayload, setSig) = if length(setPayload) == 0 || length(setSig) == 0 || trust.rekorKey == "" { Error { message: rekorRefused } }
+    else { run(setScript(trust, setSig, setPayload), rekorRefused) }
+
+    /// The leaf certificate `leaf` (DER bytes) chained to `trust` at `at` and signed `message` with `sig` (DER bytes).
+    export fn verify(trust: Trust, leaf, at, sig, message) = if at <= 0 || length(leaf) == 0 || length(sig) == 0 { Error { message: signatureRefused } }
+    else { andThen(run(chainScript(trust, leaf, at), chainRefused), fn(_chained) => run(signatureScript(leaf, sig, message), signatureRefused)) }
+}

@@ -1,0 +1,90 @@
+namespace registry;
+
+/// A strict DER reader, just enough to read a Fulcio certificate's extensions
+/// [PACKAGE-HOSTED-PUBLISH-CI-SIGNATURE]. Definite minimal lengths only; every
+/// node must end inside its parent, and a certificate must end exactly at its last byte.
+module Der {
+    export let malformed = "der.malformed"
+    export let missing = "der.missing-extension"
+
+    /// One TLV: its tag, where its content starts and how many content bytes it holds.
+    export type Node = { tag: int, start: int, size: int }
+
+    /// One certificate extension: its OID's content bytes as lowercase hex and its value's content bytes.
+    export type Extension = { oid: string, value: List<int> }
+
+    fn byteAt(bytes, i) = listGet(bytes, i) ?: -1
+
+    fn bad() = Error { message: malformed }
+
+    fn longLength(bytes, at, count) = fold(range(0, count), 0, fn(n, k) => n * 256 + byteAt(bytes, at + k))
+
+    fn longForm(size, count) = if size < 128 { bad() } else { Success { value: { size: size, header: 2 + count } } }
+
+    /// The content size and header width of the TLV at `at`: short form below 128, else 1-3 minimal length bytes.
+    fn lengthAt(bytes, at) = {
+        let first = byteAt(bytes, at + 1)
+        let count = first - 128
+        if first >= 0 && first < 128 { Success { value: { size: first, header: 2 } } }
+        else if count < 1 || count > 3 || byteAt(bytes, at + 2) <= 0 { bad() }
+        else { longForm(longLength(bytes, at + 2, count), count) }
+    }
+
+    /// The node at `at`, which must end at or before `end`.
+    export fn nodeAt(bytes, at, end) = {
+        let tag = byteAt(bytes, at)
+        if tag < 0 || at >= end { bad() }
+        else { andThen(lengthAt(bytes, at), fn(l) =>
+                if at + l.header + l.size > end { bad() } else { Success { value: Node { tag: tag, start: at + l.header, size: l.size } } }) }
+    }
+
+    fn endOf(n: Node) = n.start + n.size
+
+    fn walk(bytes, at, end, acc) = if at == end { Success { value: acc } }
+    else { andThen(nodeAt(bytes, at, end), fn(n) => walk(bytes, endOf(n), end, listAppend(acc, n))) }
+
+    /// The children of a constructed node, in order, exactly filling it.
+    export fn children(bytes, parent: Node) = walk(bytes, parent.start, endOf(parent), [])
+
+    fn tagged(nodes, tag) = match listGet(filterList(nodes, fn(n: Node) => n.tag == tag), 0) {
+        Success { value } => Success { value: value }
+        Error => bad()
+    }
+
+    fn content(bytes, n: Node) = Bytes::slice(bytes, n.start, n.size)
+
+    fn extensionOf(bytes, n) = andThen(children(bytes, n), fn(parts) => {
+            let oid = listGet(parts, 0) ?: Node { tag: -1, start: 0, size: 0 }
+            let value = listGet(parts, length(parts) - 1) ?: Node { tag: -1, start: 0, size: 0 }
+            if n.tag != 48 || oid.tag != 6 || value.tag != 4 || length(parts) < 2 || length(parts) > 3 { bad() }
+            else { Success { value: Extension { oid: Bytes::hex(content(bytes, oid)), value: content(bytes, value) } } }
+    })
+
+    fn collect(bytes, nodes) = foldList(nodes, Success { value: [] }, fn(acc, n) =>
+        andThen(acc, fn(list) => andThen(extensionOf(bytes, n), fn(e) => Success { value: listAppend(list, e) })))
+
+    /// The certificate's `tbsCertificate` node: the first child of the outer SEQUENCE, which must span all of `der`.
+    fn tbsOf(der) = andThen(nodeAt(der, 0, length(der)), fn(cert) =>
+        if cert.tag != 48 || endOf(cert) != length(der) { bad() }
+        else { andThen(children(der, cert), fn(parts) => tagged(parts, 48)) })
+
+    /// Every extension of the X.509 certificate `der`, in order.
+    export fn extensions(der) = andThen(tbsOf(der), fn(tbs) => andThen(children(der, tbs), fn(fields) =>
+            andThen(tagged(fields, 163), fn(wrapper) => andThen(children(der, wrapper), fn(inner) =>
+                    andThen(tagged(inner, 48), fn(list) => andThen(children(der, list), fn(nodes) => collect(der, nodes)))))))
+
+    /// The ASCII text of a UTF8String whose DER is `value`.
+    export fn utf8Text(value) = andThen(nodeAt(value, 0, length(value)), fn(n) => {
+            let text = Bytes::ascii(content(value, n))
+            if n.tag != 12 || endOf(n) != length(value) || text == "" { bad() } else { Success { value: text } }
+    })
+
+    /// The text of the one extension whose OID content is `oidHex`; absent or repeated is refused.
+    export fn textExtension(der, oidHex) = andThen(extensions(der), fn(all) => {
+            let found = filterList(all, fn(e: Extension) => e.oid == oidHex)
+            match listGet(found, 0) {
+                Success { value } => if length(found) == 1 { utf8Text(value.value) } else { bad() }
+                Error => Error { message: missing }
+            }
+    })
+}

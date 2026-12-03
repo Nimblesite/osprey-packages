@@ -1,0 +1,129 @@
+namespace registry_api;
+import registry::Bytes
+import registry::Canonical
+import registry::Checked
+import registry::Dsse
+import registry::Json
+import registry::JsonRead
+import registry::Sha256
+
+/// Verifies a Sigstore bundle (`cosign sign-blob --yes --bundle`) over an intent's DSSE PAE
+/// [PACKAGE-HOSTED-PUBLISH-CI-SIGNATURE]: pinned Rekor SET, hashedrekord body matching the exact
+/// PAE digest, signature and leaf cert, Fulcio chain at `integratedTime`, leaf signature over PAE,
+/// and all Fulcio workflow claims against the package's workflow grant.
+module WorkflowBundle {
+    export let bundleRefused = "ci.bundle"
+    export let rekorMissing = "ci.rekor-missing"
+    export let rekorKeyRefused = "ci.rekor-key"
+    export let rekorBodyRefused = "ci.rekor-body"
+    export let intentPayloadType = "application/vnd.osprey.release-intent+json"
+    let maxBundleBytes = 65536
+    let integratedTimeKey = "integratedTime"
+    let mediaTypes = [
+        "application/vnd.dev.sigstore.bundle.v0.3+json",
+        "application/vnd.dev.sigstore.bundle.v0.2+json",
+        "application/vnd.dev.sigstore.bundle.v0.1+json"
+    ]
+
+    export type Verified = { ref: string, integratedTime: int, logIndex: int }
+
+    type Entry = { body: string, logId: string, logIndex: int, integratedTime: int, setSig: List<int> }
+
+    /// The exact DSSE PAE bytes a workflow signs for canonical JSON `intentJson`.
+    export fn intentPae(intentJson) = Dsse::pae(intentPayloadType, Bytes::ofString(intentJson))
+
+    fn b64(text, code) = if text == "" { Error { message: code } } else { Checked::mapError(Dsse::decodeBase64(text), fn(_r) => code) }
+
+    fn uintOf(value, code) = match value {
+        Json::Num { value } => if value >= 0 { Success { value: value } } else { Error { message: code } }
+        Json::Str { text } => parseUint(text, code)
+        _ => Error { message: code }
+    }
+
+    fn parseUint(text, code) = if byteLength(text) == 0 || byteLength(text) > 18 || !Bytes::everyByte(text, Bytes::isDigit) {
+        Error { message: code }
+    } else {
+        Success { value: fold(range(0, byteLength(text)), 0, fn(acc, i) => acc * 10 + ((byteAt(text, i) ?: 48) - 48)) }
+    }
+
+    fn leafBase64(vm) = {
+        let v3 = JsonRead::text(JsonRead::at(vm, "certificate/rawBytes"))
+        if v3 != "" { v3 } else { JsonRead::text(JsonRead::at(listGet(JsonRead::items(JsonRead::at(vm, "x509CertificateChain/certificates")), 0) ?: Json::Null, "rawBytes")) }
+    }
+
+    fn entryOf(vm) = match listGet(JsonRead::items(JsonRead::field(vm, "tlogEntries")), 0) {
+        Error => Error { message: rekorMissing }
+        Success { value } => parseEntry(value)
+    }
+
+    fn parseEntry(e) = {
+        let body = JsonRead::textOf(e, "canonicalizedBody")
+        use keyBytes <- andThen(b64(JsonRead::text(JsonRead::at(e, "logId/keyId")), rekorMissing))
+        use setSig <- andThen(b64(JsonRead::text(JsonRead::at(e, "inclusionPromise/signedEntryTimestamp")), rekorMissing))
+        use at <- andThen(uintOf(JsonRead::field(e, integratedTimeKey), rekorMissing))
+        use idx <- andThen(uintOf(JsonRead::field(e, "logIndex"), rekorMissing))
+        if body == "" || at <= 0 { Error { message: rekorMissing } }
+        else { Success { value: Entry { body: body, logId: Bytes::hex(keyBytes), logIndex: idx, integratedTime: at, setSig: setSig } } }
+    }
+
+    fn setPayload(entry: Entry) = {
+        let content = [Json::strMember("body", entry.body), Json::strMember("logID", entry.logId)]
+        let numbers = mapList([integratedTimeKey, "logIndex"], fn(key) =>
+            Json::member(key, Json::num(if key == integratedTimeKey { entry.integratedTime } else { entry.logIndex })))
+        Canonical::serialize(Json::obj(listConcat(content, numbers)))
+    }
+
+    fn stripPem(pem) = {
+        let noBegin = replace(pem, "-----BEGIN CERTIFICATE-----", "") ?: pem
+        let noEnd = replace(noBegin, "-----END CERTIFICATE-----", "") ?: noBegin
+        let noCr = replace(noEnd, "\r", "") ?: noEnd
+        replace(noCr, "\n", "") ?: noCr
+    }
+
+    fn pemMatchesLeaf(pubContent, leaf) = match b64(pubContent, rekorBodyRefused) {
+        Error { message } => Error { message: message }
+        Success { value } => andThen(b64(stripPem(Bytes::ascii(value)), rekorBodyRefused), fn(der) =>
+            if structuralEquals(der, leaf) { Success { value: true } } else { Error { message: rekorBodyRefused } })
+    }
+
+    fn checkRekorBody(entry: Entry, sigB64, leaf, paeBytes) = {
+        use raw <- andThen(b64(entry.body, rekorBodyRefused))
+        use doc <- andThen(JsonRead::parsed(Bytes::ascii(raw), rekorBodyRefused))
+        let expectedHash = Bytes::hex(Sha256::digest(paeBytes))
+        let expected = [Json::strMember("kind", "hashedrekord"), Json::strMember("apiVersion", "0.0.1"),
+            Json::strMember("spec/data/hash/algorithm", "sha256"), Json::strMember("spec/data/hash/value", expectedHash),
+            Json::strMember("spec/signature/content", sigB64)]
+        let ok = foldList(expected, true, fn(matches, field) => matches && structuralEquals(JsonRead::at(doc, field.key), field.value))
+        if !ok { Error { message: rekorBodyRefused } }
+        else { pemMatchesLeaf(JsonRead::text(JsonRead::at(doc, "spec/signature/publicKey/content")), leaf) }
+    }
+
+    fn verifyRekor(trust, entry, sigB64, leaf, paeBytes) =
+    if !Bytes::equalToken(entry.logId, trust.rekorLogId) { Error { message: rekorKeyRefused } }
+    else { verifyRekorSet(trust, entry, sigB64, leaf, paeBytes) }
+
+    fn verifyRekorSet(trust, entry, sigB64, leaf, paeBytes) = {
+        use payload <- andThen(Checked::mapError(setPayload(entry), fn(_r) => rekorBodyRefused))
+        use _set <- andThen(WorkflowSignature::verifySet(trust, Bytes::ofString(payload), entry.setSig))
+        checkRekorBody(entry, sigB64, leaf, paeBytes)
+    }
+
+    fn verifyDoc(trust, grant, commit, paeBytes, doc) =
+    if !listContains(mediaTypes, JsonRead::textOf(doc, "mediaType")) { Error { message: bundleRefused } }
+    else { verifyParts(trust, grant, commit, paeBytes, JsonRead::field(doc, "verificationMaterial"), JsonRead::text(JsonRead::at(doc, "messageSignature/signature"))) }
+
+    fn verifyParts(trust, grant, commit, paeBytes, vm, sigB64) = {
+        use leaf <- andThen(b64(leafBase64(vm), bundleRefused))
+        use sig <- andThen(b64(sigB64, bundleRefused))
+        use entry <- andThen(entryOf(vm))
+        use _rekor <- andThen(verifyRekor(trust, entry, sigB64, leaf, paeBytes))
+        use _sig <- andThen(WorkflowSignature::verify(trust, leaf, entry.integratedTime, sig, paeBytes))
+        use ref <- andThen(WorkflowClaims::check(leaf, grant, commit))
+        Success { value: Verified { ref: ref, integratedTime: entry.integratedTime, logIndex: entry.logIndex } }
+    }
+
+    /// Full Sigstore bundle verification: Rekor SET + hashedrekord body + Fulcio chain at `integratedTime` + PAE signature + Fulcio claims.
+    export fn verify(trust: WorkflowSignature::Trust, grant: WorkflowClaims::Grant, commit, paeBytes, bundleJson) =
+    if byteLength(bundleJson) == 0 || byteLength(bundleJson) > maxBundleBytes { Error { message: bundleRefused } }
+    else { andThen(JsonRead::parsed(bundleJson, bundleRefused), fn(doc) => verifyDoc(trust, grant, commit, paeBytes, doc)) }
+}

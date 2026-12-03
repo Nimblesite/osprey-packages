@@ -14,6 +14,9 @@ const invitation = '88888888-8888-4888-8888-888888888888';
 const commit = '0123456789abcdef0123456789abcdef01234567';
 const installUrl = 'https://github.com/apps/osprey-packages/installations/new';
 const intent = '99999999-9999-4999-8999-999999999999';
+const flashPkg = '77777777-7777-4777-8777-777777777777';
+const fsPkg = '88888888-8888-4888-8888-888888888888';
+const refusedPkg = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const scope = `/v1/organizations/${org}/packages/${pkg}`;
 const packagePath = '/packages/@acme/net';
 
@@ -59,8 +62,8 @@ function controlReply(state, call) {
   if (path === '/v1/packages' && method === 'GET') return [200, publicCatalog()];
   if (path === `/v1/organizations/${org}` && method === 'GET') return [200, {members:state.members}];
   if (path === `${scope}/permissions` && method === 'GET') return [200, {permissions:state.grants, members:state.members}];
-  if (path === `${scope}/repository-candidates`) return [200, {installUrl, repositories:[{id:'4242', fullName:'acme/net', defaultBranch:'main', private:false}]}];
-  if (path === `${scope}/repository-candidates/4242/branches`) return [200, {defaultBranch:'main', branches:['develop', 'main']}];
+  if (/^\/v1\/organizations\/[0-9a-f-]+\/packages\/[0-9a-f-]+\/repository-candidates$/.test(path)) return [200, {installUrl, repositories:[{id:'4242', fullName:'acme/net', defaultBranch:'main', private:false}]}];
+  if (/\/repository-candidates\/4242\/branches$/.test(path)) return [200, {defaultBranch:'main', branches:['develop', 'main']}];
   if (path === `${scope}/source-resolutions?ref=branch:main`) return [200, sourceResolution()];
   if (path === `${scope}/manifest-preview`) return [200, {commit, name:'@acme/web', license:'MIT', summary:'Network <tools>', keywords:['http', 'web'],
     problem:'osprey.toml names @acme/web, not @acme/net, so a release would be refused.'}];
@@ -83,8 +86,11 @@ function organizationReply(state, call) {
 }
 
 function packageReply(state, call) {
-  if (call.method === 'POST' && call.path === `/v1/packages/${pkg}/repository`) {
-    Object.assign(state.packages[0], {bound:true, ...JSON.parse(call.body)});
+  const bind = call.method === 'POST' && /^\/v1\/packages\/([0-9a-f-]+)\/repository$/.exec(call.path);
+  if (bind) {
+    // GitHub refuses the bind of a package whose repository this person does not administer.
+    if (bind[1] === refusedPkg) return [409, {code:'repository.admin-required', status:409}];
+    Object.assign(state.packages.find(item => item.id === bind[1]), {bound:true, ...JSON.parse(call.body)});
     return [201, {}];
   }
   if (call.method === 'POST' && call.path === `/v1/packages/${pkg}/releases`) return [201, {id:intent}];
@@ -271,6 +277,34 @@ async function outsideBranch(page, state, website) {
   lastCall(state, 'GET', `${scope}/source-resolutions?ref=tag:v1.0.0`);
 }
 
+// Link every unlinked package: one repository, branch and folder pattern, one ordinary bind per package.
+async function linkEvery(page, state, website) {
+  const unlinked = (id, name) => ({id, key:`@acme/${name}`, organizationId:org, epoch:1, nextOrdinal:1, bound:false, repositoryId:null, branch:null, subdirectory:null});
+  state.packages.push(unlinked(flashPkg, 'flash-attn'), unlinked(fsPkg, 'fs'), unlinked(refusedPkg, 'web'));
+  await open(page, website, '/packages/mine/', 'Your packages');
+  await followTo(page, 'link', 'Link 3 packages with no repository yet', website + '/packages/mine/?link=all');
+  await page.getByRole('heading', {name:'Link every unlinked package', exact:true}).waitFor();
+  await page.getByLabel('Repository', {exact:true}).selectOption({label:'acme/net'});
+  await page.getByLabel('Release branch', {exact:true}).waitFor();
+  assert.equal(await page.getByLabel('Release branch', {exact:true}).inputValue(), 'main', 'default branch preselected');
+  await checkControls(page);
+  await fill(page, 'Folder pattern', 'src/osprey/packages/{name_}');
+  const before = state.calls.length;
+  await page.getByRole('button', {name:'Link 3 packages', exact:true}).click();
+  await page.getByText('Done. Reload to release the linked packages.').waitFor();
+  assert.deepEqual(await page.locator('#link-results li').allTextContents(), ['@acme/flash-attn: Linked.', '@acme/fs: Linked.',
+    '@acme/web: Only an admin of that GitHub repository can link it.']);
+  const binds = state.calls.slice(before).filter(call => call.method === 'POST');
+  assert.deepEqual(binds.map(call => call.path), [flashPkg, fsPkg, refusedPkg].map(id => `/v1/packages/${id}/repository`), 'one bind per unlinked package, never the linked one');
+  assert.deepEqual(binds.map(call => JSON.parse(call.body).subdirectory), ['src/osprey/packages/flash_attn', 'src/osprey/packages/fs', 'src/osprey/packages/web']);
+  assert.ok(binds.every(call => call.csrf === csrfToken && JSON.parse(call.body).branch === 'main' && JSON.parse(call.body).repositoryId === '4242'));
+  await open(page, website, '/packages/mine/', 'Your packages');
+  await page.getByRole('link', {name:'Link 1 package with no repository yet', exact:true}).waitFor();
+  assert.equal(await page.locator('nav[aria-label="@acme/fs actions"]').getByRole('link', {name:'Release'}).count(), 1, 'a linked package can release');
+  assert.equal(await page.locator('nav[aria-label="@acme/web actions"]').getByRole('link', {name:'Release'}).count(), 0, 'the refused one stays unlinked');
+  state.packages.splice(1);
+}
+
 async function publisherSwitcher(page, state, website) {
   state.organizations.push({id:otherOrg, handle:'atlas', name:'Atlas'});
   await open(page, website, '/publishers/mine/', '@atlas');
@@ -430,6 +464,7 @@ const checkHostedRelease = browser => withHostedPage(browser, async ({page, webs
   await releaseLatest(page, state, website);
   await manifestPreview(page, state, website);
   await outsideBranch(page, state, website);
+  await linkEvery(page, state, website);
   await publisherSwitcher(page, state, website);
   await publisherControls(page, state, website);
   await memberControls(page, state);

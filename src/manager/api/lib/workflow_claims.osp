@@ -1,0 +1,44 @@
+namespace registry_api;
+import registry::Der
+
+/// The Fulcio certificate of a workflow signature must name exactly the granted workflow, ref, repository
+/// and commit [PACKAGE-HOSTED-PUBLISH-CI-SIGNATURE] [PACKAGE-HOSTED-PUBLISH-CI-GRANT]. The certificate
+/// chain, validity and signature are checked separately; this reads only its claims.
+module WorkflowClaims {
+    export let githubIssuer = "https://token.actions.githubusercontent.com"
+    /// Fulcio's `1.3.6.1.4.1.57264.1` arc, as OID content hex; one byte names each claim.
+    let arc = "2b0601040183bf3001"
+    export let issuerClaim = "08"
+    export let signerClaim = "09"
+    export let digestClaim = "0d"
+    export let refClaim = "0e"
+    export let repositoryClaim = "0f"
+    export let triggerClaim = "14"
+    /// Only these events may release; pull requests and anything unlisted are refused.
+    export let triggers = ["push", "workflow_dispatch", "release"]
+
+    /// What one workflow grant allows: the repository's stable ID and current `owner/name`, the workflow
+    /// file path, and one exact ref or a `refs/tags/<prefix>*` pattern.
+    export type Grant = { repositoryId: string, fullName: string, workflowPath: string, ref: string }
+
+    fn claim(der, id) = Der::textExtension(der, arc + id)
+
+    /// A ref the grant admits: an equal `refs/` name, or a longer ref under its tag prefix when the grant ends in `*`.
+    export fn refAllowed(granted, ref) = if endsWith(granted, "*") { underPrefix(take(granted, byteLength(granted) - 1), ref) } else { ref == granted && startsWith(ref, "refs/") }
+
+    fn underPrefix(prefix, ref) = startsWith(prefix, "refs/tags/") && startsWith(ref, prefix) && byteLength(ref) > byteLength(prefix)
+
+    fn expect(der, id, ok, code) = andThen(claim(der, id), fn(value) => if ok(value) { Success { value: value } } else { Error { message: code } })
+
+    fn signer(grant: Grant, ref) = "https://github.com/${grant.fullName}/${grant.workflowPath}@${ref}"
+
+    fn identity(der, grant, ref) = andThen(expect(der, issuerClaim, fn(v) => v == githubIssuer, "ci.issuer"), fn(_i) =>
+        andThen(expect(der, repositoryClaim, fn(v) => v == grant.repositoryId, "ci.repository"), fn(_r) =>
+            andThen(expect(der, signerClaim, fn(v) => v == signer(grant, ref), "ci.workflow"), fn(_w) =>
+                expect(der, triggerClaim, fn(v) => listContains(triggers, v), "ci.trigger"))))
+
+    /// The certificate's ref when every claim matches `grant` and its source digest is `commit`.
+    export fn check(der, grant: Grant, commit) = andThen(expect(der, refClaim, fn(v) => refAllowed(grant.ref, v), "ci.ref"), fn(ref) =>
+        andThen(expect(der, digestClaim, fn(v) => v == commit, "ci.commit"), fn(_d) =>
+            andThen(identity(der, grant, ref), fn(_ok) => Success { value: ref })))
+}
