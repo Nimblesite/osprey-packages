@@ -151,11 +151,8 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
       await login.waitFor();
       assert.equal(await login.getAttribute('href'), api + '/v1/auth/github/start');
       assert.equal(await page.evaluate(() => sessionStorage.getItem('registry-return')), '/packages/mine/');
-    } else if (code === 503) {
-      await panel.getByText(/could not verify/).waitFor();
-      assert.equal(new URL(page.url()).pathname, '/packages/mine/');
-      assert.equal(await login.count(), 0, 'the console never offers sign-in buttons of its own');
     } else {
+      if (code === 503) await panel.getByText(/could not verify/).waitFor();
       assert.equal(new URL(page.url()).pathname, '/packages/mine/');
       assert.equal(await login.count(), 0, 'the console never offers sign-in buttons of its own');
     }

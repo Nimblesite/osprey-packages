@@ -38,15 +38,25 @@ async function assertCompiledOnce(page, minInstantiates, label) {
   assert.ok(stats.moduleInstantiates >= minInstantiates, `${label}: reused compiled Module (${stats.moduleInstantiates} >= ${minInstantiates})`);
 }
 
+// The console page has one Sign out, in the nav (#43), and a modest heading (#45).
+async function modestConsole(page, where) {
+  assert.equal(await page.getByRole('button', { name: 'Sign out' }).count(), 1, `${where}: single Sign out in nav (#43)`);
+  const size = await page.locator('h1.console-heading').evaluate(el => parseFloat(getComputedStyle(el).fontSize));
+  assert.ok(size <= 44, `${where} heading size modest (${size}px <= 44) (#45)`);
+}
+
+// `region` shows no spinner any more.
+async function spinnerCleared(page, region, note = `${region} spinner clears`) {
+  assert.equal(await page.locator(`${region} progress.prose-spinner`).count(), 0, note);
+}
+
 async function checkSpinners({ page, website, api, failures }) {
   await page.addInitScript(() => {
     const stats = { compiles: 0, bytesInstantiates: 0, moduleInstantiates: 0 };
     window.__wasmStats = stats;
-    const origCompile = WebAssembly.compile.bind(WebAssembly);
-    WebAssembly.compile = (...args) => { stats.compiles++; return origCompile(...args); };
-    if (WebAssembly.compileStreaming) {
-      const origStream = WebAssembly.compileStreaming.bind(WebAssembly);
-      WebAssembly.compileStreaming = (...args) => { stats.compiles++; return origStream(...args); };
+    for (const name of ['compile', 'compileStreaming'].filter(n => WebAssembly[n])) {
+      const original = WebAssembly[name].bind(WebAssembly);
+      WebAssembly[name] = (...args) => { stats.compiles++; return original(...args); };
     }
     const origInst = WebAssembly.instantiate.bind(WebAssembly);
     WebAssembly.instantiate = (target, ...rest) => {
@@ -90,7 +100,7 @@ async function checkSpinners({ page, website, api, failures }) {
     catalogGate.release();
     await nav;
     await page.getByText(settledText, { exact: true }).waitFor();
-    assert.equal(await page.locator('#catalog-status progress.prose-spinner').count(), 0);
+    await spinnerCleared(page, '#catalog-status');
     assert.equal(await page.locator('#catalog-status').getAttribute('aria-busy'), null);
     await assertCompiledOnce(page, 3, `catalog ${path} ${reply.status}`);
   }
@@ -147,10 +157,8 @@ async function checkSpinners({ page, website, api, failures }) {
   accountGate.release();
   await packagesNav;
   await page.getByRole('heading', { name: '@acme/lib', level: 2 }).waitFor();
-  assert.equal(await page.locator('#console-root progress.prose-spinner').count(), 0, '/packages/mine/ spinner clears (#42)');
-  assert.equal(await page.getByRole('button', { name: 'Sign out' }).count(), 1, '/packages/mine/: single Sign out in nav (#43)');
-  const packagesH1Size = await page.locator('h1.console-heading').evaluate(el => parseFloat(getComputedStyle(el).fontSize));
-  assert.ok(packagesH1Size <= 44, `/packages/mine/ heading size modest (${packagesH1Size}px <= 44) (#45)`);
+  await spinnerCleared(page, '#console-root', '/packages/mine/ spinner clears (#42)');
+  await modestConsole(page, '/packages/mine/');
 
   accountGate = gate();
   await page.goto(website + '/publishers/mine/');
@@ -159,7 +167,7 @@ async function checkSpinners({ page, website, api, failures }) {
   await assertVisibleSpinner(page.locator('#invitation-list'), 'invitations load');
   invitationsGate.release();
   await page.getByText('No pending invitations.', { exact: true }).waitFor();
-  assert.equal(await page.locator('#invitation-list progress.prose-spinner').count(), 0);
+  await spinnerCleared(page, '#invitation-list');
   assert.equal(await page.getByRole('button', { name: 'Sign out' }).count(), 1, '/publishers/mine/: single Sign out in nav (#43)');
   await assertCompiledOnce(page, 4, 'console /publishers/mine/');
   await assertButtonFlow(page.locator('.prose-desktop-nav [data-nav-sign-out]'), 'nav sign-out', logoutGate,
@@ -182,18 +190,16 @@ async function checkSpinners({ page, website, api, failures }) {
   reposGate.release();
   const repoSelect = page.getByLabel('Repository');
   await repoSelect.waitFor();
-  assert.equal(await page.locator('#repository-fields progress.prose-spinner').count(), 0);
+  await spinnerCleared(page, '#repository-fields');
   await page.waitForTimeout(300);
-  assert.equal(await page.locator('#branch-fields progress.prose-spinner').count(), 0, 'no branches load before a repository is chosen');
+  await spinnerCleared(page, '#branch-fields', 'no branches load before a repository is chosen');
   assert.equal(await page.getByText('Choose a repository from the list.').count(), 0, 'no repository error before the user acts');
   await repoSelect.selectOption('42');
   await assertVisibleSpinner(page.locator('#branch-fields'), 'branches load');
   branchesGate.release();
   await page.getByLabel('Release branch').waitFor();
-  assert.equal(await page.locator('#branch-fields progress.prose-spinner').count(), 0);
-  const settingsH1Size = await page.locator('h1.console-heading').evaluate(el => parseFloat(getComputedStyle(el).fontSize));
-  assert.ok(settingsH1Size <= 44, `package settings heading size modest (${settingsH1Size}px <= 44) (#45)`);
-  assert.equal(await page.getByRole('button', { name: 'Sign out' }).count(), 1, 'package settings: single Sign out in nav (#43)');
+  await spinnerCleared(page, '#branch-fields');
+  await modestConsole(page, 'package settings');
   await assertCompiledOnce(page, 7, '404 console /packages/@acme/lib/settings/');
 
   assert.deepEqual(failures, []);

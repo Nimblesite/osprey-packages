@@ -39,6 +39,11 @@ const site = 'https://packages.ospreylang.dev';
 const canonical = Object.fromEntries(['/', '/publishers/', '/tags/', '/guide/', '/publishing/', '/packages/mine/', '/publishers/mine/', '/publishers/new/', '/signin/', '/register/', '/recover/'].map(path => [path, site + path]));
 
 // The guides are for hosted-registry visitors: the installed client against this registry, releases through the console.
+// Guides live in the footer only: `nav` links to neither.
+async function noGuideLinks(nav, where) {
+  for (const name of ['Package guide', 'Publishing guide']) assert.equal(await nav.getByRole('link', {name}).count(), 0, `${where} has no ${name} link`);
+}
+
 async function checkGuides(page, website) {
   await page.goto(website + '/guide/');
   const guide = await page.locator('main').innerText();
@@ -56,8 +61,7 @@ async function checkGuides(page, website) {
   for (const text of [guide, publishing]) for (const stale of ['127.0.0.1', 'make registry-serve', './target/osprey-pkg', 'in development'])
     assert.ok(!text.includes(stale), `guides drop ${stale}`);
   const primary = page.locator('.prose-desktop-nav');
-  assert.equal(await primary.getByRole('link', {name:'Package guide'}).count(), 0, 'header has no Package guide link');
-  assert.equal(await primary.getByRole('link', {name:'Publishing guide'}).count(), 0, 'header has no Publishing guide link');
+  await noGuideLinks(primary, 'header');
   assert.equal(await primary.getByRole('link', {name:'Sign in'}).getAttribute('href'), '/signin/');
   const footer = page.locator('footer.prose-footer');
   assert.equal(await footer.getByRole('link', {name:'Package guide'}).getAttribute('href'), '/guide/');
@@ -102,8 +106,7 @@ async function checkMenu(page, website) {
   assert.equal(await isOpen(), true);
   assert.equal(await menu.getByRole('link', {name:'By tag'}).getAttribute('aria-current'), 'page');
   assert.equal(await menu.getByRole('link', {name:'By publisher'}).getAttribute('aria-current'), null);
-  assert.equal(await menu.getByRole('link', {name:'Package guide'}).count(), 0, 'menu has no Package guide link');
-  assert.equal(await menu.getByRole('link', {name:'Publishing guide'}).count(), 0, 'menu has no Publishing guide link');
+  await noGuideLinks(menu, 'menu');
   for (const [how, close] of [['Escape', () => page.keyboard.press('Escape')], ['an outside click', () => page.mouse.click(8, 800)]]) {
     await menu.getByRole('link', {name:'By tag'}).focus();
     await close();

@@ -108,6 +108,13 @@ function packageReply(state, call) {
   return null;
 }
 
+// Choose acme/net: its default branch, main, is preselected.
+async function chooseRepository(page) {
+  await page.getByLabel('Repository', {exact:true}).selectOption({label:'acme/net'});
+  await page.getByLabel('Release branch', {exact:true}).waitFor();
+  assert.equal(await page.getByLabel('Release branch', {exact:true}).inputValue(), 'main', 'default branch preselected');
+}
+
 async function routeApi(page, api, website, state, session) {
   await page.route(url => url.origin === api, route => {
     if (route.request().method() === 'OPTIONS') return reply(route, website, 204, {});
@@ -206,9 +213,7 @@ async function linkRepository(page, state, website) {
   await page.getByLabel('Repository', {exact:true}).waitFor();
   assert.equal(await page.getByRole('link', {name:'Give the registry GitHub App access to it', exact:true}).getAttribute('href'), installUrl);
   await checkControls(page);
-  await page.getByLabel('Repository', {exact:true}).selectOption({label:'acme/net'});
-  await page.getByLabel('Release branch', {exact:true}).waitFor();
-  assert.equal(await page.getByLabel('Release branch', {exact:true}).inputValue(), 'main');
+  await chooseRepository(page);
   await fill(page, 'Subdirectory', 'packages/net');
   await submitTo(page, state, website, 'repository-link', 'Link repository', packagePath + '/release/', 'POST', `/v1/packages/${pkg}/repository`, '{"branch":"main","repositoryId":"4242","subdirectory":"packages/net"}');
 }
@@ -336,9 +341,7 @@ async function linkEvery(page, state, website) {
   await open(page, website, '/packages/mine/', 'Your packages');
   await followTo(page, 'link', 'Link 3 packages with no repository yet', website + '/packages/mine/?link=all');
   await page.getByRole('heading', {name:'Link every unlinked package', exact:true}).waitFor();
-  await page.getByLabel('Repository', {exact:true}).selectOption({label:'acme/net'});
-  await page.getByLabel('Release branch', {exact:true}).waitFor();
-  assert.equal(await page.getByLabel('Release branch', {exact:true}).inputValue(), 'main', 'default branch preselected');
+  await chooseRepository(page);
   await checkControls(page);
   await fill(page, 'Folder pattern', 'src/osprey/packages/{name_}');
   const before = state.calls.length;
@@ -362,7 +365,7 @@ async function linkEvery(page, state, website) {
 async function compactRows(page) {
   await page.setViewportSize({width:1440, height:900});
   const rows = page.locator('.console-row');
-  assert.deepEqual(await rows.evaluateAll(items => items.map(item => [...item.querySelectorAll('strong, span')].map(node => node.textContent))), [
+  assert.deepEqual(await rows.evaluateAll(items => items.map(item => [...item.querySelectorAll('h2, span')].map(node => node.textContent))), [
     ['@acme/net', 'Next e1.r1', 'Branch main · packages/net'], ['@acme/flash-attn', 'Next e1.r1', 'Branch main · src/osprey/packages/flash_attn'],
     ['@acme/fs', 'Next e1.r1', 'Branch main · src/osprey/packages/fs'], ['@acme/web', 'Next e1.r1', 'No source repository yet']]);
   assert.equal(await page.locator('[data-console-workspace] .console-card').count(), 0, 'no package is a card');

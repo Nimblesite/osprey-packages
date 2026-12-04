@@ -19,13 +19,14 @@ async function authenticator(page) {
   return {cdp, authenticatorId};
 }
 
-async function virtualAuthenticator(page, rpId) {
+// That authenticator holding one resident P-256 credential for `rpId` and `userHandle`.
+async function virtualAuthenticator(page, rpId, userHandle = '11111111-1111-4111-8111-111111111111') {
   const {cdp, authenticatorId} = await authenticator(page);
   const privateKey = generateKeyPairSync('ec', {namedCurve:'P-256'}).privateKey.export({format:'der', type:'pkcs8'});
   const credentialId = randomBytes(16);
   await cdp.send('WebAuthn.addCredential', {authenticatorId, credential:{credentialId:credentialId.toString('base64'),
     isResidentCredential:true, rpId, privateKey:privateKey.toString('base64'),
-    userHandle:Buffer.from('11111111-1111-4111-8111-111111111111').toString('base64'), signCount:0}});
+    userHandle:Buffer.from(userHandle).toString('base64'), signCount:0}});
   return {cdp, authenticatorId, credentialId:base64url(credentialId)};
 }
 
@@ -273,4 +274,4 @@ async function checkPasskeySignIn({page, website, api, failures}) {
   await page.close();
 }
 
-module.exports = { checkHostedPasskey, authenticator };
+module.exports = { checkHostedPasskey, authenticator, virtualAuthenticator };

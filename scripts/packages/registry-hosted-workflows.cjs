@@ -2,8 +2,9 @@
 // workflow, signs the grant with a real WebAuthn assertion from Chromium's virtual authenticator, lists and revokes it.
 // The guest validates every field before any request; the routed API asserts canonical bodies and CSRF.
 const assert = require('node:assert/strict');
-const { generateKeyPairSync, randomBytes } = require('node:crypto');
+const { randomBytes } = require('node:crypto');
 const { withHostedPage, open, fill } = require('./registry-browser-fixture.cjs');
+const { virtualAuthenticator } = require('./registry-hosted-passkey.cjs');
 
 const csrfToken = 'sha256:' + 'e'.repeat(64);
 const pkg = '33333333-3333-4333-8333-333333333333';
@@ -14,18 +15,6 @@ const grants = `/v1/packages/${pkg}/workflow-publishers`;
 const badGrant = 'Check the repository (owner/name), workflow path (.github/workflows/<file>.yml), ref (refs/heads/<branch> or refs/tags/<prefix>*) and days (1 to 365).';
 const failed = 'The passkey step was cancelled or failed. Try again.';
 const b64u = bytes => Buffer.from(bytes).toString('base64url');
-
-async function passkey(page, rpId) {
-  const cdp = await page.context().newCDPSession(page);
-  await cdp.send('WebAuthn.enable');
-  const {authenticatorId} = await cdp.send('WebAuthn.addVirtualAuthenticator', {options:{protocol:'ctap2', transport:'internal',
-    hasResidentKey:true, hasUserVerification:true, isUserVerified:true, automaticPresenceSimulation:true}});
-  const id = randomBytes(16);
-  const privateKey = generateKeyPairSync('ec', {namedCurve:'P-256'}).privateKey.export({format:'der', type:'pkcs8'});
-  await cdp.send('WebAuthn.addCredential', {authenticatorId, credential:{credentialId:id.toString('base64'), isResidentCredential:true, rpId,
-    privateKey:privateKey.toString('base64'), userHandle:Buffer.from(org).toString('base64'), signCount:0}});
-  return b64u(id);
-}
 
 function account() {
   const bound = {id:pkg, key:'@osprey/json', organizationId:org, epoch:1, nextOrdinal:1, bound:true, repositoryId:'4242', branch:'main', subdirectory:'src/osprey/packages/json'};
@@ -93,7 +82,7 @@ async function refusals(page, state) {
 
 const checkHostedWorkflows = browser => withHostedPage(browser, async ({page, website, api, failures}) => {
   const state = {posts:[], rows:[], answers:[], rpId:new URL(website).hostname};
-  state.credentialId = await passkey(page, state.rpId);
+  state.credentialId = (await virtualAuthenticator(page, state.rpId, org)).credentialId;
   await routeApi(page, api, website, state);
   await open(page, website, '/packages/@osprey/fs/settings/', '@osprey/fs settings');
   assert.equal(await page.getByRole('heading', {name:'Release from GitHub Actions'}).count(), 0, 'an unbound package has no workflow grants');
