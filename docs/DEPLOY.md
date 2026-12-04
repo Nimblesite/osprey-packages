@@ -53,6 +53,14 @@ Do this before the site is announced: a handle goes to the first account that as
 - [ ] ✅ On `/packages/@osprey/<name>/release/`, name a commit, tag or branch, check the exact commit shown, and sign with the passkey. The registry fetches, freezes and scans that commit.
 - [ ] ✅ Approve the scanned version on its receipt. The catalog then lists it.
 
+### GitHub Actions publishing
+
+After the production workflow rollout passes [its acceptance gate](https://github.com/Nimblesite/osprey-packages/issues/95), add a workflow to the package's bound repository and give its job `contents: read` and `id-token: write`. In the package editor, a package admin signs a grant for the workflow's exact file path and release ref. Use a protected branch or a protected release-tag prefix that the grant matches.
+
+Check out the workflow commit with credentials persistence disabled, then call `Nimblesite/osprey-packages/.github/actions/release` pinned to the full commit SHA of the published action. Set `project` to the bound package directory. Leave automatic version allocation on and set `breaking: 'true'` only when starting a new compatibility epoch.
+
+The action records the version and receipt in the run summary. For `@osprey`, a second seated publisher follows the cosign link and signs with their passkey. Once the registry has collected the source and completed the configured review checks, an appointed reviewer approves the exact version from the receipt. Confirm publication with a fresh client fetch.
+
 ## 6. Check
 
 - [ ] `curl https://packages-api.ospreylang.dev/v1/packages` lists `@osprey/<name>`.

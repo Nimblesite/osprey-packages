@@ -311,7 +311,7 @@ This is the only way a package version enters the public registry: the website, 
 
 ### Releasing from a GitHub Actions workflow `[PACKAGE-HOSTED-PUBLISH-CI]`
 
-A workflow can release a package without a person present. It still goes through every step of `[PACKAGE-HOSTED-PUBLISH-FLOW]`: the registry fetches, freezes, scans and a reviewer approves. Only the signer of step 4 differs. The design follows `[PACKAGE-TRUST]`: a workflow signs with an ephemeral key certified by Sigstore's Fulcio, never with a GitHub token.
+A workflow can initiate a package release automatically. Every version still goes through `[PACKAGE-HOSTED-PUBLISH-FLOW]`: the registry fetches, freezes and scans the source, and an appointed reviewer must approve that version before it becomes public. The workflow signs with an ephemeral key certified by Sigstore's Fulcio under `[PACKAGE-TRUST]`. First-party workflows also require the passkey cosignature specified below.
 
 - **Workflow grant `[PACKAGE-HOSTED-PUBLISH-CI-GRANT]`.** A package admin creates a workflow publisher in the package editor and signs the grant with their passkey. The grant names:
   - the bound repository's numeric ID, which must equal the package binding;
