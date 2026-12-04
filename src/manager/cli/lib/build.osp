@@ -6,7 +6,7 @@ import registry::ManifestModel
 import registry::Maybe
 import registry::Names
 
-/// `osprey-pkg build [--run] [--release] [--compiler <path>] [--project <dir>]`:
+/// `osprey-pkg build [--run] [--release] [--compiler <path>] [--project <dir>] [-- <compiler flags>]`:
 /// run the offline verify first (its failure is the build's failure), then
 /// compile through the existing compiler with a derived project whose source
 /// roots are the root's own roots plus every locked package's own
@@ -16,7 +16,10 @@ import registry::Names
 /// `build --release` refuses any override and selects `osprey.lock`
 /// ([PACKAGE-LOCAL-OVERRIDE]). Only a dependency's `source_roots`,
 /// `python_sources` and `typescript_sources` enter the derived project; its `entry`, `[modules]` and
-/// `[system]` never do ([PACKAGE-HARDENING] C6). Implements the build half of
+/// `[system]` never do ([PACKAGE-HARDENING] C6). Words after `--` replace the default `build -o`:
+/// each reaches the compiler as its own quoted word after the derived project, and a bare word is
+/// accepted only as the value of `-o` or `--output`, so no flag names another project or source (#84).
+/// Implements the build half of
 /// [PACKAGE-FOLDER-REGISTRY].
 module Build {
     let usageCode = "build.usage"
@@ -30,11 +33,13 @@ module Build {
     let buildDir = ".osprey/build"
     let buildManifest = ".osprey/build/osprey.toml"
 
-    type CommandLine = { run: bool, test: bool, release: bool, compiler: string, project: string, docsDir: string }
+    type CommandLine = { run: bool, test: bool, release: bool, compiler: string, project: string, docsDir: string, compilerArgs: List<string> }
     /// One locked package's tree and its accepted manifest.
     type PackageManifest = { dir: string, manifest: ManifestModel::Manifest }
 
-    let usageText = ["usage: osprey-pkg build [--run] [--release] [--compiler <path>] [--project <dir>]"]
+    let usageText = ["usage: osprey-pkg build [--run] [--release] [--compiler <path>] [--project <dir>] [-- <compiler flags>]"]
+    let separator = "--"
+    let outputFlags = ["-o", "--output"]
 
     fn commandLineFor(parsed, run, isTest) = CommandLine {
         docsDir: Flags::given(parsed, "--docs-dir", ""),
@@ -42,7 +47,8 @@ module Build {
         test: isTest,
         release: Flags::has(parsed, releaseFlag),
         compiler: Flags::given(parsed, compilerFlag, defaultCompiler),
-        project: Flags::project(parsed)
+        project: Flags::project(parsed),
+        compilerArgs: []
     }
 
     fn commandLine(parsed) = commandLineFor(parsed, Flags::has(parsed, runFlag), false)
@@ -136,6 +142,8 @@ module Build {
         "${compilerWord(cmd)} --docs ${derivedWord(cmd)} --docs-format html --docs-no-builtins --docs-dir ${Host::shellWord(cmd.docsDir)}"
     } else if cmd.test {
         "${compilerWord(cmd)} test ${derivedWord(cmd)}"
+    } else if !isEmpty(cmd.compilerArgs) {
+        join(listConcat([compilerWord(cmd), derivedWord(cmd)], mapList(cmd.compilerArgs, Host::shellWord)), " ")
     } else if cmd.run {
         "${compilerWord(cmd)} ${derivedWord(cmd)} --run"
     } else {
@@ -186,6 +194,28 @@ module Build {
 
     export fn runTest(args) = Flags::dispatchWith(args, [compilerFlag, Flags::projectFlag], [], "test.usage", ["usage: osprey-pkg test [--compiler <path>] [--project <dir>]"], testCommandLine, build)
 
+    type Split = { before: List<string>, after: List<string>, cut: bool }
+
+    /// The words before the first `--` and the compiler's words after it.
+    fn cutAt(args) = foldList(args, Split { before: [], after: [], cut: false }, fn(acc: Split, word) =>
+        if acc.cut { acc { after: listAppend(acc.after, word) } }
+        else if word == separator { acc { cut: true } }
+        else { acc { before: listAppend(acc.before, word) } })
+
+    /// Every compiler word is a flag, or the value right after `-o`/`--output`.
+    fn flagsOnly(words) = foldList(range(0, length(words)) |> toList, true, fn(ok, i) => ok && {
+        let word = listGet(words, i) ?: ""
+        startsWith(word, "-") || listContains(outputFlags, listGet(words, i - 1) ?: "")
+    })
+
+    fn withCompilerArgs(parsed, after) = {
+        let cmd = commandLine(parsed)
+        if !isEmpty(after) && (cmd.run || !flagsOnly(after)) { Reports::usageFor(usageCode, usageText) } else { build(cmd { compilerArgs: after }) }
+    }
+
     /// The whole command: verify, then compile; `--run` runs the built program.
-    export fn run(args) = Flags::dispatchWith(args, [compilerFlag, Flags::projectFlag], [runFlag, releaseFlag], usageCode, usageText, commandLine, build)
+    export fn run(args) = {
+        let parts = cutAt(args)
+        Flags::dispatch(parts.before, [compilerFlag, Flags::projectFlag], [runFlag, releaseFlag], usageCode, usageText, fn(parsed) => withCompilerArgs(parsed, parts.after))
+    }
 }

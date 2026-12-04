@@ -153,6 +153,31 @@ module BuildTests {
         checkAll("build --run invokes the compiler run form", [a.succeeded, a.commands])
     }
 
+    /// `build -- <flags>`: every word after `--` reaches the compiler as its own quoted word after the
+    /// derived project, in place of the default `build -o`, so a Native kit picks its target and output
+    /// (#84). A stray path, a flag smuggling a second project, or `--run` with flags is usage, compiling nothing.
+    fn passthrough() = {
+        let derivedWord = "'${compilerPath}' '${project}/.osprey/build'"
+        let flags = fn(after) => buildWith(standardPackages(), listConcat(["--project", project, "--"], after))
+        let target = commandChecks(flags(["--compile", "--target=wasm32", "-o", "out dir/app.wasm"]),
+            "${derivedWord} '--compile' '--target=wasm32' '-o' 'out dir/app.wasm'|")
+        let android = commandChecks(flags(["--compile", "--target=android-arm64", "--output", "bin/app"]),
+            "${derivedWord} '--compile' '--target=android-arm64' '--output' 'bin/app'|")
+        let hostile = commandChecks(flags(["--target=$(touch pwned)", "-o", "a'b"]),
+            "${derivedWord} '--target=$(touch pwned)' '-o' 'a'\\''b'|")
+        let empty = commandChecks(flags([]), "'${compilerPath}' build '${project}/.osprey/build' -o '${project}/.osprey/build/app'|")
+        let refused = fn(a) => a.report.status == 2 && a.commands == "" && Fixture::line(a.report, 0) == "build.usage"
+        checkAll("build -- passes compiler flags through, quoted, after the derived project", [
+                target.succeeded, target.commands, android.succeeded, android.commands,
+                hostile.succeeded, hostile.commands, empty.succeeded, empty.commands,
+                refused(flags(["other/project"])),
+                refused(flags(["--compile", "-o", "out", "src/extra.osp"])),
+                refused(flags(["--target=wasm32", "stray"])),
+                refused(flags(["--compile", "other/project"])),
+                refused(buildWith(standardPackages(), ["--run", "--project", project, "--", "--compile"]))
+        ])
+    }
+
     fn relativeBuildAt(dir, args) = {
         let text = manifestText() + "python_sources = [\"src/model.py\"]\ntypescript_sources = [\"src/view.ts\"]\n"
         let lock = RegistryFixture::lockText(ManifestJson::digest(Fixture::manifestOf(text)) ?: "", [], [])
@@ -232,6 +257,7 @@ module BuildTests {
     export fn run() = {
         test("build: derived project bytes and compiler invocation", derived)
         test("build: --run invokes the run form", runForm)
+        test("build: -- passes compiler flags through", passthrough)
         test("build: bare run and test select lock offline", runAndTestCommands)
         test("build: default and relative source paths", relativeBuilds)
         test("build: Python sources remain manifest-relative", relativePythonSources)
