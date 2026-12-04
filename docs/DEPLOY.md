@@ -55,9 +55,39 @@ Do this before the site is announced: a handle goes to the first account that as
 
 ### GitHub Actions publishing
 
-After the production workflow rollout passes [its acceptance gate](https://github.com/Nimblesite/osprey-packages/issues/95), add a workflow to the package's bound repository and give its job `contents: read` and `id-token: write`. In the package editor, a package admin signs a grant for the workflow's exact file path and release ref. Use a protected branch or a protected release-tag prefix that the grant matches.
+The [production acceptance run](https://github.com/Nimblesite/osprey-packages/issues/95) starts in the package's bound repository after the signed publishing client is available and the registry supports workflow intents. Merge a dedicated release workflow through the repository's protected branch. In the package editor, a package admin then signs a grant for the exact workflow path, ref and environment. For `@osprey`, that admin must also be on the publication roster.
 
-Check out the workflow commit with credentials persistence disabled, then call `Nimblesite/osprey-packages/.github/actions/release` pinned to the full commit SHA of the published action. Set `project` to the bound package directory. Leave automatic version allocation on and set `breaking: 'true'` only when starting a new compatibility epoch.
+For `Nimblesite/osprey-native`, save the following as `.github/workflows/registry-release.yml`. Replace `PUBLISHED_ACTION_COMMIT_SHA` with the full commit of the published package-manager release. The production grant names `refs/heads/main` and `registry-release`. Set `breaking: 'true'` only when starting a new compatibility epoch.
+
+```yaml
+name: Publish Native to Osprey Packages
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: registry-release-native
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main' && github.repository_id == '1476193690'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: registry-release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: Nimblesite/osprey-packages/.github/actions/release@PUBLISHED_ACTION_COMMIT_SHA
+        with:
+          project: src/osprey/packages/native
+```
 
 The action records the version and receipt in the run summary. For `@osprey`, a second seated publisher follows the cosign link and signs with their passkey. Once the registry has collected the source and completed the configured review checks, an appointed reviewer approves the exact version from the receipt. Confirm publication with a fresh client fetch.
 
