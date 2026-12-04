@@ -202,7 +202,8 @@ From the production UX audits of 2026-11-29 (desktop 1440×900, tablet 768×1024
 
 Found by the owner while releasing @osprey/native. Each fix ships with a Chromium assertion in the hosted suites.
 
-- [ ] Approved releases publish without waiting for another release: approval wakes the collector, and every collector run wakes the scanner [PACKAGE-HOSTED-PUBLISH-FLOW] (#73).
+- [ ] Approved releases publish without waiting for another release: approval wakes the collector, and every collector run wakes the scanner, so approved versions such as @osprey/native e1.r3 reach Browse packages [PACKAGE-HOSTED-PUBLISH-FLOW] (#73, #79).
+- [ ] Signed-in `/` is a dashboard of the person's publishers and their packages, with release progress [PACKAGE-HOSTED-ROUTES-CONSOLE-HOME] (#78).
 - [ ] Pin the header to the top with one constant height on every page and session state [PACKAGE-HOSTED-ROUTES-CONSOLE-NAV] (#69).
 - [ ] Render every hero block from static HTML on first paint; show a labelled spinner wherever content waits on the API [PACKAGE-HOSTED-ROUTES-CONSOLE-FRAME] (#70).
 - [ ] Hide **Add a passkey for sign-in** once a sign-in passkey is enrolled; show the enrolled passkey instead [PACKAGE-HOSTED-AUTH] (#71).
