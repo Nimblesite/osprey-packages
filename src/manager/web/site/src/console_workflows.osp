@@ -1,0 +1,124 @@
+namespace registry_web;
+import registry::Canonical
+import registry::Json
+import registry::JsonRead
+
+/// "Release from GitHub Actions" in package settings [PACKAGE-HOSTED-PUBLISH-CI-GRANT]: the package administrator names
+/// the bound repository's workflow file, ref and optional environment, signs the grant with their passkey, and can list
+/// and revoke grants. The grant travels through the WebAuthn step in the bridge's intent slot as canonical JSON.
+module ConsoleWorkflows {
+    let listAction = "workflows"
+    let grantAction = "workflow-grant"
+    let grantedAction = "workflow-granted"
+    let revokeAction = "workflow-revoke"
+    export let actions = [listAction, grantAction, grantedAction, revokeAction]
+    let fullNameKey = "repositoryFullName"
+    let pathKey = "workflowPath"
+    let textRules = "maxlength=\"255\" autocomplete=\"off\""
+    let target = "workflow-grants"
+    let suffix = "/workflow-publishers"
+    let badGrant = "Check the repository (owner/name), workflow path (.github/workflows/<file>.yml), ref (refs/heads/<branch> or refs/tags/<prefix>*) and days (1 to 365)."
+
+    fn esc(text) = Html::escape(text)
+    fn ok(message, next, html) = "ok\n${message}\n${next}\n${html}"
+    fn error(message) = "error\n${message}"
+    fn invalid(message) = "invalid\n${message}"
+
+    fn settingsPath(path) = "/packages/${ConsoleData::packageKey(path)}/settings/"
+
+    /// The section for a bound package: its grants, then the form that adds one.
+    export fn section(pkg) = {
+        let branch = ConsoleData::text(pkg, "branch")
+        "<section><h2>Release from GitHub Actions</h2><p>A workflow in the bound repository can release the exact commit it runs on, without a person present. " +
+        "It may release only from the ref you name here, and only while this grant is active.</p>" +
+        "<div id=\"${target}\">${ConsolePages::loader(listAction, target, "")}</div>" +
+        ConsolePages::form(grantAction, "<p class=\"console-error\" data-console-error role=\"status\"></p>" +
+            ConsolePages::field("workflow-repository", "GitHub repository (owner/name)", fullNameKey, "", "The bound repository as owner/name, exactly as GitHub spells it.", "required ${textRules}") +
+            ConsolePages::field("workflow-path", "Workflow file", pathKey, ".github/workflows/release.yml", "Path of the workflow file in that repository.", "required ${textRules}") +
+            ConsolePages::field("workflow-ref", "Ref", "refPattern", "refs/heads/${branch}", "refs/heads/<branch>, or refs/tags/<prefix>* for tag releases.", "required ${textRules}") +
+            ConsolePages::field("workflow-environment", "GitHub environment (optional)", "environment", "", "Blank for none.", textRules) +
+            ConsolePages::field("workflow-days", "Days valid", "expiresDays", "365", "1 to 365.", "required type=\"number\" min=\"1\" max=\"365\""),
+            "Grant with your passkey") +
+        "</section>"
+    }
+
+    fn refused(ok) = if ok { Success { value: true } } else { Error { message: badGrant } }
+
+    /// Days 1 to 365, a workflow file under .github/workflows/, a branch or tag ref and an owner/name repository.
+    fn checked(fields) = andThen(parseInt(ConsoleData::field(fields, 4)), fn(n) =>
+        andThen(refused(n >= 1 && n <= 365 && startsWith(ConsoleData::field(fields, 1), ".github/workflows/")
+                && (startsWith(ConsoleData::field(fields, 2), "refs/heads/") || startsWith(ConsoleData::field(fields, 2), "refs/tags/"))
+                && length(split(ConsoleData::field(fields, 0), "/") ?: []) == 2), fn(_ok) => Success { value: n }))
+
+    /// The canonical grant for `pkg` from the form fields.
+    fn grantOf(pkg, fields) = andThen(checked(fields), fn(n) => Canonical::serialize(Json::obj([
+                    Json::strMember("environment", ConsoleData::field(fields, 3)),
+                    Json::member("expiresDays", Json::num(n)),
+                    Json::strMember("refPattern", ConsoleData::field(fields, 2)),
+                    Json::strMember(fullNameKey, ConsoleData::field(fields, 0)),
+                    Json::strMember("repositoryId", ConsoleData::text(pkg, "repositoryId")),
+                    Json::strMember(pathKey, ConsoleData::field(fields, 1))
+    ])))
+
+    /// The grant beside the passkey credential that signed its challenge.
+    fn signed(grant, credential) = andThen(Json::parse(grant), fn(g) => andThen(Json::parse(credential), fn(c) =>
+            Canonical::serialize(Json::obj([Json::member("credential", c), Json::member("grant", g)]))))
+
+    fn post(pkg, rest, body) = "POST\n/v1/packages/${ConsoleData::text(pkg, "id")}${suffix}${rest}\n${body}"
+
+    fn sent(result, pkg, rest, refusal) = match result {
+        Success { value } => post(pkg, rest, value)
+        Error => invalid(refusal)
+    }
+
+    fn revoke(pkg, id) = if ConsoleData::uuid(id) { post(pkg, "/${id}/revoke", "") } else { invalid("Choose a grant to revoke.") }
+
+    fn forPackage(pkg, action, fields) = if action == listAction { "GET\n/v1/packages/${ConsoleData::text(pkg, "id")}${suffix}\n" }
+    else if action == grantAction { sent(grantOf(pkg, fields), pkg, "/challenges", badGrant) }
+    else if action == grantedAction { sent(signed(ConsoleData::field(fields, 0), ConsoleData::field(fields, 1)), pkg, "", "Your passkey returned no credential. Try again.") }
+    else { revoke(pkg, ConsoleData::field(fields, 0)) }
+
+    /// `METHOD\npath\nbody` for one workflow grant action on the page's package.
+    export fn request(action, path, account, fields) = {
+        let pkg = ConsoleData::packageAt(account, path)
+        if Json::isNull(pkg) { invalid("You do not administer ${ConsoleData::packageKey(path)}.") } else { forPackage(pkg, action, fields) }
+    }
+
+    fn row(g) = {
+        let id = ConsoleData::text(g, "id")
+        let env = ConsoleData::text(g, "environment")
+        let status = if ConsoleData::bool(g, "active") { "active until ${esc(ConsoleData::text(g, "expiresAt"))}" }
+        else if ConsoleData::text(g, "revokedAt") != "" { "revoked" } else { "expired" }
+        let revoke = if ConsoleData::bool(g, "active") && ConsoleData::uuid(id) { ConsolePages::form(revokeAction, ConsolePages::hidden("grant", id), "Revoke") } else { "" }
+        "<article class=\"console-grant\"><p><strong>${esc(ConsoleData::text(g, fullNameKey))}/${esc(ConsoleData::text(g, pathKey))}</strong> · " +
+        "${esc(ConsoleData::text(g, "refPattern"))}${if env == "" { "" } else { " · environment ${esc(env)}" }} · ${status}</p>${revoke}</article>"
+    }
+
+    fn listed(body) = match Json::parse(body) {
+        Success { value } => ok("", "", ConsolePages::listed(ConsoleData::items(value, "workflows"), "<p>No workflow can release this package yet.</p>", row))
+        Error => error(ConsoleData::unavailable)
+    }
+
+    fn challenged(body) = match Json::parse(body) {
+        Success { value } => if isEmpty(JsonRead::items(JsonRead::at(value, "publicKey/allowCredentials"))) {
+            error("Enrol a passkey first: release this package once from its release page, which enrols one.")
+        } else {
+            match andThen(Canonical::serialize(JsonRead::field(value, "publicKey")), fn(options) =>
+                andThen(Canonical::serialize(JsonRead::field(value, "grant")), fn(grant) =>
+                    Success { value: "webauthn\nget\n${options}\n${grantedAction}\n${grant}\nThe passkey step was cancelled or failed. Try again." })) {
+                Success { value: step } => step
+                Error => error(ConsoleData::unavailable)
+            }
+        }
+        Error => error(ConsoleData::unavailable)
+    }
+
+    export fn reply(action, code, body, path) = if code == 401 { error("Your session has ended. Sign in again.") }
+    else if action == listAction && code == 200 { listed(body) }
+    else if action == grantAction && code == 200 { challenged(body) }
+    else if action == grantedAction && code == 201 { ok("Workflow granted. It can release this package from the named ref.", settingsPath(path), "") }
+    else if action == revokeAction && code == 200 { ok("Workflow grant revoked.", settingsPath(path), "") }
+    else if code == 400 { error(badGrant) }
+    else if code == 403 { error("Only the package administrator can grant a workflow, only for the bound repository, and only with their enrolled passkey.") }
+    else { error(ConsoleData::unavailable) }
+}
