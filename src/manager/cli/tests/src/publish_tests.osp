@@ -1,4 +1,5 @@
 namespace registry_tests;
+import registry::Dsse
 
 /// `publish --folder` against fixture hosts: the release tree is the
 /// manifest plus the files under the source roots (locks, notes and build
@@ -205,28 +206,31 @@ module PublishTests {
     /// `publish --ci` requests OIDC JWT, creates intent, signs PAE with cosign and posts Sigstore bundle [PACKAGE-HOSTED-PUBLISH-CI].
     fn ciPublish() = {
         let grantId = "55555555-5555-4555-8555-555555555555"
-        let runCase = fn(args, oidcOk, signOk, intentStatus, authStatus) => hostedWith(args, fn(cmd) =>
+        let signed = "{\"commit\":\"${commitHash}\",\"epoch\":2,\"intent\":\"${intentId}\",\"ordinal\":8,\"package\":\"@demo/one\"}"
+        let pae = Dsse::base64(Dsse::workflowIntentPae(signed))
+        let runCase = fn(args, oidcOk, signOk, intentStatus, authStatus, framing) => hostedWith(args, fn(cmd) =>
             if contains(cmd, "ACTIONS_ID_TOKEN_REQUEST_URL") {
                 if oidcOk { registry_host::Host::Run { status: 0, stdout: "{\"value\":\"gh-oidc-jwt\"}", stderr: "" } }
                 else { registry_host::Host::Run { status: 1, stdout: "", stderr: "no oidc" } }
             } else if signOk { registry_host::Host::Run { status: 0, stdout: "{\"mediaType\":\"application/vnd.dev.sigstore.bundle.v0.3+json\"}", stderr: "" } }
             else { registry_host::Host::Run { status: 1, stdout: "", stderr: "cosign failed" } }, fn(path) =>
-            if endsWith(path, "/intents") { registry_host::Host::Reply { status: intentStatus, etag: "", body: "{\"grantId\":\"${grantId}\",\"intent\":\"${intentId}\",\"paeBase64\":\"RFNTRXYx\",\"payload\":{\"package\":\"@demo/one\",\"intent\":\"${intentId}\",\"epoch\":2,\"ordinal\":8}}" } }
+            if endsWith(path, "/intents") { registry_host::Host::Reply { status: intentStatus, etag: "", body: "{\"grantId\":\"${grantId}\",\"intent\":\"${intentId}\",\"paeBase64\":\"${framing}\",\"payload\":${signed}}" } }
             else { registry_host::Host::Reply { status: authStatus, etag: "", body: "{\"id\":\"${intentId}\",\"status\":\"authorized\"}" } }, [])
         let ciArgs = ["--ci", "--registry", apiOrigin, "--project", project]
-        let ok = runCase(ciArgs, true, true, 201, 200)
-        let badMix = runCase(["--ci", "--branch", "main", "--project", project], true, true, 201, 200)
+        let ok = runCase(ciArgs, true, true, 201, 200, pae)
+        let badMix = runCase(["--ci", "--branch", "main", "--project", project], true, true, 201, 200, pae)
         checkAll("publish --ci creates intent with OIDC, signs with cosign and authorizes", [
                 ok.report.status == 0, linesOf(ok) == "release authorized @demo/one e2.r8|intent: ${intentId}",
                 contains(postOf(ok, 0), "${apiOrigin}/v1/ci/packages/@demo/one/intents"),
                 contains(postOf(ok, 0), "Authorization: Bearer gh-oidc-jwt\r\n"),
                 contains(postOf(ok, 0), "{\"breaking\":false}"),
-                contains(postOf(runCase(listAppend(ciArgs, "--breaking"), true, true, 201, 200), 0), "{\"breaking\":true}"),
+                contains(postOf(runCase(listAppend(ciArgs, "--breaking"), true, true, 201, 200, pae), 0), "{\"breaking\":true}"),
                 contains(postOf(ok, 1), "${apiOrigin}/v1/ci/intents/${intentId}/authorize"),
                 contains(postOf(ok, 1), "\"grantId\":\"${grantId}\""),
                 badMix.report.status == 2 && isEmpty(badMix.posted),
-                refusedWith(runCase(ciArgs, false, true, 201, 200), "publish.ci-oidc"),
-                refusedWith(runCase(ciArgs, true, false, 201, 200), "publish.ci-sign")
+                refusedWith(runCase(ciArgs, false, true, 201, 200, pae), "publish.ci-oidc"),
+                refusedWith(runCase(ciArgs, true, false, 201, 200, pae), "publish.ci-sign"),
+                length(runCase(ciArgs, true, true, 201, 200, "RFNTRXYx").posted) == 1
         ])
     }
 
