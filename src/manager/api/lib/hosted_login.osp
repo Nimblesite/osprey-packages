@@ -344,7 +344,18 @@ module HostedLogin {
     export fn bound(cookie, issuer, subject, github, pkg, repository, branch, dir) = andThen(perform Forge::Repository.admin(repository, github), fn(admin) =>
         if admin { andThen(BrowserSessions::bindingPackageKey(cookie, issuer, subject, github, pkg), fn(key) =>
                 andThen(HostedRepositories::verifyFolder(repository, branch, dir, key), fn(_verified) =>
-                    BrowserSessions::bindRepository(cookie, issuer, subject, github, pkg, repository, branch, dir))) } else { Error { message: HostedRepositories::githubAdminRequired } })
+                    confirmBinding(cookie, issuer, subject, github, pkg, repository, branch, dir))) } else { Error { message: HostedRepositories::githubAdminRequired } })
+
+    fn confirmBinding(cookie, issuer, subject, github, pkg, repository, branch, dir) =
+    andThen(BrowserSessions::requestBindingCheck(cookie, issuer, subject, github, pkg, repository, branch, dir), fn(status) =>
+        if status == "verified" { BrowserSessions::bindRepository(cookie, issuer, subject, github, pkg, repository, branch, dir) }
+        else if status == "refused" { Error { message: HostedRepositories::githubAdminRequired } }
+        else { pendingBinding(status, pkg) })
+
+    fn pendingBinding(status, pkg) = {
+        let _woken = if status == "new" { collected(pkg) } else { Success { value: pkg } }
+        Error { message: HostedRepositories::verificationPending }
+    }
 
     /// The challenge id travels only in a five-minute HttpOnly cookie; Supabase consumes the challenge once.
     fn challenged(started) = andThen(started, fn(challenge: Supabase::Challenge) => Success { value: PasskeyStart {

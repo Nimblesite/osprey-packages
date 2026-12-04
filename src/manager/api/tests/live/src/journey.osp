@@ -37,6 +37,14 @@ module Journey {
     /// `routine`'s single text row, or `code` when the session's scope hides it.
     fn named(result, code) = andThen(result, fn(row) => if trim(row) == "" { Error { message: code } } else { Success { value: trim(row) } })
 
+    fn bindVerified(run, token, identity, scope) = {
+        let casts = ["::uuid", "::bigint", "", ""]
+        andThen(rowFor(run, token, identity, "request_binding_check", casts, scope), fn(status) =>
+            if trim(status) == "new" && Publication::attestBinding(identity.githubId) {
+                uuidRow(rowFor(run, token, identity, "bind_repository", casts, scope))
+            } else { Error { message: HostedOwnership::refused } })
+    }
+
     /// Ownership, receipt and approval operations reach PostgreSQL through `verify` and `run`
     /// [PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE-STATUS].
     export fn operations(verify, run) = {
@@ -48,7 +56,7 @@ module Journey {
             createPackage: fn(token, org, name) => call(verify, run, token, "create_package", ["::uuid", ""], [org, name]),
             bind: fn(token, pkg, repository, branch, dir) => andThen(verify(token), fn(identity) =>
                 if repository == "4242" && identity.githubId == github {
-                    uuidRow(rowFor(run, token, identity, "bind_repository", ["::uuid", "::bigint", "", ""], [pkg, repository, branch, dir]))
+                    bindVerified(run, token, identity, [pkg, repository, branch, dir])
                 } else { Error { message: HostedOwnership::refused } }),
             release: fn(token, pkg, commit, epoch, ordinal) => call(verify, run, token, "request_release", ["::uuid", "", "::bigint", "::bigint"], [pkg, commit, epoch, ordinal]),
             repositoryAdmin: fn(token, org, pkg) => andThen(verify(token), fn(identity) =>

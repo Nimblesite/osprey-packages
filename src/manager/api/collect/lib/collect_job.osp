@@ -114,19 +114,23 @@ module CollectJob {
         }
     }
 
-    fn collect(doc) = {
+    fn withRepository(doc, work) = {
         let id = JsonRead::textOf(doc, "id")
-        let commit = JsonRead::textOf(doc, "commit")
         let repository = JsonRead::textOf(doc, repositoryIdKey)
-        if !Bytes::canonicalUuid(id) || !Forge::commitOk(commit) || !Forge::repositoryOk(repository) { refused() }
-        else { andThen(signed(doc), fn(_) => andThen(authorizedFiles(repository, doc, commit), fn(files) =>
-                    andThen(assembled(doc, files), fn(release) => frozen(id, doc, release)))) }
+        if Bytes::canonicalUuid(id) && Forge::repositoryOk(repository) { work(id, repository) } else { refused() }
     }
 
-    fn document(raw) = JsonRead::parsed(raw, "publication.collect-intent")
+    fn collect(doc) = withRepository(doc, fn(id, repository) => {
+            let commit = JsonRead::textOf(doc, "commit")
+            if !Forge::commitOk(commit) { refused() }
+            else { andThen(signed(doc), fn(_) => andThen(authorizedFiles(repository, doc, commit), fn(files) =>
+                        andThen(assembled(doc, files), fn(release) => frozen(id, doc, release)))) }
+    })
 
-    fn takeIntent() = andThen(query("SELECT registry.pending_release_intent()", []),
-        fn(raw) => if raw == "" { Success { value: "idle" } } else { andThen(document(raw), collect) })
+    fn nextDocument(statement, empty, work) = andThen(query(statement, []), fn(raw) =>
+        if raw == "" { empty() } else { andThen(JsonRead::parsed(raw, "publication.collect-intent"), work) })
+
+    fn takeIntent() = nextDocument("SELECT registry.pending_release_intent()", fn() => Success { value: "idle" }, collect)
 
     fn notify(id) = if !Bytes::canonicalUuid(id) { refused() }
     else { andThen(perform Inputs.dispatch(id), fn(_) =>
@@ -135,8 +139,26 @@ module CollectJob {
     /// Nothing new to freeze: still wake the scanner, which publishes any approved version [PACKAGE-HOSTED-PUBLISH-FLOW].
     fn idle() = andThen(perform Inputs.dispatch(""), fn(_) => Success { value: "idle" })
 
-    /// Redeliver an unacknowledged wakeup first, or freeze and dispatch one new version.
-    export fn run() = andThen(query("SELECT registry.pending_scan_dispatch()", []), fn(pending) =>
+    fn publications() = andThen(query("SELECT registry.pending_scan_dispatch()", []), fn(pending) =>
         if pending != "" { notify(pending) }
         else { andThen(takeIntent(), fn(id) => if id == "idle" { idle() } else { notify(id) }) })
+
+    fn verifiedBinding(doc) = withRepository(doc, fn(id, repository) => {
+            let account = JsonRead::textOf(doc, "account")
+            if !Forge::repositoryOk(account) { refused() }
+            else { andThen(perform Forge::Repository.admin(repository, account), fn(admin) =>
+                    andThen(query(Database::routine("decide_binding_check", ["uuid", "boolean"]), [id, toString(admin)]),
+                        fn(_) => Success { value: id })) }
+    })
+
+    fn verifyOrCollect(doc) = match verifiedBinding(doc) {
+        Success { value } => Success { value: value }
+        Error { message } => {
+            print("binding check: " + registry_api::AuthText::logCode(message))
+            publications()
+        }
+    }
+
+    /// Attest repository administration under the collector's independent GitHub and database identity.
+    export fn run() = nextDocument("SELECT registry.pending_binding_check()", publications, verifyOrCollect)
 }

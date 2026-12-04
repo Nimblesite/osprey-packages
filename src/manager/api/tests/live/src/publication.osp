@@ -49,7 +49,7 @@ module Publication {
     /// GitHub as the fixture: repository 4242's `main` reaches `commit` (`e1.r1`) and `commit2` (`e1.r2`),
     /// even after `main` moves to a newer commit after signing.
     export fn forge(expectedAdmin) = handler Forge::Repository {
-        admin repository github => Success { value: (repository == "4242" || repository == nativeRepository) && github == expectedAdmin }
+        admin repository github => Success { value: listContains(["4242", "4243", nativeRepository], repository) && github == expectedAdmin }
         files repository branch sha dir => if repository == nativeRepository && branch == "main" && dir == nativeDirectory && sha == commit {
             Success { value: nativeTree() }
         } else if repository == "4242" && branch == "main" && dir == "" {
@@ -67,6 +67,7 @@ module Publication {
         origin => Passkeys::origin
     }
     fn collectAs(digest, bytes, expectedAdmin) = forge(expectedAdmin)(fn() => collected(digest, bytes, true)(CollectJob::run))
+    export fn attestBinding(account) = registry::Bytes::canonicalUuid(collectAs("", "", account) ?: "")
     fn blockedCollection(digest, bytes, authority, expected) = {
         let unavailable = handler Forge::Repository {
             admin _repo _account => authority
@@ -84,7 +85,7 @@ module Publication {
     }
     fn collect(digest, bytes) = collectAs(digest, bytes, "7201") ?: "error"
     fn scanner(call) = Ownership::selectAs("registry_scan_worker", call)
-    let cleanup = "DELETE FROM registry.public_catalog; DELETE FROM registry.releases; DELETE FROM registry.release_approvals; DELETE FROM registry.release_reviewers; DELETE FROM registry.review_scans; DELETE FROM registry.scan_claims; DELETE FROM registry.review_submissions; DELETE FROM registry.release_intents; DELETE FROM registry.repository_binding_events; DELETE FROM registry.package_repositories; DELETE FROM registry.package_permissions; DELETE FROM registry.packages; DELETE FROM registry.invitations; DELETE FROM registry.memberships; DELETE FROM registry.organizations; DELETE FROM registry.browser_sessions; DELETE FROM registry.auth_bindings WHERE provider_subject IN ('7201','7202','7203'); DELETE FROM registry.principals p WHERE NOT EXISTS (SELECT FROM registry.auth_bindings b WHERE b.principal_id=p.id);"
+    let cleanup = "DELETE FROM registry.public_catalog; DELETE FROM registry.releases; DELETE FROM registry.release_approvals; DELETE FROM registry.release_reviewers; DELETE FROM registry.review_scans; DELETE FROM registry.scan_claims; DELETE FROM registry.review_submissions; DELETE FROM registry.release_intents; DELETE FROM registry.repository_binding_events; DELETE FROM registry.repository_binding_checks; DELETE FROM registry.package_repositories; DELETE FROM registry.package_permissions; DELETE FROM registry.packages; DELETE FROM registry.invitations; DELETE FROM registry.memberships; DELETE FROM registry.organizations; DELETE FROM registry.browser_sessions; DELETE FROM registry.auth_bindings WHERE provider_subject IN ('7201','7202','7203'); DELETE FROM registry.principals p WHERE NOT EXISTS (SELECT FROM registry.auth_bindings b WHERE b.principal_id=p.id);"
 
     fn listedEntry(entry, digest, adaId) = CatalogReleases::atlasNet(entry, "HTTP tools", "http,web") && match PublicCatalog::field(entry, "releases") {
         Json::Arr { items } => length(items) == 1 && match listGet(items, 0) {
@@ -201,7 +202,7 @@ module Publication {
             let digest = Release::digestOf(value)
             let bytes = Bundle::encode(value) ?: ""
             let pkg = packageOf(ada, org, "native")
-            let bound = Ownership::asSession(ada, "registry.bind_repository('${pkg}',${nativeRepository},'main','${nativeDirectory}')") == pkg
+            let bound = bindDirectory(ada, pkg, nativeRepository, "main", nativeDirectory) == pkg
             let job = signedJob(ada, pkg, "@atlas/native")
             let signed = registry::Bytes::canonicalUuid(job)
             let steps = [bound, signed, (collectAs(digest, bytes, "7201") ?: "error") == job, scannedAs(job, digest, bytes), approval(rex, job, digest) == job,
@@ -226,7 +227,13 @@ module Publication {
     /// `who` asks for `pkg`'s next release of `commit`.
     fn requestRelease(who, pkg) = Ownership::asSession(who, "registry.request_release('${pkg}','${commit}',1,1)")
     /// `who` binds `pkg` to `repository`'s `branch` at its root.
-    fn bind(who, pkg, repository, branch) = Ownership::asSession(who, "registry.bind_repository('${pkg}',${repository},'${branch}','')")
+    fn bind(who, pkg, repository, branch) = bindDirectory(who, pkg, toString(repository), branch, "")
+    fn bindDirectory(who: Ownership::Person, pkg, repository, branch, dir) = {
+        let args = "'${pkg}',${repository},'${branch}','${dir}'"
+        let requested = Ownership::asSession(who, "registry.request_binding_check(" + args + ")")
+        if requested == "new" && attestBinding(who.github) { Ownership::asSession(who, "registry.bind_repository(" + args + ")") }
+        else { "" }
+    }
     /// The worker publishes nothing of `job`, and the scanner's own `publish_approved_release(job, summary)` call is refused.
     fn unpublishable(job, digest, bytes, summary) = publishing(job, digest, bytes) == "idle"
     && scanner("registry.publish_approved_release('${job}','MIT','${summary}','[]','[]')") == ""

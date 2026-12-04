@@ -209,21 +209,21 @@ DO $$ BEGIN
     OR registry.publication_receipt(md5('3')::uuid)::jsonb->>'status' IS DISTINCT FROM 'pending-scan'
     THEN RAISE EXCEPTION 'incorrect publisher receipt'; END IF;
 END $$;
--- A package binds once. Roll back every successful positive control independently.
+-- Requests use the same Git ref grammar as the binding. Roll back each valid sample.
 DO $$
 DECLARE name text;
 BEGIN
   FOREACH name IN ARRAY ARRAY['/main','main/','main//next','HEAD','-option','.hidden','a/.hidden',
       'end.','a.lock','a.lock/b','a..b','a b','a~b',repeat('a',256)] LOOP
     BEGIN
-      PERFORM registry.bind_repository(md5('pkg')::uuid,42,name,'');
+      PERFORM registry.request_binding_check(md5('pkg')::uuid,42,name,'');
       RAISE EXCEPTION 'invalid branch admitted: %',name;
     EXCEPTION WHEN check_violation THEN NULL;
     END;
   END LOOP;
   FOREACH name IN ARRAY ARRAY['main','Release/V1.2','a./b','a.locked/b','release/-2',repeat('a',255)] LOOP
     BEGIN
-      IF registry.bind_repository(md5('pkg')::uuid,42,name,'') IS DISTINCT FROM md5('pkg')::uuid THEN
+      IF registry.request_binding_check(md5('pkg')::uuid,42,name,'') IS DISTINCT FROM 'new' THEN
         RAISE EXCEPTION 'valid branch refused: %',name; END IF;
       RAISE SQLSTATE 'ZX001';
     EXCEPTION WHEN SQLSTATE 'ZX001' THEN NULL;
@@ -231,7 +231,49 @@ BEGIN
   END LOOP;
 END $$;
 SAVEPOINT intent_authority;
+RESET SESSION AUTHORIZATION;
+INSERT INTO registry.repository_binding_checks(id,package_id,principal_id,github_account,repository_id,branch,subdirectory,authority_epoch,requested_at,verdict,decided_at)
+VALUES(gen_random_uuid(),md5('pkg')::uuid,md5('alice')::uuid,'123',41,'main','',1,now()-interval '10 minutes',true,now()-interval '9 minutes');
+SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
+DO $$ BEGIN
+  IF registry.bind_repository(md5('pkg')::uuid,41,'main','') IS NOT NULL
+    OR registry.bind_repository(md5('pkg')::uuid,42,'main','') IS NOT NULL
+    OR registry.request_binding_check(md5('pkg')::uuid,42,'main','') IS DISTINCT FROM 'new'
+    OR registry.request_binding_check(md5('pkg')::uuid,42,'main','') IS DISTINCT FROM 'pending'
+    OR registry.bind_repository(md5('pkg')::uuid,42,'main','') IS NOT NULL THEN
+    RAISE EXCEPTION 'binding did not require an independent decision';
+  END IF;
+END $$;
+SELECT pg_temp.require_denied($q$INSERT INTO registry.package_repositories(package_id,repository_id,branch,subdirectory,bound_by,bound_at)
+  VALUES(md5('pkg')::uuid,42,'main','',md5('alice')::uuid,statement_timestamp())$q$);
+UPDATE registry.repository_binding_checks SET verdict=true,decided_at=statement_timestamp();
+SELECT pg_temp.require_denied($q$SELECT registry.decide_binding_check(gen_random_uuid(),true)$q$);
+SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
+DO $$
+DECLARE check_record jsonb := registry.pending_binding_check()::jsonb;
+BEGIN
+  IF check_record->>'repositoryId' IS DISTINCT FROM '42' OR check_record->>'account' IS DISTINCT FROM '123'
+    OR registry.decide_binding_check((check_record->>'id')::uuid,true) IS NULL
+    OR registry.decide_binding_check((check_record->>'id')::uuid,false) IS NOT NULL THEN
+    RAISE EXCEPTION 'collector could not attest the exact check once';
+  END IF;
+END $$;
+SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
+DO $$ BEGIN
+  IF registry.bind_repository(md5('pkg')::uuid,43,'main','') IS NOT NULL
+    OR registry.bind_repository(md5('pkg')::uuid,42,'other','') IS NOT NULL
+    OR registry.bind_repository(md5('pkg')::uuid,42,'main','other') IS NOT NULL
+    OR registry.request_binding_check(md5('pkg')::uuid,42,'main','') IS DISTINCT FROM 'verified' THEN
+    RAISE EXCEPTION 'a different binding accepted or consumed the evidence';
+  END IF;
+END $$;
 SELECT registry.bind_repository(md5('pkg')::uuid,42,'main','');
+DO $$ BEGIN
+  IF registry.bind_repository(md5('pkg')::uuid,42,'main','') IS NOT NULL
+    OR (SELECT count(*) FROM registry.repository_binding_checks WHERE consumed_at IS NOT NULL) <> 1 THEN
+    RAISE EXCEPTION 'a binding verification was consumed more than once';
+  END IF;
+END $$;
 RESET SESSION AUTHORIZATION;
 UPDATE package_permissions SET state='revoked' WHERE id=md5('grant')::uuid;
 SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
@@ -283,6 +325,10 @@ DO $$ BEGIN
 END $$;
 SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
 SELECT pg_temp.require_denied($q$INSERT INTO registry.repository_binding_accounts VALUES (md5('pkg')::uuid,'999')$q$);
+SELECT registry.request_binding_check(md5('pkg')::uuid,42,'main','');
+SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
+SELECT registry.decide_binding_check((registry.pending_binding_check()::jsonb->>'id')::uuid,true);
+SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
 DO $$ BEGIN
   IF registry.account_listing()::jsonb->'packages'->0->>'bound' IS DISTINCT FROM 'false' THEN
     RAISE EXCEPTION 'original binder cannot see that account confirmation is needed'; END IF;

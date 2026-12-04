@@ -273,6 +273,76 @@ tables:
         - { name: scan_package, permissive: true, operations: [Select], roles: [registry_scan_worker], using: "current_setting('session_authorization') = 'registry_scan_worker' AND EXISTS (SELECT 1 FROM registry.review_submissions j WHERE j.package_id = packages.id)" }
         - { name: catalog_writer_packages, permissive: true, operations: [Select], roles: [], using: "pg_catalog.\"current_user\"() = 'registry_catalog_writer' AND state = 'active'" }
 
+  # [PACKAGE-HOSTED-PUBLISH-FLOW] A browser submits an exact scope; only the independent collector may attest it.
+  - name: repository_binding_checks
+    schema: registry
+    columns:
+      - { name: id, type: Uuid, isNullable: false }
+      - { name: package_id, type: Uuid, isNullable: false }
+      - { name: principal_id, type: Uuid, isNullable: false }
+      - { name: github_account, type: Text, isNullable: false, checkConstraint: "github_account ~ '^[1-9][0-9]{0,18}$'" }
+      - { name: repository_id, type: BigInt, isNullable: false, checkConstraint: "repository_id > 0" }
+      - { name: branch, type: Text, isNullable: false, checkConstraint: &binding_branch_grammar "length(branch) BETWEEN 1 AND 255 AND branch <> 'HEAD' AND branch ~ '^[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$' AND branch !~ '(^-|[.]$|[.][.]|[.]lock(/|$))'" }
+      - { name: subdirectory, type: Text, isNullable: false, checkConstraint: &binding_subdirectory_grammar "length(subdirectory) <= 255 AND subdirectory ~ '^([a-z0-9._-]+(/[a-z0-9._-]+)*)?$' AND subdirectory !~ '(^|/)[.][.]?(/|$)'" }
+      - { name: authority_epoch, type: BigInt, isNullable: false }
+      - { name: requested_at, type: DateTimeOffset, isNullable: false }
+      - { name: verdict, type: Boolean, isNullable: true }
+      - { name: decided_at, type: DateTimeOffset, isNullable: true }
+      - { name: consumed_at, type: DateTimeOffset, isNullable: true }
+    primaryKey: { columns: [id] }
+    foreignKeys:
+      - { columns: [package_id], referencedSchema: registry, referencedTable: packages, referencedColumns: [id], onDelete: Restrict }
+      - { columns: [principal_id], referencedSchema: registry, referencedTable: principals, referencedColumns: [id], onDelete: Restrict }
+    triggers:
+      - name: preserve_repository_check_scope
+        events: [Update]
+        raiseWhen: >-
+          old.id <> new.id OR old.package_id <> new.package_id OR old.principal_id <> new.principal_id
+          OR old.github_account <> new.github_account OR old.repository_id <> new.repository_id
+          OR old.branch <> new.branch OR old.subdirectory <> new.subdirectory OR old.authority_epoch <> new.authority_epoch
+          OR old.requested_at <> new.requested_at OR (old.decided_at IS NOT NULL
+          AND (new.decided_at IS NULL OR new.verdict IS NULL OR old.decided_at <> new.decided_at OR old.verdict <> new.verdict))
+        errorMessage: repository check evidence is immutable
+    rowLevelSecurity:
+      enabled: true
+      forced: true
+      policies:
+        - name: requester_sees_binding_checks
+          permissive: true
+          operations: [Select]
+          roles: [registry_session_runtime]
+          using: "current_setting('session_authorization')='registry_session_runtime' AND principal_id=registry.review_session_principal() AND github_account=registry.context_text('registry.session_provider')"
+        - name: requester_creates_binding_check
+          permissive: true
+          operations: [Insert]
+          roles: [registry_session_runtime]
+          withCheck: >-
+            current_setting('session_authorization')='registry_session_runtime' AND principal_id=registry.review_session_principal()
+            AND github_account=registry.context_text('registry.session_provider') AND requested_at=statement_timestamp()
+            AND verdict IS NULL AND decided_at IS NULL AND consumed_at IS NULL
+            AND registry.binding_check_authority(package_id,principal_id,authority_epoch)
+        - name: requester_consumes_binding_check
+          permissive: true
+          operations: [Update]
+          roles: [registry_session_runtime]
+          using: >-
+            current_setting('session_authorization')='registry_session_runtime' AND principal_id=registry.review_session_principal()
+            AND github_account=registry.context_text('registry.session_provider') AND verdict AND decided_at IS NOT NULL
+            AND requested_at>statement_timestamp()-interval '5 minutes' AND consumed_at IS NULL
+            AND registry.binding_check_authority(package_id,principal_id,authority_epoch)
+          withCheck: "current_setting('session_authorization')='registry_session_runtime' AND consumed_at=statement_timestamp()"
+        - name: collector_reads_binding_checks
+          permissive: true
+          operations: [Select]
+          roles: [registry_publication_collector]
+          using: "current_setting('session_authorization')='registry_publication_collector' AND requested_at>statement_timestamp()-interval '5 minutes'"
+        - name: collector_decides_binding_checks
+          permissive: true
+          operations: [Update]
+          roles: [registry_publication_collector]
+          using: "current_setting('session_authorization')='registry_publication_collector' AND verdict IS NULL AND decided_at IS NULL AND consumed_at IS NULL"
+          withCheck: "current_setting('session_authorization')='registry_publication_collector' AND verdict IS NOT NULL AND decided_at=statement_timestamp() AND consumed_at IS NULL"
+
   # [PACKAGE-HOSTED-PUBLISH-FLOW] step 1: the one GitHub repository a package releases from, by its stable
   # numeric ID, bound once by the package admin after the forge proves their admin authority over it.
   - name: package_repositories
@@ -280,8 +350,8 @@ tables:
     columns:
       - { name: package_id, type: Uuid, isNullable: false }
       - { name: repository_id, type: BigInt, isNullable: false, checkConstraint: "repository_id > 0" }
-      - { name: branch, type: Text, isNullable: false, checkConstraint: "length(branch) BETWEEN 1 AND 255 AND branch <> 'HEAD' AND branch ~ '^[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$' AND branch !~ '(^-|[.]$|[.][.]|[.]lock(/|$))'" }
-      - { name: subdirectory, type: Text, isNullable: false, checkConstraint: "length(subdirectory) <= 255 AND subdirectory ~ '^([a-z0-9._-]+(/[a-z0-9._-]+)*)?$' AND subdirectory !~ '(^|/)[.][.]?(/|$)'" }
+      - { name: branch, type: Text, isNullable: false, checkConstraint: *binding_branch_grammar }
+      - { name: subdirectory, type: Text, isNullable: false, checkConstraint: *binding_subdirectory_grammar }
       - { name: bound_by, type: Uuid, isNullable: false }
       - { name: bound_at, type: DateTimeOffset, isNullable: false }
       - { name: quarantine_until, type: DateTimeOffset, isNullable: true }
@@ -302,6 +372,7 @@ tables:
           withCheck: >-
             current_setting('session_authorization') = 'registry_session_runtime' AND bound_at = statement_timestamp()
             AND quarantine_until IS NULL AND bound_by = registry.review_session_principal()
+            AND registry.binding_check_consumed(package_id,bound_by,repository_id,branch,subdirectory)
             AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = package_repositories.package_id AND p.state = 'active'
             AND EXISTS (SELECT 1 FROM registry.memberships m WHERE m.id = p.admin_membership_id AND m.state = 'active' AND m.principal_id = package_repositories.bound_by))
         - name: admin_rebinds_repository
@@ -315,6 +386,7 @@ tables:
           withCheck: >-
             current_setting('session_authorization') = 'registry_session_runtime' AND bound_at = statement_timestamp()
             AND quarantine_until = statement_timestamp() + interval '24 hours' AND bound_by = registry.review_session_principal()
+            AND registry.binding_check_consumed(package_id,bound_by,repository_id,branch,subdirectory)
             AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = package_repositories.package_id AND p.state = 'active'
             AND EXISTS (SELECT 1 FROM registry.memberships m WHERE m.id = p.admin_membership_id AND m.state = 'active' AND m.principal_id = package_repositories.bound_by))
         - { name: member_sees_repository, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = package_repositories.package_id)" }
@@ -346,6 +418,7 @@ tables:
             AND github_account=current_setting('registry.session_provider')
             AND EXISTS (SELECT 1 FROM registry.package_repositories r WHERE r.package_id = repository_binding_accounts.package_id
             AND r.bound_by = registry.review_session_principal()
+            AND registry.binding_check_consumed(r.package_id,r.bound_by,r.repository_id,r.branch,r.subdirectory)
             AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = r.package_id AND p.state = 'active'
             AND EXISTS (SELECT 1 FROM registry.memberships m WHERE m.id = p.admin_membership_id AND m.state = 'active' AND m.principal_id = r.bound_by)))
         - name: binder_updates_account
@@ -378,8 +451,8 @@ tables:
       - { name: id, type: Uuid, isNullable: false }
       - { name: package_id, type: Uuid, isNullable: false }
       - { name: repository_id, type: BigInt, isNullable: false, checkConstraint: "repository_id > 0" }
-      - { name: branch, type: Text, isNullable: false, checkConstraint: "length(branch) BETWEEN 1 AND 255 AND branch <> 'HEAD' AND branch ~ '^[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$' AND branch !~ '(^-|[.]$|[.][.]|[.]lock(/|$))'" }
-      - { name: subdirectory, type: Text, isNullable: false, checkConstraint: "length(subdirectory) <= 255 AND subdirectory ~ '^([a-z0-9._-]+(/[a-z0-9._-]+)*)?$' AND subdirectory !~ '(^|/)[.][.]?(/|$)'" }
+      - { name: branch, type: Text, isNullable: false, checkConstraint: *binding_branch_grammar }
+      - { name: subdirectory, type: Text, isNullable: false, checkConstraint: *binding_subdirectory_grammar }
       - { name: bound_by, type: Uuid, isNullable: false }
       - { name: github_account, type: Text, isNullable: false, checkConstraint: "github_account ~ '^[1-9][0-9]{0,18}$'" }
       - { name: kind, type: Text, isNullable: false, checkConstraint: "kind IN ('bind', 'rebind')" }
@@ -1371,6 +1444,8 @@ grants:
   - { schema: registry, target: Table, objectName: package_permissions, privileges: [SELECT, INSERT, UPDATE], roles: [registry_session_runtime] }
   - { schema: registry, target: Table, objectName: repository_binding_accounts, privileges: [SELECT, INSERT, UPDATE], roles: [registry_session_runtime] }
   - { schema: registry, target: Table, objectName: repository_binding_accounts, privileges: [SELECT], roles: [registry_publication_collector] }
+  - { schema: registry, target: Table, objectName: repository_binding_checks, privileges: [SELECT, INSERT, UPDATE], roles: [registry_session_runtime] }
+  - { schema: registry, target: Table, objectName: repository_binding_checks, privileges: [SELECT, UPDATE], roles: [registry_publication_collector] }
   - { schema: registry, target: Table, objectName: package_repositories, privileges: [SELECT, INSERT, UPDATE], roles: [registry_session_runtime] }
   - { schema: registry, target: Table, objectName: repository_binding_events, privileges: [SELECT, INSERT], roles: [registry_session_runtime] }
   - { schema: registry, target: Table, objectName: release_intents, privileges: [SELECT, INSERT, UPDATE], roles: [registry_session_runtime] }
@@ -1940,6 +2015,71 @@ functions:
       SELECT id FROM published UNION ALL SELECT r.id FROM registry.releases r WHERE r.id=job_id
       AND r.state='eligible' AND (r.license_expression,r.summary,r.keywords,r.notices)=(license,about,tags,attributions) LIMIT 1
 
+  - schema: registry
+    name: binding_check_authority
+    arguments: [{name: pkg, type: uuid}, {name: person, type: uuid}, {name: epoch, type: bigint}]
+    returns: boolean
+    executeRoles: [registry_session_runtime, registry_publication_collector]
+    body: >-
+      SELECT EXISTS (SELECT FROM registry.packages p JOIN registry.memberships m ON m.id=p.admin_membership_id
+      JOIN registry.principals a ON a.id=m.principal_id WHERE p.id=pkg AND p.authority_epoch=epoch
+      AND p.state='active' AND m.state='active' AND a.state='active' AND m.principal_id=person)
+
+  - schema: registry
+    name: request_binding_check
+    arguments: [{name: pkg, type: uuid}, {name: repo, type: bigint}, {name: repo_branch, type: text}, {name: repo_subdirectory, type: text}]
+    returns: text
+    language: plpgsql
+    volatility: volatile
+    executeRoles: [registry_session_runtime]
+    body: >-
+      DECLARE me uuid := registry.review_session_principal(); current_epoch bigint; check_record registry.repository_binding_checks%ROWTYPE;
+      BEGIN
+        SELECT p.authority_epoch INTO current_epoch FROM registry.packages p WHERE p.id=pkg;
+        IF me IS NULL OR NOT registry.binding_check_authority(pkg,me,current_epoch) THEN RETURN NULL; END IF;
+        PERFORM pg_advisory_xact_lock(hashtextextended(pkg::text,1));
+        SELECT * INTO check_record FROM registry.repository_binding_checks c WHERE c.package_id=pkg AND c.principal_id=me
+        AND c.repository_id=repo AND c.branch=repo_branch AND c.subdirectory=repo_subdirectory AND c.authority_epoch=current_epoch
+        AND c.consumed_at IS NULL AND c.requested_at>statement_timestamp()-interval '5 minutes'
+        ORDER BY c.requested_at DESC,c.id LIMIT 1;
+        IF FOUND THEN RETURN CASE check_record.verdict WHEN true THEN 'verified' WHEN false THEN 'refused' ELSE 'pending' END; END IF;
+        INSERT INTO registry.repository_binding_checks(id,package_id,principal_id,github_account,repository_id,branch,subdirectory,authority_epoch,requested_at)
+        VALUES (gen_random_uuid(),pkg,me,registry.context_text('registry.session_provider'),repo,repo_branch,repo_subdirectory,current_epoch,statement_timestamp());
+        RETURN 'new';
+      END
+
+  - schema: registry
+    name: pending_binding_check
+    returns: text
+    executeRoles: [registry_publication_collector]
+    body: >-
+      SELECT json_build_object('id',c.id,'repositoryId',c.repository_id::text,'account',c.github_account)::text
+      FROM registry.repository_binding_checks c WHERE c.verdict IS NULL AND c.consumed_at IS NULL
+      AND registry.binding_check_authority(c.package_id,c.principal_id,c.authority_epoch)
+      ORDER BY c.requested_at,c.id LIMIT 1
+
+  - schema: registry
+    name: decide_binding_check
+    arguments: [{name: check_id, type: uuid}, {name: allowed, type: boolean}]
+    returns: uuid
+    volatility: volatile
+    executeRoles: [registry_publication_collector]
+    body: >-
+      UPDATE registry.repository_binding_checks c SET verdict=allowed,decided_at=statement_timestamp()
+      WHERE c.id=check_id AND registry.binding_check_authority(c.package_id,c.principal_id,c.authority_epoch)
+      RETURNING c.id
+
+  - schema: registry
+    name: binding_check_consumed
+    arguments: [{name: pkg, type: uuid}, {name: person, type: uuid}, {name: repo, type: bigint}, {name: repo_branch, type: text}, {name: repo_subdirectory, type: text}]
+    returns: boolean
+    executeRoles: [registry_session_runtime]
+    body: >-
+      SELECT EXISTS (SELECT FROM registry.repository_binding_checks c WHERE c.package_id=pkg AND c.principal_id=person
+      AND c.repository_id=repo AND c.branch=repo_branch AND c.subdirectory=repo_subdirectory
+      AND c.verdict AND c.consumed_at=statement_timestamp() AND c.requested_at>clock_timestamp()-interval '5 minutes'
+      AND registry.binding_check_authority(pkg,person,c.authority_epoch))
+
   # [PACKAGE-HOSTED-PUBLISH-FLOW] The package admin binds or rebinds its one repository; rebinding
   # logs an append-only event, replaces the binding account, invalidates pending intents and starts a
   # 24-hour release quarantine [PACKAGE-PUBLISH]. NULL for anyone else or a no-op rebind.
@@ -1953,8 +2093,17 @@ functions:
     body: >-
       DECLARE me uuid := registry.review_session_principal(); existing registry.package_repositories%ROWTYPE; has_account boolean;
       BEGIN
+        PERFORM registry.lock_publication_authority_change();
         IF me IS NULL OR NOT EXISTS (SELECT FROM registry.packages p JOIN registry.memberships m ON m.id=p.admin_membership_id
         WHERE p.id=pkg AND p.state='active' AND m.state='active' AND m.principal_id=me) THEN RETURN NULL; END IF;
+        UPDATE registry.repository_binding_checks c SET consumed_at=statement_timestamp()
+        WHERE c.id=(SELECT verified.id FROM registry.repository_binding_checks verified WHERE verified.package_id=pkg
+          AND verified.principal_id=me AND verified.repository_id=repo AND verified.branch=repo_branch
+          AND verified.subdirectory=repo_subdirectory AND verified.verdict AND verified.consumed_at IS NULL
+          AND verified.requested_at>statement_timestamp()-interval '5 minutes'
+          AND registry.binding_check_authority(pkg,me,verified.authority_epoch)
+          ORDER BY verified.requested_at DESC,verified.id LIMIT 1);
+        IF NOT FOUND THEN RETURN NULL; END IF;
         SELECT * INTO existing FROM registry.package_repositories r WHERE r.package_id=pkg FOR UPDATE;
         IF NOT FOUND THEN
           INSERT INTO registry.package_repositories(package_id,repository_id,branch,subdirectory,bound_by,bound_at)
