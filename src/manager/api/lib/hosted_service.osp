@@ -277,11 +277,14 @@ module HostedService {
     }
 
     fn passkeyOptions(start, cors) = if cors == "" { problem(403, originRequired) } else { match start() {
-            Success { value } => replyWith(200, jsonType, value.body, cors + "Set-Cookie: ${value.cookie}\r\n")
+            Success { value } => challengeSet(value, cors)
             Error => problemWith(503, Supabase::passkeyUnavailable, cors)
         } }
 
     let expiredPasskey = "Set-Cookie: ${HostedLogin::expiredPasskeyCookie}\r\n"
+
+    /// A passkey challenge reply that sets its one-use challenge cookie.
+    fn challengeSet(value, cors) = replyWith(200, jsonType, value.body, cors + "Set-Cookie: ${value.cookie}\r\n")
 
     /// A challenge answers once: every outcome expires its cookie, and only a verified one sets a session.
     fn passkeyVerify(verify, challenge, body, cors) = if cors == "" { problem(403, originRequired) } else { match verify(challenge, body) {
@@ -295,7 +298,7 @@ module HostedService {
     /// registration challenge, `verify` keeps the credential answering it; the challenge cookie answers once.
     fn enrollmentRequest(headers, step, body, cors, passkeys: HostedLogin::Passkeys) = signedIn(headers, cors, fn(token) =>
         if step == "options" { match passkeys.enroll(token) {
-                Success { value } => replyWith(200, jsonType, value.body, cors + "Set-Cookie: ${value.cookie}\r\n")
+                Success { value } => challengeSet(value, cors)
                 Error { message } => enrollmentRefusal(message, cors)
             } }
         else if step == "verify" { match passkeys.enrolled(token, HostedLogin::passkeyChallenge(headers), body) {

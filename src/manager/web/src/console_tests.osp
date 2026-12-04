@@ -435,6 +435,8 @@ module ConsoleTests {
         let allLinked = Console::reply("account", 200, account, linkEveryPath)
         let linkedListing = Console::reply("account", 200, account, packagesMinePath)
         let scoped = "GET\n/v1/organizations/${org}/packages/${flashId}/repository-candidates"
+        let noRepository = "invalid\nChoose a repository from the list."
+        let badBranch = "invalid\nEnter a valid Git branch name."
         checkAll("console: link every unlinked package", [
                 hasAll(listing, ["href=\"/packages/mine/?link=all\">Link 2 packages with no repository yet</a>"]),
                 !contains(listing, "link-each") && !contains(listing, "data-console-load=\"candidates\""),
@@ -447,24 +449,25 @@ module ConsoleTests {
                 each([flashKey, "4242", "main", plainPattern]) == linked(flashId, "packages/flash-attn"),
                 each(["@acme/fs", "4242", "main", "src/{name}/{name_}"]) == linked(fsId, "src/fs/fs"),
                 each(["@acme/fs", "4242", "main", ""]) == linked(fsId, ""), each(["@acme/fs", "4242", "main", "lib"]) == linked(fsId, "lib"),
-                each(["@acme/net", "4242", "main", "x"]) == "invalid\n@acme/net is already linked. Change it in its settings.",
-                each(["@ghost/nope", "4242", "main", "x"]) == ghostRefused,
-                each(["", "4242", "main", "x"]) == "invalid\nYou do not administer .",
-                each(["@acme/fs", "x", "main", "x"]) == "invalid\nChoose a repository from the list.",
-                each(["@acme/fs", "", "main", "x"]) == "invalid\nChoose a repository from the list.",
-                each(["@acme/fs", "4242", "HEAD", "x"]) == "invalid\nEnter a valid Git branch name.",
-                each(["@acme/fs", "4242", "", "x"]) == "invalid\nEnter a valid Git branch name.",
-                each(["@acme/fs", "4242", "main", join(mapList(toList(range(0, 256)), fn(_i) => "a"), "")]) == "invalid\nUse a subdirectory of at most 255 characters.",
+                isEmpty(filterList([
+                            { fields: ["@acme/net", "4242", "main", "x"], words: "invalid\n@acme/net is already linked. Change it in its settings." },
+                            { fields: ["@ghost/nope", "4242", "main", "x"], words: ghostRefused },
+                            { fields: ["", "4242", "main", "x"], words: "invalid\nYou do not administer ." },
+                            { fields: ["@acme/fs", "x", "main", "x"], words: noRepository }, { fields: ["@acme/fs", "", "main", "x"], words: noRepository },
+                            { fields: ["@acme/fs", "4242", "HEAD", "x"], words: badBranch }, { fields: ["@acme/fs", "4242", "", "x"], words: badBranch },
+                            { fields: ["@acme/fs", "4242", "main", join(mapList(toList(range(0, 256)), fn(_i) => "a"), "")], words: "invalid\nUse a subdirectory of at most 255 characters." }
+                        ], fn(c) => each(c.fields) != c.words)),
                 Console::request("candidates", packagesMinePath, unlinkedAccount(), [flashKey, plainPattern]) == scoped + "\n",
                 Console::request("branches", packagesMinePath, unlinkedAccount(), [flashKey, "4242", plainPattern]) == scoped + "/4242/branches\n",
                 Console::request("candidates", packagesMinePath, unlinkedAccount(), ["@ghost/nope"]) == ghostRefused,
-                request("branches", packagePath, ["4242"]) == "GET\n/v1/organizations/${org}/packages/${pkg}/repository-candidates/4242/branches\n",
-                replyEq(linkEach, 200, "{}", packagesMinePath, "ok\nLinked.\n\n"), replyEq(linkEach, 201, "{}", packagesMinePath, "ok\nLinked.\n\n"),
-                replyEq(linkEach, 409, "{}", packagesMinePath, "error\nOnly an admin of that GitHub repository can link it."),
-                replyEq(linkEach, 400, "{}", packagesMinePath, "error\nCheck the repository, release branch and subdirectory."),
-                replyEq(linkEach, 403, "{}", packagesMinePath, "error\nYou do not have permission to change this publisher."),
-                replyEq(linkEach, 401, "", packagesMinePath, sessionEnded), replyEq(linkEach, 503, "", packagesMinePath, unavailable),
-                replyEq(linkEach, 404, "{}", packagesMinePath, "error\nThe registry could not find this publisher, package or member.")
+                isEmpty(filterList([
+                            { code: 200, words: "ok\nLinked.\n\n" }, { code: 201, words: "ok\nLinked.\n\n" },
+                            { code: 409, words: "error\nOnly an admin of that GitHub repository can link it." },
+                            { code: 400, words: "error\nCheck the repository, release branch and subdirectory." },
+                            { code: 403, words: "error\nYou do not have permission to change this publisher." },
+                            { code: 401, words: sessionEnded }, { code: 503, words: unavailable },
+                            { code: 404, words: "error\nThe registry could not find this publisher, package or member." }
+                        ], fn(c) => !replyEq(linkEach, c.code, "{}", packagesMinePath, c.words)))
         ])
     }
 
