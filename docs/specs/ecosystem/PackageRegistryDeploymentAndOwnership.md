@@ -336,7 +336,7 @@ A workflow can release a package without a person present. It still goes through
 - **Limits.**
   - A GitHub account takeover that can push to the granted ref, or edit the granted workflow, can release through this path. Branch protection on GitHub and the registry's scan and review are the controls.
   - The passkey path has no such exposure, so the console marks each version with how it was signed.
-  - `@osprey` packages additionally need the two-of-three publication principals of `[PACKAGE-TRUST]` before CI releases are enabled for them.
+  - `@osprey` packages need two of three distinct enrolled publication principals `[PACKAGE-HOSTED-PUBLISH-CI-COSIGN]`. The workflow's verified Sigstore bundle is one. The second is a passkey cosignature over the same intent by a different, enrolled `@osprey` member holding `publish-release` for that package, made from the intent's release page with the same WebAuthn ceremony as a passkey release. The collector takes an `@osprey` workflow intent only when both exist; a session, an approval or a second workflow never counts as the second principal. Other organizations' workflow intents need no cosignature.
 - **Rollout.** Workflow releases stay disabled in production until grant, identity and signature verification, the CLI and a live end-to-end release from a real workflow all pass.
 
 The repository table admits a binding only with an independently issued GitHub verification record for the same repository ID and numeric GitHub account as the enrolling administrator's session. An API assertion of GitHub administration alone never satisfies the insert policy.
