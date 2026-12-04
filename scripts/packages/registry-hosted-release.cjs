@@ -215,7 +215,7 @@ async function linkRepository(page, state, website) {
   await checkControls(page);
   await chooseRepository(page);
   await fill(page, 'Subdirectory', 'packages/net');
-  await submitTo(page, state, website, 'repository-link', 'Link repository', packagePath + '/release/', 'POST', `/v1/packages/${pkg}/repository`, '{"branch":"main","repositoryId":"4242","subdirectory":"packages/net"}');
+  await submitTo(page, state, website, 'repository-link', 'Connect source repository', packagePath + '/release/', 'POST', `/v1/packages/${pkg}/repository`, '{"branch":"main","repositoryId":"4242","subdirectory":"packages/net"}');
 }
 
 // [PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE-PANEL]: one panel, the branch head preselected with no input, one tap to the passkey step.
@@ -284,7 +284,7 @@ async function manifestPreview(page, state, website) {
   assert.equal(await page.getByLabel('Release branch', {exact:true}).inputValue(), 'main', 'saved branch preselected');
   assert.equal(await page.getByLabel('Subdirectory', {exact:true}).inputValue(), 'packages/net', 'saved subdirectory kept');
   assert.equal(await page.getByText('Choose a repository from the list.').count(), 0);
-  await page.getByRole('button', {name:'Rebind repository', exact:true}).waitFor();
+  await page.getByRole('button', {name:'Change source repository', exact:true}).waitFor();
   await checkControls(page);
 }
 
@@ -334,27 +334,27 @@ async function otherSource(page, state, website) {
   lastCall(state, 'POST', `/v1/packages/${pkg}/releases`, `{"commit":"${tagged}","epoch":1,"ordinal":1}`);
 }
 
-// Link every unlinked package: one repository, branch and folder pattern, one ordinary bind per package.
+// Connect packages to their GitHub source: one repository, branch and folder pattern, one ordinary bind per package.
 async function linkEvery(page, state, website) {
   const unlinked = (id, name) => ({id, key:`@acme/${name}`, organizationId:org, epoch:1, nextOrdinal:1, bound:false, repositoryId:null, branch:null, subdirectory:null});
   state.packages.push(unlinked(flashPkg, 'flash-attn'), unlinked(fsPkg, 'fs'), unlinked(refusedPkg, 'web'));
   await open(page, website, '/packages/mine/', 'Your packages');
-  await followTo(page, 'link', 'Link 3 packages with no repository yet', website + '/packages/mine/?link=all');
-  await page.getByRole('heading', {name:'Link every unlinked package', exact:true}).waitFor();
+  await followTo(page, 'link', 'Connect 3 packages to their GitHub source', website + '/packages/mine/?link=all');
+  await page.getByRole('heading', {name:'Connect packages to their GitHub source', exact:true}).waitFor();
   await chooseRepository(page);
   await checkControls(page);
   await fill(page, 'Folder pattern', 'src/osprey/packages/{name_}');
   const before = state.calls.length;
-  await page.getByRole('button', {name:'Link 3 packages', exact:true}).click();
+  await page.getByRole('button', {name:'Connect 3 packages to this repository', exact:true}).click();
   await page.getByText('Done. Reload to release the linked packages.').waitFor();
-  assert.deepEqual(await page.locator('#link-results li').allTextContents(), ['@acme/flash-attn: Linked.', '@acme/fs: Linked.',
+  assert.deepEqual(await page.locator('#link-results li').allTextContents(), ['@acme/flash-attn: Connected.', '@acme/fs: Connected.',
     '@acme/web: Only an admin of that GitHub repository can link it.']);
   const binds = state.calls.slice(before).filter(call => call.method === 'POST');
   assert.deepEqual(binds.map(call => call.path), [flashPkg, fsPkg, refusedPkg].map(id => `/v1/packages/${id}/repository`), 'one bind per unlinked package, never the linked one');
   assert.deepEqual(binds.map(call => JSON.parse(call.body).subdirectory), ['src/osprey/packages/flash_attn', 'src/osprey/packages/fs', 'src/osprey/packages/web']);
   assert.ok(binds.every(call => call.csrf === csrfToken && JSON.parse(call.body).branch === 'main' && JSON.parse(call.body).repositoryId === '4242'));
   await open(page, website, '/packages/mine/', 'Your packages');
-  await page.getByRole('link', {name:'Link 1 package with no repository yet', exact:true}).waitFor();
+  await page.getByRole('link', {name:'Connect 1 package to its GitHub source', exact:true}).waitFor();
   assert.equal(await page.locator('nav[aria-label="@acme/fs actions"]').getByRole('link', {name:'Release'}).count(), 1, 'a linked package can release');
   assert.equal(await page.locator('nav[aria-label="@acme/web actions"]').getByRole('link', {name:'Release'}).count(), 0, 'the refused one stays unlinked');
   await compactRows(page);

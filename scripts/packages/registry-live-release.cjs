@@ -84,12 +84,12 @@ async function linkRepository(page, website, seen) {
   assert.equal(await page.getByRole('link', {name:'Give the registry GitHub App access to it', exact:true}).getAttribute('href'),
     'https://github.com/apps/osprey-packages-fixture/installations/new');
   await chooseRepository(page, 'atlas/other');
-  await submit(page, 'repository-link', 'Link repository');
+  await submit(page, 'repository-link', 'Connect source repository');
   await page.getByText('Only an admin of that GitHub repository can link it.', {exact:true}).waitFor();
   assert.equal(page.url(), website + '/packages/@atlas/net/settings/');
   await chooseRepository(page, 'atlas/net');
   assert.equal(await label(page, 'Release branch').inputValue(), 'main');
-  await submitAndLand(page, website, 'repository-link', 'Link repository', '/packages/@atlas/net/release/');
+  await submitAndLand(page, website, 'repository-link', 'Connect source repository', '/packages/@atlas/net/release/');
   assert.deepEqual(statusOf(seen, /\/repository \d+$/).map(line => line.slice(-3)), ['409', '201']);
 }
 
@@ -264,14 +264,14 @@ async function twoPersonPublishers(browser, port, adaPage, adaWebsite, adaSeen) 
 async function rebindPackage(page, website, seen) {
   await createPackage(page, website, 'rebind');
   await chooseRepository(page, 'atlas/net');
-  await submitAndLand(page, website, 'repository-link', 'Link repository', '/packages/@atlas/rebind/release/');
+  await submitAndLand(page, website, 'repository-link', 'Connect source repository', '/packages/@atlas/rebind/release/');
   await page.goto(website + '/packages/@atlas/rebind/settings/');
   await label(page, 'Repository').waitFor();
   await chooseRepository(page, 'atlas/net');
   await label(page, 'Release branch').selectOption('release');
-  await submitAndLand(page, website, 'repository-link', 'Rebind repository', '/packages/@atlas/rebind/release/');
+  await submitAndLand(page, website, 'repository-link', 'Change source repository', '/packages/@atlas/rebind/release/');
   await page.goto(website + '/packages/@atlas/rebind/settings/');
-  const paused = /^The repository was rebound, so releases are paused until \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ UTC\. Request this release after then\.$/;
+  const paused = /^The source repository changed, so releases are paused until \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ UTC\. Request this release after then\.$/;
   await page.getByText(paused).waitFor();
   // The release page says why and when, and offers no Request release the registry would refuse.
   const before = seen.length;

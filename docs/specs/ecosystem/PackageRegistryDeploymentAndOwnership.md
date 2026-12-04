@@ -222,7 +222,7 @@ RLS protects a trusted API's verified identity context, not a fully compromised 
 1. **Register**: Continue with GitHub creates the account (`[PACKAGE-HOSTED-AUTH]`).
 2. **Sign in**: passkey, then GitHub (`[PACKAGE-HOSTED-AUTH]`).
 3. **Edit publishers**: create a publisher, edit it, manage its members (`[PACKAGE-HOSTED-ROUTES-CONSOLE-PUBLISHERS]`).
-4. **Edit packages**: create a package, link its GitHub repository and release branch, edit it (`[PACKAGE-HOSTED-ROUTES-CONSOLE-PACKAGES]`).
+4. **Edit packages**: create a package, connect its source repository on GitHub and release branch, edit it (`[PACKAGE-HOSTED-ROUTES-CONSOLE-PACKAGES]`).
 5. **Release a package from a commit**: pick the commit, sign with the passkey, watch it publish (`[PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE]`).
 
 Everything else (browsing the catalog, reviewing) supports these five. No page asks a person to type an internal ID.
@@ -323,6 +323,7 @@ A workflow can initiate a package release automatically. Every version still goe
   It is stored as a `workflow` principal holding `publish-release` for that one package. A workflow principal is never a custodian, never administers and never grants. Revoking the grant, rebinding the package or changing its release branch ends it at once.
 - **Workflow identity `[PACKAGE-HOSTED-PUBLISH-CI-IDENTITY]`.** The job requests a GitHub Actions OIDC token with audience `packages-api.ospreylang.dev`. The API verifies it against GitHub's published keys (issuer `https://token.actions.githubusercontent.com`, RS256, lifetime of 10 minutes or less, `nbf`/`exp` checked). It then matches `repository_id`, `workflow_ref`, `ref` and `environment` to exactly one current grant. When GitHub also supplies `job_workflow_ref`, it must equal `workflow_ref`. A grant authorizes one workflow identity.
   - The token may only create a release intent, and only for its own `sha` claim: the commit the workflow is running. It names no other commit, tag or branch. That commit must still be reachable from the bound branch.
+  - The registry records the invocation URI derived from the token's repository, `run_id` and `run_attempt` as immutable intent identity.
   - `pull_request` and `pull_request_target` events, and forks, are refused.
   - The token is API access only; it never signs.
 - A workflow requesting automatic numbering sends its breaking or non-breaking intent. PostgreSQL serializes version reservations by package and finds the newest epoch and ordinal across all reservations. The canonical payload returns the reserved version before signing. The public catalog never assigns a workflow version.
@@ -331,10 +332,12 @@ A workflow can initiate a package release automatically. Every version still goe
   - the certificate chains to the Fulcio roots pinned in this repository, which are rotated only by a reviewed change;
   - the certificate's Fulcio extensions match the grant: issuer, Build Signer URI, Source Repository Identifier, Source Repository Ref and Build Trigger;
   - the Source Repository Digest equals the intent's commit;
+  - the Run Invocation URI (OID `1.3.6.1.4.1.57264.1.21`) equals the original invocation URI, including the attempt number;
+  - a grant with a deployment environment requires the Deployment Environment extension (OID `1.3.6.1.4.1.57264.1.23`) to name that exact environment;
   - the signature verifies over the exact intent payload;
   - the Rekor entry's signed timestamp, checked against the pinned Rekor key, falls inside the certificate's validity.
 
-  Any mismatch refuses the bundle, and it is kept as evidence like a passkey assertion. A free `audience` string is never trusted as a certificate claim.
+  The registry refuses a mismatched bundle. The collector independently repeats the checks against the stored invocation and grant. A workflow intent without recorded invocation evidence cannot advance. Accepted bundles are retained as authorization evidence like passkey assertions.
 - **Limits.**
   - A GitHub account takeover that can push to the granted ref, or edit the granted workflow, can release through this path. Branch protection on GitHub and the registry's scan and review are the controls.
   - The passkey path has no such exposure, so the console marks each version with how it was signed.
