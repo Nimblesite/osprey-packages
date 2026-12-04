@@ -195,7 +195,8 @@ module PasskeyTests {
         let options = "/v1/auth/passkey/options"
         let verify = "/v1/auth/passkey/verify"
         let challenged = "200|${website}|__Host-registry-passkey=${challenge}${cookieSuffix}|${publicKey}"
-        let signedIn = answer(client, verify, bound, known)
+        let verified = fn(headers, body) => answer(client, verify, headers, body)
+        let signedIn = verified(bound, known)
         let refusal = "401|${website}|${HostedLogin::expiredPasskeyCookie}|{\"code\":\"${rejected}\",\"status\":401}"
         checkAll("passkey routes answer the website origin only, and a challenge opens one session", [
                 answer(client, options, origin, "{}") == challenged,
@@ -204,14 +205,14 @@ module PasskeyTests {
                 startsWith(answer(client, options, edge + "\r\nOrigin: https://evil.example.test\r\nContent-Type: application/json", "{}"), "403||"),
                 startsWith(signedIn, "204|${website}|__Host-registry=") && contains(signedIn, "; Path=/; Max-Age=43200; Secure; HttpOnly; SameSite=Lax|"),
                 !contains(signedIn, receipt) && !contains(signedIn, knownAccess),
-                answer(client, verify, bound, "{\"id\":\"forged\"}") == refusal,
-                answer(client, verify, bound, "{\"id\":\"email\"}") == refusal,
-                answer(client, verify, bound, "[]") == refusal,
-                answer(client, verify, origin, known) == refusal,
-                answer(client, verify, origin + "\r\nCookie: __Host-registry-passkey=latest", known) == refusal,
-                startsWith(answer(client, verify, bound, "{\"id\":\"stranger\"}"), "403|${website}|${HostedLogin::expiredPasskeyCookie}|{\"code\":\"auth.session-unapproved\""),
-                startsWith(answer(client, verify, bound, outage), "503|${website}|${HostedLogin::expiredPasskeyCookie}|"),
-                startsWith(answer(client, verify, edge + "\r\nContent-Type: application/json\r\nCookie: __Host-registry-passkey=${challenge}", known), "403||")
+                verified(bound, "{\"id\":\"forged\"}") == refusal,
+                verified(bound, "{\"id\":\"email\"}") == refusal,
+                verified(bound, "[]") == refusal,
+                verified(origin, known) == refusal,
+                verified(origin + "\r\nCookie: __Host-registry-passkey=latest", known) == refusal,
+                startsWith(verified(bound, "{\"id\":\"stranger\"}"), "403|${website}|${HostedLogin::expiredPasskeyCookie}|{\"code\":\"auth.session-unapproved\""),
+                startsWith(verified(bound, outage), "503|${website}|${HostedLogin::expiredPasskeyCookie}|"),
+                startsWith(verified(edge + "\r\nContent-Type: application/json\r\nCookie: __Host-registry-passkey=${challenge}", known), "403||")
         ])
     }
 
@@ -223,16 +224,18 @@ module PasskeyTests {
         let bound = origin + session + "; __Host-registry-passkey=${challenge}"
         let enrolling = "/v1/auth/passkey/enrollment/"
         let expired = "${website}|${HostedLogin::expiredPasskeyCookie}|"
+        let enrolled = fn(headers, body) => answer(client, enrolling + "verify", headers, body)
+        let opened = fn(headers) => answer(client, enrolling + "options", headers, "{}")
         checkAll("a signed-in person adds a passkey for sign-in from the website origin only", [
-                answer(client, enrolling + "options", origin + session, "{}") == "200|${website}|__Host-registry-passkey=${challenge}${cookieSuffix}|${creation}",
-                startsWith(answer(client, enrolling + "options", origin, "{}"), "401|${website}||"),
-                startsWith(answer(client, enrolling + "options", edge + session, "{}"), "403||"),
-                startsWith(answer(client, enrolling + "options", origin + "\r\nCookie: __Host-registry=${token}", "{}"), "403|"),
-                answer(client, enrolling + "verify", bound, fresh) == "204|${expired}",
-                answer(client, enrolling + "verify", bound, "{\"id\":\"taken\"}") == "400|${expired}{\"code\":\"${rejected}\",\"status\":400}",
-                answer(client, enrolling + "verify", origin + session, fresh) == "400|${expired}{\"code\":\"${rejected}\",\"status\":400}",
-                startsWith(answer(client, enrolling + "verify", bound, outage), "503|${expired}"),
-                startsWith(answer(client, enrolling + "verify", origin, fresh), "401|${website}||"),
+                opened(origin + session) == "200|${website}|__Host-registry-passkey=${challenge}${cookieSuffix}|${creation}",
+                startsWith(opened(origin), "401|${website}||"),
+                startsWith(opened(edge + session), "403||"),
+                startsWith(opened(origin + "\r\nCookie: __Host-registry=${token}"), "403|"),
+                enrolled(bound, fresh) == "204|${expired}",
+                enrolled(bound, "{\"id\":\"taken\"}") == "400|${expired}{\"code\":\"${rejected}\",\"status\":400}",
+                enrolled(origin + session, fresh) == "400|${expired}{\"code\":\"${rejected}\",\"status\":400}",
+                startsWith(enrolled(bound, outage), "503|${expired}"),
+                startsWith(enrolled(origin, fresh), "401|${website}||"),
                 startsWith(answer(client, enrolling + "remove", origin + session, "{}"), "404|${website}||")
         ])
     }
