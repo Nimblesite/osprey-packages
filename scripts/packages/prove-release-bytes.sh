@@ -45,8 +45,9 @@ awk -v parts="$out/parts" '
   $0 != "end ReleaseBytes" { shared = shared $0 "\n" }
   END { for (name in body) printf "%s%send ReleaseBytes\n", shared, body[name] > (parts "/" name ".lean") }
 ' "$proofs"
-theorems=$(sed -n 's/^theorem \([A-Za-z]*\) .*/\1/p' "$proofs")
-for theorem in $theorems commitHex uriByte; do [[ -s $out/parts/$theorem.lean ]] || { echo "Lost theorem $theorem" >&2; exit 1; }; done
+theorems=$(sed -n 's/^theorem \([A-Za-z]*\) .*/\1/p' "$proofs" | grep -v 'Mutation$')
+mutations=(commitHexMutation uriByteMutation)
+for theorem in $theorems "${mutations[@]}"; do [[ -s $out/parts/$theorem.lean ]] || { echo "Lost theorem $theorem" >&2; exit 1; }; done
 # Translate an IR file in its own copy of the model.
 translate() {
   cp -R "$out/$model" "$out/$1" && cd "$out/$1" && export LEAN_PATH="$PWD"
@@ -57,23 +58,22 @@ translate() {
 }
 # Widen hexadecimal to include 'g' and allow a backslash in the request target.
 sed -e 's/i64 102)/i64 103)/g' -e '/icmp ne i64/s/, 92$/, 0/' "$out/release.ll" > "$out/mutant.ll"
-if cmp -s "$out/release.ll" "$out/mutant.ll"; then echo "Missing hex bound for mutation" >&2; exit 1; fi
+if cmp -s "$out/release.ll" "$out/mutant.ll"; then echo "Missing release predicates for mutation" >&2; exit 1; fi
 (translate release) & accepted=$!
 (translate mutant) & changed=$!
 wait "$accepted" && wait "$changed"
-# Every theorem against the release, and against the mutant the two theorems its changes falsify.
-# A check that Lean refuses leaves `<ir>.<theorem>.refused` beside its output.
+# Both the release theorems and the counterexamples against the mutant must pass the kernel.
 export out
-{ for theorem in $theorems; do echo "release $theorem"; done; echo "mutant commitHex"; echo "mutant uriByte"; } |
+{ for theorem in $theorems; do echo "release $theorem"; done; for theorem in "${mutations[@]}"; do echo "mutant $theorem"; done; } |
   xargs -P "$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)" -n 2 sh -c '
     cd "$out/$0" && LEAN_PATH="$PWD" lean -DwarningAsError=true "$out/parts/$1.lean" > "$out/$0.$1.out" 2>&1 ||
       : > "$out/$0.$1.refused"'
-for theorem in $theorems; do
-  [[ -e $out/release.$theorem.out ]] || { echo "Lean never checked $theorem" >&2; exit 1; }
-  if [[ -e $out/release.$theorem.refused ]]; then cat "$out/release.$theorem.out" >&2; exit 1; fi
+checkProof() {
+  [[ -e $out/$1.$2.out ]] || { echo "Lean never checked $2 against $1" >&2; exit 1; }
+  if [[ -e $out/$1.$2.refused ]]; then cat "$out/$1.$2.out" >&2; exit 1; fi
+}
+for theorem in $theorems; do checkProof release "$theorem"; done
+for theorem in "${mutations[@]}"; do
+  checkProof mutant "$theorem"
 done
-for theorem in commitHex uriByte; do
-  if [[ ! -e $out/mutant.$theorem.refused ]]; then echo "Lean accepted the changed release or URI policy: $theorem" >&2; exit 1; fi
-  grep -Fq "$theorem.lean" "$out/mutant.$theorem.out" || { echo "Mutant failed before Lean checked $theorem" >&2; exit 1; }
-done
-echo 'Lean verified seventeen release, authentication and JSON byte predicates over all 256 bytes and rejected both the hex and URI mutations.'
+echo 'Lean verified seventeen release, authentication and JSON byte predicates over all 256 bytes and proved both mutation counterexamples.'
