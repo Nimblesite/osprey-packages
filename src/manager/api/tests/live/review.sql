@@ -328,11 +328,18 @@ DO $$ BEGIN
     THEN RAISE EXCEPTION 'reviewer enrollment or retry failed'; END IF;
 END $$;
 SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
+DO $$ BEGIN
+  IF registry.account_listing()::jsonb->'readyReviews' IS DISTINCT FROM jsonb_build_array(
+      jsonb_build_object('id',md5('1')::uuid,'key','@team/one','epoch',1,'ordinal',1))
+    THEN RAISE EXCEPTION 'review queue must contain only the accepted pending package'; END IF;
+END $$;
 -- Permission and browser identity are rechecked at the table on every approval.
 CREATE FUNCTION pg_temp.expect_closed_review() RETURNS void LANGUAGE plpgsql AS $$
 BEGIN
   IF registry.approve_submission(md5('1')::uuid,'sha256:'||repeat('1',64)) IS NOT NULL
     THEN RAISE EXCEPTION 'approval succeeded after review authority lapsed'; END IF;
+  IF COALESCE(registry.account_listing()::jsonb->'readyReviews','[]'::jsonb) <> '[]'::jsonb
+    THEN RAISE EXCEPTION 'review queue exposed after authority lapsed'; END IF;
   PERFORM pg_temp.require_denied('SELECT pg_temp.approve(1)');
 END $$;
 SAVEPOINT live_reviewer;
@@ -352,6 +359,8 @@ DO $$ BEGIN
      registry.approve_submission(md5('1')::uuid,'sha256:'||repeat('1',64)) IS DISTINCT FROM md5('1')::uuid OR
      registry.approve_submission(md5('2')::uuid,'sha256:'||repeat('2',64)) IS NOT NULL
   THEN RAISE EXCEPTION 'approval routine accepted the wrong receipt or refused the approved version'; END IF;
+  IF registry.account_listing()::jsonb->'readyReviews' IS DISTINCT FROM '[]'::jsonb
+    THEN RAISE EXCEPTION 'approved release remained in queue'; END IF;
 END $$;
 DO $$ BEGIN
   IF registry.approve_submission(md5('1')::uuid,'sha256:'||repeat('1',64)) IS DISTINCT FROM md5('1')::uuid

@@ -58,7 +58,11 @@ module ProviderTests {
             { status: 200, body: account("invalid", link("invalid", "github")), expected: githubIdentity },
             { status: 200, body: githubPlus("email"), expected: githubIdentity },
             { status: 200, body: account(subject, link(subject, "email")), expected: githubIdentity },
-            { status: 401, body: "{}", expected: providerRejected },
+            { status: 401, body: "{}", expected: Supabase::sessionRejected },
+            { status: 403, body: "{\"error_code\":\"bad_jwt\"}", expected: Supabase::sessionRejected },
+            { status: 403, body: "{\"error_code\":\"session_not_found\"}", expected: Supabase::sessionRejected },
+            { status: 403, body: "{}", expected: providerRejected },
+            { status: 429, body: "{}", expected: providerRejected },
             { status: 200, body: account(subject, ""), expected: githubIdentity },
             { status: 200, body: "{\"id\":\"x\",\"user_metadata\":{\"provider_id\":\"123\"}}", expected: githubIdentity },
             { status: 200, body: githubPlus("github"), expected: githubIdentity },
@@ -208,13 +212,15 @@ module ProviderTests {
     /// Login settings around `oauth` with no keys and no forge app.
     fn settingsOf(oauth) = HostedLogin::Settings { oauth: oauth, key: "", sessionKey: "", forge: ForgeGithub::App { id: "", key: "", slug: "" } }
 
-    fn checkedSession(oauth, access, github, keys) = {
+    fn checkedSession(oauth, access, github, keys, userStatus) = {
         let cfg = settingsOf(oauth)
         let stored = storedSession(access, "fixture-refresh", github)
         handle Supabase::Provider {
             request method base path headers payload => if base != oauth.supabaseOrigin || payload != "" || method != "GET" { Error { message: unexpected } }
             else if path == jwksPath && headers == "" { Success { value: Supabase::Reply { status: 200, body: keys } } }
-            else if userLookup(method, path, headers, es256Token) { accountReply() }
+            else if userLookup(method, path, headers, es256Token) {
+                if userStatus == 200 { accountReply() } else { Success { value: Supabase::Reply { status: userStatus, body: "{\"error_code\":\"bad_jwt\"}" } } }
+            }
             else { Error { message: unexpected } }
         }
         Fixture::clock(fixtureTime, 0)(fn() => HostedLogin::validCredentials(cfg, "digest", "envelope", stored))
@@ -222,13 +228,15 @@ module ProviderTests {
 
     fn revalidation(oauth) = {
         let keys = "{\"keys\":[${es256Key}]}"
-        let ok = checkedSession(oauth, es256Token, "123456", keys)
+        let ok = checkedSession(oauth, es256Token, "123456", keys, 200)
         checkAll("stored browser credentials require the current provider identity and signing key", [
                 match ok { Success { value } => value.githubId == "123456" && value.authSubject == subject
                     Error => false },
-                code(checkedSession(oauth, es256Token, "other", keys)) == HostedLogin::sessionRequired,
-                code(checkedSession(oauth, "malformed", "123456", keys)) == HostedLogin::sessionRequired,
-                code(checkedSession(oauth, es256Token, "123456", "{}")) == HostedLogin::sessionUnavailable
+                code(checkedSession(oauth, es256Token, "other", keys, 200)) == HostedLogin::sessionRequired,
+                code(checkedSession(oauth, "malformed", "123456", keys, 200)) == HostedLogin::sessionRequired,
+                code(checkedSession(oauth, es256Token, "123456", keys, 403)) == HostedLogin::sessionRequired,
+                code(checkedSession(oauth, es256Token, "123456", keys, 503)) == providerRejected,
+                code(checkedSession(oauth, es256Token, "123456", "{}" , 200)) == HostedLogin::sessionUnavailable
         ])
     }
 

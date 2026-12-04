@@ -292,6 +292,8 @@ A publisher releases from GitHub: they submit a signed intent for a commit in th
 
 ### Releasing from a GitHub repository `[PACKAGE-HOSTED-PUBLISH-FLOW]`
 
+If the identity provider rejects the publisher’s session during signing, the portal returns to sign-in. After authentication it reopens the same reserved intent and requests a fresh passkey challenge. Approval uses the authenticated reviewer session on the exact digest shown in the release receipt. My packages lists accepted, unapproved receipts for packages visible to an appointed reviewer who is signed in.
+
 Before a bind or rebind, the registry reads the proposed folder’s `osprey.toml` at the resolved branch head and compares its declared package key with the target package. A missing, malformed or mismatched manifest refuses the request before any binding, intent or quarantine change. Collection must independently validate the frozen commit.
 
 

@@ -79,10 +79,17 @@ module ConsolePages {
         field("publisher-handle", "Handle", "handle", "", "1–39 lowercase letters, digits or interior hyphens.", "required maxlength=\"39\" pattern=\"[a-z0-9][a-z0-9-]*\" autocomplete=\"off\"") +
         field("publisher-name", "Display name", "name", "", "1–128 characters.", "required maxlength=\"128\" autocomplete=\"organization\""), "Create publisher")
 
-    fn packageCard(pkg) = {
+    fn folderOf(folder) = if folder == "" { "repository root" } else { esc(folder) }
+
+    /// The bound source in words: branch and folder, or that there is none yet (#68).
+    fn sourceOf(pkg) = if ConsoleData::bool(pkg, "bound") { "Branch ${esc(ConsoleData::text(pkg, "branch"))} · ${folderOf(ConsoleData::text(pkg, subdirectory))}" }
+    else { "No source repository yet" }
+
+    /// One compact row per package: key, next version, source and inline actions (#68).
+    fn packageRow(pkg) = {
         let key = ConsoleData::text(pkg, "key")
         let release = if ConsoleData::bool(pkg, "bound") { "<a href=\"/packages/${key}/release/\">Release</a>" } else { "" }
-        "<article class=\"console-card\"><h2>${esc(key)}</h2><p>Next version ${nextVersion(pkg)}</p><nav aria-label=\"${esc(key)} actions\"><a href=\"/packages/${key}/settings/\">Settings</a>${release}</nav></article>"
+        "<li class=\"console-row\"><strong>${esc(key)}</strong><span>Next ${nextVersion(pkg)}</span><span>${sourceOf(pkg)}</span><nav aria-label=\"${esc(key)} actions\"><a href=\"/packages/${key}/settings/\">Settings</a>${release}</nav></li>"
     }
 
     fn publishLink(account) = match listGet(orgs(account), 0) {
@@ -90,11 +97,28 @@ module ConsolePages {
         Error => "/publishers/new/?next=package"
     }
 
+    fn reviewLink(item) = {
+        let id = ConsoleData::text(item, "id")
+        let key = ConsoleData::text(item, "key")
+        let version = ConsoleData::versionOf(item, "ordinal")
+        if ConsoleData::uuid(id) && ConsoleData::versionOk(version) {
+            match Names::parse(key) {
+                Success { value } => "<li><a href=\"${ConsoleReview::statusPath(Names::display(value), id)}\">Review ${esc(key)} ${version}</a></li>"
+                Error => ""
+            }
+        } else { "" }
+    }
+
+    fn readyReviews(account) = {
+        let links = join(mapList(ConsoleData::items(account, "readyReviews"), reviewLink), "")
+        if links == "" { "" } else { "<section><h2>Releases awaiting approval</h2><ul>${links}</ul></section>" }
+    }
+
     fn packageList(path, account) = {
         let ordered = preferredOrgs(account, path)
         let selected = if isEmpty(ordered) { account } else { Json::obj([Json::member("organizations", Json::arr(ordered)), Json::member("packages", Json::arr(ConsoleData::packages(account)))]) }
         heading(packagesHeading, "Create a package, link its repository, or release an exact commit.") +
-        "<p><a class=\"console-button\" href=\"${publishLink(selected)}\">Publish a package</a></p>" + join(mapList(packages(account), packageCard), "") +
+        "<p><a class=\"console-button\" href=\"${publishLink(selected)}\">Publish a package</a></p>" + readyReviews(account) + "<ul class=\"console-rows\">${join(mapList(packages(account), packageRow), "")}</ul>" +
         linkEveryLink(unlinkedKeys(account))
     }
 
@@ -183,18 +207,25 @@ module ConsolePages {
 
     fn sourceChoices() = "<fieldset class=\"console-source\" aria-describedby=\"source-hint source-error\"><legend>Source</legend><label><input type=\"radio\" name=\"source\" value=\"commit\" checked> Commit</label><label><input type=\"radio\" name=\"source\" value=\"tag\"> Tag</label><label><input type=\"radio\" name=\"source\" value=\"branch\"> Branch</label><p class=\"console-hint\" id=\"source-hint\">Choose a commit hash, tag name or branch name.</p>${error("source")}</fieldset>"
 
-    /// A reviewer who administers nothing here still sees the release status and its Approve control.
-    fn release(path, account) = ConsoleReview::section(path) + withEntry(account, path, ConsoleData::packageAt, unknownPackage, fn(pkg) =>
-        if ConsoleData::bool(pkg, "bound") { releaseEditor(pkg) } else { unknownPackage(path) + "<p>Link a repository before releasing.</p>" })
+    /// A release receipt shows the digest and approval without offering another release.
+    fn release(path, account) = releaseView(ConsoleReview::section(path), path, account)
+
+    fn releaseView(receipt, path, account) = if receipt != "" {
+        back(packagesPath, packagesHeading) + "<h1 class=\"console-heading\">Review ${esc(ConsoleData::packageKey(path))}</h1>" + receipt
+    } else { withEntry(account, path, ConsoleData::packageAt, unknownPackage, fn(pkg) =>
+            if ConsoleData::bool(pkg, "bound") { releaseEditor(pkg, ConsoleData::query(path, "intent")) } else { unknownPackage(path) + "<p>Link a repository before releasing.</p>" }) }
 
     /// A rebinding quarantine pauses releases: the page says until when, and offers nothing the registry would refuse.
-    fn releaseEditor(pkg) = {
+    fn releaseContent(branch, version, intent) = if ConsoleData::uuid(intent) { ConsoleSigning::control(intent, false) }
+    else { "<div id=\"resolved-source\">${releasePanel(branch, version)}</div>${sourceDialog()}" }
+
+    fn releaseEditor(pkg, intent) = {
         let key = ConsoleData::text(pkg, "key")
         let branch = ConsoleData::text(pkg, "branch")
         let paused = ConsoleData::text(pkg, "quarantineUntil") != ""
         back(packagesPath, packagesHeading) + heading("Release ${key}", if paused { "Releases are paused after a rebind." } else { "Tap Request release, then confirm with your passkey." }) +
         "<p>Release branch: <strong>${esc(branch)}</strong>. <a href=\"/packages/${esc(key)}/settings/\">Change the release branch in settings</a></p>" +
-        (if paused { quarantineNotice(pkg) } else { "<div id=\"resolved-source\">${releasePanel(branch, nextVersion(pkg))}</div>${sourceDialog()}" })
+        (if paused { quarantineNotice(pkg) } else { releaseContent(branch, nextVersion(pkg), intent) })
     }
 
     /// [PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE-PANEL]: the branch head resolves itself into a checked radio; the one button requests and signs.

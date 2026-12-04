@@ -129,7 +129,8 @@ async function landsOnStatus(page, website, seen) {
   const id = new URL(page.url()).searchParams.get('release');
   assert.equal(page.url(), statusUrl(website, id));
   await page.getByText('Signed. The registry is fetching this commit from GitHub. Reload in a minute to follow it.', {exact:true}).waitFor();
-  for (const [role, name] of [['heading', 'Release status'], ['button', 'Request release']]) await page.getByRole(role, {name, exact:true}).waitFor();
+  await page.getByRole('heading', {name:'Release status', exact:true}).waitFor();
+  assert.equal(await page.getByRole('button', {name:'Request release', exact:true}).count(), 0);
   assert.equal(await page.getByText('Package not found').count(), 0);
   assert.ok(seen.includes(`GET /v1/publications/${id} 404`), seen.join(', '));
 }

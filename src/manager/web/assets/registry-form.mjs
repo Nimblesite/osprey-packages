@@ -24,13 +24,13 @@ function offer(parts, shown) {
   if (parts.login) parts.login.hidden = !shown;
 }
 
-function signedOut(parts) {
+function signedOut(parts, destination = location.pathname + location.search) {
   report(parts, false);
   parts.csrfToken = '';
   parts.console?.close();
   if (parts.signOut) parts.signOut.hidden = true;
   if (!parts.login) {
-    sessionStorage.setItem(returnKey, location.pathname + location.search);
+    sessionStorage.setItem(returnKey, destination);
     location.replace('/signin/');
     return;
   }
@@ -249,6 +249,12 @@ function bindConsole(parts) {
         [code, body] = [String(response.status), oneLine(await response.text())];
       } catch { /* the guest words an uncompleted request */ }
       if (generation !== state.generation) return;
+      if (code === '401') {
+        const intent = named.find(control => control.name === 'intent')?.value;
+        const destination = intent ? location.pathname + '?' + new URLSearchParams({intent}) : location.pathname + location.search;
+        signedOut(parts, destination);
+        return;
+      }
       if (action === 'account' && code === '200') rememberAccount(body);
       const reply = await guest(['console-reply', action, code, body, contextPath(state, named)]);
       if (generation === state.generation) keepBusy = applyReply(element, action, reply, done);

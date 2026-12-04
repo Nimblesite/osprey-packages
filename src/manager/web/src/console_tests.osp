@@ -101,9 +101,9 @@ module ConsoleTests {
             replyEq("latest", 403, "", releasePath, publishRequired),
             replyEq("latest", 400, "", releasePath, "error\nCheck the release source."),
             replyEq("latest", 503, "", releasePath, unavailable),
-            replyEq("repository-link", 404, unknownRef, packagePath, "error\nThe selected branch and folder have no osprey.toml. Check the repository, branch, and subdirectory."),
-            replyEq("repository-link", 409, "{\"code\":\"source.package-mismatch @acme/net @acme/web\"}", "/packages/@acme/net/settings/", "error\nThis package needs @acme/net. The selected folder declares @acme/web."),
-            replyEq("repository-link", 409, "{\"code\":\"ownership.refused\"}", "/packages/@acme/net/settings/", "error\nOnly an admin of that GitHub repository can link it."),
+            replyEq(repositoryLink, 404, unknownRef, packagePath, "error\nThe selected branch and folder have no osprey.toml. Check the repository, branch, and subdirectory."),
+            replyEq(repositoryLink, 409, "{\"code\":\"source.package-mismatch @acme/net @acme/web\"}", packagePath, "error\nThis package needs @acme/net. The selected folder declares @acme/web."),
+            replyEq(repositoryLink, 409, "{\"code\":\"ownership.refused\"}", packagePath, "error\nOnly an admin of that GitHub repository can link it."),
             replyEq("member-remove", 409, "{\"code\":\"organization.last-custodian\"}", publisherPath, "error\nA publisher must keep at least one custodian. Hand over custodianship first."),
             replyEq(publisherEdit, 400, "", publisherPath, "error\nCheck the display name and description."),
             replyEq(publisherEdit, 401, "", publisherPath, sessionEnded),
@@ -228,10 +228,19 @@ module ConsoleTests {
         let approved = status(receipt("approved", "false", "[]"))
         let rejected = status(receipt("rejected", "false", "[\"Spawns <a shell>\",\"Reads ~/.ssh\"]"))
         let done = Console::reply("approve", 204, "", statusPath)
+        let reviewAccount = "{\"readyReviews\":[{\"id\":\"${intent}\",\"key\":\"@acme/net\",\"epoch\":2,\"ordinal\":7},{\"id\":\"bad\",\"key\":\"@acme/net\",\"epoch\":2,\"ordinal\":8}]}"
+        let resumePath = releasePath + "?intent=" + intent
+        let resumedPanel = Console::reply("account", 200, account, resumePath)
+        let queue = Console::reply("account", 200, reviewAccount, packagesMinePath)
         checkAll("console: the signed release's status and its reviewer approval", [
+                hasAll(resumedPanel, ["Sign with your passkey", "value=\"${intent}\""]), !contains(resumedPanel, "data-console-action=\"release\""),
+                request("sign", resumePath, [intent]) == "POST\n/v1/releases/${intent}/challenges\n{}",
+                hasAll(queue, ["Releases awaiting approval", "href=\"${statusPath}\">Review @acme/net e2.r7</a>"]),
+                !contains(queue, "Review @acme/net e2.r8"),
+                !contains(Console::reply("account", 200, account, packagesMinePath), "Releases awaiting approval"),
                 contains(page, "<div id=\"release-status\"><div data-console-load=\"receipt\" data-console-target=\"release-status\"><input type=\"hidden\" name=\"release\" value=\"${intent}\">"),
-                contains(page, "<h2>Release status</h2>"), contains(page, "Request release"),
-                hasAll(Console::reply("account", 200, "{\"organizations\":[],\"packages\":[]}", statusPath), ["<h2>Release status</h2>", "You do not administer @acme/net."]),
+                contains(page, "<h2>Release status</h2>"), !contains(page, "Request release"),
+                hasAll(Console::reply("account", 200, "{\"organizations\":[],\"packages\":[]}", statusPath), ["<h2>Release status</h2>", "Review @acme/net"]),
                 isEmpty(filterList([releasePath, releasePath + "?release=nope"], fn(p) => contains(Console::reply("account", 200, account, p), "release-status"))),
                 request("receipt", statusPath, [intent]) == "GET\n/v1/publications/${intent}\n",
                 invalid("receipt", statusPath, ["nope"], "This release link is not valid. Open the release from your packages."),
@@ -274,9 +283,9 @@ module ConsoleTests {
 
     /// Sign-in returns only to console pages on this site.
     fn returns() = {
-        let kept = [packagesMinePath, newPublisherPath + "?next=package", publisherPath, newPackagePath, releasePath, packagePath]
+        let kept = [packagesMinePath, newPublisherPath + "?next=package", publisherPath, newPackagePath, releasePath, packagePath, statusPath, releasePath + "?intent=" + intent]
         let dropped = ["//evil.example/", "https://evil.example/packages/mine/", "/\\evil.example/", newPublisherPath + "?next=//evil.example/",
-            "/packages/mine/?next=package&to=x", "/signin/", "/packages/@acme/net/", "/publishers/Bad Handle/settings/", ""]
+            "/packages/mine/?next=package&to=x", releasePath + "?intent=bad", releasePath + "?release=${intent}&next=x", "/signin/", "/packages/@acme/net/", "/publishers/Bad Handle/settings/", ""]
         checkAll("console: sign-in returns only to a console page", [
                 isEmpty(filterList(kept, fn(path) => Console::returnTo(path) != path)),
                 isEmpty(filterList(dropped, fn(path) => Console::returnTo(path) != "none"))

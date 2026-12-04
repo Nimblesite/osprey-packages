@@ -354,7 +354,22 @@ async function linkEvery(page, state, website) {
   await page.getByRole('link', {name:'Link 1 package with no repository yet', exact:true}).waitFor();
   assert.equal(await page.locator('nav[aria-label="@acme/fs actions"]').getByRole('link', {name:'Release'}).count(), 1, 'a linked package can release');
   assert.equal(await page.locator('nav[aria-label="@acme/web actions"]').getByRole('link', {name:'Release'}).count(), 0, 'the refused one stays unlinked');
+  await compactRows(page);
   state.packages.splice(1);
+}
+
+// #68: one compact row per package with its key, next version and source in words; a dozen fit a laptop screen.
+async function compactRows(page) {
+  await page.setViewportSize({width:1440, height:900});
+  const rows = page.locator('.console-row');
+  assert.deepEqual(await rows.evaluateAll(items => items.map(item => [...item.querySelectorAll('strong, span')].map(node => node.textContent))), [
+    ['@acme/net', 'Next e1.r1', 'Branch main · packages/net'], ['@acme/flash-attn', 'Next e1.r1', 'Branch main · src/osprey/packages/flash_attn'],
+    ['@acme/fs', 'Next e1.r1', 'Branch main · src/osprey/packages/fs'], ['@acme/web', 'Next e1.r1', 'No source repository yet']]);
+  assert.equal(await page.locator('[data-console-workspace] .console-card').count(), 0, 'no package is a card');
+  const heights = await rows.evaluateAll(items => items.map(item => item.getBoundingClientRect().height));
+  assert.ok(heights.every(height => height <= 64), `row heights ${heights}`);
+  assert.ok(12 * Math.max(...heights) < 900 - 200, 'a dozen rows fit one laptop screen');
+  await checkControls(page);
 }
 
 async function publisherSwitcher(page, state, website) {
@@ -457,7 +472,7 @@ function controlFaults() {
   const shown = node => node.getClientRects().length > 0;
   const body = getComputedStyle(document.body).fontFamily;
   const workspace = document.querySelector('[data-console-workspace]');
-  for (const node of workspace.querySelectorAll('input:not([type=hidden]), select, textarea, button, .console-card nav a')) {
+  for (const node of workspace.querySelectorAll('input:not([type=hidden]), select, textarea, button, .console-card nav a, .console-row nav a')) {
     if (!shown(node)) continue;
     const name = node.id || node.textContent.trim() || node.name;
     const face = node.type === 'radio' ? node.closest('label') : node;
@@ -480,7 +495,7 @@ function controlFaults() {
 // The keyboard focus ring on the first visible field and the first visible button or switcher link the page has
 // (a closed modal's fields cannot take focus).
 async function focusRing(page) {
-  const kinds = ['.console-field :is(input, select):visible', ':is(.console-button, .console-card nav a):visible'];
+  const kinds = ['.console-field :is(input, select):visible', ':is(.console-button, .console-card nav a, .console-row nav a):visible'];
   const present = (await Promise.all(kinds.map(async selector => await page.locator(selector).count() ? selector : ''))).filter(Boolean);
   assert.ok(present.length > 0, 'a focusable console control');
   for (const selector of present) {

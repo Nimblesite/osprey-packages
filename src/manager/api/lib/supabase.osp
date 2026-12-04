@@ -21,6 +21,7 @@ module Supabase {
     export type Challenge = { id: string, body: string }
     export let passkeyUnavailable = "auth.passkey-unavailable"
     export let passkeyRejected = "auth.passkey-rejected"
+    export let sessionRejected = "auth.provider-session-rejected"
     let providerUnavailable = "auth.provider-unavailable"
     let passkeys = "/auth/v1/passkeys/authentication/"
     let registrations = "/auth/v1/passkeys/registration/"
@@ -50,10 +51,12 @@ module Supabase {
     else if byteLength(reply.body) > 131072 { Error { message: "auth.provider-size" } }
     else { Checked::mapError(Json::parse(reply.body), fn(_reason) => "auth.provider-json") }
 
-    fn verifiedReply(reply) = match parseReply(reply) {
-        Error { message } => Error { message: message }
-        Success { value } => identity(value)
-    }
+    fn rejectedSession(reply: Reply) = reply.status == 401 || (reply.status == 403 && byteLength(reply.body) <= 131072
+        && listContains(["bad_jwt", "session_not_found", "user_not_found"],
+            AuthText::field(Json::parse(reply.body) ?: Json::Null, "error_code")))
+
+    fn verifiedReply(reply) = if rejectedSession(reply) { Error { message: sessionRejected } }
+    else { andThen(parseReply(reply), identity) }
 
     /// The API must still resolve the exact issuer/subject/GitHub-ID binding
     /// to its registry principal. A changed binding requires explicit linking.
