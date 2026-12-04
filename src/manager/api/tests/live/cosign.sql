@@ -17,11 +17,16 @@ BEGIN
       VALUES(pkg,42,'main','library',md5('alice')::uuid,now());
     INSERT INTO registry.repository_binding_accounts VALUES (pkg,'123');
     INSERT INTO registry.workflow_publishers VALUES(grant_id,pkg,wf,'workflow',42,'example/library',
-      '.github/workflows/release.yml','refs/heads/main',NULL,md5('alice')::uuid,md5('alice-key')::uuid,
+      '.github/workflows/release.yml','refs/heads/main','prod',md5('alice')::uuid,md5('alice-key')::uuid,
       repeat('A',50),repeat('A',20),repeat('A',8),now(),now()+interval '1 day',NULL);
     -- The osprey intent is older, so the collector would take it first if the threshold did not hold it back.
-    INSERT INTO registry.release_intents(id,package_id,publisher_id,repository_id,commit_sha,epoch,ordinal,requested_at,authorized_at,workflow_grant_id,sigstore_bundle)
-      VALUES (intent,pkg,wf,42,repeat('b',40),1,1,now()-CASE WHEN handle='osprey' THEN interval '1 hour' ELSE interval '0' END,now(),grant_id,repeat('B',100));
+    INSERT INTO registry.release_intents(id,package_id,publisher_id,repository_id,commit_sha,epoch,ordinal,requested_at,authorized_at,workflow_grant_id,workflow_invocation,sigstore_bundle)
+      VALUES (intent,pkg,wf,42,repeat('b',40),1,1,now()-CASE WHEN handle='osprey' THEN interval '1 hour' ELSE interval '0' END,now(),grant_id,
+        'https://github.com/example/library/actions/runs/7654/attempts/3',repeat('B',100));
+    IF handle='cosign-team' THEN
+      INSERT INTO registry.release_intents(id,package_id,publisher_id,repository_id,commit_sha,epoch,ordinal,requested_at,authorized_at,workflow_grant_id,sigstore_bundle)
+      VALUES (gen_random_uuid(),pkg,wf,42,repeat('c',40),1,2,now()-interval '2 hours',now(),grant_id,repeat('B',100));
+    END IF;
     INSERT INTO cosign_case VALUES (handle,pkg,wf,intent);
     IF NOT registry.can_submit_version(wf,pkg) OR NOT registry.can_submit_version(md5('alice')::uuid,pkg) THEN
       RAISE EXCEPTION 'workflow and human publishers both hold publication authority for %',handle; END IF;
@@ -65,9 +70,12 @@ DO $$ BEGIN
 END $$;
 ROLLBACK TO unseated_grantor;
 SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
-DO $$ BEGIN
-  IF registry.pending_release_intent()::jsonb->>'id' IS DISTINCT FROM (SELECT intent::text FROM cosign_case WHERE handle='cosign-team')
-    OR registry.pending_release_intent()::jsonb->>'cosignRequired' IS DISTINCT FROM 'false'
+DO $$
+DECLARE pending jsonb := registry.pending_release_intent()::jsonb;
+BEGIN
+  IF pending->>'id' IS DISTINCT FROM (SELECT intent::text FROM cosign_case WHERE handle='cosign-team')
+    OR pending->>'cosignRequired' IS DISTINCT FROM 'false' OR pending->>'environment' IS DISTINCT FROM 'prod'
+    OR pending->>'workflowInvocation' IS DISTINCT FROM 'https://github.com/example/library/actions/runs/7654/attempts/3'
     THEN RAISE EXCEPTION 'an uncosigned @osprey workflow intent reached the collector, or another team''s was held'; END IF;
 END $$;
 SET LOCAL SESSION AUTHORIZATION registry_session_runtime;

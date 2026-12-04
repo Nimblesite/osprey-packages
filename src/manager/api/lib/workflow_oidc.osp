@@ -27,7 +27,7 @@ module WorkflowOidc {
 
     export type Claims = {
         repositoryId: string, repository: string, workflowRef: string,
-        ref: string, sha: string, eventName: string, environment: string,
+        ref: string, sha: string, eventName: string, environment: string, invocation: string,
         jtiDigest: string, expiresAt: int
     }
 
@@ -67,6 +67,13 @@ module WorkflowOidc {
         Success { value } => JsonRead::text(value) == workflow
     }
 
+    fn invocationFor(doc, repo) = {
+        let run = AuthText::field(doc, "run_id")
+        let attempt = AuthText::field(doc, "run_attempt")
+        if Forge::repositoryOk(run) && Forge::repositoryOk(attempt) { "https://github.com/${repo}/actions/runs/${run}/attempts/${attempt}" }
+        else { "" }
+    }
+
     fn extractClaims(doc, expectedAudience, now) = {
         let claim = fn(name) => AuthText::field(doc, name)
         let repoId = claim("repository_id")
@@ -74,12 +81,13 @@ module WorkflowOidc {
         let sha = claim("sha")
         let jti = claim("jti")
         let workflow = claim("workflow_ref")
+        let invocation = invocationFor(doc, repo)
         if claim("iss") != issuer || !Jwt::audienceIs(doc, expectedAudience) || !Forge::repositoryOk(repoId)
-        || repo == "" || !Forge::commitOk(sha) || jti == "" || byteLength(jti) > 256 || !identifiesWorkflow(doc, workflow) {
+        || repo == "" || invocation == "" || !Forge::commitOk(sha) || jti == "" || byteLength(jti) > 256 || !identifiesWorkflow(doc, workflow) {
             Error { message: invalid }
         } else { andThen(checkTimes(doc, now), fn(exp) => andThen(checkEventAndFork(doc), fn(event) => Success { value: Claims {
                             repositoryId: repoId, repository: repo, workflowRef: workflow, ref: claim("ref"), sha: sha,
-                            eventName: event, environment: claim("environment"),
+                            eventName: event, environment: claim("environment"), invocation: invocation,
                             jtiDigest: Bytes::hex(Sha256::digest(Bytes::ofString(jti))), expiresAt: exp
                         } })) }
     }

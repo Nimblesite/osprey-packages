@@ -26,24 +26,44 @@ SET LOCAL registry.session_issuer = '';
 SET LOCAL registry.session_subject = '';
 SET LOCAL registry.session_provider = '';
 DO $$
-DECLARE receipt jsonb; expected record;
+DECLARE receipt jsonb; expected record; intent_id uuid; grant_id uuid; bad text;
+  invocation text := 'https://github.com/example/library/actions/runs/7654/attempts/3';
 BEGIN
   FOR expected IN SELECT * FROM (VALUES (1,0,0,2,8),(2,0,0,2,9),(2,0,1,3,1),(1,3,2,3,2),(2,0,0,3,3))
     AS versions(grant_number,requested_epoch,requested_ordinal,epoch,ordinal)
   LOOP
-    receipt := registry.request_workflow_release(md5('versions-grant-'||expected.grant_number)::uuid,
-      repeat('b',40),expected.requested_epoch,expected.requested_ordinal)::jsonb;
+    grant_id := md5('versions-grant-'||expected.grant_number)::uuid;
+    receipt := registry.request_workflow_release(grant_id,
+      repeat('b',40),expected.requested_epoch,expected.requested_ordinal,invocation)::jsonb;
+    intent_id := (receipt->>'intent')::uuid;
     IF receipt->>'package' IS DISTINCT FROM '@versions/library' OR receipt->>'commit' IS DISTINCT FROM repeat('b',40)
       OR (receipt->>'epoch')::bigint IS DISTINCT FROM expected.epoch OR (receipt->>'ordinal')::bigint IS DISTINCT FROM expected.ordinal
+      OR registry.workflow_intent_details(intent_id,grant_id)::jsonb->>'workflowInvocation' IS DISTINCT FROM invocation
     THEN RAISE EXCEPTION 'wrong workflow reservation for %: %',expected,receipt; END IF;
   END LOOP;
   IF EXISTS (SELECT FROM registry.release_intents WHERE package_id=md5('pkg')::uuid)
   THEN RAISE EXCEPTION 'workflow accessed unrelated reservations'; END IF;
   IF NOT EXISTS (SELECT FROM pg_locks WHERE pid=pg_backend_pid() AND locktype='advisory' AND granted)
   THEN RAISE EXCEPTION 'workflow allocation did not hold the package lock through the transaction'; END IF;
-  IF registry.request_workflow_release(md5('versions-grant-1')::uuid,repeat('c',40),3,3) IS NOT NULL
-    OR registry.request_workflow_release(md5('versions-grant-3')::uuid,repeat('c',40),0,0) IS NOT NULL
+  IF registry.request_workflow_release(md5('versions-grant-1')::uuid,repeat('c',40),3,3,invocation) IS NOT NULL
+    OR registry.request_workflow_release(md5('versions-grant-3')::uuid,repeat('c',40),0,0,invocation) IS NOT NULL
   THEN RAISE EXCEPTION 'duplicate explicit version or revoked grant admitted'; END IF;
+  FOREACH bad IN ARRAY ARRAY[NULL, 'https://github.com/other/library/actions/runs/7654/attempts/3',
+      'https://github.com/example/library/actions/runs/7654/attempts/0'] LOOP
+    BEGIN
+      PERFORM registry.request_workflow_release(grant_id,repeat('c',40),3,4,bad);
+      RAISE EXCEPTION 'incorrect workflow invocation admitted';
+    EXCEPTION WHEN insufficient_privilege OR check_violation THEN NULL;
+    END;
+  END LOOP;
+  PERFORM set_config('registry.workflow_grant',grant_id::text,true);
+  BEGIN
+    UPDATE registry.release_intents SET workflow_invocation=replace(invocation,'/attempts/3','/attempts/4'),
+      authorized_at=statement_timestamp(), sigstore_bundle=repeat('B',100) WHERE id=intent_id;
+    RAISE EXCEPTION 'workflow tried to replace its stored invocation during authorization';
+  EXCEPTION WHEN raise_exception THEN
+    IF SQLERRM <> 'release workflow identity is immutable' THEN RAISE; END IF;
+  END;
 END $$;
 -- The human may sign the same commit, but cannot receive the workflow's intent or an older epoch's intent.
 SET LOCAL registry.workflow_grant = '';
