@@ -395,6 +395,10 @@ The canonical typeDiagram model, TOML manifests, JSON fixtures, declarative data
 
 If Osprey cannot express or safely perform a required operation, implementation MUST record the missing capability and an Osprey regression case as a delivery blocker. It MUST NOT substitute another language, invent an unverified security primitive, weaken the contract, or report the blocked feature as complete. Cryptography and host operations retain every audit, conformance, and platform requirement in the package specs.
 
+### Released Osprey only `[PACKAGE-RELEASED-OSPREY]`
+
+This repository consumes Osprey **only as released artifacts**: the compiler and runtime archives attached to a tagged `Nimblesite/osprey` GitHub release, pinned by SHA-256 in `scripts/osprey-toolchain.sh`, and `@osprey/*` packages installed from the registry (`packages-api.ospreylang.dev`) through `osprey.toml` dependencies. Nothing in this repository, its Makefile, scripts, CI or deploy workflows, tests or tools may clone, fetch, archive, download (`codeload`, `git clone`, `git fetch`, `git archive`, raw or tarball URLs), vendor, symlink or build code from the `Nimblesite/osprey` source tree, at any commit, for any purpose. That includes @osprey packages, the native host entry, the browser WASI shim, proof translators and Lean models. Anything this repository needs that is not yet a released artifact is a **delivery blocker**: record it in the plan, file it upstream, and do not work around it with source. CI enforces this rule with a check that fails on any such reference.
+
 Conformance MUST verify this language requirement over the complete package-system source and build graph. An implementation that moves any package component, test, oracle, host handler, or operational tool into another language is non-conforming.
 
 ## Folder registry `[PACKAGE-FOLDER-REGISTRY]`

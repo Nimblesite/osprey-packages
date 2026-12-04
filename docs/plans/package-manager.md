@@ -198,6 +198,31 @@ From the production UX audits of 2026-11-29 (desktop 1440×900, tablet 768×1024
 - [ ] Publication receipts: deep-link and refresh by `?submission=<id>`, explain where the Submission ID comes from, show pending state and block duplicate lookups, give distinct failure messages, name the package and version on the approval UI, and keep keyboard focus and a retry control after approval succeeds or fails and after sign-out fails.
 - [x] Production `/release/` returns 404 and `package.ospreylang.dev` has no DNS record. Deploy the release page from `main` and add the singular-host redirect [PACKAGE-HOSTED-PUBLISH-FLOW]. Done 2026-11-29: `/release/` answers 200 from GitHub Pages and `package.ospreylang.dev` 308s to `packages.ospreylang.dev` keeping the path and query.
 
+### Console and site fixes from the 2026-12-04 production walkthrough `[PLAN-DISCOVERY-CONSOLE-FIXES]`
+
+Found by the owner while releasing @osprey/native. Each fix ships with a Chromium assertion in the hosted suites.
+
+- [ ] Approved releases publish without waiting for another release: approval wakes the collector, and every collector run wakes the scanner, so approved versions such as @osprey/native e1.r3 reach Browse packages [PACKAGE-HOSTED-PUBLISH-FLOW] (#73, #79).
+- [ ] Signed-in `/` is a dashboard of the person's publishers and their packages, with release progress [PACKAGE-HOSTED-ROUTES-CONSOLE-HOME] (#78).
+- [ ] Pin the header to the top with one constant height on every page and session state [PACKAGE-HOSTED-ROUTES-CONSOLE-NAV] (#69).
+- [ ] Render every hero block from static HTML on first paint; show a labelled spinner wherever content waits on the API [PACKAGE-HOSTED-ROUTES-CONSOLE-FRAME] (#70).
+- [ ] Hide **Add a passkey for sign-in** once a sign-in passkey is enrolled; show the enrolled passkey instead [PACKAGE-HOSTED-AUTH] (#71).
+- [ ] Docs section with a header entry and sub-navigation; move `/publishing/` and `/guide/` under it [PACKAGE-HOSTED-ROUTES-CONSOLE-DOCS] (#72).
+- [ ] Footer **Package manager docs** opens the registry's own Docs page, not ospreylang.dev [PACKAGE-HOSTED-ROUTES-CONSOLE-DOCS] (#77).
+- [ ] Replace “link/unlinked” with “source repository” wording that says what connecting does and why [PACKAGE-HOSTED-ROUTES-CONSOLE-WORDS] (#74).
+- [ ] `/packages/mine/` as a compact one-row-per-package list [PACKAGE-HOSTED-ROUTES-CONSOLE-PACKAGES] (#68).
+- [ ] `/publishers/` lists every active publisher from the API, with an explicit empty state [PACKAGE-HOSTED-ROUTES-CONSOLE-PUBLISHERS] (#75).
+- [ ] The VS Code extension bundles the package-workspace editor from the latest osprey-packages release; no build shows the pre-#60 “No workspace graph” state (#67).
+
+## Released Osprey only `[PLAN-RELEASED-OSPREY]`
+
+[PACKAGE-RELEASED-OSPREY]: every use of osprey source in this repository is removed. Today two paths still pull source and are illegal until replaced:
+
+- [ ] `scripts/osprey-toolchain.sh` downloads the `Nimblesite/osprey` source tarball (`codeload`, pinned `source_commit`) to lay down the `@osprey` packages (`native`, `graphics`, `xdsl`, `flash-attn`, `rouge-score`…), `native/host/entry.ospml` and `slices.ospml`, and `examples/wasm/wasi-shim.mjs`. Replace: `@osprey/*` packages from the registry via `osprey.toml` dependencies once published; the native host entry and WASI shim as release assets. **Blocker (upstream, Nimblesite/osprey#481):** the release archive ships only the compiler and runtimes. Tracked in #80.
+- [ ] `scripts/packages/prove-release-bytes.sh` clones `Nimblesite/osprey` (`git fetch` + `git archive`) for the IR-to-Lean translator (`examples/proof/ir_lean`) and the `LlvmSubset` Lean model. Replace with released translator and model assets. **Blocker (upstream, Nimblesite/osprey#481).** Tracked in #80.
+- [ ] A CI check fails on any `codeload.github.com/Nimblesite/osprey`, `Nimblesite/osprey.git`, `git clone/fetch/archive` of osprey, or `source_commit` reference.
+- [ ] CI: Analysis once per revision; test jobs need Build only; Deploy reuses the PR's verified result.
+
 ## Publisher console `[PLAN-CONSOLE]`
 
 Owner order 2026-11-29: the single four-step `/release/` form is replaced by editors for publishers, packages and releases. Spec: `[PACKAGE-HOSTED-ROUTES-CONSOLE]`.

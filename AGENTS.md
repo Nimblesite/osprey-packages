@@ -12,6 +12,7 @@
 - 🚢 Releases = signed intent for a commit in the bound GitHub repo; registry fetches it (`[PACKAGE-HOSTED-PUBLISH-FLOW]`)
 - 🧠 Memory (never a matrix, see `Makefile`): CLI = GC, API = ARC, WASM = ARC
 - 📦 `make _toolchain` installs SHA-256 pinned Osprey (`scripts/osprey-toolchain.sh`) into `target/osprey`; bump tag there for newer releases. ❌ ospreylang checkouts/edits here
+- 🚫 RELEASED OSPREY ONLY (`[PACKAGE-RELEASED-OSPREY]`): Osprey comes ONLY from GitHub release assets of `Nimblesite/osprey` and `@osprey/*` packages from the registry. Cloning, fetching, `codeload`/tarball/`git archive` downloads, vendoring or building ANY code from the osprey source tree is ILLEGAL, in scripts, CI, deploy, tests and tools. Missing artifact = blocker filed upstream, never a source workaround
 - 🎯 `make help` first. Specs + plans in `docs/`; cite IDs (`// Implements [GROUP-TOPIC]`)
 
 ## 🔒 Safety
