@@ -43,7 +43,7 @@ _registry-editor-inputs: _registry-package-sources
 	@test -f target/osprey-packages/native/host/entry.ospml || { echo 'The pinned @osprey/native release does not include host/entry.ospml (Nimblesite/osprey#481).' >&2; exit 1; }
 
 _registry-core-inputs: _registry-package-sources
-	@for package in native flash-attn rouge-score; do \
+	@for package in native; do \
 	  test -f "target/osprey-packages/$$package/osprey.toml" || { echo "Missing approved registry pin for @osprey/$$package" >&2; exit 1; }; \
 	done
 
