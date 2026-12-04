@@ -203,15 +203,20 @@ oidc() {
   local header='{"alg":"RS256","kid":"oidc-fixture","typ":"JWT"}' iss=https://token.actions.githubusercontent.com
   local aud='"https://packages.example.test"' repoid='"4242"' repo=acme/net workflow=.github/workflows/release.yml
   local ref=refs/heads/main sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa event=push environment='' jti=$name
-  local iat=1796083260 nbf=1796083260 exp=1796083560 extra=''
+  local iat=1796083260 nbf=1796083260 exp=1796083560 workflow_claim=workflow_ref extra=''
   local "$@"
   local claims input
-  claims=$(printf '{"iss":"%s","aud":%s,"repository_id":%s,"repository":"%s","job_workflow_ref":"%s/%s@%s","ref":"%s","sha":"%s","event_name":"%s","environment":"%s","jti":"%s","iat":%s,"nbf":%s,"exp":%s%s}' \
-    "$iss" "$aud" "$repoid" "$repo" "$repo" "$workflow" "$ref" "$ref" "$sha" "$event" "$environment" "$jti" "$iat" "$nbf" "$exp" "$extra")
+  claims=$(printf '{"iss":"%s","aud":%s,"repository_id":%s,"repository":"%s","%s":"%s/%s@%s","ref":"%s","sha":"%s","event_name":"%s","environment":"%s","jti":"%s","iat":%s,"nbf":%s,"exp":%s%s}' \
+    "$iss" "$aud" "$repoid" "$repo" "$workflow_claim" "$repo" "$workflow" "$ref" "$ref" "$sha" "$event" "$environment" "$jti" "$iat" "$nbf" "$exp" "$extra")
   input="$(printf '%s' "$header" | b64url).$(printf '%s' "$claims" | b64url)"
   printf '%s.%s' "$input" "$(printf '%s' "$input" | openssl dgst -sha256 -sign "$ca/oidc.key" | b64url)" > "$out/oidc-$name.jwt"
 }
 oidc good
+oidc same-job extra=',"job_workflow_ref":"acme/net/.github/workflows/release.yml@refs/heads/main"'
+oidc job-only workflow_claim=job_workflow_ref
+oidc other-job extra=',"job_workflow_ref":"acme/net/.github/workflows/build.yml@refs/heads/main"'
+oidc empty-job extra=',"job_workflow_ref":""'
+oidc malformed-job extra=',"job_workflow_ref":null'
 oidc replayed
 oidc listed aud='["https://packages.example.test"]'
 oidc audience aud='"https://other.example.test"'

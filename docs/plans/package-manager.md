@@ -270,6 +270,7 @@ Owner order 2026-11-29: the single four-step `/release/` form is replaced by edi
     - sha unreachable from the bound branch;
     - revoked grant;
     - replayed `jti`.
+    - [x] Signed API fixtures issue an intent from `workflow_ref` on its own or with an identical `job_workflow_ref`. A missing `workflow_ref` and mismatched, empty or malformed job identities are refused.
   - [x] Signature `[PACKAGE-HOSTED-PUBLISH-CI-SIGNATURE]`:
     - pinned Fulcio roots and Rekor key under `src/manager/api/trust/sigstore/`;
     - chain verification through the runtime's OpenSSL;
@@ -369,7 +370,7 @@ Governed by the Organization Package Governance spec and `src/manager/ops/supaba
   - [ ] Verify automatic catalog freshness in production. The first native release needed a scoped catalog writer refresh before it became public (#79).
   - [x] Inventory all 30 named `Nimblesite/osprey` registry manifests at `v0.36.0`. The source folder is `src/osprey/packages/<name>` with hyphens replaced by underscores. The registry key uses the manifest's spelling.
   - [ ] Bind and sign the reviewed commit for each package in `Nimblesite/osprey` on branch `main`. The first four are Perception prerequisites in #30.
-  - 2026-12-04 production check: 29 package bindings point to `Nimblesite/osprey`. Graphics points to `Nimblesite/osprey-native`, which has no graphics manifest. Move it to `Nimblesite/osprey` while keeping the graphics folder below. Native e1.r3 has an accepted scan and awaits reviewer approval.
+  - 2026-12-04 production check: 29 package bindings point to `Nimblesite/osprey`. Graphics points to `Nimblesite/osprey-native`, which has no graphics manifest. Move it to `Nimblesite/osprey` while keeping the graphics folder below.
 
     | Package settings | Repository folder |
     | --- | --- |
