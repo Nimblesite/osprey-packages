@@ -85,7 +85,8 @@ function registryEnv({ root, receipt }, overrides) {
 }
 
 function runRegistryMake(fixture, overrides) {
-  const result = spawnSync('make', ['-s', '-f', recipes, '_test_registry',
+  // This fixture exercises suite invocation with a stub compiler. The real build stages verified registry inputs.
+  const result = spawnSync('make', ['-s', '-f', recipes, '-o', '_registry-core-inputs', '-o', '_registry-editor-inputs', '_test_registry',
     `BIN=${relative(process.cwd(), fixture.compiler)}`], { encoding: 'utf8', env: registryEnv(fixture, overrides) })
   return { result, invocations: registryCalls(fixture.receipt), native: registryCalls(fixture.receipt + '.native') }
 }

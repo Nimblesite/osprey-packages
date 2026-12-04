@@ -2,6 +2,7 @@
 # `make help` lists the public targets; `_` targets are internal.
 BIN ?= target/osprey/osprey
 OSPREY = $(abspath $(BIN))
+OSPREY_RELEASE_PINS = scripts/packages/osprey-release-pins.tsv
 TOOLCHAIN = target/osprey/.release
 MKDIR = mkdir -p
 
@@ -25,11 +26,26 @@ target/osprey-pkg: $(TOOLCHAIN) $(REGISTRY_CLIENT_SOURCES)
 	$(OSPREY) build src/manager/cli --memory=$(CLI_MEMORY) --quiet --warnings-as-errors -o $@
 target/osprey-registry: $(TOOLCHAIN) $(REGISTRY_CLIENT_SOURCES)
 	$(OSPREY) build src/manager/api --memory=$(API_MEMORY) --quiet --warnings-as-errors -o $@
-target/package-workspace.wasm: $(TOOLCHAIN) $(REGISTRY_CLIENT_SOURCES)
+target/package-workspace.wasm: $(TOOLCHAIN) $(REGISTRY_CLIENT_SOURCES) $(OSPREY_RELEASE_PINS) | _registry-editor-inputs
 	$(OSPREY) build src/manager/web/editor --target=wasm32 --memory=$(WASM_MEMORY) --quiet --warnings-as-errors -o $@
 
 ## build: The package client, the folder-registry server and the editor WASM.
 build: target/osprey-pkg target/osprey-registry target/package-workspace.wasm
+
+.PHONY: _registry-package-sources _registry-editor-inputs _registry-core-inputs
+_registry-package-sources: target/osprey-pkg
+	scripts/packages/stage-local-registry.sh target/osprey-pkg target/osprey-packages sources
+
+_registry-editor-inputs: _registry-package-sources
+	@for package in native graphics json vscode uitest; do \
+	  test -d "target/osprey-packages/$$package/src" || { echo "Missing approved registry pin for @osprey/$$package" >&2; exit 1; }; \
+	done
+	@test -f target/osprey-packages/native/host/entry.ospml || { echo 'The pinned @osprey/native release does not include host/entry.ospml (Nimblesite/osprey#481).' >&2; exit 1; }
+
+_registry-core-inputs: _registry-package-sources
+	@for package in native flash-attn rouge-score; do \
+	  test -f "target/osprey-packages/$$package/osprey.toml" || { echo "Missing approved registry pin for @osprey/$$package" >&2; exit 1; }; \
+	done
 
 ## canary: What ospreylang's CI runs from this repository's main with its own compiler
 ##         (make canary BIN=<compiler>) [REPO-SPLIT-CANARY]: fixtures and schema, the package
@@ -78,7 +94,7 @@ LINT_PROJECT = out=$$(nice "$$0" "$$1" --check --warnings-as-errors --quiet 2>&1
 LINT_JOBS ?= $(shell getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)
 LINT_PROJECTS = $(sort $(dir $(shell find src/manager -name osprey.toml -not -path '*/fixtures/*' -not -path '*/sample-registry/*' -not -path '*/e2e/consumer*')))
 .PHONY: _lint
-_lint: $(TOOLCHAIN)
+_lint: $(TOOLCHAIN) _registry-editor-inputs
 	printf '%s\n' $(LINT_PROJECTS) | xargs -P $(LINT_JOBS) -n 1 sh -c '$(LINT_PROJECT)' $(OSPREY)
 	$(OSPREY) fmt --check src/manager
 	nice scripts/deslop.sh
@@ -124,7 +140,7 @@ registry_coverage = $(if $(REGISTRY_COVERAGE),--coverage-json $(REGISTRY_COVERAG
 _test_registry: _test_cli _test_api _test_web
 _test_cli _test_api _test_web: export OSPREY_E2E_COMPILER = $(OSPREY)
 _test_cli _test_api _test_web: export OSPREY_E2E_MEMORY = $(CLI_MEMORY)
-_test_cli:
+_test_cli: _registry-core-inputs
 	$(if $(REGISTRY_COVERAGE),mkdir -p $(REGISTRY_COVERAGE))
 	@echo "==> One-shot job wrapper (log lines pass through, final status decides)..."
 	scripts/packages/test-registry-scan-once.sh
@@ -144,7 +160,7 @@ _test_api:
 	$(if $(REGISTRY_COVERAGE),mkdir -p $(REGISTRY_COVERAGE))
 	scripts/packages/sigstore-fixture.sh target/sigstore-fixture >/dev/null
 	$(OSPREY) test src/manager/api/tests --memory=$(API_MEMORY) $(call registry_coverage,api-tests)
-_test_web:
+_test_web: _registry-editor-inputs
 	$(if $(REGISTRY_COVERAGE),mkdir -p $(REGISTRY_COVERAGE))
 	$(OSPREY) test src/manager/web --memory=$(WASM_MEMORY) $(call registry_coverage,web)
 	$(OSPREY) test src/manager/web/editor/tests --memory=$(WASM_MEMORY) $(call registry_coverage,web-editor-tests)
@@ -157,7 +173,7 @@ _registry-test: build
 ## registry-serve: Serve the released @osprey packages, published by this client into
 ##                 target/local-registry, over HTTP on 127.0.0.1:8787. Ctrl-C stops it.
 ##                 Name it with --registry http://127.0.0.1:8787; the default is the hosted registry.
-target/local-registry.stamp: target/osprey-pkg scripts/packages/stage-local-registry.sh
+target/local-registry.stamp: target/osprey-pkg scripts/packages/stage-local-registry.sh $(OSPREY_RELEASE_PINS)
 	scripts/packages/stage-local-registry.sh target/osprey-pkg target/local-registry
 	@touch $@
 registry-serve: target/osprey-registry target/local-registry.stamp
@@ -326,6 +342,7 @@ _registry-website-fixture: export REGISTRY_CONTENT_ORIGIN = https://content.exam
 #                   each page carries its Content-Security-Policy and referrer policy as <meta>.
 WEBSITE_CSP = default-src 'none'; style-src 'self'; img-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' $$origin; base-uri 'none'; form-action 'self'
 _registry-website _registry-website-fixture _registry-website-release: $(TOOLCHAIN)
+	@test -f target/osprey/wasi-shim.mjs || { echo 'The pinned Osprey release is missing the WASI shim (Nimblesite/osprey#481).' >&2; exit 1; }
 	@mkdir -p target/registry-site-build
 	$(OSPREY) build $(REGISTRY_WEB)/site --target=wasm32 --memory=$(WASM_MEMORY) --quiet --warnings-as-errors -o target/registry-site-build/site.wasm
 	@set -eu; out=$$(mktemp -d target/registry-site-build/pages.XXXXXX); \

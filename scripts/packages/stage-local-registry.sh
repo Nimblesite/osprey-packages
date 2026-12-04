@@ -1,50 +1,58 @@
 #!/usr/bin/env bash
-# Stage the released @osprey packages as a folder registry ([PACKAGE-FOLDER-REGISTRY]).
-#
-# Every <packages>/<name>/osprey.toml that declares a [package] name is published (default
-# target/osprey/packages, the released @osprey packages scripts/osprey-toolchain.sh lays down)
-# with the package client's `publish --folder`, so each release is checked and
-# digested exactly as the server will check it. The result is the tree the local
-# registry serves (`make registry-serve`).
-# A package that binds a raw native function is refused by design (source.unclassified-builtin);
-# any other refusal, a bad manifest or name, is a mistake and fails the staging.
-#
-# Usage: scripts/packages/stage-local-registry.sh <osprey-pkg> <registry-root> [packages]
+# [PACKAGE-RELEASED-OSPREY] Stage reviewed, digest-pinned registry packages with their original versions.
+# Usage: stage-local-registry.sh <osprey-pkg> <output> [registry|sources] [pins]
 set -euo pipefail
-
-client="$1"
-out="$2"
-packages="${3:-$(cd "$(dirname "$0")/../.." && pwd)/target/osprey/packages}"
-
+root=$(cd "$(dirname "$0")/../.." && pwd)
+client=$1
+out=$2
+layout=${3:-registry}
+pins=${4:-$root/scripts/packages/osprey-release-pins.tsv}
 case "$client" in /*) ;; *) client="$PWD/$client" ;; esac
 case "$out" in /*) ;; *) out="$PWD/$out" ;; esac
+case "$layout" in registry|sources) ;; *) echo "Unknown package layout: $layout" >&2; exit 2 ;; esac
+[[ -x "$client" && -f "$pins" && ! -L "$out" && ! -L "$out.receipts" && ! -d "$out.receipts" ]] || { echo 'Invalid package staging inputs.' >&2; exit 2; }
 
-rm -rf "$out"
-mkdir -p "$out"
+mkdir -p "$(dirname "$out")"
+lock="$out.stage-lock"
+mkdir "$lock" || { echo "Another process is staging $out." >&2; exit 1; }
+stage=''
+cleanup() {
+    if [[ -n "$stage" ]]; then
+        if [[ -d "$stage/previous" && ! -e "$out" ]]; then mv "$stage/previous" "$out"; fi
+        rm -rf -- "$stage"
+    fi
+    rmdir "$lock"
+}
+trap cleanup EXIT
+stage=$(mktemp -d "$(dirname "$out")/.osprey-package-stage.XXXXXX")
+mkdir "$stage/fetch" "$stage/tree"
 
-receipts=$(mktemp "${out}.receipts.XXXXXX")
-trap 'rm -f "$receipts"' EXIT
-published=0
-refused=0
-mistakes=0
-for manifest in "$packages"/*/osprey.toml; do
-  project="$(dirname "$manifest")"
-  grep -q '^\[package\]' "$manifest" || continue
-  key="$(sed -n 's/^name = "\(@[^"]*\)"/\1/p' "$manifest" | head -1)"
-  report="$(echo "publish --folder $out --project $project" | "$client" 2>&1 || true)"
-  if printf '%s\n' "$report" | grep -qx 'status: 0'; then
-    printf '%s\n' "$report" | grep -E '^published @[a-z0-9-]+/[a-z0-9-]+ e[0-9]+\.r[0-9]+ sha256:[a-f0-9]{64}$' >> "$receipts"
-    published=$((published + 1))
-    echo "  published $key"
-  else
-    refused=$((refused + 1))
-    reason="$(printf '%s\n' "$report" | grep -v '^status:' | tr '\n' ' ')"
-    echo "  refused   $key: $reason" >&2
-    case "$reason" in source.unclassified-builtin*) ;; *) mistakes=$((mistakes + 1)) ;; esac
-  fi
-done
+while IFS=$'\t' read -r key version digest extra || [[ -n "$key$version$digest$extra" ]]; do
+    [[ -n "$key" && "$key" != \#* ]] || continue
+    if [[ -n "$extra" || ! "$key" =~ ^@osprey/[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ||
+          ! "$version" =~ ^e([1-9][0-9]*)[.]r([1-9][0-9]*)$ ||
+          ! "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+        echo "Invalid released Osprey package pin: $key $version" >&2
+        exit 1
+    fi
+    destination="${key#@osprey/}"
+    if [[ "$layout" == registry ]]; then
+        release_dir="${version#e}"
+        destination="$key/${release_dir/.r/.}"
+    fi
+    report=$(cd "$stage/fetch" && "$client" fetch "$digest" --registry https://packages-api.ospreylang.dev)
+    if ! grep -Fxq "fetched: $key@$version#$digest" <<< "$report"; then
+        echo "Registry returned an unexpected identity for $key $version." >&2
+        exit 1
+    fi
+    installed="$stage/fetch/.osprey/packages/$key/${digest#sha256:}"
+    mkdir -p "$(dirname "$stage/tree/$destination")"
+    mkdir "$stage/tree/$destination"
+    cp -R "$installed/." "$stage/tree/$destination/"
+    printf 'published %s %s %s\n' "$key" "$version" "$digest" >> "$stage/receipts"
+done < "$pins"
+[[ -s "$stage/receipts" ]] || { echo 'The approved package pin list is empty.' >&2; exit 1; }
 
-echo "staged $published packages into $out ($refused refused)"
-[ "$mistakes" -eq 0 ] || { echo "stage-local-registry: $mistakes package(s) refused for a manifest mistake" >&2; exit 1; }
-[ "$published" -gt 0 ]
-mv "$receipts" "${out}.receipts"
+if [[ -d "$out" ]]; then mv "$out" "$stage/previous"; fi
+mv "$stage/tree" "$out"
+mv "$stage/receipts" "$out.receipts"
