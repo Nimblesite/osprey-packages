@@ -1219,6 +1219,13 @@ tables:
       forced: true
       policies:
         - { name: collector_reads_rejection, permissive: true, operations: [Select], roles: [registry_publication_collector], using: "current_setting('session_authorization') = 'registry_publication_collector'" }
+        - name: member_reads_collection_rejection
+          permissive: true
+          operations: [Select]
+          roles: [registry_session_runtime]
+          using: >-
+            current_setting('session_authorization') = 'registry_session_runtime' AND registry.review_session_principal() IS NOT NULL
+            AND EXISTS (SELECT 1 FROM registry.release_intents i WHERE i.id = collection_rejections.intent_id)
         - name: collector_rejects_source
           permissive: true
           operations: [Insert]
@@ -1530,6 +1537,7 @@ grants:
   - { schema: registry, target: Table, objectName: review_submissions, privileges: [SELECT], roles: [registry_scan_worker, registry_session_runtime] }
   - { schema: registry, target: Table, objectName: scan_configuration, privileges: [SELECT], roles: [registry_scan_worker] }
   - { schema: registry, target: Table, objectName: collection_rejections, privileges: [SELECT, INSERT], roles: [registry_publication_collector] }
+  - { schema: registry, target: Table, objectName: collection_rejections, privileges: [SELECT], roles: [registry_session_runtime] }
   - { schema: registry, target: Table, objectName: scan_dispatches, privileges: [SELECT, INSERT], roles: [registry_publication_collector] }
   - { schema: registry, target: Table, objectName: scan_claims, privileges: [SELECT, INSERT, UPDATE], roles: [registry_scan_worker] }
   - { schema: registry, target: Table, objectName: review_scans, privileges: [INSERT, SELECT], roles: [registry_scan_worker] }
@@ -1879,6 +1887,11 @@ functions:
       FROM registry.review_submissions j LEFT JOIN registry.review_scans s ON s.submission_id=j.id
       LEFT JOIN registry.release_approvals a ON a.submission_id=j.id
       LEFT JOIN registry.publication_source_authorities source ON source.intent_id=j.id WHERE j.id=job_id
+      UNION ALL
+      SELECT json_build_object('submissionId',i.id,'packageId',i.package_id,'epoch',i.epoch,'ordinal',i.ordinal,
+      'status','source-refused','reason',rejection.reason,'canApprove',false)::text
+      FROM registry.collection_rejections rejection JOIN registry.release_intents i ON i.id=rejection.intent_id
+      WHERE rejection.intent_id=job_id AND NOT EXISTS (SELECT FROM registry.review_submissions j WHERE j.id=job_id)
 
   # [PACKAGE-HOSTED-PUBLISH-FLOW] Authority mutations hold an exclusive transaction lock.
   # Final insertion takes its shared counterpart and refreshes the authority read under RLS.
@@ -2724,6 +2737,7 @@ functions:
       'bound',r.package_id IS NOT NULL AND (r.bound_by<>registry.review_session_principal() OR EXISTS (SELECT FROM registry.repository_binding_accounts b WHERE b.package_id=r.package_id)),'repositoryId',r.repository_id::text,'branch',r.branch,'subdirectory',r.subdirectory,'quarantineUntil',CASE WHEN r.quarantine_until>statement_timestamp() THEN to_char(r.quarantine_until AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"') ELSE NULL END,
       'inFlight',(SELECT json_build_object('id',i.id,'version','e'||i.epoch||'.r'||i.ordinal) FROM registry.release_intents i
       WHERE i.package_id=p.id AND i.authorized_at IS NOT NULL AND i.invalidated_at IS NULL
+      AND NOT EXISTS (SELECT FROM registry.collection_rejections rejected WHERE rejected.intent_id=i.id)
       AND NOT EXISTS (SELECT FROM registry.release_approvals a WHERE a.submission_id=i.id)
       AND NOT EXISTS (SELECT FROM registry.review_scans s WHERE s.submission_id=i.id AND s.verdict<>'accepted')
       ORDER BY i.authorized_at DESC LIMIT 1)) ORDER BY o.handle,p.name)
