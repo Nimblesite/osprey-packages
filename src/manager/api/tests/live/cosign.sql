@@ -14,7 +14,7 @@ BEGIN
     wf := gen_random_uuid(); grant_id := gen_random_uuid(); intent := gen_random_uuid();
     INSERT INTO registry.principals VALUES (wf,'workflow','active',1,now());
     INSERT INTO registry.package_repositories(package_id,repository_id,branch,subdirectory,bound_by,bound_at)
-      VALUES(pkg,42,'main','library',md5('alice')::uuid,now());
+      VALUES(pkg,42,'main','library',md5('alice')::uuid,now()-interval '1 day');
     INSERT INTO registry.repository_binding_accounts VALUES (pkg,'123');
     INSERT INTO registry.workflow_publishers VALUES(grant_id,pkg,wf,'workflow',42,'example/library',
       '.github/workflows/release.yml','refs/heads/main','prod',md5('alice')::uuid,md5('alice-key')::uuid,

@@ -60,6 +60,8 @@ BEGIN
 END $$;
 ROLLBACK TO workflow_scope;
 \ir workflow_versions.sql
+INSERT INTO package_repositories(package_id,repository_id,branch,subdirectory,bound_by,bound_at)
+VALUES(md5('pkg')::uuid,42,'main','',md5('alice')::uuid,now()-interval '1 day');
 INSERT INTO release_intents(id,package_id,publisher_id,repository_id,commit_sha,epoch,ordinal,requested_at,authorized_at,credential_id,authenticator_data,client_data_json,signature) SELECT md5(n::text)::uuid,md5('pkg')::uuid,md5('alice')::uuid,42,repeat('a',40),1,n,now(),now(),md5('alice-key')::uuid,repeat('A',50),repeat('A',20),repeat('A',8) FROM generate_series(1,3) n;
 SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
 SELECT pg_temp.require_denied('SELECT registry.submit_frozen_version(md5(''1'')::uuid,md5(''pkg'')::uuid,1,1,''sha256:''||repeat(''1'',64),md5(''alice'')::uuid,''MIT'',''Test package'',''[]'',''[]'')');
@@ -232,6 +234,7 @@ BEGIN
 END $$;
 SAVEPOINT intent_authority;
 RESET SESSION AUTHORIZATION;
+DELETE FROM registry.package_repositories WHERE package_id=md5('pkg')::uuid;
 INSERT INTO registry.repository_binding_checks(id,package_id,principal_id,github_account,repository_id,branch,subdirectory,authority_epoch,requested_at,verdict,decided_at)
 VALUES(gen_random_uuid(),md5('pkg')::uuid,md5('alice')::uuid,'123',41,'main','',1,now()-interval '10 minutes',true,now()-interval '9 minutes');
 SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
@@ -303,6 +306,8 @@ BEGIN
   breaking := registry.request_release(md5('pkg')::uuid,repeat('4',40),2,1);
   again := registry.request_release(md5('pkg')::uuid,repeat('5',40),2,1);
   IF top IS NULL OR taken IS NULL OR (SELECT ordinal FROM registry.release_intents WHERE id=taken) IS DISTINCT FROM top+1
+    OR NOT EXISTS (SELECT FROM registry.release_intents i JOIN registry.package_repositories r
+      ON r.package_id=i.package_id AND r.binding_check_id=i.binding_check_id WHERE i.id=taken)
     OR (SELECT ordinal FROM registry.release_intents WHERE id=ahead) IS DISTINCT FROM top+5
     OR (SELECT ordinal FROM registry.release_intents WHERE id=fresh) IS DISTINCT FROM top+6
     OR (SELECT epoch||'.'||ordinal FROM registry.release_intents WHERE id=breaking) IS DISTINCT FROM '2.1'
@@ -314,10 +319,13 @@ BEGIN
 END $$;
 -- Existing bindings have no account until their original administrator confirms the exact tuple.
 RESET SESSION AUTHORIZATION;
-UPDATE registry.release_intents SET authorized_at=now(),credential_id=md5('alice-key')::uuid,authenticator_data=repeat('A',50),client_data_json=repeat('A',20),signature=repeat('A',8) WHERE ordinal=4;
+UPDATE registry.package_repositories SET binding_check_id=NULL WHERE package_id=md5('pkg')::uuid;
+INSERT INTO registry.release_intents(id,package_id,publisher_id,repository_id,commit_sha,epoch,ordinal,requested_at,authorized_at,credential_id,authenticator_data,client_data_json,signature)
+VALUES(md5('legacy-bound-intent')::uuid,md5('pkg')::uuid,md5('alice')::uuid,42,repeat('d',40),1,20,statement_timestamp(),statement_timestamp(),md5('alice-key')::uuid,repeat('A',50),repeat('A',20),repeat('A',8));
 -- The passkey ceremony that authorized it: a consumed release challenge over the signed payload.
 INSERT INTO registry.webauthn_challenges (id,principal_id,purpose,intent_id,challenge,expires_at,consumed_at,payload)
-SELECT md5('release-4')::uuid,md5('alice')::uuid,'release',id,repeat('C',43),now()+interval '5 minutes',now(),'{}' FROM registry.release_intents WHERE ordinal=4;
+SELECT md5('release-legacy')::uuid,md5('alice')::uuid,'release',id,repeat('C',43),authorized_at+interval '5 minutes',authorized_at,'{}'
+FROM registry.release_intents WHERE id=md5('legacy-bound-intent')::uuid;
 DELETE FROM registry.repository_binding_accounts WHERE package_id=md5('pkg')::uuid;
 SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
 DO $$ BEGIN
@@ -457,6 +465,60 @@ DO $$ BEGIN
 END $$;
 ROLLBACK TO final_publish_authority;
 RELEASE SAVEPOINT final_publish_authority;
+-- [PACKAGE-HOSTED-PUBLISH-FLOW] A frozen approval still depends on the exact source binding.
+SAVEPOINT final_binding_authority;
+INSERT INTO repository_binding_accounts VALUES(md5('pkg')::uuid,'123');
+SET LOCAL SESSION AUTHORIZATION registry_scan_worker;
+DO $$ BEGIN
+  IF registry.approved_release_job()::jsonb->>'id' IS DISTINCT FROM md5('1')::uuid::text THEN
+    RAISE EXCEPTION 'current binding could not use its existing approval'; END IF;
+END $$;
+SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
+SELECT registry.request_binding_check(md5('pkg')::uuid,42,'main','replacement');
+SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
+SELECT registry.decide_binding_check((registry.pending_binding_check()::jsonb->>'id')::uuid,true);
+SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
+DO $$ BEGIN
+  IF registry.bind_repository(md5('pkg')::uuid,42,'main','replacement') IS DISTINCT FROM md5('pkg')::uuid
+     OR registry.request_release(md5('pkg')::uuid,repeat('a',40),1,9) IS NOT NULL THEN
+    RAISE EXCEPTION 'binding did not change or its release quarantine failed'; END IF;
+END $$;
+SET LOCAL SESSION AUTHORIZATION registry_scan_worker;
+DO $$ BEGIN
+  IF registry.approved_release_job() IS NOT NULL THEN
+    RAISE EXCEPTION 'rebound package retained an approval for the old source'; END IF;
+END $$;
+SELECT pg_temp.require_denied('SELECT registry.publish_approved_release(md5(''1'')::uuid,''MIT'',''Test package'',''[]'',''[]'')');
+SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
+SELECT registry.request_binding_check(md5('pkg')::uuid,42,'main','');
+SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
+SELECT registry.decide_binding_check((registry.pending_binding_check()::jsonb->>'id')::uuid,true);
+SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
+DO $$ BEGIN
+  IF registry.bind_repository(md5('pkg')::uuid,42,'main','') IS DISTINCT FROM md5('pkg')::uuid THEN
+    RAISE EXCEPTION 'could not restore the original source tuple'; END IF;
+END $$;
+RESET SESSION AUTHORIZATION;
+-- Move only the quarantine deadline in the disposable fixture to represent elapsed time.
+UPDATE registry.package_repositories SET quarantine_until=statement_timestamp()-interval '1 second' WHERE package_id=md5('pkg')::uuid;
+SET LOCAL SESSION AUTHORIZATION registry_scan_worker;
+DO $$ BEGIN
+  IF registry.approved_release_job() IS NOT NULL THEN
+    RAISE EXCEPTION 'restoring the original tuple revived the old approval'; END IF;
+END $$;
+SELECT pg_temp.require_denied('SELECT registry.publish_approved_release(md5(''1'')::uuid,''MIT'',''Test package'',''[]'',''[]'')');
+SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
+DO $$
+DECLARE fresh uuid := registry.request_release(md5('pkg')::uuid,repeat('a',40),1,1);
+BEGIN
+  IF NOT EXISTS (SELECT FROM registry.release_intents i JOIN registry.package_repositories r
+    ON r.package_id=i.package_id AND r.binding_check_id=i.binding_check_id WHERE i.id=fresh AND i.ordinal=4) THEN
+    RAISE EXCEPTION 'fresh release did not pin the current binding after quarantine'; END IF;
+END $$;
+SELECT pg_temp.require_denied($q$INSERT INTO registry.release_intents(id,package_id,publisher_id,repository_id,commit_sha,epoch,ordinal,requested_at)
+  VALUES(gen_random_uuid(),md5('pkg')::uuid,md5('alice')::uuid,42,repeat('a',40),1,9,statement_timestamp())$q$);
+ROLLBACK TO final_binding_authority;
+RELEASE SAVEPOINT final_binding_authority;
 \if :{?commit_approved_fixture}
   -- Only the disposable upgrade database exposes the approved fixture to peer connections.
   SELECT current_database() = 'upgrade' AS race_database \gset

@@ -11,6 +11,8 @@ INSERT INTO memberships VALUES (md5('other-member')::uuid,md5('other')::uuid,md5
 INSERT INTO packages VALUES (md5('other-pkg')::uuid,md5('other')::uuid,'one',md5('other-member')::uuid,'active','human',1,'active',now());
 INSERT INTO package_permissions VALUES (md5('other-grant')::uuid,md5('other')::uuid,md5('other-pkg')::uuid,md5('other-member')::uuid,
   'publish-release','active',md5('other-member')::uuid,1,1,now(),NULL);
+INSERT INTO package_repositories(package_id,repository_id,branch,subdirectory,bound_by,bound_at)
+VALUES(md5('other-pkg')::uuid,43,'main','',md5('bob')::uuid,now());
 
 INSERT INTO release_intents VALUES (md5('other-job')::uuid,md5('other-pkg')::uuid,md5('bob')::uuid,43,repeat('b',40),1,1,now());
 SET LOCAL SESSION AUTHORIZATION registry_publication_collector;

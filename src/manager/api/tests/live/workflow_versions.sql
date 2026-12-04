@@ -5,8 +5,10 @@ DECLARE org_id uuid; pkg uuid; wf uuid; n integer;
 BEGIN
   org_id := registry.found_organization(md5('alice')::uuid,'versions','Versions');
   pkg := registry.found_package(md5('alice')::uuid,org_id,'library');
-  INSERT INTO registry.package_repositories(package_id,repository_id,branch,subdirectory,bound_by,bound_at)
-  VALUES(pkg,44,'main','library',md5('alice')::uuid,now());
+  INSERT INTO registry.repository_binding_checks(id,package_id,principal_id,github_account,repository_id,branch,subdirectory,authority_epoch,requested_at,verdict,decided_at,consumed_at)
+  VALUES(md5('versions-binding')::uuid,pkg,md5('alice')::uuid,'123',44,'main','library',1,now(),true,now(),now());
+  INSERT INTO registry.package_repositories(package_id,repository_id,branch,subdirectory,bound_by,bound_at,binding_check_id)
+  VALUES(pkg,44,'main','library',md5('alice')::uuid,now(),md5('versions-binding')::uuid);
   FOR n IN 1..3 LOOP
     wf := md5('versions-workflow-'||n)::uuid;
     INSERT INTO registry.principals VALUES (wf,'workflow','active',1,now());
@@ -39,6 +41,7 @@ BEGIN
     IF receipt->>'package' IS DISTINCT FROM '@versions/library' OR receipt->>'commit' IS DISTINCT FROM repeat('b',40)
       OR (receipt->>'epoch')::bigint IS DISTINCT FROM expected.epoch OR (receipt->>'ordinal')::bigint IS DISTINCT FROM expected.ordinal
       OR registry.workflow_intent_details(intent_id,grant_id)::jsonb->>'workflowInvocation' IS DISTINCT FROM invocation
+      OR (SELECT binding_check_id FROM registry.release_intents WHERE id=intent_id) IS DISTINCT FROM md5('versions-binding')::uuid
     THEN RAISE EXCEPTION 'wrong workflow reservation for %: %',expected,receipt; END IF;
   END LOOP;
   IF EXISTS (SELECT FROM registry.release_intents WHERE package_id=md5('pkg')::uuid)
@@ -57,6 +60,13 @@ BEGIN
     END;
   END LOOP;
   PERFORM set_config('registry.workflow_grant',grant_id::text,true);
+  BEGIN
+    UPDATE registry.release_intents SET binding_check_id=NULL,
+      authorized_at=statement_timestamp(), sigstore_bundle=repeat('B',100) WHERE id=intent_id;
+    RAISE EXCEPTION 'workflow tried to replace its stored binding during authorization';
+  EXCEPTION WHEN raise_exception THEN
+    IF SQLERRM <> 'release binding identity is immutable' THEN RAISE; END IF;
+  END;
   BEGIN
     UPDATE registry.release_intents SET workflow_invocation=replace(invocation,'/attempts/3','/attempts/4'),
       authorized_at=statement_timestamp(), sigstore_bundle=repeat('B',100) WHERE id=intent_id;

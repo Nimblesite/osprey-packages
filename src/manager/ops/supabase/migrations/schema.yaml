@@ -355,10 +355,12 @@ tables:
       - { name: bound_by, type: Uuid, isNullable: false }
       - { name: bound_at, type: DateTimeOffset, isNullable: false }
       - { name: quarantine_until, type: DateTimeOffset, isNullable: true }
+      - { name: binding_check_id, type: Uuid, isNullable: true }
     primaryKey: { columns: [package_id] }
     foreignKeys:
       - { columns: [package_id], referencedSchema: registry, referencedTable: packages, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
       - { columns: [bound_by], referencedSchema: registry, referencedTable: principals, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
+      - { columns: [binding_check_id], referencedSchema: registry, referencedTable: repository_binding_checks, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
     triggers:
       - *serialize_publication_authority
     rowLevelSecurity:
@@ -372,7 +374,7 @@ tables:
           withCheck: >-
             current_setting('session_authorization') = 'registry_session_runtime' AND bound_at = statement_timestamp()
             AND quarantine_until IS NULL AND bound_by = registry.review_session_principal()
-            AND registry.binding_check_consumed(package_id,bound_by,repository_id,branch,subdirectory)
+            AND binding_check_id IS NOT NULL AND registry.binding_check_consumed(package_id,bound_by,repository_id,branch,subdirectory,binding_check_id)
             AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = package_repositories.package_id AND p.state = 'active'
             AND EXISTS (SELECT 1 FROM registry.memberships m WHERE m.id = p.admin_membership_id AND m.state = 'active' AND m.principal_id = package_repositories.bound_by))
         - name: admin_rebinds_repository
@@ -386,7 +388,7 @@ tables:
           withCheck: >-
             current_setting('session_authorization') = 'registry_session_runtime' AND bound_at = statement_timestamp()
             AND quarantine_until = statement_timestamp() + interval '24 hours' AND bound_by = registry.review_session_principal()
-            AND registry.binding_check_consumed(package_id,bound_by,repository_id,branch,subdirectory)
+            AND binding_check_id IS NOT NULL AND registry.binding_check_consumed(package_id,bound_by,repository_id,branch,subdirectory,binding_check_id)
             AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = package_repositories.package_id AND p.state = 'active'
             AND EXISTS (SELECT 1 FROM registry.memberships m WHERE m.id = p.admin_membership_id AND m.state = 'active' AND m.principal_id = package_repositories.bound_by))
         - { name: member_sees_repository, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = package_repositories.package_id)" }
@@ -418,7 +420,7 @@ tables:
             AND github_account=current_setting('registry.session_provider')
             AND EXISTS (SELECT 1 FROM registry.package_repositories r WHERE r.package_id = repository_binding_accounts.package_id
             AND r.bound_by = registry.review_session_principal()
-            AND registry.binding_check_consumed(r.package_id,r.bound_by,r.repository_id,r.branch,r.subdirectory)
+            AND registry.binding_check_consumed(r.package_id,r.bound_by,r.repository_id,r.branch,r.subdirectory,r.binding_check_id)
             AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = r.package_id AND p.state = 'active'
             AND EXISTS (SELECT 1 FROM registry.memberships m WHERE m.id = p.admin_membership_id AND m.state = 'active' AND m.principal_id = r.bound_by)))
         - name: binder_updates_account
@@ -620,6 +622,7 @@ tables:
       - { name: workflow_grant_id, type: Uuid, isNullable: true }
       - { name: workflow_invocation, type: Text, isNullable: true, checkConstraint: "workflow_invocation ~ '^https://github[.]com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/actions/runs/[1-9][0-9]{0,18}/attempts/[1-9][0-9]{0,18}$'" }
       - { name: sigstore_bundle, type: Text, isNullable: true, checkConstraint: "sigstore_bundle IS NULL OR length(sigstore_bundle) BETWEEN 100 AND 65536" }
+      - { name: binding_check_id, type: Uuid, isNullable: true }
     primaryKey: { columns: [id] }
     uniqueConstraints:
       - { name: uq_release_intent_version, columns: [package_id, epoch, ordinal] }
@@ -628,6 +631,7 @@ tables:
       - { columns: [publisher_id], referencedSchema: registry, referencedTable: principals, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
       - { columns: [credential_id], referencedSchema: registry, referencedTable: publisher_credentials, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
       - { columns: [workflow_grant_id], referencedSchema: registry, referencedTable: workflow_publishers, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
+      - { columns: [binding_check_id], referencedSchema: registry, referencedTable: repository_binding_checks, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
     triggers:
       - name: preserve_release_intent_identity
         events: [Update]
@@ -637,6 +641,10 @@ tables:
         events: [Update]
         raiseWhen: "old.workflow_grant_id <> new.workflow_grant_id or (old.workflow_grant_id is null) <> (new.workflow_grant_id is null) or old.workflow_invocation <> new.workflow_invocation or (old.workflow_invocation is null) <> (new.workflow_invocation is null)"
         errorMessage: release workflow identity is immutable
+      - name: preserve_release_binding_identity
+        events: [Update]
+        raiseWhen: "old.binding_check_id <> new.binding_check_id or (old.binding_check_id is null) <> (new.binding_check_id is null)"
+        errorMessage: release binding identity is immutable
     rowLevelSecurity:
       enabled: true
       forced: true
@@ -674,6 +682,7 @@ tables:
             AND publisher_id = registry.review_session_principal() AND workflow_grant_id IS NULL AND workflow_invocation IS NULL
             AND registry.can_submit_version(publisher_id,package_id) AND authorized_at IS NULL AND credential_id IS NULL AND invalidated_at IS NULL
             AND EXISTS (SELECT 1 FROM registry.package_repositories r WHERE r.package_id = release_intents.package_id AND r.repository_id = release_intents.repository_id
+            AND (r.binding_check_id = release_intents.binding_check_id OR (r.binding_check_id IS NULL AND release_intents.binding_check_id IS NULL))
             AND (r.quarantine_until IS NULL OR r.quarantine_until <= statement_timestamp()))
         - { name: member_sees_intent, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = release_intents.package_id)" }
         - { name: workflow_sees_intent, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND workflow_grant_id IS NOT NULL AND workflow_grant_id = registry.context_uuid('registry.workflow_grant')" }
@@ -691,6 +700,7 @@ tables:
             AND wp.repository_id = release_intents.repository_id AND wp.revoked_at IS NULL AND wp.expires_at > statement_timestamp()
             AND starts_with(release_intents.workflow_invocation,'https://github.com/'||wp.repository_full_name||'/actions/runs/'))
             AND EXISTS (SELECT 1 FROM registry.package_repositories r WHERE r.package_id = release_intents.package_id AND r.repository_id = release_intents.repository_id
+            AND (r.binding_check_id = release_intents.binding_check_id OR (r.binding_check_id IS NULL AND release_intents.binding_check_id IS NULL))
             AND (r.quarantine_until IS NULL OR r.quarantine_until <= statement_timestamp()))
         - name: workflow_authorizes_release
           permissive: true
@@ -1874,8 +1884,12 @@ functions:
     returns: boolean
     executeRoles: [registry_publication_collector, registry_scan_worker]
     body: >-
-      SELECT EXISTS (SELECT FROM registry.release_intents i WHERE i.id=job AND i.publisher_id=publisher AND i.package_id=pkg
+      SELECT EXISTS (SELECT FROM registry.release_intents i JOIN registry.package_repositories r
+      ON r.package_id=i.package_id AND r.repository_id=i.repository_id AND r.binding_check_id IS NOT DISTINCT FROM i.binding_check_id
+      WHERE i.id=job AND i.publisher_id=publisher AND i.package_id=pkg
       AND i.authorized_at IS NOT NULL AND i.invalidated_at IS NULL
+      AND (i.binding_check_id IS NOT NULL OR r.bound_at<=i.requested_at)
+      AND (r.quarantine_until IS NULL OR r.quarantine_until<=statement_timestamp())
       AND registry.can_submit_version_at(publisher,pkg,i.authorized_at,i.workflow_grant_id))
 
   - schema: registry
@@ -2071,12 +2085,13 @@ functions:
 
   - schema: registry
     name: binding_check_consumed
-    arguments: [{name: pkg, type: uuid}, {name: person, type: uuid}, {name: repo, type: bigint}, {name: repo_branch, type: text}, {name: repo_subdirectory, type: text}]
+    arguments: [{name: pkg, type: uuid}, {name: person, type: uuid}, {name: repo, type: bigint}, {name: repo_branch, type: text}, {name: repo_subdirectory, type: text}, {name: proof, type: uuid}]
     returns: boolean
     executeRoles: [registry_session_runtime]
     body: >-
       SELECT EXISTS (SELECT FROM registry.repository_binding_checks c WHERE c.package_id=pkg AND c.principal_id=person
       AND c.repository_id=repo AND c.branch=repo_branch AND c.subdirectory=repo_subdirectory
+      AND (proof IS NULL OR c.id=proof)
       AND c.verdict AND c.consumed_at=statement_timestamp() AND c.requested_at>clock_timestamp()-interval '5 minutes'
       AND registry.binding_check_authority(pkg,person,c.authority_epoch))
 
@@ -2091,7 +2106,7 @@ functions:
     volatility: volatile
     executeRoles: [registry_session_runtime]
     body: >-
-      DECLARE me uuid := registry.review_session_principal(); existing registry.package_repositories%ROWTYPE; has_account boolean;
+      DECLARE me uuid := registry.review_session_principal(); existing registry.package_repositories%ROWTYPE; has_account boolean; proof uuid;
       BEGIN
         PERFORM registry.lock_publication_authority_change();
         IF me IS NULL OR NOT EXISTS (SELECT FROM registry.packages p JOIN registry.memberships m ON m.id=p.admin_membership_id
@@ -2102,12 +2117,12 @@ functions:
           AND verified.subdirectory=repo_subdirectory AND verified.verdict AND verified.consumed_at IS NULL
           AND verified.requested_at>statement_timestamp()-interval '5 minutes'
           AND registry.binding_check_authority(pkg,me,verified.authority_epoch)
-          ORDER BY verified.requested_at DESC,verified.id LIMIT 1);
+          ORDER BY verified.requested_at DESC,verified.id LIMIT 1) RETURNING c.id INTO proof;
         IF NOT FOUND THEN RETURN NULL; END IF;
         SELECT * INTO existing FROM registry.package_repositories r WHERE r.package_id=pkg FOR UPDATE;
         IF NOT FOUND THEN
-          INSERT INTO registry.package_repositories(package_id,repository_id,branch,subdirectory,bound_by,bound_at)
-          VALUES (pkg,repo,repo_branch,repo_subdirectory,me,statement_timestamp());
+          INSERT INTO registry.package_repositories(package_id,repository_id,branch,subdirectory,bound_by,bound_at,binding_check_id)
+          VALUES (pkg,repo,repo_branch,repo_subdirectory,me,statement_timestamp(),proof);
           INSERT INTO registry.repository_binding_accounts(package_id,github_account) VALUES (pkg,current_setting('registry.session_provider'));
           INSERT INTO registry.repository_binding_events(id,package_id,repository_id,branch,subdirectory,bound_by,github_account,kind,quarantine_until,recorded_at)
           VALUES (gen_random_uuid(),pkg,repo,repo_branch,repo_subdirectory,me,current_setting('registry.session_provider'),'bind',NULL,statement_timestamp());
@@ -2124,7 +2139,7 @@ functions:
           RETURN NULL;
         END IF;
         IF existing.repository_id=repo AND existing.branch=repo_branch AND existing.subdirectory=repo_subdirectory THEN RETURN NULL; END IF;
-        UPDATE registry.package_repositories SET repository_id=repo,branch=repo_branch,subdirectory=repo_subdirectory,bound_by=me,bound_at=statement_timestamp(),quarantine_until=statement_timestamp()+interval '24 hours'
+        UPDATE registry.package_repositories SET repository_id=repo,branch=repo_branch,subdirectory=repo_subdirectory,bound_by=me,bound_at=statement_timestamp(),binding_check_id=proof,quarantine_until=statement_timestamp()+interval '24 hours'
         WHERE package_id=pkg;
         UPDATE registry.repository_binding_accounts SET github_account=current_setting('registry.session_provider') WHERE package_id=pkg;
         INSERT INTO registry.repository_binding_events(id,package_id,repository_id,branch,subdirectory,bound_by,github_account,kind,quarantine_until,recorded_at)
@@ -2154,13 +2169,14 @@ functions:
         PERFORM pg_advisory_xact_lock(hashtextextended(pkg::text,0)) WHERE registry.can_submit_version(me,pkg);
         SELECT i.id INTO made FROM registry.release_intents i JOIN registry.package_repositories r ON r.package_id=i.package_id AND r.repository_id=i.repository_id
         WHERE i.package_id=pkg AND i.publisher_id=me AND i.commit_sha=sha AND i.epoch=release_epoch
+        AND i.binding_check_id IS NOT DISTINCT FROM r.binding_check_id
         AND i.authorized_at IS NULL AND i.invalidated_at IS NULL AND registry.can_submit_version(me,pkg)
         AND (r.quarantine_until IS NULL OR r.quarantine_until<=statement_timestamp()) ORDER BY i.ordinal DESC LIMIT 1;
         IF made IS NOT NULL THEN RETURN made; END IF;
         SELECT COALESCE(max(i.ordinal),0)+1 INTO free FROM registry.release_intents i WHERE i.package_id=pkg AND i.epoch=release_epoch;
         release_ordinal := GREATEST(release_ordinal,free);
-        INSERT INTO registry.release_intents(id,package_id,publisher_id,repository_id,commit_sha,epoch,ordinal,requested_at)
-        SELECT gen_random_uuid(),r.package_id,me,r.repository_id,sha,release_epoch,release_ordinal,statement_timestamp()
+        INSERT INTO registry.release_intents(id,package_id,publisher_id,repository_id,commit_sha,epoch,ordinal,requested_at,binding_check_id)
+        SELECT gen_random_uuid(),r.package_id,me,r.repository_id,sha,release_epoch,release_ordinal,statement_timestamp(),r.binding_check_id
         FROM registry.package_repositories r WHERE r.package_id=pkg AND (r.quarantine_until IS NULL OR r.quarantine_until<=statement_timestamp()) RETURNING id INTO made;
         RETURN made;
       EXCEPTION WHEN unique_violation THEN RETURN NULL;
@@ -2282,7 +2298,7 @@ functions:
       AND EXISTS (SELECT FROM registry.publication_roster seat WHERE seat.organization_id=o.id AND seat.principal_id=wp.granted_by)))
       AND ((i.workflow_grant_id IS NULL AND w.id IS NOT NULL AND k.id IS NOT NULL)
       OR (i.workflow_grant_id IS NOT NULL AND wp.id IS NOT NULL AND i.sigstore_bundle IS NOT NULL AND i.workflow_invocation IS NOT NULL))
-      AND (r.quarantine_until IS NULL OR r.quarantine_until<=statement_timestamp()) AND registry.can_submit_version_at(i.publisher_id,i.package_id,i.authorized_at,i.workflow_grant_id) AND NOT registry.intent_is_frozen(i.id,i.publisher_id)
+      AND registry.can_submit_intent(i.id,i.publisher_id,i.package_id) AND NOT registry.intent_is_frozen(i.id,i.publisher_id)
       AND NOT EXISTS (SELECT 1 FROM registry.collection_rejections rejected WHERE rejected.intent_id = i.id)
       ORDER BY i.requested_at,i.id LIMIT 1
 
@@ -2693,7 +2709,8 @@ functions:
       'epoch',i.epoch,'ordinal',i.ordinal)::text
       FROM registry.release_intents i JOIN registry.package_repositories r ON r.package_id=i.package_id AND r.repository_id=i.repository_id
       JOIN registry.packages p ON p.id=i.package_id JOIN registry.organizations o ON o.id=p.organization_id
-      WHERE i.id=intent AND ((i.publisher_id=registry.review_session_principal() AND i.authorized_at IS NULL AND i.invalidated_at IS NULL)
+      WHERE i.id=intent AND i.binding_check_id IS NOT DISTINCT FROM r.binding_check_id
+      AND ((i.publisher_id=registry.review_session_principal() AND i.authorized_at IS NULL AND i.invalidated_at IS NULL)
       OR registry.cosign_eligible(registry.review_session_principal(), i.id))
 
   # Consume the intent's challenge and record the verified assertion as evidence; NULL when refused.
@@ -2840,9 +2857,10 @@ functions:
           ELSIF release_ordinal=1 THEN release_epoch := current_epoch+1; release_ordinal := 1;
           ELSE release_epoch := current_epoch; release_ordinal := current_ordinal+1; END IF;
         END IF;
-        INSERT INTO registry.release_intents(id,package_id,publisher_id,repository_id,commit_sha,epoch,ordinal,requested_at,workflow_grant_id,workflow_invocation)
-        SELECT gen_random_uuid(),wp.package_id,wp.principal_id,wp.repository_id,sha,release_epoch,release_ordinal,statement_timestamp(),wp.id,invocation
-        FROM registry.workflow_publishers wp WHERE wp.id=grant_id AND wp.revoked_at IS NULL AND wp.expires_at>statement_timestamp() RETURNING id INTO made;
+        INSERT INTO registry.release_intents(id,package_id,publisher_id,repository_id,commit_sha,epoch,ordinal,requested_at,workflow_grant_id,workflow_invocation,binding_check_id)
+        SELECT gen_random_uuid(),wp.package_id,wp.principal_id,wp.repository_id,sha,release_epoch,release_ordinal,statement_timestamp(),wp.id,invocation,r.binding_check_id
+        FROM registry.workflow_publishers wp JOIN registry.package_repositories r ON r.package_id=wp.package_id AND r.repository_id=wp.repository_id
+        WHERE wp.id=grant_id AND wp.revoked_at IS NULL AND wp.expires_at>statement_timestamp() RETURNING id INTO made;
         IF made IS NULL THEN RETURN NULL; END IF;
         SELECT json_build_object('intent',i.id,'package','@'||o.handle||'/'||p.name,'packageId',i.package_id,'repositoryId',i.repository_id::text,
         'branch',r.branch,'subdirectory',r.subdirectory,'commit',i.commit_sha,'epoch',i.epoch,'ordinal',i.ordinal)::text INTO payload
