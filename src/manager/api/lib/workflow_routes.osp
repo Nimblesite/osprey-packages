@@ -137,12 +137,22 @@ module WorkflowRoutes {
 
     fn parseCiPackagePath(path) = Checked::mapError(Names::parse(between(path, ciPackagesPrefix, byteLength("/intents"))), fn(_r) => badRequest)
 
-    fn parseVersion(body) = {
-        use doc <- andThen(requestDoc(body))
+    fn automaticVersion(body) = andThen(Json::objectOfSize(body, 1, badRequest), fn(doc) =>
+        match JsonRead::field(doc, "breaking") {
+            Json::Bool { flag } => Success { value: [0, if flag { 1 } else { 0 }] }
+            _ => Error { message: badRequest }
+    })
+
+    fn explicitVersion(doc) = {
         let epoch = JsonRead::number(JsonRead::field(doc, "epoch"))
         let ordinal = JsonRead::number(JsonRead::field(doc, "ordinal"))
         if epoch < 1 || ordinal < 1 { Error { message: badRequest } } else { Success { value: [epoch, ordinal] } }
     }
+
+    fn parseVersion(body) = andThen(requestDoc(body), fn(doc) => match Json::get(doc, "breaking") {
+            Success => automaticVersion(body)
+            Error => explicitVersion(doc)
+    })
 
     fn createCiWithGrant(ops, pkgKey, claims, ver) =
     andThen(ops.matchGrants(claims.repositoryId, pkgKey.scope, pkgKey.name), fn(rawGrants) =>

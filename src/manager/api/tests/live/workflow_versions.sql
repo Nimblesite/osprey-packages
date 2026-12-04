@@ -1,0 +1,49 @@
+-- [PACKAGE-HOSTED-PUBLISH-CI-IDENTITY] The public catalog omits these reservations.
+SAVEPOINT workflow_versions;
+DO $$
+DECLARE org_id uuid; pkg uuid; wf uuid; n integer;
+BEGIN
+  org_id := registry.found_organization(md5('alice')::uuid,'versions','Versions');
+  pkg := registry.found_package(md5('alice')::uuid,org_id,'library');
+  INSERT INTO registry.package_repositories(package_id,repository_id,branch,subdirectory,bound_by,bound_at)
+  VALUES(pkg,44,'main','library',md5('alice')::uuid,now());
+  FOR n IN 1..3 LOOP
+    wf := md5('versions-workflow-'||n)::uuid;
+    INSERT INTO registry.principals VALUES (wf,'workflow','active',1,now());
+    INSERT INTO registry.workflow_publishers VALUES (
+      md5('versions-grant-'||n)::uuid,pkg,wf,'workflow',44,'example/library',
+      '.github/workflows/version-'||n||'.yml','refs/heads/main',NULL,
+      md5('alice')::uuid,md5('alice-key')::uuid,repeat('A',50),repeat('A',20),repeat('A',8),
+      now(),now()+interval '1 day',CASE WHEN n=3 THEN now() ELSE NULL END);
+  END LOOP;
+  INSERT INTO registry.release_intents(id,package_id,publisher_id,repository_id,commit_sha,epoch,ordinal,requested_at)
+  VALUES (gen_random_uuid(),pkg,md5('alice')::uuid,44,repeat('a',40),2,7,now()),
+         (gen_random_uuid(),md5('pkg')::uuid,md5('alice')::uuid,42,repeat('f',40),9,9,now());
+END $$;
+SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
+SET LOCAL registry.session_digest = '';
+SET LOCAL registry.session_issuer = '';
+SET LOCAL registry.session_subject = '';
+SET LOCAL registry.session_provider = '';
+DO $$
+DECLARE receipt jsonb; expected record;
+BEGIN
+  FOR expected IN SELECT * FROM (VALUES (1,0,0,2,8),(2,0,0,2,9),(2,0,1,3,1),(1,3,2,3,2),(2,0,0,3,3))
+    AS versions(grant_number,requested_epoch,requested_ordinal,epoch,ordinal)
+  LOOP
+    receipt := registry.request_workflow_release(md5('versions-grant-'||expected.grant_number)::uuid,
+      repeat('b',40),expected.requested_epoch,expected.requested_ordinal)::jsonb;
+    IF receipt->>'package' IS DISTINCT FROM '@versions/library' OR receipt->>'commit' IS DISTINCT FROM repeat('b',40)
+      OR (receipt->>'epoch')::bigint IS DISTINCT FROM expected.epoch OR (receipt->>'ordinal')::bigint IS DISTINCT FROM expected.ordinal
+    THEN RAISE EXCEPTION 'wrong workflow reservation for %: %',expected,receipt; END IF;
+  END LOOP;
+  IF EXISTS (SELECT FROM registry.release_intents WHERE package_id=md5('pkg')::uuid)
+  THEN RAISE EXCEPTION 'workflow accessed unrelated reservations'; END IF;
+  IF NOT EXISTS (SELECT FROM pg_locks WHERE pid=pg_backend_pid() AND locktype='advisory' AND granted)
+  THEN RAISE EXCEPTION 'workflow allocation did not hold the package lock through the transaction'; END IF;
+  IF registry.request_workflow_release(md5('versions-grant-1')::uuid,repeat('c',40),3,3) IS NOT NULL
+    OR registry.request_workflow_release(md5('versions-grant-3')::uuid,repeat('c',40),0,0) IS NOT NULL
+  THEN RAISE EXCEPTION 'duplicate explicit version or revoked grant admitted'; END IF;
+END $$;
+ROLLBACK TO workflow_versions;
+RELEASE SAVEPOINT workflow_versions;

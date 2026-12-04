@@ -325,6 +325,7 @@ A workflow can release a package without a person present. It still goes through
   - The token may only create a release intent, and only for its own `sha` claim: the commit the workflow is running. It names no other commit, tag or branch. That commit must still be reachable from the bound branch.
   - `pull_request` and `pull_request_target` events, and forks, are refused.
   - The token is API access only; it never signs.
+- A workflow requesting automatic numbering sends its breaking or non-breaking intent. PostgreSQL serializes version reservations by package and finds the newest epoch and ordinal across all reservations. The canonical payload returns the reserved version before signing. The public catalog never assigns a workflow version.
 - **Workflow signature `[PACKAGE-HOSTED-PUBLISH-CI-SIGNATURE]`.** The workflow signs the intent's DSSE pre-authentication encoding with an ephemeral P-256 key. Fulcio certifies that key for the same workflow run, and the signature is logged in Rekor. The API accepts the resulting Sigstore bundle only when all of these hold:
   - the certificate chains to the Fulcio roots pinned in this repository, which are rotated only by a reviewed change;
   - the certificate's Fulcio extensions match the grant: issuer, Build Signer URI, Source Repository Identifier, Source Repository Ref and Build Trigger;

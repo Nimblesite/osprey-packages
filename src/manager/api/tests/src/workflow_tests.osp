@@ -220,7 +220,7 @@ module WorkflowTests {
         claimJti: fn(digest, exp) => Success { value: digest != Sha256::ofString("replayed") && exp == 1796083560 },
         matchGrants: fn(repositoryId, scope, name) => if repositoryId == "4242" && scope == "acme" { grantsFor(name) } else { Success { value: "[]" } },
         commitReachable: fn(repositoryId, branch, sha) => Success { value: repositoryId == "4242" && branch == "main" && sha == commit },
-        requestIntent: fn(grant, sha, epoch, ordinal) => if grant == grantId && sha == commit && epoch == 1 && ordinal == 2 {
+        requestIntent: fn(grant, sha, epoch, ordinal) => if grant == grantId && sha == commit && ((epoch == 1 && ordinal == 2) || (epoch == 0 && ordinal < 2)) {
             Success { value: readFile(dir + "intent.json") ?: "" }
         } else { Success { value: "not-json" } },
         intentDetails: fn(intent, grant) => if grant == grantId { detailsFor(intent) } else { Error { message: dbDown } },
@@ -251,6 +251,8 @@ module WorkflowTests {
         let expected = "{\"grantId\":\"${grantId}\",\"intent\":\"${intentId}\",\"paeBase64\":\"${pae}\",\"payload\":${intent}}"
         checkAll("CI: a verified OIDC token for the one matching grant issues the intent and its exact PAE", [
                 create("good") == expected, create("listed") == expected,
+                ciReply(jwksOk, bearer("Bearer " + token("good")), netIntents, "{\"breaking\":false}") == expected,
+                ciReply(jwksOk, bearer("Bearer " + token("good")), netIntents, "{\"breaking\":true}") == expected,
                 Dsse::base64(WorkflowBundle::intentPae(intent)) == pae,
                 WorkflowRoutes::ownsCi(netIntents), WorkflowRoutes::ownsCi("/v1/ci/intents/${intentId}/authorize"),
                 !WorkflowRoutes::ownsCi("/v1/ci/packages/@acme/net"), !WorkflowRoutes::ownsCi("/v1/packages/@acme/net/intents")
@@ -300,6 +302,7 @@ module WorkflowTests {
                 [verify(audience, 0, good), WorkflowOidc::invalid], [verify(audience, loggedAt, good + (repeat("A", 16384) ?: "")), WorkflowOidc::invalid],
                 [verify(audience, loggedAt, header + "." + claims + "." + prodSig), WorkflowOidc::invalid],
                 [posted(netIntents, "{\"epoch\":0,\"ordinal\":2}"), bad], [posted(netIntents, "{\"epoch\":1}"), bad], [posted(netIntents, "not-json"), bad],
+                [posted(netIntents, "{\"breaking\":\"true\"}"), bad], [posted(netIntents, "{\"breaking\":false,\"epoch\":1,\"ordinal\":2}"), bad],
                 [posted("/v1/ci/packages/acme/net/intents", version), bad], [posted("/v1/ci/packages/@Acme/net/intents", version), bad],
                 [posted("/v1/ci/other", version), bad]
         ])

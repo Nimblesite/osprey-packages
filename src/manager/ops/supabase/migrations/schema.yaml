@@ -1886,6 +1886,7 @@ functions:
       DECLARE me uuid := registry.review_session_principal(); made uuid;
       BEGIN
         IF me IS NULL THEN RETURN NULL; END IF;
+        PERFORM pg_advisory_xact_lock(hashtextextended(pkg::text,0)) WHERE registry.can_submit_version(me,pkg);
         INSERT INTO registry.release_intents(id,package_id,publisher_id,repository_id,commit_sha,epoch,ordinal,requested_at)
         SELECT gen_random_uuid(),r.package_id,me,r.repository_id,sha,release_epoch,release_ordinal,statement_timestamp()
         FROM registry.package_repositories r WHERE r.package_id=pkg AND (r.quarantine_until IS NULL OR r.quarantine_until<=statement_timestamp()) RETURNING id INTO made;
@@ -2539,9 +2540,20 @@ functions:
     volatility: volatile
     executeRoles: [registry_session_runtime]
     body: >-
-      DECLARE made uuid; payload text;
+      DECLARE made uuid; payload text; pkg uuid; current_epoch bigint; current_ordinal bigint;
       BEGIN
         PERFORM set_config('registry.workflow_grant',grant_id::text,true);
+        SELECT wp.package_id INTO pkg FROM registry.workflow_publishers wp
+        WHERE wp.id=grant_id AND wp.revoked_at IS NULL AND wp.expires_at>statement_timestamp();
+        IF NOT FOUND THEN RETURN NULL; END IF;
+        PERFORM pg_advisory_xact_lock(hashtextextended(pkg::text,0));
+        IF release_epoch=0 AND release_ordinal IN (0,1) THEN
+          SELECT i.epoch,i.ordinal INTO current_epoch,current_ordinal FROM registry.release_intents i
+          WHERE i.package_id=pkg ORDER BY i.epoch DESC,i.ordinal DESC LIMIT 1;
+          IF NOT FOUND THEN release_epoch := 1; release_ordinal := 1;
+          ELSIF release_ordinal=1 THEN release_epoch := current_epoch+1; release_ordinal := 1;
+          ELSE release_epoch := current_epoch; release_ordinal := current_ordinal+1; END IF;
+        END IF;
         INSERT INTO registry.release_intents(id,package_id,publisher_id,repository_id,commit_sha,epoch,ordinal,requested_at,workflow_grant_id)
         SELECT gen_random_uuid(),wp.package_id,wp.principal_id,wp.repository_id,sha,release_epoch,release_ordinal,statement_timestamp(),wp.id
         FROM registry.workflow_publishers wp WHERE wp.id=grant_id AND wp.revoked_at IS NULL AND wp.expires_at>statement_timestamp() RETURNING id INTO made;
