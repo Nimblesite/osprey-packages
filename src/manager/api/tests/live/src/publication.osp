@@ -187,28 +187,43 @@ module Publication {
         if Passkeys::signAgain(ada, job, key) { job } else { "" }
     }
 
-    fn rejectedBeforeValid(ada, eve, org) = {
-        let rejected = boundRoot(ada, org, "blocked")
+    fn refusedSource(ada, eve, org, name, source, expected) = {
+        let rejected = boundRoot(ada, org, name)
         let bound = registry::Bytes::canonicalUuid(rejected)
-        let job = signedJob(ada, rejected, "@atlas/blocked")
+        let job = signedJob(ada, rejected, "@atlas/${name}")
         let signed = registry::Bytes::canonicalUuid(job)
+        let transient = blockedCollection("", "", Success { value: true }, "fixture.unexpected-source-read")
+        let unexpected = Ownership::collector("registry.reject_collection('${job}','forge.unavailable')") == "error"
+        let stillPending = Ownership::textAt(Ownership::collector("registry.pending_release_intent()"), "id") == job
         let forge = handler Forge::Repository {
             admin _repository _account => Success { value: true }
-            files _repository _account _branch _commit _dir => Success { value: sourceRead(filesFor("extern fn hostSlice(value: string) -> string")) }
+            files _repository _account _branch _commit _dir => Success { value: sourceRead(source) }
             recheck _repository _account _branch _commit _owner _installation => Success { value: false }
         }
         let refusal = forge(fn() => collected("", "", false)(CollectJob::run))
-        let remembered = Ownership::answers("SELECT count(*) FROM registry.collection_rejections WHERE intent_id='${job}' AND reason='source.unclassified-builtin'", "1")
-        let denied = Ownership::asSession(eve, "1; SELECT registry.reject_collection('${job}')") == "error"
+        let remembered = Ownership::answers("SELECT count(*) FROM registry.collection_rejections WHERE intent_id='${job}' AND reason='${expected}'", "1")
+        let denied = Ownership::asSession(eve, "1; SELECT registry.reject_collection('${job}','${expected}')") == "error"
         let status = "registry.publication_receipt('${job}')"
         let receipt = Ownership::asSession(ada, status)
         let noAccess = Ownership::asSession(eve, status) == ""
         let notFlying = !contains(Ownership::asSession(ada, accountListing), "\"id\" : \"${job}\"")
         eachStep("a terminal source refusal clears the queue without taking review authority",
-            [bound, signed, match refusal { Error { message } => message == "source.unclassified-builtin" Success => false },
+            [bound, signed, transient, unexpected, stillPending, match refusal { Error { message } => message == expected Success => false },
                 remembered, denied, Ownership::collector("registry.pending_release_intent()") == "", noAccess, notFlying,
-                Ownership::textAt(receipt, "status") == "source-refused", Ownership::textAt(receipt, "reason") == "source.unclassified-builtin",
+                Ownership::textAt(receipt, "status") == "source-refused", Ownership::textAt(receipt, "reason") == expected,
                 structuralEquals(Ownership::at(receipt, "canApprove"), Json::Bool { flag: false }), !contains(receipt, "\"digest\"")])
+    }
+
+    fn rejectedBeforeValid(ada, eve, org) = {
+        let unsafeSource = mapList(filesFor("extern fn hostSlice(value: string) -> string"), fn(file) =>
+            if file.relPath == "osprey.toml" { file { content: replace(file.content, "@atlas/net", "@atlas/blocked") ?: file.content } } else { file })
+        let unsafe = refusedSource(ada, eve, org, "blocked", unsafeSource, "source.unclassified-builtin")
+        let missing = refusedSource(ada, eve, org, "missing", [], "release.manifest-missing")
+        let invalid = refusedSource(ada, eve, org, "invalid", [Release::File { relPath: "osprey.toml", content: "[project" }], "release.manifest-invalid")
+        let wrongKey = refusedSource(ada, eve, org, "mismatch", files(), "release.manifest-invalid")
+        let projectOnly = [Release::File { relPath: "osprey.toml", content: "[project]\nname = \"local\"\nsource_roots = [\"src\"]\n" }]
+        let notPackaged = refusedSource(ada, eve, org, "local", projectOnly, "release.manifest-invalid")
+        unsafe && missing && invalid && wrongKey && notPackaged
     }
 
     /// `@atlas/native`, bound to repository 5151's `main` at `src/osprey/packages/native`, goes from bind to an `osprey-pkg` download.
