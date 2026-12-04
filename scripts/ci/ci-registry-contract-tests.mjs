@@ -5,8 +5,9 @@
 // Run from the repository root:
 //   node --test scripts/ci/ci-registry-contract-tests.mjs
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { test } from 'node:test'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
@@ -291,6 +292,81 @@ test('host archives exclude registry package files before unpacking or packaging
   const checked = archive.indexOf('find "dist/$name" -print | bash scripts/osprey-toolchain.sh --verify-host-paths')
   assert.ok(checked > archive.indexOf('cp LICENSE') && checked < archive.indexOf('7z a') && checked < archive.indexOf('tar -czf'),
     'verify the complete client staging directory before creating ZIP or tar assets')
+})
+
+test('the release action installs only the signed archive from the requested tag [PACKAGE-HOSTED-PUBLISH-CI]', () => {
+  const action = readFileSync('.github/actions/release/action.yml', 'utf8')
+  const install = action.match(/    - name: Download and verify osprey-pkg\n[\s\S]*?      run: \|\n([\s\S]*?)\n    - name: Request and sign release intent/)?.[1]
+  assert.ok(install)
+  const root = mkdtempSync(join(tmpdir(), 'osprey-release-install-'))
+  const tag = 'v0.3.0'
+  const packageDir = `osprey-pkg-${tag}-linux-x64`
+  const asset = `${packageDir}.tar.gz`
+  const releaseUrl = `https://github.com/Nimblesite/osprey-packages/releases/download/${tag}`
+  const names = [asset, 'SHA256SUMS', 'SHA256SUMS.sigstore.json']
+  try {
+    mkdirSync(join(root, packageDir))
+    writeFileSync(join(root, packageDir, 'osprey-pkg'), '#!/bin/bash\nprintf "verified binary\u005cn"\n')
+    assert.equal(spawnSync('tar', ['-czf', asset, packageDir], { cwd: root }).status, 0)
+    const digest = createHash('sha256').update(readFileSync(join(root, asset))).digest('hex')
+    const checksum = `${digest}  ${asset}\n`
+    writeFileSync(join(root, 'SHA256SUMS.sigstore.json'), '{}')
+    const bin = join(root, 'bin')
+    mkdirSync(bin)
+    writeFileSync(join(bin, 'uname'), '#!/bin/bash\ncase "$1" in -s) echo Linux;; -m) echo x86_64;; esac\n', { mode: 0o700 })
+    writeFileSync(join(bin, 'curl'), `#!/bin/bash
+printf '%s\\n' "$*" >> "$FIXTURE_DOWNLOADS"
+for arg in "$@"; do
+  case "$arg" in https://*) file="\${arg##*/}";; esac
+done
+[[ "$file" != "$FIXTURE_UNAVAILABLE" ]] && cp "$FIXTURE_ROOT/$file" "\${!#}"
+`, { mode: 0o700 })
+    writeFileSync(join(bin, 'cosign'), '#!/bin/bash\nprintf "%s\\n" "$@" > "$FIXTURE_VERIFICATION"\nexit "$FIXTURE_SIGNER"\n', { mode: 0o700 })
+
+    function run(name, { sums = checksum, signer = 0, unavailable = '', version = tag } = {}) {
+      const work = join(root, name)
+      mkdirSync(work)
+      for (const file of ['environment', 'downloads', 'verification']) writeFileSync(join(work, file), '')
+      writeFileSync(join(root, 'SHA256SUMS'), sums)
+      const result = spawnSync('bash', ['-c', install], { encoding: 'utf8', env: {
+        ...process.env, PATH: `${bin}:${process.env.PATH}`, RUNNER_TEMP: work, PKG_VERSION: version,
+        GITHUB_ENV: join(work, 'environment'), FIXTURE_ROOT: root, FIXTURE_SIGNER: String(signer),
+        FIXTURE_UNAVAILABLE: unavailable, FIXTURE_DOWNLOADS: join(work, 'downloads'), FIXTURE_VERIFICATION: join(work, 'verification')
+      } })
+      assert.ifError(result.error)
+      const read = file => readFileSync(join(work, file), 'utf8').trim()
+      return { result, environment: read('environment'), downloads: read('downloads'), verification: read('verification'),
+        staged: readdirSync(work).filter(file => file.startsWith('osprey-release.')) }
+    }
+
+    const valid = run('valid')
+    assert.equal(valid.result.status, 0, valid.result.stderr)
+    assert.equal(valid.staged.length, 1)
+    const binary = valid.environment.match(/^OSPREY_PKG_BIN=(.+)$/m)?.[1]
+    assert.equal(spawnSync(binary, { encoding: 'utf8' }).stdout.trim(), 'verified binary')
+    assert.match(valid.verification, /--certificate-oidc-issuer\nhttps:\/\/token\.actions\.githubusercontent\.com/)
+    assert.ok(valid.verification.includes(`https://github.com/Nimblesite/osprey-packages/.github/workflows/release.yml@refs/tags/${tag}\n`))
+    const downloads = valid.downloads.split('\n')
+    assert.equal(downloads.length, names.length)
+    for (const [index, name] of names.entries()) {
+      assert.ok(downloads[index].includes(`${releaseUrl}/${name}`), downloads[index])
+      assert.match(downloads[index], /^-q .*--proto =https --proto-redir =https /)
+      assert.match(downloads[index], /--retry 3 .*--retry-max-time 45 .*--max-time 30 /)
+    }
+    for (const [name, options] of [
+      ['missing-asset', { unavailable: asset }], ['refused-signature', { signer: 1 }],
+      ['different-hash', { sums: `${'0'.repeat(64)}  ${asset}\n` }],
+      ['ambiguous-hash', { sums: checksum + checksum }], ['invalid-tag', { version: 'main' }]
+    ]) {
+      const failed = run(name, options)
+      assert.notEqual(failed.result.status, 0, name)
+      assert.equal(failed.environment, '', name)
+      assert.deepEqual(failed.staged, [], name)
+      if (name === 'invalid-tag') assert.equal(failed.downloads, '', name)
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
 })
 
 test('the release action emits links only for a successful, unambiguous intent [PACKAGE-HOSTED-PUBLISH-CI]', () => {
