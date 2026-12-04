@@ -119,7 +119,7 @@ function withRegistryFixture(body) {
     const hosted = job('test-hosted')
     assert.match(build, /_registry-website-fixture _registry-migration-tool/)
     assert.match(build, /target\/registry-site-build\/hosted-fixture\//)
-    assert.match(hosted, /needs: \[analysis, build\]/)
+    assert.match(hosted, /needs: \[build\]\n/, "tests start on the build; the final CI gate still requires analysis")
     const restoreBinaries = hosted.indexOf('chmod u+x target/osprey-pkg target/registry-tools/*/bin/DataProviderMigrate')
     assert.ok(restoreBinaries >= 0 && restoreBinaries < hosted.indexOf('make _registry-integration-verify'))
     assert.doesNotMatch(hosted, /registry-website-fixture|_registry-migration-tool/)
@@ -202,7 +202,7 @@ function withRegistryFixture(body) {
 
   test('package manager security suites gate CI and local tests, each under its app\'s strategy', () => {
     const registry = job('test')
-    assert.match(registry, /needs: \[analysis, build\]/)
+    assert.match(registry, /needs: \[build\]\n/, "tests start on the build; the final CI gate still requires analysis")
     assert.ok(registry.includes('name: "Tests: ${{ matrix.group }}"'))
     assert.ok(registry.includes('make _test_${{ matrix.group }} REGISTRY_COVERAGE=target/coverage'))
     assertRealUv(registry)
