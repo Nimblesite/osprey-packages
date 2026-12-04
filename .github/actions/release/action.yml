@@ -19,6 +19,14 @@ inputs:
     required: false
     default: v0.2.1
 
+outputs:
+  intent:
+    description: Registry release intent UUID
+    value: ${{ steps.publish.outputs.intent }}
+  receipt:
+    description: Review page URL for the public Osprey registry
+    value: ${{ steps.publish.outputs.receipt }}
+
 runs:
   using: composite
   steps:
@@ -63,6 +71,7 @@ runs:
         trap - EXIT
 
     - name: Request and sign release intent
+      id: publish
       shell: bash
       env:
         REGISTRY_ORIGIN: ${{ inputs.registry }}
@@ -79,3 +88,14 @@ runs:
         out=$("$OSPREY_PKG_BIN" "${args[@]}" </dev/null) || status=$?
         printf '%s\n' "$out"
         test "$status" = 0 && test "$(printf '%s\n' "$out" | tail -n 1)" = "status: 0"
+        release=$(awk '$1 == "release" && $2 == "authorized" && NF == 4 { print $3, $4; count++ } END { if (count != 1) exit 1 }' <<< "$out")
+        read -r package version <<< "$release"
+        intent=$(awk '$1 == "intent:" && NF == 2 { print $2; count++ } END { if (count != 1) exit 1 }' <<< "$out")
+        [[ "$package" =~ ^@[a-z0-9-]{1,39}/[a-z0-9-]{1,63}$ && "$version" =~ ^e[1-9][0-9]*[.]r[1-9][0-9]*$ ]]
+        [[ "$intent" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]
+        printf 'intent=%s\n' "$intent" >> "$GITHUB_OUTPUT"
+        if [[ "${REGISTRY_ORIGIN%/}" == "https://packages-api.ospreylang.dev" ]]; then
+          receipt="https://packages.ospreylang.dev/packages/$package/release/?release=$intent"
+          printf 'receipt=%s\n' "$receipt" >> "$GITHUB_OUTPUT"
+          printf '### %s %s\n\n[Open the release receipt](%s) to follow scanning and reviewer approval.\n' "$package" "$version" "$receipt" >> "$GITHUB_STEP_SUMMARY"
+        fi
