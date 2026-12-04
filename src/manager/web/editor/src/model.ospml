@@ -27,17 +27,18 @@ type PackageState =
     packageFault : bool
     packageConfirming : string
     packageConfirmKey : string
+    packageEpoch : string
     packageGeneration : int
     packageWaiting : int
 
-type Action = Refresh | Search | Selected | TabSwitch | Add | Remove | Confirm | DismissAlert | Resize
+type Action = Refresh | Search | Selected | TabSwitch | EpochPicked | Add | Remove | Confirm | DismissAlert | Resize
 
 (** The editor's application state and its pure transitions, plus the host requests a refresh or a change asks for. *)
 module Store
     emptyWorkspace reason = Workspace(workspaceProject = "", workspacePackages = [], workspaceDirect = [], workspaceFindings = [], workspaceMissing = true, workspaceReason = reason)
 
     (** The state a fresh editor starts from: `workspace` and `registry` recorded, nothing loaded yet, the loading notice shown and work marked pending. *)
-    export create (workspace, registry) = PackageState(packageSearch = "", packageSelection = "", packageTab = "installed", packageRegistry = registry, packageWorkspace = workspace, packageCatalog = [], packageGraph = emptyWorkspace "No workspace graph has been read yet.", packageNotice = "Loading your package workspace…", packagePending = true, packageFault = false, packageConfirming = "", packageConfirmKey = "", packageGeneration = 0, packageWaiting = 0)
+    export create (workspace, registry) = PackageState(packageSearch = "", packageSelection = "", packageTab = "installed", packageRegistry = registry, packageWorkspace = workspace, packageCatalog = [], packageGraph = emptyWorkspace "No workspace graph has been read yet.", packageNotice = "Loading your package workspace…", packagePending = true, packageFault = false, packageConfirming = "", packageConfirmKey = "", packageEpoch = "", packageGeneration = 0, packageWaiting = 0)
 
     /// The confirm prompt closed again.
     cleared current = current(packageConfirming = "", packageConfirmKey = "")
@@ -45,8 +46,16 @@ module Store
     /// A refresh with `waiting` work outstanding: nothing has faulted yet.
     awaiting (current, notice, waiting) = cleared (current(packageNotice = notice, packagePending = waiting > 0, packageFault = false, packageWaiting = waiting))
 
-    (** The state after the search text, selection or tab changes, with any confirm prompt closed. *)
-    export edit (current, query, selection, tab) = cleared (current(packageSearch = query, packageSelection = selection, packageTab = tab))
+    /// The chosen epoch survives only while the same package stays selected.
+    epochFor (current, selection) = match selection == current.packageSelection
+        true => current.packageEpoch
+        false => ""
+
+    (** The state after the search text, selection or tab changes, with any confirm prompt closed; a new selection drops the chosen epoch. *)
+    export edit (current, query, selection, tab) = cleared (current(packageSearch = query, packageSelection = selection, packageTab = tab, packageEpoch = epochFor (current, selection)))
+
+    (** The state with `epoch` chosen for the selected package's add ("" for the newest), and any confirm prompt closed. *)
+    export pickEpoch (current, epoch) = cleared (current(packageEpoch = epoch))
 
     (** The state showing `notice` with `pending` and `fault` set as given, and any confirm prompt closed. *)
     export status (current, notice, pending, fault) = cleared (current(packageNotice = notice, packagePending = pending, packageFault = fault))
@@ -79,7 +88,7 @@ module Store
 
     waitingNotice waiting = match waiting > 0
         true => refreshingNotice
-        false => "Workspace refreshed"
+        false => ""
 
     (** The state after the catalog arrives: the entries stored, the refreshing or refreshed notice by `waiting`, nothing faulted. *)
     export withCatalog (current, entries, waiting) = awaiting (current(packageCatalog = entries), waitingNotice waiting, waiting)
@@ -88,7 +97,7 @@ module Store
         true => refreshingNotice
         false => match workspace.workspaceMissing
             true => workspace.workspaceReason
-            false => "Workspace refreshed"
+            false => ""
 
     (** The state after the workspace graph arrives: `workspace` stored with its own notice by `waiting`, nothing faulted. *)
     export withGraph (current, workspace, waiting) = awaiting (current(packageGraph = workspace), graphNotice (workspace, waiting), waiting)
@@ -102,8 +111,13 @@ module Store
     (** The request running `osprey-pkg --json fetch` against `packageRegistry` in the workspace, tagged `ticket`. *)
     export fetchRequest (current, ticket) = Editor::processInput (ticket, "osprey-pkg", [], "--json fetch --registry ${current.packageRegistry} --project .\n", current.packageWorkspace, 120000, 4194304, "package/fetch")
 
-    (** The request running `osprey-pkg --json <verb> <key>` against `packageRegistry` in the workspace, tagged `ticket`. *)
-    export changeRequest (current, verb, key, ticket) = Editor::processInput (ticket, "osprey-pkg", [], "--json ${verb} ${key} --registry ${current.packageRegistry} --project .\n", current.packageWorkspace, 120000, 4194304, "package/change")
+    /// `--epoch N` when an add names a chosen epoch; the CLI otherwise takes the newest.
+    epochFlag (current, verb) = match verb == "add" && current.packageEpoch != ""
+        true => " --epoch ${current.packageEpoch}"
+        false => ""
+
+    (** The request running `osprey-pkg --json <verb> <key>` against `packageRegistry` in the workspace, with the chosen epoch on an add, tagged `ticket`. *)
+    export changeRequest (current, verb, key, ticket) = Editor::processInput (ticket, "osprey-pkg", [], "--json ${verb} ${key}${epochFlag (current, verb)} --registry ${current.packageRegistry} --project .\n", current.packageWorkspace, 120000, 4194304, "package/change")
 
     (** A refresh as a runtime step: a new generation with two requests outstanding, then the catalog and graph requests asked together; a graph request the editor cannot build steps to the fault screen instead. *)
     export refresh current =
