@@ -72,12 +72,22 @@ module CollectJob {
         }
     }
 
+    fn passkeySigned(doc, evidence) = match PublisherSigning::signedIntent(perform Inputs.origin(), PublisherSigning::openssl, evidence) {
+        Success => Success { value: doc }
+        Error => Error { message: "publication.intent-signature" }
+    }
+
+    /// An @osprey workflow intent's second principal: the recorded passkey cosignature over the same intent
+    /// [PACKAGE-HOSTED-PUBLISH-CI-COSIGN].
+    /// Fails closed: only an explicit `false` waives it.
+    fn cosigned(doc) = match JsonRead::field(doc, "cosignRequired") {
+        Json::Bool { flag } => if flag { passkeySigned(doc, JsonRead::field(doc, "cosign")) } else { Success { value: doc } }
+        _ => passkeySigned(doc, JsonRead::field(doc, "cosign"))
+    }
+
     /// Nothing is fetched until the publisher's recorded passkey or workflow Sigstore signature over this exact intent verifies here.
-    fn signed(doc) = if JsonRead::textOf(doc, "signatureKind") == "workflow" { workflowSigned(doc) }
-    else { match PublisherSigning::signedIntent(perform Inputs.origin(), PublisherSigning::openssl, doc) {
-            Success => Success { value: doc }
-            Error => Error { message: "publication.intent-signature" }
-        } }
+    fn signed(doc) = if JsonRead::textOf(doc, "signatureKind") == "workflow" { andThen(workflowSigned(doc), cosigned) }
+    else { passkeySigned(doc, doc) }
 
     /// The log line for a refused tree: the bound subdirectory, its file count and the first files the scan cannot classify.
     export fn refusalLine(code, subdirectory, files) = "collect: ${code} subdirectory '${Bytes::printable(take(subdirectory, 255))}' files ${toString(length(files))}"

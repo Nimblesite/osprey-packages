@@ -52,8 +52,8 @@ BEGIN
     INSERT INTO registry.workflow_publishers VALUES(gen_random_uuid(),pkg,wf,'workflow',42,'example/library',
       '.github/workflows/release.yml','refs/heads/main',NULL,md5('alice')::uuid,md5('alice-key')::uuid,
       repeat('A',50),repeat('A',20),repeat('A',8),now(),now()+interval '1 day',NULL);
-    IF registry.can_submit_version(wf,pkg) IS DISTINCT FROM (handle <> 'osprey')
-      OR NOT registry.can_submit_version(md5('alice')::uuid,pkg) THEN
+    -- @osprey workflow intents are held for a cosignature instead [PACKAGE-HOSTED-PUBLISH-CI-COSIGN] (cosign.sql).
+    IF NOT registry.can_submit_version(wf,pkg) OR NOT registry.can_submit_version(md5('alice')::uuid,pkg) THEN
       RAISE EXCEPTION 'incorrect workflow or human publication authority for %',handle;
     END IF;
   END LOOP;
@@ -279,6 +279,7 @@ DO $$ BEGIN
 END $$;
 ROLLBACK TO intent_authority;
 RELEASE SAVEPOINT intent_authority;
+\ir cosign.sql
 \ir review_isolation.sql
 SET LOCAL registry.session_provider = 'revoked-identity';
 DO $$ BEGIN

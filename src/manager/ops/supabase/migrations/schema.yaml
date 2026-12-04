@@ -483,7 +483,6 @@ tables:
             current_setting('session_authorization') = 'registry_session_runtime'
             AND granted_by = registry.review_session_principal() AND created_at = statement_timestamp() AND revoked_at IS NULL
             AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = workflow_publishers.package_id AND p.state = 'active'
-            AND EXISTS (SELECT 1 FROM registry.organizations o WHERE o.id = p.organization_id AND o.handle <> 'osprey')
             AND p.admin_membership_id IN (SELECT m.id FROM registry.memberships m WHERE m.state = 'active' AND m.principal_id = workflow_publishers.granted_by))
             AND EXISTS (SELECT 1 FROM registry.package_repositories r WHERE r.package_id = workflow_publishers.package_id AND r.repository_id = workflow_publishers.repository_id)
             AND EXISTS (SELECT 1 FROM registry.publisher_credentials c WHERE c.id = workflow_publishers.credential_id AND c.principal_id = workflow_publishers.granted_by AND c.revoked_at IS NULL)
@@ -610,6 +609,41 @@ tables:
           using: "current_setting('session_authorization') = 'registry_session_runtime' AND workflow_grant_id IS NOT NULL AND workflow_grant_id = registry.context_uuid('registry.workflow_grant') AND authorized_at IS NULL AND invalidated_at IS NULL"
           withCheck: "current_setting('session_authorization') = 'registry_session_runtime' AND workflow_grant_id = registry.context_uuid('registry.workflow_grant') AND authorized_at = statement_timestamp() AND invalidated_at IS NULL AND sigstore_bundle IS NOT NULL AND credential_id IS NULL AND registry.can_submit_version(publisher_id, package_id)"
         - { name: collector_intents, permissive: true, operations: [Select], roles: [registry_publication_collector], using: "current_setting('session_authorization') = 'registry_publication_collector'" }
+
+  # [PACKAGE-HOSTED-PUBLISH-CI-COSIGN] The second principal of an @osprey workflow intent: a different, enrolled
+  # human publisher's passkey assertion over the same intent, kept as evidence the collector re-verifies.
+  - name: intent_cosignatures
+    schema: registry
+    columns:
+      - { name: intent_id, type: Uuid, isNullable: false }
+      - { name: principal_id, type: Uuid, isNullable: false }
+      - { name: credential_id, type: Uuid, isNullable: false }
+      - { name: authenticator_data, type: Text, isNullable: false, checkConstraint: "length(authenticator_data) BETWEEN 50 AND 1400 AND authenticator_data ~ '^[A-Za-z0-9_-]+$'" }
+      - { name: client_data_json, type: Text, isNullable: false, checkConstraint: "length(client_data_json) BETWEEN 20 AND 2800 AND client_data_json ~ '^[A-Za-z0-9_-]+$'" }
+      - { name: signature, type: Text, isNullable: false, checkConstraint: "signature ~ '^[A-Za-z0-9_-]{8,200}$'" }
+      - { name: signed_at, type: DateTimeOffset, isNullable: false }
+    primaryKey: { columns: [intent_id] }
+    foreignKeys:
+      - { columns: [intent_id], referencedSchema: registry, referencedTable: release_intents, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
+      - { columns: [principal_id], referencedSchema: registry, referencedTable: principals, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
+      - { columns: [credential_id], referencedSchema: registry, referencedTable: publisher_credentials, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
+    rowLevelSecurity:
+      enabled: true
+      forced: true
+      policies:
+        - name: publisher_cosigns_workflow_release
+          permissive: true
+          operations: [Insert]
+          roles: [registry_session_runtime]
+          withCheck: >-
+            current_setting('session_authorization') = 'registry_session_runtime' AND principal_id = registry.review_session_principal()
+            AND signed_at = statement_timestamp() AND registry.cosign_eligible(principal_id, intent_id)
+            AND EXISTS (SELECT 1 FROM registry.publisher_credentials c WHERE c.id = intent_cosignatures.credential_id
+            AND c.principal_id = intent_cosignatures.principal_id AND c.revoked_at IS NULL)
+            AND EXISTS (SELECT 1 FROM registry.webauthn_challenges w WHERE w.intent_id = intent_cosignatures.intent_id
+            AND w.principal_id = intent_cosignatures.principal_id AND w.purpose = 'cosign' AND w.consumed_at = statement_timestamp())
+        - { name: member_sees_cosignature, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND EXISTS (SELECT 1 FROM registry.release_intents i WHERE i.id = intent_cosignatures.intent_id)" }
+        - { name: collector_reads_cosignatures, permissive: true, operations: [Select], roles: [registry_publication_collector], using: "current_setting('session_authorization') = 'registry_publication_collector'" }
 
   - name: package_permissions
     schema: registry
@@ -1225,7 +1259,7 @@ tables:
     columns:
       - { name: id, type: Uuid, isNullable: false }
       - { name: principal_id, type: Uuid, isNullable: false }
-      - { name: purpose, type: Text, isNullable: false, checkConstraint: "purpose IN ('enroll','release','workflow-grant')" }
+      - { name: purpose, type: Text, isNullable: false, checkConstraint: "purpose IN ('enroll','release','workflow-grant','cosign')" }
       - { name: intent_id, type: Uuid, isNullable: true }
       - { name: challenge, type: Text, isNullable: false, checkConstraint: "challenge ~ '^[A-Za-z0-9_-]{43}$'" }
       - { name: expires_at, type: DateTimeOffset, isNullable: false }
@@ -1253,14 +1287,15 @@ tables:
               OR (purpose = 'workflow-grant' AND intent_id IS NULL AND payload IS NOT NULL)
               OR (purpose = 'release' AND intent_id IS NOT NULL AND payload IS NOT NULL
                 AND EXISTS (SELECT 1 FROM registry.release_intents i WHERE i.id = webauthn_challenges.intent_id
-                AND i.publisher_id = webauthn_challenges.principal_id AND i.authorized_at IS NULL)))
+                AND i.publisher_id = webauthn_challenges.principal_id AND i.authorized_at IS NULL))
+              OR (purpose = 'cosign' AND intent_id IS NOT NULL AND payload IS NOT NULL AND registry.cosign_eligible(principal_id, intent_id)))
         - name: owner_consumes_challenge
           permissive: true
           operations: [Update]
           roles: [registry_session_runtime]
           using: "current_setting('session_authorization') = 'registry_session_runtime' AND principal_id = registry.review_session_principal() AND consumed_at IS NULL AND expires_at > statement_timestamp()"
           withCheck: "current_setting('session_authorization') = 'registry_session_runtime' AND principal_id = registry.review_session_principal() AND consumed_at = statement_timestamp()"
-        - { name: collector_reads_release_challenges, permissive: true, operations: [Select], roles: [registry_publication_collector], using: "current_setting('session_authorization') = 'registry_publication_collector' AND purpose = 'release' AND consumed_at IS NOT NULL" }
+        - { name: collector_reads_release_challenges, permissive: true, operations: [Select], roles: [registry_publication_collector], using: "current_setting('session_authorization') = 'registry_publication_collector' AND purpose IN ('release', 'cosign') AND consumed_at IS NOT NULL" }
 
 roles:
   - { name: registry_catalog_reader, login: true }
@@ -1305,6 +1340,8 @@ grants:
   - { schema: registry, target: Table, objectName: webauthn_challenges, privileges: [SELECT], roles: [registry_publication_collector] }
   - { schema: registry, target: Table, objectName: package_repositories, privileges: [SELECT], roles: [registry_publication_collector, registry_scan_worker] }
   - { schema: registry, target: Table, objectName: release_intents, privileges: [SELECT], roles: [registry_publication_collector] }
+  - { schema: registry, target: Table, objectName: intent_cosignatures, privileges: [SELECT, INSERT], roles: [registry_session_runtime] }
+  - { schema: registry, target: Table, objectName: intent_cosignatures, privileges: [SELECT], roles: [registry_publication_collector] }
   - { schema: registry, target: Table, objectName: browser_sessions, privileges: [INSERT], roles: [registry_session_issuer] }
   - { schema: registry, target: Table, objectName: browser_sessions, privileges: [UPDATE], roles: [registry_session_revoker] }
   - { schema: registry, target: Table, objectName: browser_sessions, privileges: [SELECT, UPDATE], roles: [registry_session_runtime] }
@@ -1643,7 +1680,6 @@ functions:
       JOIN registry.memberships m ON m.id=g.membership_id AND m.organization_id=o.id AND m.authority_epoch=g.membership_authority_epoch
       JOIN registry.principals a ON a.id=m.principal_id AND a.kind=m.principal_kind
       WHERE p.id=pkg AND a.id=publisher AND g.permission='publish-release' AND g.state='active'
-      AND (a.kind <> 'workflow' OR o.handle <> 'osprey')
       AND (g.expires_at IS NULL OR g.expires_at>statement_timestamp()) AND a.state='active' AND m.state='active'
       AND p.state IN ('active','draft') AND o.state='active')
       OR EXISTS (SELECT FROM registry.workflow_publishers wp JOIN registry.packages p ON p.id=wp.package_id
@@ -1651,7 +1687,7 @@ functions:
       JOIN registry.package_repositories r ON r.package_id=p.id AND r.repository_id=wp.repository_id
       JOIN registry.principals a ON a.id=wp.principal_id AND a.kind=wp.principal_kind
       WHERE wp.package_id=pkg AND wp.principal_id=publisher AND wp.revoked_at IS NULL AND wp.expires_at>statement_timestamp()
-      AND a.kind='workflow' AND a.state='active' AND p.state IN ('active','draft') AND o.state='active' AND o.handle <> 'osprey')
+      AND a.kind='workflow' AND a.state='active' AND p.state IN ('active','draft') AND o.state='active')
 
   - schema: registry
     name: listing_hash
@@ -1952,14 +1988,22 @@ functions:
       'signed',COALESCE(w.payload,''),'challenge',COALESCE(w.challenge,''),'publicKey',COALESCE(k.public_key,''),
       'authenticatorData',COALESCE(i.authenticator_data,''),'clientDataJSON',COALESCE(i.client_data_json,''),'signature',COALESCE(i.signature,''),
       'sigstoreBundle',COALESCE(i.sigstore_bundle,''),'workflowFullName',COALESCE(wp.repository_full_name,''),
-      'workflowPath',COALESCE(wp.workflow_path,''),'workflowRef',COALESCE(wp.ref_pattern,''))::text
+      'workflowPath',COALESCE(wp.workflow_path,''),'workflowRef',COALESCE(wp.ref_pattern,''),'cosignRequired',(i.workflow_grant_id IS NOT NULL AND o.handle='osprey'),
+      'cosign',json_build_object('id',i.id,'packageId',i.package_id,'repositoryId',i.repository_id::text,'branch',r.branch,'subdirectory',r.subdirectory,
+      'commit',i.commit_sha,'epoch',i.epoch::text,'ordinal',i.ordinal::text,'signed',COALESCE(cw.payload,''),'challenge',COALESCE(cw.challenge,''),
+      'publicKey',COALESCE(ck.public_key,''),'authenticatorData',COALESCE(cs.authenticator_data,''),'clientDataJSON',COALESCE(cs.client_data_json,''),
+      'signature',COALESCE(cs.signature,'')))::text
       FROM registry.release_intents i JOIN registry.package_repositories r ON r.package_id=i.package_id AND r.repository_id=i.repository_id
       JOIN registry.repository_binding_accounts b ON b.package_id=r.package_id
-      LEFT JOIN registry.webauthn_challenges w ON w.intent_id=i.id AND w.principal_id=i.publisher_id AND w.purpose='release' AND w.consumed_at IS NOT NULL
+      LEFT JOIN registry.webauthn_challenges w ON w.intent_id=i.id AND w.principal_id=i.publisher_id AND w.purpose='release' AND w.consumed_at=i.authorized_at
       LEFT JOIN registry.publisher_credentials k ON k.id=i.credential_id AND k.principal_id=i.publisher_id AND k.revoked_at IS NULL
       LEFT JOIN registry.workflow_publishers wp ON wp.id=i.workflow_grant_id AND wp.principal_id=i.publisher_id AND wp.revoked_at IS NULL AND wp.expires_at>statement_timestamp()
+      LEFT JOIN registry.intent_cosignatures cs ON cs.intent_id=i.id AND cs.principal_id<>i.publisher_id
+      LEFT JOIN registry.webauthn_challenges cw ON cw.intent_id=i.id AND cw.principal_id=cs.principal_id AND cw.purpose='cosign' AND cw.consumed_at=cs.signed_at
+      LEFT JOIN registry.publisher_credentials ck ON ck.id=cs.credential_id AND ck.principal_id=cs.principal_id AND ck.revoked_at IS NULL
       JOIN registry.packages p ON p.id=i.package_id JOIN registry.organizations o ON o.id=p.organization_id
       WHERE i.authorized_at IS NOT NULL AND i.invalidated_at IS NULL
+      AND (i.workflow_grant_id IS NULL OR o.handle<>'osprey' OR (cw.id IS NOT NULL AND ck.id IS NOT NULL AND registry.can_submit_version(cs.principal_id,i.package_id)))
       AND ((i.workflow_grant_id IS NULL AND w.id IS NOT NULL AND k.id IS NOT NULL) OR (i.workflow_grant_id IS NOT NULL AND wp.id IS NOT NULL AND i.sigstore_bundle IS NOT NULL))
       AND (r.quarantine_until IS NULL OR r.quarantine_until<=statement_timestamp()) AND registry.can_submit_version(i.publisher_id,i.package_id) AND NOT registry.intent_is_frozen(i.id,i.publisher_id)
       AND NOT EXISTS (SELECT 1 FROM registry.collection_rejections rejected WHERE rejected.intent_id = i.id)
@@ -2320,7 +2364,37 @@ functions:
     body: >-
       SELECT c.public_key FROM registry.publisher_credentials c WHERE c.credential_id=credential AND c.revoked_at IS NULL
 
-  # The exact fields the publisher signs for one of their unauthorized intents, or NULL.
+  # [PACKAGE-HOSTED-PUBLISH-CI-COSIGN] True when `person` may cosign `intent`: a Sigstore-authorized, live @osprey
+  # workflow intent with no cosignature yet, and `person` a human other than its publisher who may publish the package.
+  - schema: registry
+    name: cosign_eligible
+    arguments: [{name: person, type: uuid}, {name: intent, type: uuid}]
+    returns: boolean
+    volatility: stable
+    executeRoles: [registry_session_runtime]
+    body: >-
+      SELECT COALESCE(EXISTS (SELECT FROM registry.release_intents i JOIN registry.packages p ON p.id=i.package_id
+      JOIN registry.organizations o ON o.id=p.organization_id JOIN registry.principals a ON a.id=person
+      WHERE i.id=intent AND i.workflow_grant_id IS NOT NULL AND i.authorized_at IS NOT NULL AND i.sigstore_bundle IS NOT NULL
+      AND i.invalidated_at IS NULL AND o.handle='osprey' AND a.kind='human' AND a.state='active' AND i.publisher_id<>person
+      AND registry.can_submit_version(person,i.package_id)
+      AND NOT EXISTS (SELECT FROM registry.intent_cosignatures c WHERE c.intent_id=i.id)),false)
+
+  # Which passkey step the live session's person takes on `intent`: 'release' for their own unsigned intent,
+  # 'cosign' for an @osprey workflow intent awaiting its second principal, else ''.
+  - schema: registry
+    name: release_signing_purpose
+    arguments: [{name: intent, type: uuid}]
+    returns: text
+    volatility: stable
+    executeRoles: [registry_session_runtime]
+    body: >-
+      SELECT CASE WHEN EXISTS (SELECT FROM registry.release_intents i WHERE i.id=intent AND i.publisher_id=registry.review_session_principal()
+      AND i.authorized_at IS NULL AND i.invalidated_at IS NULL) THEN 'release'
+      WHEN registry.cosign_eligible(registry.review_session_principal(),intent) THEN 'cosign' ELSE '' END
+
+  # The exact fields the publisher signs for one of their unauthorized intents, or a cosigner for an @osprey
+  # workflow intent [PACKAGE-HOSTED-PUBLISH-CI-COSIGN], or NULL.
   - schema: registry
     name: release_intent_payload
     arguments: [{name: intent, type: uuid}]
@@ -2332,7 +2406,8 @@ functions:
       'epoch',i.epoch,'ordinal',i.ordinal)::text
       FROM registry.release_intents i JOIN registry.package_repositories r ON r.package_id=i.package_id AND r.repository_id=i.repository_id
       JOIN registry.packages p ON p.id=i.package_id JOIN registry.organizations o ON o.id=p.organization_id
-      WHERE i.id=intent AND i.publisher_id=registry.review_session_principal() AND i.authorized_at IS NULL AND i.invalidated_at IS NULL
+      WHERE i.id=intent AND ((i.publisher_id=registry.review_session_principal() AND i.authorized_at IS NULL AND i.invalidated_at IS NULL)
+      OR registry.cosign_eligible(registry.review_session_principal(), i.id))
 
   # Consume the intent's challenge and record the verified assertion as evidence; NULL when refused.
   - schema: registry
@@ -2343,16 +2418,24 @@ functions:
     volatility: volatile
     executeRoles: [registry_session_runtime]
     body: >-
-      DECLARE me uuid := registry.review_session_principal(); used uuid; done uuid;
+      DECLARE me uuid := registry.review_session_principal(); used uuid; kind text; done uuid;
       BEGIN
         IF me IS NULL THEN RETURN NULL; END IF;
         UPDATE registry.webauthn_challenges SET consumed_at=statement_timestamp()
-        WHERE challenge=value AND purpose='release' AND intent_id=intent AND principal_id=me AND consumed_at IS NULL AND expires_at>statement_timestamp() RETURNING id INTO used;
+        WHERE challenge=value AND purpose IN ('release','cosign') AND intent_id=intent AND principal_id=me AND consumed_at IS NULL AND expires_at>statement_timestamp()
+        RETURNING id, purpose INTO used, kind;
         IF used IS NULL THEN RETURN NULL; END IF;
+        IF kind='cosign' THEN
+          INSERT INTO registry.intent_cosignatures(intent_id,principal_id,credential_id,authenticator_data,client_data_json,signature,signed_at)
+          SELECT intent,me,c.id,auth_data,client_data,sig,statement_timestamp() FROM registry.publisher_credentials c
+          WHERE c.credential_id=credential AND c.principal_id=me AND c.revoked_at IS NULL RETURNING intent_id INTO done;
+          RETURN done;
+        END IF;
         UPDATE registry.release_intents SET authorized_at=statement_timestamp(), authenticator_data=auth_data, client_data_json=client_data, signature=sig,
         credential_id=(SELECT c.id FROM registry.publisher_credentials c WHERE c.credential_id=credential AND c.revoked_at IS NULL)
         WHERE id=intent AND publisher_id=me AND authorized_at IS NULL AND invalidated_at IS NULL RETURNING id INTO done;
         RETURN done;
+      EXCEPTION WHEN unique_violation OR check_violation OR insufficient_privilege THEN RETURN NULL;
       END
 
   # [PACKAGE-HOSTED-PUBLISH-CI-GRANT] Passkey-signed workflow grant creation by the package administrator.
