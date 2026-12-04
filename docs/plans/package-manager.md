@@ -404,6 +404,7 @@ Governed by the Organization Package Governance spec and `src/manager/ops/supaba
   - [x] Configure and verify the `Nimblesite/osprey` `registry-release` environment with exactly one rule admitting the `main` branch. GitHub also reports that `main` requires a pull request and `CI`.
   - [ ] Merge the one-package-per-run core caller with clients pinned to the signed package-manager release. Sign one grant per package for repository ID `1000493053`, `.github/workflows/registry-release.yml`, `refs/heads/main`, and `registry-release`.
   - [ ] Sign and review the exact commit for each bound package. The first four are Perception prerequisites in #30. Graphics can request a new release when its rebind quarantine expires.
+    - [ ] Sign and review `@osprey/flash-attn`. Production reserved `e1.r1` for `9238b7f3c8dd38ec41a3aed395bfded23459f353` and returned a passkey challenge on 2026-12-04. Safari retains the signing retry. A fresh page in the current production version ignores the saved unsigned intent URL and shows a new request for `e1.r2`; verify resume after deploying the session recovery fix in #92. The publisher received both verified options by iMessage.
 
     | Package settings | Repository folder |
     | --- | --- |
