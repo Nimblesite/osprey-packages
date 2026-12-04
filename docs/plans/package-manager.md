@@ -218,9 +218,10 @@ Found by the owner while releasing @osprey/native. Each fix ships with a Chromiu
 
 [PACKAGE-RELEASED-OSPREY]: every use of osprey source in this repository is removed. Today two paths still pull source and are illegal until replaced:
 
-- [ ] `scripts/osprey-toolchain.sh` downloads the `Nimblesite/osprey` source tarball (`codeload`, pinned `source_commit`) to lay down the `@osprey` packages (`native`, `graphics`, `xdsl`, `flash-attn`, `rouge-score`…), `native/host/entry.ospml` and `slices.ospml`, and `examples/wasm/wasi-shim.mjs`. Replace: `@osprey/*` packages from the registry via `osprey.toml` dependencies once published; the native host entry and WASI shim as release assets. **Blocker (upstream, Nimblesite/osprey#481):** the release archive ships only the compiler and runtimes. Tracked in #80.
+- [ ] `scripts/osprey-toolchain.sh` downloads the `Nimblesite/osprey` source tarball (`codeload`, pinned `source_commit`) to lay down the `@osprey` packages (`native`, `graphics`, `xdsl`, `flash-attn`, `rouge-score`…), `native/host/entry.ospml` and `slices.ospml`, and `examples/wasm/wasi-shim.mjs`. Replace: `@osprey/*` packages and the Osprey host sources (`entry.ospml`, `slices.ospml`) from the registry via `osprey.toml` dependencies once published; only the non-Osprey WASI shim as a release asset. Packages bundled in the compiler tarball are banned (owner ruling 2026-12-04). **Blocker (upstream, Nimblesite/osprey#481):** the release archive ships only the compiler and runtimes. Tracked in #80.
 - [ ] `scripts/packages/prove-release-bytes.sh` clones `Nimblesite/osprey` (`git fetch` + `git archive`) for the IR-to-Lean translator (`examples/proof/ir_lean`) and the `LlvmSubset` Lean model. Replace with released translator and model assets. **Blocker (upstream, Nimblesite/osprey#481).** Tracked in #80.
 - [ ] A CI check fails on any `codeload.github.com/Nimblesite/osprey`, `Nimblesite/osprey.git`, `git clone/fetch/archive` of osprey, or `source_commit` reference.
+- [ ] No `@osprey/*` package or `.osp`/`.ospml` file is read from a compiler release archive, brew or scoop install; packages arrive only from the registry, host binaries only from releases.
 - [ ] CI: Analysis once per revision; test jobs need Build only; Deploy reuses the PR's verified result.
 
 ## Publisher console `[PLAN-CONSOLE]`
