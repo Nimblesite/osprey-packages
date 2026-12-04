@@ -23,6 +23,7 @@ module Publish {
     let usageCode = "publish.usage"
     let noPackageCode = "publish.no-package"
     let loginCode = "publish.login-required"
+    let ciOriginCode = "publish.ci-origin"
     let ciOidcCode = "publish.ci-oidc"
     let ciCommitCode = "publish.ci-commit"
     let ciSignCode = "publish.ci-sign"
@@ -198,13 +199,24 @@ module Publish {
 
     // ---- GitHub Actions CI release ([PACKAGE-HOSTED-PUBLISH-CI]) ----
 
-    fn ciAudience(origin) = {
-        let stripped = if startsWith(origin, "https://") { drop(origin, 8) } else if startsWith(origin, "http://") { drop(origin, 7) } else { origin }
-        Bytes::before(stripped, "/")
+    fn ciHostLabel(label) = Bytes::sized(label, 1, 63) && !startsWith(label, "-") && !endsWith(label, "-")
+    && Bytes::everyByte(label, fn(b) => Bytes::isLowerDigit(b) || Bytes::inRange(b, 65, 90) || b == 45)
+
+    fn ciPort(port) = Bytes::sized(port, 1, 5) && Bytes::everyByte(port, Bytes::isDigit) && Bytes::inRange(parseInt(port) ?: 0, 1, 65535)
+
+    /// [PACKAGE-HOSTED-PUBLISH-CI-IDENTITY] Bind the audience to the exact HTTPS authority before asking GitHub for a bearer credential.
+    fn ciOrigin(raw) = {
+        let origin = if endsWith(raw, "/") { take(raw, byteLength(raw) - 1) } else { raw }
+        let authority = drop(origin, 8)
+        let host = Bytes::before(authority, ":")
+        let portOk = authority == host || ciPort(drop(authority, byteLength(host) + 1))
+        let hostOk = Bytes::sized(host, 1, 253) && foldList(split(host, ".") ?: [], true, fn(ok, label) => ok && ciHostLabel(label))
+        if startsWith(origin, "https://") && hostOk && portOk { Success { value: origin } }
+        else { Error { message: ciOriginCode } }
     }
 
-    fn oidcScript(audience) = "test -n \"$ACTIONS_ID_TOKEN_REQUEST_URL\" && test -n \"$ACTIONS_ID_TOKEN_REQUEST_TOKEN\" && curl -fsS --get -H \"Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN\" --data-urlencode "
-    + Host::shellWord("audience=" + audience) + " \"$ACTIONS_ID_TOKEN_REQUEST_URL\""
+    fn oidcScript(audience) = "test -n \"$ACTIONS_ID_TOKEN_REQUEST_URL\" && test -n \"$ACTIONS_ID_TOKEN_REQUEST_TOKEN\" && curl -q -fsS --proto =https --max-time 10 --get -H \"Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN\" --data-urlencode "
+    + Host::shellWord("audience=" + audience) + " --url \"$ACTIONS_ID_TOKEN_REQUEST_URL\""
 
     fn runnerCommit() = {
         let run = perform Host::Process.run("printf '%s' \"$GITHUB_SHA\"")
@@ -212,7 +224,7 @@ module Publish {
         else { Error { message: ciCommitCode } }
     }
 
-    fn fetchOidcToken(origin) = andThen(shellJson(oidcScript(ciAudience(origin)), ciOidcCode), fn(value) => {
+    fn fetchOidcToken(origin) = andThen(shellJson(oidcScript(drop(origin, 8)), ciOidcCode), fn(value) => {
             let jwt = JsonRead::textOf(value, "value")
             if jwt != "" { Success { value: jwt } } else { Error { message: ciOidcCode } }
     })
@@ -257,13 +269,13 @@ module Publish {
         Reports::checked(perform Host::Auth.post(origin, "/v1/ci/packages/${Names::display(key)}/intents",
                 "{\"breaking\":${toString(cmd.breaking)}}", jsonHeaders(jwt)), fn(reply) => ciIntentReply(origin, key, commit, reply)))
 
-    fn ciOrigin(cmd: CommandLine) = if cmd.registry != "" { cmd.registry } else { Fetch::defaultRegistry }
+    fn checkedCi(cmd, key) = Reports::checked(ciOrigin(if cmd.registry != "" { cmd.registry } else { Fetch::defaultRegistry }), fn(origin) =>
+        Reports::checked(runnerCommit(), fn(commit) => runCiKey(cmd, origin, key, commit)))
 
     fn runCi(cmd) = if cmd.folder != "" || cmd.commit != "" || cmd.tag != "" || cmd.branch != "" {
         Reports::usageFor(usageCode, usageText)
     } else {
-        Project::withManifestAt(cmd.project, fn(mf) => Reports::checked(ManifestEdit::publicationKey(mf, noPackageCode), fn(key) =>
-                Reports::checked(runnerCommit(), fn(commit) => runCiKey(cmd, ciOrigin(cmd), key, commit))))
+        Project::withManifestAt(cmd.project, fn(mf) => Reports::checked(ManifestEdit::publicationKey(mf, noPackageCode), fn(key) => checkedCi(cmd, key)))
     }
 
     fn withCommand(cmd) = if cmd.ci { runCi(cmd) }
