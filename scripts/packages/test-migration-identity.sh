@@ -11,13 +11,54 @@ pin=sha256:$(printf '%064d' 3)
 migrator="$(image_repo)/migrator@$pin"
 ruby -ryaml -e '
   steps = YAML.load_file(ARGV.fetch(0)).fetch("steps")
-  abort "privileged migration job must only execute the verified image" unless steps.size == 1 &&
-    steps.first.values_at("name", "entrypoint", "secretEnv") == ["${_MIGRATOR_IMAGE}", "/usr/local/bin/registry-migrate", ["PGPASSWORD"]]
+  migration, verification = steps
+  abort "migration and verification must use the same verified image and owner secret" unless steps.size == 2 &&
+    steps.all? { |step| step.values_at("name", "secretEnv") == ["${_MIGRATOR_IMAGE}", ["PGPASSWORD"]] }
+  abort "verification must follow migration" unless migration.fetch("id") == "apply-schema" &&
+    migration.fetch("entrypoint") == "/usr/local/bin/registry-migrate" &&
+    verification.values_at("entrypoint", "waitFor") == ["/bin/bash", ["apply-schema"]]
+  abort "verification must use the TLS-verified database connection" unless ([
+    "PGHOST=$_HOST", "PGUSER=$_USER", "PGDATABASE=postgres", "PGSSLMODE=verify-full",
+    "PGSSLROOTCERT=src/manager/ops/supabase/supabase-root-2021.crt"
+  ] - verification.fetch("env")).empty?
   # make _registry-migration-verify proves the upgrade equals a fresh schema with this same flag:
   # a policy deleted from schema.yaml must not keep granting access in production.
   abort "production migration must drop policies removed from schema.yaml" unless
-    steps.first.fetch("args").first(2) == ["migrate", "--allow-destructive"]
-' "$root/src/manager/ops/cloudbuild-migrate.yaml"
+    migration.fetch("args").first(2) == ["migrate", "--allow-destructive"]
+  args = verification.fetch("args")
+  abort "verification must run with pipefail" unless args.first(3) == ["-euo", "pipefail", "-c"]
+  print args.fetch(3)
+' "$root/src/manager/ops/cloudbuild-migrate.yaml" > "$work/verify-command"
+mkdir "$work/bin"
+cat > "$work/bin/psql" <<'SH'
+#!/usr/bin/env bash
+[[ "$*" == '-XAt -v ON_ERROR_STOP=1 -f scripts/packages/registry-table-inventory.sql' ]] || exit 92
+printf '%s\n' 'catalog fixture'
+exit "${PSQL_RESULT}"
+SH
+cat > "$work/bin/ruby" <<'SH'
+#!/usr/bin/env bash
+[[ "$*" == 'scripts/packages/check-registry-tables.rb' && $(cat) == 'catalog fixture' ]] || exit 93
+exit "${CHECK_RESULT}"
+SH
+chmod +x "$work/bin/psql" "$work/bin/ruby"
+verify() {
+  PATH="$work/bin:$PATH" PSQL_RESULT="$1" CHECK_RESULT="$2" bash -euo pipefail -c "$(cat "$work/verify-command")"
+}
+verify 0 0
+if verify 1 0 || verify 0 1; then echo "migration accepted a failed policy verification" >&2; exit 1; fi
+archive_paths=$(make -s -C "$root" _registry-migration-context)
+for input in src/manager/ops/cloudbuild-migrate.yaml scripts/packages/registry-table-inventory.sql scripts/packages/check-registry-tables.rb; do
+  [[ " $archive_paths " == *" $input "* && -f "$root/$input" ]] || exit 1
+done
+ruby -ryaml -e '
+  jobs = YAML.load_file(ARGV.fetch(0)).fetch("jobs")
+  abort "API rollout must wait for database verification" unless jobs.fetch("api").fetch("needs").include?("database")
+  submit = jobs.fetch("database").fetch("steps").filter_map { |step| step["run"] }.find { |body| body.include?("gcloud builds submit") }
+  abort "automatic deployment must submit the migration configuration from the reviewed archive" unless submit &&
+    submit.include?("_registry-migration-context") &&
+    submit.include?(%q(--config="$work/cloudbuild-migrate.yaml"))
+' "$root/.github/workflows/pages.yml"
 grep -Fq 'migrate --allow-destructive --provider postgres' "$root/Makefile" || {
   echo "the migration check must run the production migrate flags" >&2; exit 1
 }

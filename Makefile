@@ -228,6 +228,11 @@ _registry-migration-check: $(REGISTRY_MIGRATOR) target/osprey-pkg
 # migration creates [PACKAGE-OWNERSHIP-RLS].
 REGISTRY_MIGRATION_BASE ?= origin/main
 
+.PHONY: _registry-migration-context
+_registry-migration-context:
+	@echo src/manager/ops/supabase/migrations/schema.yaml src/manager/ops/supabase/supabase-root-2021.crt \
+	  src/manager/ops/cloudbuild-migrate.yaml scripts/packages/registry-table-inventory.sql scripts/packages/check-registry-tables.rb
+
 .PHONY: _registry-migration-verify
 _registry-migration-verify:
 	@test -x "$(OSPREY)" && test -x target/osprey-pkg && test -x "$(REGISTRY_MIGRATOR)"
