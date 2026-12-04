@@ -37,7 +37,7 @@ function assertRealUv(registry) {
   assert.ok(makeRecipe('ci').includes('$(MAKE) _test_registry REGISTRY_COVERAGE=target/coverage'))
 }
 
-const cliSuites = ['core/fixture-check', 'cli/tests', 'core/tests', 'cli/e2e']
+const cliSuites = ['core/fixture-check', 'cli/tests', 'cli/e2e', 'core/tests']
 const apiSuites = ['api/tests']
 const wasmSuites = ['web', 'web/editor/tests']
 const registrySuites = [...cliSuites, ...apiSuites, ...wasmSuites]
@@ -93,7 +93,7 @@ function runRegistryMake(fixture, overrides) {
 }
 
 // The three suite groups phase 2 runs in parallel; _test_registry runs them in this order.
-const suiteGroups = ['_test_cli', '_test_api', '_test_web']
+const suiteGroups = ['_test_cli', '_test_core', '_test_api', '_test_web']
 const suiteCommands = () => suiteGroups.flatMap(makeRecipe)
 
 function registryCalls(path) {
@@ -187,12 +187,15 @@ function withRegistryFixture(body) {
     const registry = job('test')
     assert.ok(registry.includes('REGISTRY_COVERAGE=target/coverage'))
     assert.match(registry, /name: coverage-\$\{\{ matrix\.group \}\}/)
-    assert.match(registry, /group: \[cli, api\]/)
+    assert.match(registry, /group: \[cli, core, api\]/)
     assert.match(job('test-web'), /needs: \[build, build-editor\]/)
     assert.match(job('test-web'), /make -o target\/osprey-pkg _test_web REGISTRY_COVERAGE=target\/coverage/)
     assert.match(job('test-web'), /name: coverage-web/)
     assert.deepEqual(makeRecipe('_test_registry'), [], '_test_registry only orders the groups')
-    assert.match(readFileSync(recipes, 'utf8'), /^_test_registry: _test_cli _test_api _test_web$/m)
+    const makefile = readFileSync(recipes, 'utf8')
+    assert.match(makefile, /^_test_registry: _test_cli _test_core _test_api _test_web$/m)
+    assert.match(makefile, /^_test_cli:$/m, 'CLI tests can start without approved dependency pins')
+    assert.match(makefile, /^_test_core: _registry-core-inputs$/m, 'Core still requires approved packages')
     const coverage = job('coverage')
     assert.match(coverage, /needs: \[test, test-web, test-hosted\]/)
     assert.match(coverage, /node scripts\/coverage\.mjs \. target\/coverage\/\*\.json/)

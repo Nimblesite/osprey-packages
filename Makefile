@@ -136,11 +136,11 @@ WASM_MEMORY = arc
 # scripts/coverage.mjs gates against scripts/coverage-thresholds.json.
 REGISTRY_COVERAGE ?=
 registry_coverage = $(if $(REGISTRY_COVERAGE),--coverage-json $(REGISTRY_COVERAGE)/$(1).json)
-.PHONY: _test_registry _test_cli _test_api _test_web
-_test_registry: _test_cli _test_api _test_web
-_test_cli _test_api _test_web: export OSPREY_E2E_COMPILER = $(OSPREY)
-_test_cli _test_api _test_web: export OSPREY_E2E_MEMORY = $(CLI_MEMORY)
-_test_cli: _registry-core-inputs
+.PHONY: _test_registry _test_cli _test_core _test_api _test_web
+_test_registry: _test_cli _test_core _test_api _test_web
+_test_cli _test_core _test_api _test_web: export OSPREY_E2E_COMPILER = $(OSPREY)
+_test_cli _test_core _test_api _test_web: export OSPREY_E2E_MEMORY = $(CLI_MEMORY)
+_test_cli:
 	$(if $(REGISTRY_COVERAGE),mkdir -p $(REGISTRY_COVERAGE))
 	@echo "==> One-shot job wrapper (log lines pass through, final status decides)..."
 	scripts/packages/test-registry-scan-once.sh
@@ -148,14 +148,15 @@ _test_cli: _registry-core-inputs
 	$(OSPREY) test src/manager/core/fixture-check --memory=$(CLI_MEMORY) $(call registry_coverage,core-fixture-check)
 	@echo "==> Registry CLI (package frontend) tests..."
 	$(OSPREY) test src/manager/cli/tests --memory=$(CLI_MEMORY) $(call registry_coverage,cli-tests)
-	@echo "==> Registry (Osprey package system) tests..."
-	$(OSPREY) test src/manager/core/tests --memory=$(CLI_MEMORY) $(call registry_coverage,core-tests)
 	@echo "==> Registry end-to-end: server, fetch and consumer build..."
 	$(OSPREY) test src/manager/cli/e2e --memory=$(CLI_MEMORY) $(call registry_coverage,cli-e2e)
 	@echo "==> Native publication and installed-source integrity regressions..."
 	OSPREY_PACKAGE_CLIENT="$${OSPREY_PACKAGE_CLIENT:-$(CURDIR)/target/osprey-pkg}" python3 scripts/packages/test-package-publication.py
 	OSPREY_PACKAGE_CLIENT="$${OSPREY_PACKAGE_CLIENT:-$(CURDIR)/target/osprey-pkg}" python3 scripts/packages/test-package-interruption.py
 	$(MAKE) _package-hashing
+_test_core: _registry-core-inputs
+	$(if $(REGISTRY_COVERAGE),mkdir -p $(REGISTRY_COVERAGE))
+	$(OSPREY) test src/manager/core/tests --memory=$(CLI_MEMORY) $(call registry_coverage,core-tests)
 _test_api:
 	$(if $(REGISTRY_COVERAGE),mkdir -p $(REGISTRY_COVERAGE))
 	scripts/packages/sigstore-fixture.sh target/sigstore-fixture >/dev/null
