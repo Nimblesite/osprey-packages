@@ -106,6 +106,13 @@ module ConsoleReplies {
         "You need the publish-release permission for this package."
     } else { "You do not have permission to change this publisher." }
 
+    fn linking(action) = action == linkAction || action == linkEachAction
+
+    /// [PACKAGE-HOSTED-PUBLISH-FLOW] Each link refusal names its own cause: GitHub's verdict, or the package's.
+    fn linkForbidden(code) = if code == "repository.github-admin-required" {
+        "GitHub does not list your signed-in account as an admin of that repository. Sign in with an account that administers it, or ask its owner for admin access."
+    } else { "Only this package's administrator can link its repository." }
+
     fn mismatchedFolder(code) = {
         let keys = split(code, " ") ?: []
         "This package needs ${listGet(keys, 1) ?: ""}. The selected folder declares ${listGet(keys, 2) ?: ""}."
@@ -119,7 +126,7 @@ module ConsoleReplies {
         else if action == "package-create" { "That package name is taken. Choose another." }
         else if startsWith(code, "source.package-mismatch ") { mismatchedFolder(code) }
         else if code == "source.invalid-package-manifest" { "Select a folder containing an osprey.toml with a valid [package] table." }
-        else if action == linkAction || action == linkEachAction { "Only an admin of that GitHub repository can link it." }
+        else if linking(action) { "This package's link changed since this page loaded. Reload this page and try again." }
         else if action == "release" { "The registry refused this release: either the repository was rebound in the last 24 hours, or your publish-release grant has ended. Reload this page: a rebind shows when releases resume; otherwise ask a custodian to renew your grant." }
         else if action == grantAction { "That member already holds publish-release. Renew it instead." }
         else if action == renewAction { "Choose an expiry date after today." }
@@ -131,9 +138,9 @@ module ConsoleReplies {
     else if code >= 200 && code < 300 { success(action, code, body, path) }
     else if code == 400 { ConsoleMessage::error(badRequest(action)) }
     else if code == 401 { ConsoleMessage::sessionEnded }
-    else if code == 403 { ConsoleMessage::error(forbidden(action)) }
+    else if code == 403 { ConsoleMessage::error(if linking(action) { linkForbidden(problem(body)) } else { forbidden(action) }) }
     else if code == 404 { ConsoleMessage::error(if action == "manifest" { "The release branch has no osprey.toml in the package subdirectory." }
-            else if (action == linkAction || action == linkEachAction) && problem(body) == "source.unknown-ref" { "The selected branch and folder have no osprey.toml. Check the repository, branch, and subdirectory." }
+            else if linking(action) && problem(body) == "source.unknown-ref" { "The selected branch and folder have no osprey.toml. Check the repository, branch, and subdirectory." }
             else if listContains(sources, action) { "The bound repository has no such commit, tag or branch. Check it was pushed there." } else { "The registry could not find this publisher, package or member." }) }
     else if code == 409 { ConsoleMessage::error(conflict(action, body, path)) }
     else { ConsoleMessage::unavailable }
