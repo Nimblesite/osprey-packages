@@ -17,7 +17,7 @@ inputs:
   osprey-pkg-version:
     description: Release tag of Nimblesite/osprey-packages to download osprey-pkg from
     required: false
-    default: v0.1.1
+    default: v0.2.0
 
 runs:
   using: composite
@@ -31,6 +31,10 @@ runs:
         PKG_VERSION: ${{ inputs.osprey-pkg-version }}
       run: |
         set -euo pipefail
+        if [[ ! "$PKG_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9]+([.-][A-Za-z0-9]+)*)?$ ]]; then
+          echo 'osprey-pkg-version must be a release tag such as v0.2.0' >&2
+          exit 1
+        fi
         os=$(uname -s)
         arch=$(uname -m)
         case "$os:$arch" in
@@ -39,7 +43,7 @@ runs:
           *) echo "unsupported runner platform: $os/$arch" >&2; exit 1 ;;
         esac
         dir=$(mktemp -d)
-        echo "OSPREY_PKG_DIR=$dir" >> "$GITHUB_ENV"
+        trap 'rm -rf -- "$dir"' EXIT
         base="https://github.com/Nimblesite/osprey-packages/releases/download/${PKG_VERSION}"
         archive="osprey-pkg-${PKG_VERSION}-${platform}.${ext}"
         curl -fsSL "$base/$archive" -o "$dir/$archive"
@@ -47,13 +51,16 @@ runs:
         curl -fsSL "$base/SHA256SUMS.sigstore.json" -o "$dir/SHA256SUMS.sigstore.json"
         cosign verify-blob \
           --bundle "$dir/SHA256SUMS.sigstore.json" \
-          --certificate-identity-regexp '^https://github\.com/Nimblesite/osprey-packages/\.github/workflows/release\.yml@refs/tags/v' \
+          --certificate-identity "https://github.com/Nimblesite/osprey-packages/.github/workflows/release.yml@refs/tags/${PKG_VERSION}" \
           --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
           "$dir/SHA256SUMS"
-        (cd "$dir" && grep "  ${archive}$" SHA256SUMS | sha256sum -c -)
+        awk -v archive="$archive" '$2 == archive { print; ++count } END { if (count != 1) exit 1 }' "$dir/SHA256SUMS" > "$dir/archive.checksum"
+        (cd "$dir" && sha256sum -c archive.checksum)
         tar -xzf "$dir/$archive" -C "$dir"
         chmod +x "$dir/osprey-pkg-${PKG_VERSION}-${platform}/osprey-pkg"
+        echo "OSPREY_PKG_DIR=$dir" >> "$GITHUB_ENV"
         echo "OSPREY_PKG_BIN=$dir/osprey-pkg-${PKG_VERSION}-${platform}/osprey-pkg" >> "$GITHUB_ENV"
+        trap - EXIT
 
     - name: Request and sign release intent
       shell: bash
@@ -63,10 +70,11 @@ runs:
         BREAKING_FLAG: ${{ inputs.breaking }}
       run: |
         set -euo pipefail
-        cmd="publish --ci --registry ${REGISTRY_ORIGIN} --project ${PROJECT_DIR}"
+        trap 'rm -rf -- "$OSPREY_PKG_DIR"' EXIT
+        args=(publish --ci --registry "$REGISTRY_ORIGIN" --project "$PROJECT_DIR")
         if [ "$BREAKING_FLAG" = "true" ]; then
-          cmd="$cmd --breaking"
+          args+=(--breaking)
         fi
-        out=$(printf '%s\n' "$cmd" | "$OSPREY_PKG_BIN")
+        out=$("$OSPREY_PKG_BIN" "${args[@]}" </dev/null)
         printf '%s\n' "$out"
         test "$(printf '%s\n' "$out" | tail -n 1)" = "status: 0"
