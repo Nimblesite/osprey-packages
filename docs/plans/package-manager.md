@@ -216,10 +216,12 @@ Found by the owner while releasing @osprey/native. Each fix ships with a Chromiu
 
 ## Released Osprey only `[PLAN-RELEASED-OSPREY]`
 
-[PACKAGE-RELEASED-OSPREY]: every use of osprey source in this repository is removed. Today two paths still pull source and are illegal until replaced:
+[PACKAGE-RELEASED-OSPREY]: compiler, runtime and proof tooling come from official releases. Osprey packages come from the registry.
 
-- [ ] `scripts/osprey-toolchain.sh` downloads the `Nimblesite/osprey` source tarball (`codeload`, pinned `source_commit`) to lay down the `@osprey` packages (`native`, `graphics`, `xdsl`, `flash-attn`, `rouge-score`…), `native/host/entry.ospml` and `slices.ospml`, and `examples/wasm/wasi-shim.mjs`. Replace: `@osprey/*` packages and the Osprey host sources (`entry.ospml`, `slices.ospml`) from the registry via `osprey.toml` dependencies once published; only the non-Osprey WASI shim as a release asset. Packages bundled in the compiler tarball are banned (owner ruling 2026-12-04). **Blocker (upstream, Nimblesite/osprey#481):** the release archive ships only the compiler and runtimes. Tracked in #80.
-- [ ] `scripts/packages/prove-release-bytes.sh` clones `Nimblesite/osprey` (`git fetch` + `git archive`) for the IR-to-Lean translator (`examples/proof/ir_lean`) and the `LlvmSubset` Lean model. Replace with released translator and model assets. **Blocker (upstream, Nimblesite/osprey#481).** Tracked in #80.
+- [x] Remove the compiler bootstrap's source tarball download. The installer verifies the official compiler archives and extracted trees on macOS, Linux and Windows.
+- [ ] Stage the editor and regression fixtures' pinned `@osprey` packages through the registry, including the native host entry. The approved native e1.r2 bundle contains its package source and omits the host entry. Stage the WASI shim from an official Osprey release asset (#80, Nimblesite/osprey#481).
+- [x] Remove the IR-to-Lean source checkout from `scripts/packages/prove-release-bytes.sh`. The proof runner requires the released translator and Lean model in a checksum-verified toolchain installation, then checks the same emitted IR and mutation witnesses.
+- [ ] Install the published IR-to-Lean proof kit and rerun all Lean theorems on the release candidate. The required upstream release asset is tracked in Nimblesite/osprey#481 and package registry issue #80.
 - [x] CI, deployment audit and release preflight reject Osprey source references before installing the toolchain. The check identified both existing source-dependent scripts; upstream release assets and verified registry packages are required to clear it.
 - [ ] No `@osprey/*` package or `.osp`/`.ospml` file is read from a compiler release archive, brew or scoop install; packages arrive only from the registry, host binaries only from releases.
 - [ ] CI: Analysis once per revision; test jobs need Build only; Deploy reuses the PR's verified result.

@@ -1,6 +1,5 @@
-# The Osprey package manager [REPO-SPLIT]. It builds with the released Osprey toolchain pinned in
-# scripts/osprey-toolchain.sh, laid into target/osprey: the compiler, its runtime archives and the
-# published @osprey packages. No ospreylang checkout. `make help` lists the public targets; `_` ones are internal.
+# The Osprey package manager [REPO-SPLIT] builds with the compiler and runtimes from a pinned release.
+# `make help` lists the public targets; `_` targets are internal.
 BIN ?= target/osprey/osprey
 OSPREY = $(abspath $(BIN))
 TOOLCHAIN = target/osprey/.release

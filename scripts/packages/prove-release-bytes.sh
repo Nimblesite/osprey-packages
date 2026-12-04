@@ -2,24 +2,19 @@
 # [PACKAGE-HOSTED-PUBLISH-FLOW] Check the ARC hosted API's emitted IR with Osprey's IR-to-Lean translator.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
-compiler="$root/target/osprey/osprey"
-commit=$("$root/scripts/osprey-toolchain.sh" --source-commit)
+toolchain="$root/target/osprey"
+compiler="$toolchain/osprey"
+kit="$toolchain/proof-tools"
+if [[ ! -x "$kit/ir_lean" || ! -f "$kit/lean-model/lean-toolchain" ||
+      ! -f "$kit/lean-model/LlvmSubset.lean" || ! -f "$kit/lean-model/OwnershipLedger.lean" ]]; then
+  echo 'The pinned Osprey release is missing its IR-to-Lean proof kit (Nimblesite/osprey#481).' >&2
+  exit 1
+fi
+"$root/scripts/osprey-toolchain.sh" --verify-only "$toolchain"
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
-source_repo=${OSPREY_PROOF_REPO:-}
-if [[ -z $source_repo ]]; then
-  source_repo="$out/upstream.git"
-  git init -q --bare "$source_repo"
-  git -C "$source_repo" remote add origin https://github.com/Nimblesite/osprey.git
-  git -C "$source_repo" fetch -q --depth=1 --filter=blob:none origin "$commit"
-fi
-translator=src/osprey/examples/proof/ir_lean
-model=src/toolchain/benchmarks/proof/tools
-git -C "$source_repo" archive "$commit" "$translator" "$model/LlvmSubset" "$model/LlvmSubset.lean" \
-  "$model/OwnershipLedger.lean" "$model/lean-toolchain" | tar -x -C "$out"
-mkdir -p "$out/src/osprey/packages"
-ln -s "$root/target/osprey/packages/xdsl" "$out/src/osprey/packages/xdsl"
-"$compiler" "$out/$translator" --compile --quiet --warnings-as-errors -o "$out/ir_lean"
+model=lean-model
+cp -R "$kit/$model" "$out/$model"
 "$compiler" "$root/src/manager/api/hosted" --llvm --memory=arc > "$out/api.ll"
 llvm_bin=${LLVM_BIN:-$(dirname "$(command -v mlir-translate)")}
 base=__osp_8x7265676973747279_5x4279746573
@@ -56,7 +51,7 @@ for theorem in $theorems commitHex uriByte; do [[ -s $out/parts/$theorem.lean ]]
 translate() {
   cp -R "$out/$model" "$out/$1" && cd "$out/$1" && export LEAN_PATH="$PWD"
   "$llvm_bin/mlir-translate" --import-llvm "$out/$1.ll" | "$llvm_bin/mlir-opt" --mlir-print-op-generic > "$1.mlir"
-  "$out/ir_lean" "$1.mlir" ReleaseIR > ReleaseIR.lean
+  "$kit/ir_lean" "$1.mlir" ReleaseIR > ReleaseIR.lean
   if grep -Eq 'REFUSED|IR-LEAN-FAILED' ReleaseIR.lean; then cat ReleaseIR.lean >&2; return 2; fi
   lean -DwarningAsError=true -o ReleaseIR.olean ReleaseIR.lean
 }
