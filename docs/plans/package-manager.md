@@ -214,6 +214,15 @@ Found by the owner while releasing @osprey/native. Each fix ships with a Chromiu
 - [ ] `/publishers/` lists every active publisher from the API, with an explicit empty state [PACKAGE-HOSTED-ROUTES-CONSOLE-PUBLISHERS] (#75).
 - [ ] The VS Code extension bundles the package-workspace editor from the latest osprey-packages release; no build shows the pre-#60 “No workspace graph” state (#67).
 
+## Released Osprey only `[PLAN-RELEASED-OSPREY]`
+
+[PACKAGE-RELEASED-OSPREY]: every use of osprey source in this repository is removed. Today two paths still pull source and are illegal until replaced:
+
+- [ ] `scripts/osprey-toolchain.sh` downloads the `Nimblesite/osprey` source tarball (`codeload`, pinned `source_commit`) to lay down the `@osprey` packages (`native`, `graphics`, `xdsl`, `flash-attn`, `rouge-score`…), `native/host/entry.ospml` and `slices.ospml`, and `examples/wasm/wasi-shim.mjs`. Replace: `@osprey/*` packages from the registry via `osprey.toml` dependencies once published; the native host entry and WASI shim as release assets. **Blocker (upstream, Nimblesite/osprey#481):** the release archive ships only the compiler and runtimes. Tracked in #80.
+- [ ] `scripts/packages/prove-release-bytes.sh` clones `Nimblesite/osprey` (`git fetch` + `git archive`) for the IR-to-Lean translator (`examples/proof/ir_lean`) and the `LlvmSubset` Lean model. Replace with released translator and model assets. **Blocker (upstream, Nimblesite/osprey#481).** Tracked in #80.
+- [ ] A CI check fails on any `codeload.github.com/Nimblesite/osprey`, `Nimblesite/osprey.git`, `git clone/fetch/archive` of osprey, or `source_commit` reference.
+- [ ] CI: Analysis once per revision; test jobs need Build only; Deploy reuses the PR's verified result.
+
 ## Publisher console `[PLAN-CONSOLE]`
 
 Owner order 2026-11-29: the single four-step `/release/` form is replaced by editors for publishers, packages and releases. Spec: `[PACKAGE-HOSTED-ROUTES-CONSOLE]`.
