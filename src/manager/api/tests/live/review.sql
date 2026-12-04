@@ -401,10 +401,18 @@ DO $$ BEGIN
     PERFORM pg_temp.publish(1,'sha256:'||repeat('9',64));
     RAISE EXCEPTION 'substituted digest entered releases';
   EXCEPTION WHEN foreign_key_violation THEN NULL; END;
-  PERFORM pg_temp.publish(1,'sha256:'||repeat('1',64));
+END $$;
+SET LOCAL SESSION AUTHORIZATION registry_catalog_writer;
+SELECT registry.refresh_public_catalog();
+SET LOCAL SESSION AUTHORIZATION registry_catalog_reader;
+DO $$ BEGIN
+  IF (SELECT body::jsonb FROM registry.public_catalog) IS DISTINCT FROM '{"packages":[]}'::jsonb
+    THEN RAISE EXCEPTION 'catalog exposed an approved version before publication'; END IF;
 END $$;
 SET LOCAL SESSION AUTHORIZATION registry_scan_worker;
 DO $$ BEGIN
+  IF registry.publish_approved_release(md5('1')::uuid,'MIT','Test package','[]','[]') IS DISTINCT FROM md5('1')::uuid THEN
+    RAISE EXCEPTION 'approved version did not publish'; END IF;
   IF registry.publish_approved_release(md5('1')::uuid,'MIT','Test package','[]','[]') IS DISTINCT FROM md5('1')::uuid THEN
     RAISE EXCEPTION 'exact publication retry refused'; END IF;
   IF EXISTS (SELECT FROM (VALUES
@@ -414,6 +422,14 @@ DO $$ BEGIN
     WHERE registry.publish_approved_release(md5('1')::uuid,license,about,tags,notices) IS NOT NULL)
     THEN RAISE EXCEPTION 'different discovery data acknowledged as exact publication retry'; END IF;
 END $$;
+SELECT pg_temp.require_denied('UPDATE registry.public_catalog SET body = ''{"packages":[]}''');
+SELECT pg_temp.require_denied('DELETE FROM registry.catalog_dirty WHERE id=1');
+SET LOCAL SESSION AUTHORIZATION registry_catalog_reader;
+SELECT pg_temp.require_denied('INSERT INTO registry.catalog_dirty(id) VALUES(1)');
+DO $$ BEGIN
+  IF registry.public_catalog_timed() IS NOT NULL THEN
+    RAISE EXCEPTION 'publication left the previous projection live'; END IF;
+END $$;
 SET LOCAL SESSION AUTHORIZATION registry_catalog_writer;
 SELECT registry.refresh_public_catalog();
 SELECT pg_temp.require_denied($denied$UPDATE registry.public_catalog SET body='{"packages":[]}',verified_at=statement_timestamp(),expires_at=statement_timestamp()+interval '1 hour'$denied$);
@@ -421,6 +437,16 @@ SET LOCAL SESSION AUTHORIZATION registry_catalog_reader;
 DO $$ BEGIN
   IF jsonb_array_length((SELECT body::jsonb FROM registry.public_catalog)->'packages'->0->'releases') IS DISTINCT FROM 1
     THEN RAISE EXCEPTION 'public reader must see only the approved version'; END IF;
+END $$;
+SET LOCAL SESSION AUTHORIZATION registry_scan_worker;
+DO $$ BEGIN
+  IF registry.publish_approved_release(md5('1')::uuid,'MIT','Test package','[]','[]') IS DISTINCT FROM md5('1')::uuid THEN
+    RAISE EXCEPTION 'publication retry failed after refreshing the catalog'; END IF;
+END $$;
+SET LOCAL SESSION AUTHORIZATION registry_catalog_reader;
+DO $$ BEGIN
+  IF registry.public_catalog_timed() IS NULL THEN
+    RAISE EXCEPTION 'publication retry unnecessarily invalidated the catalog'; END IF;
 END $$;
 RESET SESSION AUTHORIZATION;
 INSERT INTO browser_sessions(id,cookie_digest,binding_id,principal_id,credential_epoch,token_envelope,started_at,last_used_at)

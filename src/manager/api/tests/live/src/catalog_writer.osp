@@ -7,8 +7,8 @@ import registry_api::CatalogMemo
 /// The public catalog's stored functions on real PostgreSQL, as the migration declares them
 /// [PACKAGE-HOSTED-ROUTES-CATALOG] [PACKAGE-OWNERSHIP-RLS]: only registry_catalog_writer may run
 /// registry.refresh_public_catalog() and only registry_catalog_reader registry.public_catalog_timed();
-/// neither role is elevated; the writer's grants stop at the catalog row and the three tables it
-/// aggregates, and RLS keeps it to row 1. A refresh of an empty registry yields a live, one-hour row
+/// neither role is elevated; the writer's grants cover the catalog row, the dirty marker and the three tables
+/// it aggregates. Forced RLS keeps the writer to row 1. A refresh of an empty registry yields a live, one-hour row
 /// the reader sees and the API decodes. Leaves no catalog row behind.
 module CatalogWriter {
     let writer = "registry_catalog_writer"
@@ -37,12 +37,12 @@ module CatalogWriter {
 
     fn unelevated() = answers("SELECT bool_or(rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb) FROM pg_roles WHERE rolname IN ('${writer}', '${reader}')", "f")
     fn tableRights() = answers("SELECT string_agg(table_name || ':' || privilege_type, ',' ORDER BY table_name, privilege_type) FROM information_schema.role_table_grants WHERE grantee = '${writer}'",
-        "organizations:SELECT,packages:SELECT,public_catalog:INSERT,public_catalog:SELECT,public_catalog:UPDATE,releases:SELECT")
+        "catalog_dirty:DELETE,catalog_dirty:SELECT,organizations:SELECT,packages:SELECT,public_catalog:INSERT,public_catalog:SELECT,public_catalog:UPDATE,releases:SELECT")
     fn executeRights() = answers("SELECT string_agg(r || ':' || f || '=' || has_function_privilege(r, f, 'EXECUTE')::text, ',' ORDER BY r, f) FROM unnest(ARRAY['${writer}', '${reader}']) r, unnest(ARRAY['registry.refresh_public_catalog()', 'registry.public_catalog_timed()']) f",
         "registry_catalog_reader:registry.public_catalog_timed()=true,registry_catalog_reader:registry.refresh_public_catalog()=false,registry_catalog_writer:registry.public_catalog_timed()=false,registry_catalog_writer:registry.refresh_public_catalog()=true")
     fn invoker() = answers("SELECT bool_or(prosecdef) FROM pg_proc WHERE oid IN ('registry.refresh_public_catalog()'::regprocedure, 'registry.public_catalog_timed()'::regprocedure)", "f")
     fn lifetime() = answers("SELECT expires_at - verified_at = interval '1 hour' AND verified_at <= now() FROM registry.public_catalog WHERE id = 1", "t")
-    export fn cleaned() = sql("DELETE FROM registry.public_catalog").status == 0
+    export fn cleaned() = sql("DELETE FROM registry.public_catalog; DELETE FROM registry.catalog_dirty").status == 0
 
     export fn check() = {
         let none = readerBody() == ""

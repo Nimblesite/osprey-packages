@@ -39,10 +39,17 @@ def read_only(path, permissions=0o444):
         path.chmod(mode)
 
 
+def run(*words, directory=None):
+    return subprocess.run([client(), *map(str, words)], cwd=directory, text=True, capture_output=True, timeout=30)
+
+
 def command(*words, directory=None):
-    result = subprocess.run([client(), "--json", *map(str, words)],
-                            cwd=directory, text=True, capture_output=True, check=True, timeout=30)
-    return json.loads(result.stdout.splitlines()[0])
+    """Run with --json; the process exit status is always the report's status (#85)."""
+    result = run("--json", *words, directory=directory)
+    report = json.loads(result.stdout.splitlines()[0])
+    if result.returncode != report["status"]:
+        raise AssertionError(f"exit {result.returncode} != status {report['status']}: {result.stdout}")
+    return report
 
 
 # Wall-clock budget: refused connections return at once, so an attempt count
@@ -220,6 +227,36 @@ class PackageFetchIntegrityTests(unittest.TestCase):
                     self.assertNotEqual(report["status"], 0, report)
                 if kind == "offline":
                     self.assertNotEqual(verified["status"], 0, verified)
+
+
+class ExitStatusTests(unittest.TestCase):
+    """A refused command exits non-zero, in plain and --json mode, and the exit equals the reported status (#85)."""
+
+    def test_refusals_exit_non_zero(self):
+        with tempfile.TemporaryDirectory() as work:
+            project = Path(work) / "project"
+            prepare(project)
+            missing = project.parent / "missing"
+            prepare(missing)
+            (missing / "osprey.toml").write_text(MANIFEST + '[dependencies]\n"@demo/absent"={epoch=1,min_release=1}\n')
+            cases = [(missing, ["lock", "--registry", "http://127.0.0.1:9"]), (project, ["fetch"]), (project, ["build"]),
+                     (project, ["verify", "--offline"]), (project, ["no-such-command"])]
+            for directory, words in cases:
+                for mode in ([], ["--json"]):
+                    with self.subTest(words=words, mode=mode):
+                        result = run(*mode, *words, "--project", directory)
+                        self.assertNotEqual(result.returncode, 0, result.stdout)
+                        last = result.stdout.splitlines()[-1]
+                        self.assertEqual(last, f"status: {result.returncode}", result.stdout)
+                        if mode:
+                            self.assertEqual(json.loads(result.stdout.splitlines()[0])["status"], result.returncode)
+
+    def test_success_exits_zero(self):
+        with installed_package() as (consumer, _tree, _origin, _child):
+            for mode in ([], ["--json"]):
+                with self.subTest(mode=mode):
+                    result = run(*mode, "verify", "--offline", "--project", consumer)
+                    self.assertEqual((result.returncode, result.stdout.splitlines()[-1]), (0, "status: 0"), result.stdout)
 
 
 def corrupt(kind, project, tree, child):
