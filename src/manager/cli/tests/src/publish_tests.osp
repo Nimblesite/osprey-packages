@@ -208,8 +208,9 @@ module PublishTests {
         let grantId = "55555555-5555-4555-8555-555555555555"
         let signed = "{\"commit\":\"${commitHash}\",\"epoch\":2,\"intent\":\"${intentId}\",\"ordinal\":8,\"package\":\"@demo/one\"}"
         let pae = Dsse::base64(Dsse::workflowIntentPae(signed))
-        let runCase = fn(args, oidcOk, signOk, intentStatus, authStatus, framing) => hostedWith(args, fn(cmd) =>
-            if contains(cmd, "ACTIONS_ID_TOKEN_REQUEST_URL") {
+        let runCase = fn(args, oidcOk, signOk, intentStatus, authStatus, framing, runnerSha) => hostedWith(args, fn(cmd) =>
+            if contains(cmd, "GITHUB_SHA") { registry_host::Host::Run { status: 0, stdout: runnerSha, stderr: "" } }
+            else if contains(cmd, "ACTIONS_ID_TOKEN_REQUEST_URL") {
                 if oidcOk { registry_host::Host::Run { status: 0, stdout: "{\"value\":\"gh-oidc-jwt\"}", stderr: "" } }
                 else { registry_host::Host::Run { status: 1, stdout: "", stderr: "no oidc" } }
             } else if signOk { registry_host::Host::Run { status: 0, stdout: "{\"mediaType\":\"application/vnd.dev.sigstore.bundle.v0.3+json\"}", stderr: "" } }
@@ -217,20 +218,25 @@ module PublishTests {
             if endsWith(path, "/intents") { registry_host::Host::Reply { status: intentStatus, etag: "", body: "{\"grantId\":\"${grantId}\",\"intent\":\"${intentId}\",\"paeBase64\":\"${framing}\",\"payload\":${signed}}" } }
             else { registry_host::Host::Reply { status: authStatus, etag: "", body: "{\"id\":\"${intentId}\",\"status\":\"authorized\"}" } }, [])
         let ciArgs = ["--ci", "--registry", apiOrigin, "--project", project]
-        let ok = runCase(ciArgs, true, true, 201, 200, pae)
-        let badMix = runCase(["--ci", "--branch", "main", "--project", project], true, true, 201, 200, pae)
+        let normal = fn(args, oidc, sign, framing) => runCase(args, oidc, sign, 201, 200, framing, commitHash)
+        let ok = normal(ciArgs, true, true, pae)
+        let badMix = normal(["--ci", "--branch", "main", "--project", project], true, true, pae)
+        let changedCommit = runCase(ciArgs, true, true, 201, 200, pae, "fedcba9876543210fedcba9876543210fedcba98")
+        let noRunnerCommit = runCase(ciArgs, true, true, 201, 200, pae, "")
         checkAll("publish --ci creates intent with OIDC, signs with cosign and authorizes", [
                 ok.report.status == 0, linesOf(ok) == "release authorized @demo/one e2.r8|intent: ${intentId}",
                 contains(postOf(ok, 0), "${apiOrigin}/v1/ci/packages/@demo/one/intents"),
                 contains(postOf(ok, 0), "Authorization: Bearer gh-oidc-jwt\r\n"),
                 contains(postOf(ok, 0), "{\"breaking\":false}"),
-                contains(postOf(runCase(listAppend(ciArgs, "--breaking"), true, true, 201, 200, pae), 0), "{\"breaking\":true}"),
+                contains(postOf(normal(listAppend(ciArgs, "--breaking"), true, true, pae), 0), "{\"breaking\":true}"),
                 contains(postOf(ok, 1), "${apiOrigin}/v1/ci/intents/${intentId}/authorize"),
                 contains(postOf(ok, 1), "\"grantId\":\"${grantId}\""),
                 badMix.report.status == 2 && isEmpty(badMix.posted),
-                refusedWith(runCase(ciArgs, false, true, 201, 200, pae), "publish.ci-oidc"),
-                refusedWith(runCase(ciArgs, true, false, 201, 200, pae), "publish.ci-sign"),
-                length(runCase(ciArgs, true, true, 201, 200, "RFNTRXYx").posted) == 1
+                refusedWith(normal(ciArgs, false, true, pae), "publish.ci-oidc"),
+                refusedWith(normal(ciArgs, true, false, pae), "publish.ci-sign"),
+                length(normal(ciArgs, true, true, "RFNTRXYx").posted) == 1,
+                refusedWith(changedCommit, "publish.ci-commit") && length(changedCommit.posted) == 1,
+                refusedWith(noRunnerCommit, "publish.ci-commit") && isEmpty(noRunnerCommit.posted)
         ])
     }
 

@@ -24,6 +24,7 @@ module Publish {
     let noPackageCode = "publish.no-package"
     let loginCode = "publish.login-required"
     let ciOidcCode = "publish.ci-oidc"
+    let ciCommitCode = "publish.ci-commit"
     let ciSignCode = "publish.ci-sign"
     let replyCode = "publish.reply"
     let folderFlag = "--folder"
@@ -202,7 +203,14 @@ module Publish {
         Bytes::before(stripped, "/")
     }
 
-    fn oidcScript(audience) = "test -n \"$ACTIONS_ID_TOKEN_REQUEST_URL\" && test -n \"$ACTIONS_ID_TOKEN_REQUEST_TOKEN\" && curl -fsSL -H \"Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN\" \"$ACTIONS_ID_TOKEN_REQUEST_URL&audience=" + audience + "\""
+    fn oidcScript(audience) = "test -n \"$ACTIONS_ID_TOKEN_REQUEST_URL\" && test -n \"$ACTIONS_ID_TOKEN_REQUEST_TOKEN\" && curl -fsS --get -H \"Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN\" --data-urlencode "
+    + Host::shellWord("audience=" + audience) + " \"$ACTIONS_ID_TOKEN_REQUEST_URL\""
+
+    fn runnerCommit() = {
+        let run = perform Host::Process.run("printf '%s' \"$GITHUB_SHA\"")
+        if run.status == 0 && Paths::commitOk(run.stdout) { Success { value: run.stdout } }
+        else { Error { message: ciCommitCode } }
+    }
 
     fn fetchOidcToken(origin) = andThen(shellJson(oidcScript(ciAudience(origin)), ciOidcCode), fn(value) => {
             let jwt = JsonRead::textOf(value, "value")
@@ -229,32 +237,33 @@ module Publish {
         Error => false
     }
 
-    fn ciIntentReply(origin, key, reply) = replied(reply, 201, fn(value) => {
+    fn ciIntentReply(origin, key, commit, reply) = replied(reply, 201, fn(value) => {
             let payload = JsonRead::field(value, "payload")
             let intentId = JsonRead::textOf(value, "intent")
             let grantId = JsonRead::textOf(value, "grantId")
             let paeBase64 = JsonRead::textOf(value, "paeBase64")
             let epoch = JsonRead::number(JsonRead::field(payload, "epoch"))
             let ordinal = JsonRead::number(JsonRead::field(payload, "ordinal"))
-            if Bytes::canonicalUuid(intentId) && Bytes::canonicalUuid(grantId) && paeBase64 != ""
+            if JsonRead::textOf(payload, "commit") != commit { Reports::failure([ciCommitCode]) }
+            else if Bytes::canonicalUuid(intentId) && Bytes::canonicalUuid(grantId) && paeBase64 != ""
             && JsonRead::textOf(payload, "intent") == intentId && JsonRead::textOf(payload, "package") == Names::display(key)
-            && epoch > 0 && ordinal > 0 && Paths::commitOk(JsonRead::textOf(payload, "commit"))
-            && matchingPae(payload, paeBase64) {
+            && epoch > 0 && ordinal > 0 && matchingPae(payload, paeBase64) {
                 ciAuthorize(origin, key, epoch, ordinal, intentId, grantId, paeBase64)
             } else { Reports::failure(["${replyCode} ${reply.status}"]) }
     })
 
-    fn runCiKey(cmd: CommandLine, origin, key) =
+    fn runCiKey(cmd: CommandLine, origin, key, commit) =
     Reports::checked(fetchOidcToken(origin), fn(jwt) =>
         Reports::checked(perform Host::Auth.post(origin, "/v1/ci/packages/${Names::display(key)}/intents",
-                "{\"breaking\":${toString(cmd.breaking)}}", jsonHeaders(jwt)), fn(reply) => ciIntentReply(origin, key, reply)))
+                "{\"breaking\":${toString(cmd.breaking)}}", jsonHeaders(jwt)), fn(reply) => ciIntentReply(origin, key, commit, reply)))
 
     fn ciOrigin(cmd: CommandLine) = if cmd.registry != "" { cmd.registry } else { Fetch::defaultRegistry }
 
     fn runCi(cmd) = if cmd.folder != "" || cmd.commit != "" || cmd.tag != "" || cmd.branch != "" {
         Reports::usageFor(usageCode, usageText)
     } else {
-        Project::withManifestAt(cmd.project, fn(mf) => Reports::checked(ManifestEdit::publicationKey(mf, noPackageCode), fn(key) => runCiKey(cmd, ciOrigin(cmd), key)))
+        Project::withManifestAt(cmd.project, fn(mf) => Reports::checked(ManifestEdit::publicationKey(mf, noPackageCode), fn(key) =>
+                Reports::checked(runnerCommit(), fn(commit) => runCiKey(cmd, ciOrigin(cmd), key, commit))))
     }
 
     fn withCommand(cmd) = if cmd.ci { runCi(cmd) }

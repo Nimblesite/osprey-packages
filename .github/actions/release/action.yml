@@ -84,13 +84,18 @@ runs:
         set -euo pipefail
         trap 'rm -rf -- "$OSPREY_PKG_DIR"' EXIT
         args=(publish --ci --registry "$REGISTRY_ORIGIN" --project "$PROJECT_DIR")
-        if [ "$BREAKING_FLAG" = "true" ]; then
-          args+=(--breaking)
-        fi
+        case "$BREAKING_FLAG" in
+          true) args+=(--breaking) ;;
+          false) ;;
+          *) echo 'breaking must be true or false' >&2; exit 1 ;;
+        esac
         status=0
         out=$("$OSPREY_PKG_BIN" "${args[@]}" </dev/null) || status=$?
         printf '%s\n' "$out"
-        test "$status" = 0 && test "$(printf '%s\n' "$out" | tail -n 1)" = "status: 0"
+        if [[ "$status" != 0 || "$(tail -n 1 <<< "$out")" != "status: 0" ]]; then
+          echo 'osprey-pkg did not successfully authorize an intent' >&2
+          exit 1
+        fi
         release=$(awk '$1 == "release" && $2 == "authorized" && NF == 4 { print $3, $4; count++ } END { if (count != 1) exit 1 }' <<< "$out")
         read -r package version <<< "$release"
         intent=$(awk '$1 == "intent:" && NF == 2 { print $2; count++ } END { if (count != 1) exit 1 }' <<< "$out")

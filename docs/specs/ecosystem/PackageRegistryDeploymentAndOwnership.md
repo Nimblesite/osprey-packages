@@ -325,6 +325,7 @@ A workflow can initiate a package release automatically. Every version still goe
   It is stored as a `workflow` principal holding `publish-release` for that one package. A workflow principal is never a custodian, never administers and never grants. Revoking the grant, rebinding the package or changing its release branch ends it at once.
 - **Workflow identity `[PACKAGE-HOSTED-PUBLISH-CI-IDENTITY]`.** The job requests a GitHub Actions OIDC token with audience `packages-api.ospreylang.dev`. The API verifies it against GitHub's published keys (issuer `https://token.actions.githubusercontent.com`, RS256, lifetime of 10 minutes or less, `nbf`/`exp` checked). It then matches `repository_id`, `workflow_ref`, `ref` and `environment` to exactly one current grant. When GitHub also supplies `job_workflow_ref`, it must equal `workflow_ref`. A grant authorizes one workflow identity.
   - The token may only create a release intent, and only for its own `sha` claim: the commit the workflow is running. It names no other commit, tag or branch. That commit must still be reachable from the bound branch.
+  - The client requires a full `GITHUB_SHA` from the runner before requesting an intent. Before invoking Cosign, it checks that the registry payload names that same commit and verifies the returned DSSE framing.
   - The registry records the invocation URI derived from the token's repository, `run_id` and `run_attempt` as immutable intent identity.
   - `pull_request` and `pull_request_target` events, and forks, are refused.
   - The token is API access only; it never signs.
@@ -340,6 +341,7 @@ A workflow can initiate a package release automatically. Every version still goe
   - the Rekor entry's signed timestamp, checked against the pinned Rekor key, falls inside the certificate's validity.
 
   The registry refuses a mismatched bundle. The collector independently repeats the checks against the stored invocation and grant. A workflow intent without recorded invocation evidence cannot advance. Accepted bundles are retained as authorization evidence like passkey assertions.
+- The composite action emits an intent and links only after the client process succeeds and reports an unambiguous authorized intent. The public registry receipt tracks scan and reviewer approval. The first-party cosignation link opens the exact intent for the second publisher's passkey.
 - **Limits.**
   - A GitHub account takeover that can push to the granted ref, or edit the granted workflow, can release through this path. Branch protection on GitHub and the registry's scan and review are the controls.
   - The passkey path has no such exposure, so the console marks each version with how it was signed.

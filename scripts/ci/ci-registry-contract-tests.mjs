@@ -9,6 +9,7 @@ import { test } from 'node:test'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
+import { tmpdir } from 'node:os'
 
 const workflow = '.github/workflows/ci.yml'
 const recipes = 'Makefile'
@@ -254,4 +255,67 @@ test('deploy verifies the live catalog after Cloud Run rolls [PACKAGE-HOSTED-REL
     assert.notEqual(check(body), 0, body)
   }
   assert.notEqual(check('{"packages":[]}', 22), 0, 'HTTP failure must fail the step even with a valid body')
+})
+
+test('the release action emits links only for a successful, unambiguous intent [PACKAGE-HOSTED-PUBLISH-CI]', () => {
+  const action = readFileSync('.github/actions/release/action.yml', 'utf8')
+  const publish = action.match(/    - name: Request and sign release intent\n[\s\S]*?      run: \|\n([\s\S]*)/)?.[1]
+  assert.ok(publish, 'run the checked-in publish step')
+  const root = mkdtempSync(join(tmpdir(), 'osprey-release-action-'))
+  const intent = '55555555-5555-4555-8555-555555555555'
+  const lines = `release authorized @osprey/native e2.r8\nintent: ${intent}\nstatus: 0`
+  const portal = 'https://packages.ospreylang.dev/packages/@osprey/native/release/'
+  const origin = 'https://packages-api.ospreylang.dev'
+  function run({ out = lines, code = 0, breaking = 'false', registry = origin } = {}) {
+    const directory = mkdtempSync(join(root, 'client-'))
+    const client = join(directory, 'osprey-pkg')
+    const output = join(directory, '..', 'output')
+    const summary = join(directory, '..', 'summary')
+    const args = join(directory, '..', 'args')
+    for (const path of [output, summary, args]) writeFileSync(path, '')
+    writeFileSync(client, '#!/bin/bash\nprintf "%s\\n" "$@" > "$FIXTURE_ARGS"\nprintf "%s\\n" "$FIXTURE_STDOUT"\nexit "$FIXTURE_EXIT"\n', { mode: 0o700 })
+    const result = spawnSync('bash', ['-c', publish], {
+      encoding: 'utf8',
+      env: { ...process.env, OSPREY_PKG_DIR: directory, OSPREY_PKG_BIN: client,
+        REGISTRY_ORIGIN: registry, PROJECT_DIR: 'source directory', BREAKING_FLAG: breaking,
+        GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: summary, FIXTURE_ARGS: args,
+        FIXTURE_STDOUT: out, FIXTURE_EXIT: String(code) }
+    })
+    assert.ifError(result.error)
+    assert.ok(!existsSync(directory), 'the staged client is removed')
+    return { status: result.status, outputs: readFileSync(output, 'utf8'),
+      summary: readFileSync(summary, 'utf8'), args: readFileSync(args, 'utf8').trimEnd().split('\n') }
+  }
+  try {
+    const firstParty = run({ breaking: 'true' })
+    assert.equal(firstParty.status, 0)
+    assert.deepEqual(firstParty.args, ['publish', '--ci', '--registry', origin, '--project', 'source directory', '--breaking'])
+    assert.equal(firstParty.outputs, `intent=${intent}\nreceipt=${portal}?release=${intent}\ncosign=${portal}?intent=${intent}\n`)
+    assert.ok(firstParty.summary.includes(`[Sign it with your passkey](${portal}?intent=${intent})`))
+
+    const community = run({ out: lines.replace('@osprey/native', '@demo/one') })
+    assert.equal(community.status, 0)
+    assert.match(community.outputs, /receipt=https:\/\/packages\.ospreylang\.dev\/packages\/@demo\/one\//)
+    assert.doesNotMatch(community.outputs + community.summary, /cosign/i)
+    const custom = run({ registry: 'https://registry.example.test' })
+    assert.equal(custom.status, 0)
+    assert.equal(custom.outputs, `intent=${intent}\n`)
+    assert.equal(custom.summary, '')
+
+    for (const [reason, fixture] of [
+      ['nonzero client exit with a success footer', { code: 1 }],
+      ['failure footer with a zero client exit', { out: lines.replace('status: 0', 'status: 1') }],
+      ['missing footer', { out: lines.split('\n').slice(0, 2).join('\n') }],
+      ['duplicate intent', { out: `intent: ${intent}\n${lines}` }],
+      ['malformed intent', { out: lines.replace(intent, 'bad-uuid') }],
+      ['invalid breaking flag', { breaking: 'yes' }]
+    ]) {
+      const failed = run(fixture)
+      assert.notEqual(failed.status, 0, reason)
+      assert.equal(failed.outputs, '', reason)
+      assert.equal(failed.summary, '', reason)
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
 })
