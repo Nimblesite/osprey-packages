@@ -1,5 +1,5 @@
 // The header follows the session [PACKAGE-HOSTED-ROUTES-CONSOLE-NAV]: Sign in while signed out;
-// Publishers, Packages, signed-in identity and Sign out once signed in.
+// Publishers, Packages, signed-in identity and Sign out once signed in; the home page's Your work panel follows it too.
 // Anonymous visitors make no API request: only a browser that signed in here asks for its session again.
 // The phone menu closes on Escape or a click outside it and hands focus back to its toggle.
 function addCopyControls() {
@@ -29,7 +29,7 @@ const key = 'registry-session';
 let activeCsrf = '';
 let activeOrigin = '';
 const show = (signedIn, identity = '') => {
-  for (const node of document.querySelectorAll('.prose-bar [data-session]')) node.hidden = (node.dataset.session === 'in') !== signedIn;
+  for (const node of document.querySelectorAll('.prose-bar [data-session], main [data-session]')) node.hidden = (node.dataset.session === 'in') !== signedIn;
   for (const node of document.querySelectorAll('.prose-bar [data-session-identity]')) {
     node.textContent = signedIn ? (identity || 'Signed in') : '';
   }
