@@ -199,7 +199,7 @@ function bindConsole(parts) {
   const loadLabels = {
     account: 'Loading your account…', invitations: 'Loading invitations…', members: 'Loading members…',
     permissions: 'Loading permissions…', candidates: 'Loading repositories…', branches: 'Loading branches…',
-    manifest: 'Reading manifest…',
+    manifest: 'Reading manifest…', receipt: 'Loading release status…',
   };
   function targetOf(element) {
     return document.getElementById(element.dataset.consoleTarget) ?? element;

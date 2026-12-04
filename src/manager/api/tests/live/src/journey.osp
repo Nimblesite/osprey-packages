@@ -2,6 +2,7 @@ namespace registry_live_tests;
 import registry_api::HostedLogin
 import registry_api::HostedOwnership
 import registry_api::HostedRepositories
+import registry_api::HostedReview
 import registry_api::OAuth
 import registry_api::PublisherSigning
 import registry_host::Database
@@ -33,10 +34,16 @@ module Journey {
 
     fn call(verify, run, token, routine, casts, values) = uuidRow(row(verify, run, token, routine, casts, values))
 
-    /// Review operations stay closed; ownership operations reach PostgreSQL through `verify` and `run`.
+    /// `routine`'s single text row, or `code` when the session's scope hides it.
+    fn named(result, code) = andThen(result, fn(row) => if trim(row) == "" { Error { message: code } } else { Success { value: trim(row) } })
+
+    /// Ownership, receipt and approval operations reach PostgreSQL through `verify` and `run`
+    /// [PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE-STATUS].
     export fn operations(verify, run) = {
         let closed = HostedLogin::noReviews()
         closed {
+            receipt: fn(token, id) => named(row(verify, run, token, "publication_receipt", ["::uuid"], [id]), HostedReview::missing),
+            approve: fn(token, id, digest) => named(row(verify, run, token, "approve_submission", ["::uuid", ""], [id, digest]), HostedReview::denied),
             organize: fn(token, slug, name) => call(verify, run, token, "create_organization", ["", ""], [slug, name]),
             createPackage: fn(token, org, name) => call(verify, run, token, "create_package", ["::uuid", ""], [org, name]),
             bind: fn(token, pkg, repository, branch, dir) => andThen(verify(token), fn(identity) =>

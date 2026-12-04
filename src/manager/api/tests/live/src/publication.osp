@@ -104,7 +104,7 @@ module Publication {
         let org = Ownership::asSession(ada, "registry.create_organization('atlas', 'Atlas Engineering')")
         let pkg = packageOf(ada, org, "net")
         let adaId = Ownership::selectAs("registry_check", Ownership::principalOf("7201"))
-        let reviewer = appointed()
+        let reviewer = appointed("7202")
         let unbound = requestRelease(ada, pkg) == ""
         let strangerBinds = bind(eve, pkg, 4242, "main") == ""
         let bound = bind(ada, pkg, 4242, "main") == pkg
@@ -208,7 +208,7 @@ module Publication {
     fn publisherPerson() = Ownership::person("1", "6a1f0e8e-1c1d-4f3a-9b5e-1e2d3c4b5a71", "7201")
     fn reviewerPerson() = Ownership::person("2", "6a1f0e8e-1c1d-4f3a-9b5e-1e2d3c4b5a72", "7202")
     fn strangerPerson() = Ownership::person("3", "6a1f0e8e-1c1d-4f3a-9b5e-1e2d3c4b5a73", "7203")
-    fn appointed() = Ownership::owner("INSERT INTO registry.release_reviewers VALUES (${Ownership::principalOf("7202")})").status == 0
+    fn appointed(github) = Ownership::owner("INSERT INTO registry.release_reviewers VALUES (${Ownership::principalOf(github)})").status == 0
     /// `who` creates package `name` in `org`.
     fn packageOf(who, org, name) = Ownership::asSession(who, "registry.create_package('${org}', '${name}')")
     /// `who` asks for `pkg`'s next release of `commit`.
@@ -234,10 +234,10 @@ module Publication {
     })
 
     /// Carry one signed browser release (`version`) through collection, scan, review, publication and `osprey-pkg` download.
-    fn carryOne(rex, version, digest, bytes) = {
+    fn carryOne(review, version, digest, bytes) = {
         let job = collectAs(digest, bytes, "421") ?: "error"
         let scanned = scannedAs(job, digest, bytes)
-        let approved = approval(rex, job, digest) == job
+        let approved = review(job, version, digest)
         let published = publishing(job, digest, bytes) == job
         let listed = CatalogWriter::refreshed()
         let downloaded = consumedVersion(version, digest)
@@ -245,23 +245,23 @@ module Publication {
             [registry::Bytes::canonicalUuid(job), scanned, approved, published, listed, downloaded])
     }
 
-    fn carried(digest, bytes, digest2, bytes2) = {
-        let rex = reviewerPerson()
-        let reviewer = appointed()
-        let first = carryOne(rex, "e1.r1", digest, bytes)
+    fn carried(review, digest, bytes, digest2, bytes2) = {
+        // Wren (GitHub 422) reviews in the browser [PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE-STATUS].
+        let reviewer = appointed("422")
+        let first = carryOne(review, "e1.r1", digest, bytes)
         // Even if the release branch moves after signing, the collector fetches only the exact signed commit (`commit`).
-        let second = carryOne(rex, "e1.r2", digest2, bytes2)
+        let second = carryOne(review, "e1.r2", digest2, bytes2)
         let clean = cleaned()
-        eachStep("the browser releases reach each publication step", [rex.digest != "", reviewer, first, second, clean])
+        eachStep("the browser releases reach each publication step", [reviewer, first, second, clean])
     }
 
     /// The intents a browser requested on `/packages/@atlas/net/release/` (`e1.r1` and one-tap `e1.r2`),
     /// carried by the real collector, scanner, reviewer and publisher to an `osprey-pkg` consumer.
-    export fn fromBrowser() = match frozen() {
+    export fn fromBrowser(review) = match frozen() {
         Error => false
         Success { value: first } => match frozen2() {
             Error => false
-            Success { value: second } => carried(Release::digestOf(first), Bundle::encode(first) ?: "", Release::digestOf(second), Bundle::encode(second) ?: "")
+            Success { value: second } => carried(review, Release::digestOf(first), Bundle::encode(first) ?: "", Release::digestOf(second), Bundle::encode(second) ?: "")
         }
     }
 
