@@ -233,9 +233,9 @@ _registry-migration-context:
 	@echo src/manager/ops/supabase/migrations/schema.yaml src/manager/ops/supabase/supabase-root-2021.crt \
 	  src/manager/ops/cloudbuild-migrate.yaml scripts/packages/registry-table-inventory.sql scripts/packages/check-registry-tables.rb
 
-.PHONY: _registry-migration-verify
-_registry-migration-verify:
-	@test -x "$(OSPREY)" && test -x target/osprey-pkg && test -x "$(REGISTRY_MIGRATOR)"
+.PHONY: _registry-migration-verify _registry-policy-verify _registry-live-db-verify
+_registry-migration-verify _registry-policy-verify _registry-live-db-verify:
+	@test -x "$(REGISTRY_MIGRATOR)" && { [ "$@" = _registry-policy-verify ] || { test -x "$(OSPREY)" && test -x target/osprey-pkg; }; }
 	@set -eu; pg=$$(pg_config --bindir); \
 	  if [ ! -x "$$pg/postgres" ]; then pg=$$(dirname "$$(realpath "$$(command -v postgres)")"); fi; \
 	  db=$$(mktemp -d /tmp/osprey-registry.XXXXXX); \
@@ -245,35 +245,43 @@ _registry-migration-verify:
 	  "$$pg/pg_ctl" -D "$$db/data" -l "$$db/server.log" -o "-k $$db -p $$PGPORT -c listen_addresses=''" -w start; \
 	  "$$pg/psql" -X -v ON_ERROR_STOP=1 -c 'CREATE SCHEMA registry'; \
 	  migrate() { "$(abspath $(REGISTRY_MIGRATOR))" migrate --allow-destructive --provider postgres --schema "$${2:-src/manager/ops/supabase/migrations/schema.yaml}" --output "Host=$$PGHOST;Port=$$PGPORT;Username=$$PGUSER;Database=$${1:-$$PGDATABASE}"; }; \
-	  migrate; migrate >"$$db/replay.log" || { cat "$$db/replay.log"; exit 1; }; cat "$$db/replay.log"; \
-	  grep -Fq 'No operations to apply' "$$db/replay.log"; \
-	  git show "$(REGISTRY_MIGRATION_BASE):src/manager/ops/supabase/migrations/schema.yaml" > "$$db/base.yaml"; \
-	  "$$pg/psql" -Xq -v ON_ERROR_STOP=1 -c 'CREATE DATABASE upgrade'; "$$pg/psql" -Xq -v ON_ERROR_STOP=1 -d upgrade -c 'CREATE SCHEMA registry'; \
-	  identities() { "$$pg/psql" -Xq -f src/manager/api/tests/live/session-identity.sql "$$@"; }; \
-	  migrate upgrade "$$db/base.yaml" >/dev/null; \
-	  identities -d upgrade -v seed_identity_fixture=1; \
-	  migrate upgrade >/dev/null; \
-	  identities -d upgrade; \
-	  identities -v seed_identity_fixture=1; identities; \
-	  definitions() { "$$pg/psql" -XAt -v ON_ERROR_STOP=1 -d "$$1" -f scripts/packages/registry-catalog-definitions.sql; }; \
-	  definitions "$$PGDATABASE" > "$$db/fresh.txt"; definitions upgrade > "$$db/upgraded.txt"; \
-	  diff -u --label fresh --label "upgraded from $(REGISTRY_MIGRATION_BASE)" "$$db/fresh.txt" "$$db/upgraded.txt"; \
-	  "$$pg/psql" -XAt -v ON_ERROR_STOP=1 -f scripts/packages/registry-table-inventory.sql > "$$db/tables.jsonl"; \
-	  ruby scripts/packages/check-registry-tables.rb < "$$db/tables.jsonl"; \
-	  "$$pg/psql" -Xq -f src/manager/api/tests/live/review.sql; \
-	  "$$pg/psql" -Xq -d upgrade -v commit_approved_fixture=1 -f src/manager/api/tests/live/review.sql > "$$db/race-fixture.log"; \
-	  PATH="$$pg:$$PATH" PGDATABASE=upgrade bash scripts/packages/test-publication-authority-race.sh; \
-	  $(if $(REGISTRY_COVERAGE),mkdir -p $(REGISTRY_COVERAGE);) $(OSPREY) test src/manager/api/tests/live --memory=$(API_MEMORY) $(call registry_coverage,api-tests-live)
+	  migrate; \
+	  if [ "$@" != _registry-live-db-verify ]; then \
+	    migrate >"$$db/replay.log" || { cat "$$db/replay.log"; exit 1; }; cat "$$db/replay.log"; \
+	    grep -Fq 'No operations to apply' "$$db/replay.log"; \
+	    git show "$(REGISTRY_MIGRATION_BASE):src/manager/ops/supabase/migrations/schema.yaml" > "$$db/base.yaml"; \
+	    "$$pg/psql" -Xq -v ON_ERROR_STOP=1 -c 'CREATE DATABASE upgrade'; "$$pg/psql" -Xq -v ON_ERROR_STOP=1 -d upgrade -c 'CREATE SCHEMA registry'; \
+	    identities() { "$$pg/psql" -Xq -f src/manager/api/tests/live/session-identity.sql "$$@"; }; \
+	    migrate upgrade "$$db/base.yaml" >/dev/null; \
+	    identities -d upgrade -v seed_identity_fixture=1; \
+	    migrate upgrade >/dev/null; \
+	    identities -d upgrade; \
+	    identities -v seed_identity_fixture=1; identities; \
+	    definitions() { "$$pg/psql" -XAt -v ON_ERROR_STOP=1 -d "$$1" -f scripts/packages/registry-catalog-definitions.sql; }; \
+	    definitions "$$PGDATABASE" > "$$db/fresh.txt"; definitions upgrade > "$$db/upgraded.txt"; \
+	    diff -u --label fresh --label "upgraded from $(REGISTRY_MIGRATION_BASE)" "$$db/fresh.txt" "$$db/upgraded.txt"; \
+	    "$$pg/psql" -XAt -v ON_ERROR_STOP=1 -f scripts/packages/registry-table-inventory.sql > "$$db/tables.jsonl"; \
+	    ruby scripts/packages/check-registry-tables.rb < "$$db/tables.jsonl"; \
+	    "$$pg/psql" -Xq -f src/manager/api/tests/live/review.sql; \
+	    "$$pg/psql" -Xq -d upgrade -v commit_approved_fixture=1 -f src/manager/api/tests/live/review.sql > "$$db/race-fixture.log"; \
+	    PATH="$$pg:$$PATH" PGDATABASE=upgrade bash scripts/packages/test-publication-authority-race.sh; \
+	  fi; \
+	  if [ "$@" != _registry-policy-verify ]; then \
+	    $(if $(REGISTRY_COVERAGE),mkdir -p $(REGISTRY_COVERAGE);) $(OSPREY) test src/manager/api/tests/live --memory=$(API_MEMORY) $(call registry_coverage,api-tests-live); \
+	  fi
 
-.PHONY: _registry-integration-check _registry-integration-verify
+.PHONY: _registry-integration-check _registry-integration-verify _registry-browser-verify
 # _registry-integration-check: Browse a real PostgreSQL-backed hosted API with the packaged website in Chromium.
 _registry-integration-check: _registry-website-fixture $(REGISTRY_MIGRATOR) target/osprey-pkg
-	$(MAKE) _registry-integration-verify
+	$(MAKE) _registry-browser-verify
+	REGISTRY_BROWSER_CHECK=1 $(MAKE) _registry-migration-verify
 
 # _registry-integration-verify: Exercise prebuilt Pages and migration artifacts without rebuilding them.
-_registry-integration-verify:
+_registry-integration-verify: _registry-browser-verify
+	REGISTRY_BROWSER_CHECK=1 $(MAKE) _registry-live-db-verify
+
+_registry-browser-verify:
 	node scripts/packages/test-registry-preview.cjs --built-hosted-account
-	REGISTRY_BROWSER_CHECK=1 $(MAKE) _registry-migration-verify
 
 .PHONY: _registry-infra-check
 # _registry-infra-check: Validate pinned registry infrastructure without contacting a state backend.

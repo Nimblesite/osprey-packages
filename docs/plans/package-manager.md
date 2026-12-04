@@ -230,6 +230,7 @@ Found by the owner while releasing @osprey/native. Each fix ships with a Chromiu
 - [x] CI, deployment audit and release preflight reject Osprey source references before installing the toolchain. The check identified both existing source-dependent scripts; upstream release assets and verified registry packages are required to clear it.
 - [ ] No `@osprey/*` package or `.osp`/`.ospml` file is read from a compiler release archive, brew or scoop install; packages arrive only from the registry, host binaries only from releases.
 - [ ] CI: Analysis once per revision; test jobs need Build only; Deploy reuses the PR's verified result.
+  - [x] Keep native and migration verification independent of the released editor packages and the browser WASI shim. CI builds the editor, hosted fixture and native tools as separate artifacts. The database policy job runs the complete replay, upgrade and forced-RLS checks without a browser. The hosted browser suite still gates the same release and runs with a freshly migrated PostgreSQL database.
 
 ## Publisher console `[PLAN-CONSOLE]`
 
