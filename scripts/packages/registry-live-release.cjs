@@ -136,12 +136,8 @@ async function landsOnStatus(page, website, seen) {
 
 // After the collector froze and the scanner accepted release `id` (`version`), Wren, an appointed reviewer who
 // administers nothing in @atlas/net, opens its status page, sees the exact digest and approves it.
-const checkLiveReview = (browser, port, id, version, digest) => withHostedPage(browser, async ({page, website, api}) => {
-  assert.match(port, /^[0-9]{4,5}$/);
+const checkLiveReview = (browser, port, id, version, digest) => signedIn(browser, port, 'fixture-callback-code-2', async ({page, website, seen}) => {
   assert.match(id, /^[0-9a-f-]{36}$/);
-  const seen = [];
-  await proxyApi(page, api, port, seen);
-  await signInAs(page, api, seen, 'fixture-callback-code-2');
   await page.goto(statusUrl(website, id));
   await page.getByText('Scan passed. Waiting for a release reviewer to approve it.', {exact:true}).waitFor();
   const facts = await page.locator('#release-status dl').innerText();
@@ -295,11 +291,16 @@ async function laterOneTapRelease(page, website, seen) {
     'POST /v1/releases/I/challenges 200', 'POST /v1/releases/I/authorizations 200']);
 }
 
-const checkLiveRelease = (browser, port) => withHostedPage(browser, async ({page, website, api}) => {
+// One fixture person (`code`) signed in on a page whose API requests reach the live listener on `port`.
+const signedIn = (browser, port, code, journey) => withHostedPage(browser, async ({page, website, api}) => {
   assert.match(port, /^[0-9]{4,5}$/);
   const seen = [];
   await proxyApi(page, api, port, seen);
-  await signInAs(page, api, seen, 'fixture-callback-code');
+  await signInAs(page, api, seen, code);
+  await journey({page, website, seen});
+});
+
+const checkLiveRelease = (browser, port) => signedIn(browser, port, 'fixture-callback-code', async ({page, website, seen}) => {
   await createPublisher(page, website, seen);
   await linkRepository(page, website, seen);
   await twoPersonPublishers(browser, port, page, website, seen);
