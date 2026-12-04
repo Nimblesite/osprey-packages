@@ -1,0 +1,71 @@
+namespace registry_web;
+
+/// Guest contract for "Release from GitHub Actions" in package settings [PACKAGE-HOSTED-PUBLISH-CI-GRANT]: the
+/// section shows only for a bound package, every field is checked before any request, the grant rides the passkey
+/// step as canonical JSON, and each reply maps to its words.
+module ConsoleWorkflowTests {
+    let org = "22222222-2222-4222-8222-222222222222"
+    let pkg = "33333333-3333-4333-8333-333333333333"
+    let grantId = "66666666-6666-4666-8666-666666666666"
+    let path = "/packages/@acme/net/settings/"
+    let grants = "/v1/packages/${pkg}/workflow-publishers"
+    let account = "{\"organizations\":[{\"id\":\"${org}\",\"handle\":\"acme\",\"name\":\"Acme\"}],\"packages\":[{\"id\":\"${pkg}\",\"key\":\"@acme/net\",\"organizationId\":\"${org}\",\"epoch\":1,\"nextOrdinal\":1,\"bound\":true,\"repositoryId\":\"4242\",\"branch\":\"main\",\"subdirectory\":\"\"},{\"id\":\"${grantId}\",\"key\":\"@acme/fs\",\"organizationId\":\"${org}\",\"epoch\":1,\"nextOrdinal\":1,\"bound\":false}]}"
+    let valid = ["acme/net", ".github/workflows/release.yml", "refs/tags/v*", "prod", "30"]
+    let canonical = "{\"environment\":\"prod\",\"expiresDays\":30,\"refPattern\":\"refs/tags/v*\",\"repositoryFullName\":\"acme/net\",\"repositoryId\":\"4242\",\"workflowPath\":\".github/workflows/release.yml\"}"
+    let badGrant = "invalid\nCheck the repository (owner/name), workflow path (.github/workflows/<file>.yml), ref (refs/heads/<branch> or refs/tags/<prefix>*) and days (1 to 365)."
+    let credential = "{\"id\":\"k\",\"response\":{\"signature\":\"s\"}}"
+
+    fn request(action, fields) = Console::request(action, path, account, fields)
+    fn with(i, value) = range(0, length(valid)) |> map(fn(j) => if j == i { value } else { listGet(valid, j) ?: "" }) |> toList
+    fn reply(action, code, body) = Console::reply(action, code, body, path)
+
+    fn requests() = checkAll("workflow grants: requests carry the canonical grant and refuse every malformed field", [
+            request("workflows", []) == "GET\n${grants}\n",
+            request("workflow-grant", valid) == "POST\n${grants}/challenges\n${canonical}",
+            request("workflow-granted", [canonical, credential]) == "POST\n${grants}\n{\"credential\":${credential},\"grant\":${canonical}}",
+            request("workflow-revoke", [grantId]) == "POST\n${grants}/${grantId}/revoke\n",
+            request("workflow-revoke", ["nope"]) == "invalid\nChoose a grant to revoke.",
+            request("workflow-granted", [canonical, "not json"]) == "invalid\nYour passkey returned no credential. Try again.",
+            Console::request("workflows", "/packages/@ghost/nope/settings/", account, []) == "invalid\nYou do not administer @ghost/nope.",
+            isEmpty(filterList([with(0, "net"), with(0, "a/b/c"), with(1, "release.yml"), with(2, "main"), with(4, "0"), with(4, "366"), with(4, "x")],
+                    fn(fields) => request("workflow-grant", fields) != badGrant))
+    ])
+
+    fn row(active, revoked) = "{\"id\":\"${grantId}\",\"repositoryFullName\":\"acme/net\",\"workflowPath\":\".github/workflows/release.yml\",\"refPattern\":\"refs/heads/main\",\"environment\":\"\",\"expiresAt\":\"2027-01-01T00:00:00Z\",\"revokedAt\":\"${revoked}\",\"active\":${active}}"
+
+    fn replies() = {
+        let listed = reply("workflows", 200, "{\"workflows\":[${row("true", "")},${row("false", "2026-12-04T00:00:00Z")},${row("false", "")}]}")
+        checkAll("workflow grants: replies list, sign, grant, revoke and refuse", [
+                contains(listed, "acme/net/.github/workflows/release.yml</strong> · refs/heads/main · active until 2027-01-01T00:00:00Z"),
+                contains(listed, "· revoked</p>"), contains(listed, "· expired</p>"),
+                length(split(listed, "data-console-action=\"workflow-revoke\"") ?: []) == 2,
+                contains(reply("workflows", 200, "{\"workflows\":[]}"), "No workflow can release this package yet."),
+                reply("workflow-grant", 200, "{\"publicKey\":{\"allowCredentials\":[{\"id\":\"k\"}],\"challenge\":\"c\"},\"grant\":${canonical}}") ==
+                "webauthn\nget\n{\"allowCredentials\":[{\"id\":\"k\"}],\"challenge\":\"c\"}\nworkflow-granted\n${canonical}\nThe passkey step was cancelled or failed. Try again.",
+                startsWith(reply("workflow-grant", 200, "{\"publicKey\":{\"allowCredentials\":[]}}"), "error\nEnrol a passkey first"),
+                reply("workflow-granted", 201, "{}") == "ok\nWorkflow granted. It can release this package from the named ref.\n${path}\n",
+                reply("workflow-revoke", 200, "{}") == "ok\nWorkflow grant revoked.\n${path}\n",
+                reply("workflow-grant", 400, "") == "error\n" + drop(badGrant, 8),
+                startsWith(reply("workflow-granted", 403, ""), "error\nOnly the package administrator"),
+                reply("workflows", 401, "") == "error\nYour session has ended. Sign in again.",
+                reply("workflows", 200, "not json") == "error\nThe registry is unavailable. Try again shortly.",
+                reply("workflow-grant", 200, "not json") == "error\nThe registry is unavailable. Try again shortly.",
+                reply("workflows", 503, "") == "error\nThe registry is unavailable. Try again shortly."
+        ])
+    }
+
+    fn section() = {
+        let bound = Console::reply("account", 200, account, path)
+        let unbound = Console::reply("account", 200, account, "/packages/@acme/fs/settings/")
+        checkAll("workflow grants: only a bound package offers them, with its release branch as the default ref", [
+                contains(bound, "<h2>Release from GitHub Actions</h2>"), contains(bound, "value=\"refs/heads/main\""),
+                contains(bound, "data-console-load=\"workflows\""), !contains(unbound, "Release from GitHub Actions")
+        ])
+    }
+
+    export fn run() = {
+        test("console: workflow grant requests", requests)
+        test("console: workflow grant replies", replies)
+        test("console: workflow grant section", section)
+    }
+}
