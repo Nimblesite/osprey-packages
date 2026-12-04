@@ -223,11 +223,16 @@ module Publish {
                         Reports::field("intent", intentId)
     ]))))
 
-    fn ciIntentReply(origin, key, epoch, ordinal, reply) = replied(reply, 201, fn(value) => {
+    fn ciIntentReply(origin, key, reply) = replied(reply, 201, fn(value) => {
+            let payload = JsonRead::field(value, "payload")
             let intentId = JsonRead::textOf(value, "intent")
             let grantId = JsonRead::textOf(value, "grantId")
             let paeBase64 = JsonRead::textOf(value, "paeBase64")
-            if Bytes::canonicalUuid(intentId) && Bytes::canonicalUuid(grantId) && paeBase64 != "" {
+            let epoch = JsonRead::number(JsonRead::field(payload, "epoch"))
+            let ordinal = JsonRead::number(JsonRead::field(payload, "ordinal"))
+            if Bytes::canonicalUuid(intentId) && Bytes::canonicalUuid(grantId) && paeBase64 != ""
+            && JsonRead::textOf(payload, "intent") == intentId && JsonRead::textOf(payload, "package") == Names::display(key)
+            && epoch > 0 && ordinal > 0 {
                 ciAuthorize(origin, key, epoch, ordinal, intentId, grantId, paeBase64)
             } else { Reports::failure(["${replyCode} ${reply.status}"]) }
     })
@@ -235,7 +240,7 @@ module Publish {
     fn runCiKey(cmd, origin, key) = withVersion(cmd, origin, key, fn(epoch, ordinal) =>
         Reports::checked(fetchOidcToken(origin), fn(jwt) =>
             Reports::checked(perform Host::Auth.post(origin, "/v1/ci/packages/${Names::display(key)}/intents", versionBody(epoch, ordinal, []), jsonHeaders(jwt)),
-                fn(reply) => ciIntentReply(origin, key, epoch, ordinal, reply))))
+                fn(reply) => ciIntentReply(origin, key, reply))))
 
     fn ciOrigin(cmd: CommandLine) = if cmd.registry != "" { cmd.registry } else { Fetch::defaultRegistry }
 
