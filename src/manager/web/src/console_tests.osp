@@ -200,12 +200,55 @@ module ConsoleTests {
                     "webauthn\nget\n{\"allowCredentials\":[{\"id\":\"k\",\"type\":\"public-key\"}],\"challenge\":\"abc\"}\nauthorize\n${intent}\nThe passkey step was cancelled or failed. Try again."),
                 replyEq("enrol", 200, "{\"publicKey\":${options}}", signPath, "webauthn\ncreate\n${options}\nenrolled\n${intent}\nThe passkey step was cancelled or failed. Try again."),
                 startsWith(enrolled, "ok\nPasskey enrolled. Confirm the release with it.\n\n"), contains(enrolled, "<form data-console-auto class=\"console-form\" data-console-action=\"sign\""),
-                replyEq("authorize", 200, "{\"id\":\"${intent}\"}", signPath, "ok\nRelease signed. The registry now fetches, scans and reviews it.\n/packages/@acme/net/\n"),
+                replyEq("authorize", 200, "{\"id\":\"${intent}\"}", signPath, "ok\nRelease signed. The registry now fetches, scans and reviews it.\n${statusPath}\n"),
                 replyEq("authorize", 403, "{\"code\":\"publication.signature-refused\"}", signPath, "error\nThe registry refused this passkey. Use the passkey you enrolled, and try again."),
                 replyEq("enrolled", 400, "", signPath, "error\nYour passkey could not be enrolled. Try again."),
                 replyEq("authorize", 400, "", signPath, "error\nYour passkey could not sign this release. Try again."),
                 replyEq("sign", 403, "", signPath, publishRequired),
                 standardRefusals("sign", signPath)
+        ])
+    }
+
+    let statusPath = releasePath + "?release=" + intent
+    let badDigest = "Reload the release status, then approve the digest it shows."
+    let reviewed = "sha256:abababababababababababababababababababababababababababababababab"
+    fn receipt(status, canApprove, messages) = "{\"canApprove\":${canApprove},\"digest\":\"${reviewed}\",\"epoch\":2,\"messages\":${messages},\"ordinal\":7,\"status\":\"${status}\",\"submissionId\":\"${intent}\"}"
+    fn status(body) = Console::reply("receipt", 200, body, statusPath)
+
+    /// [PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE-STATUS]: after signing, the release page follows that release through
+    /// fetch, scan, review and publication, and an appointed reviewer approves the exact digest on screen.
+    fn releaseStatus() = {
+        let page = Console::reply("account", 200, account, statusPath)
+        let fetching = Console::reply("receipt", 404, "{\"code\":\"publication.unknown-submission\"}", statusPath)
+        let scanning = status(receipt("pending-scan", "false", "[]"))
+        let waiting = status(receipt("awaiting-admin", "false", "[]"))
+        let approvable = status(receipt("awaiting-admin", "true", "[]"))
+        let approved = status(receipt("approved", "false", "[]"))
+        let rejected = status(receipt("rejected", "false", "[\"Spawns <a shell>\",\"Reads ~/.ssh\"]"))
+        let done = Console::reply("approve", 204, "", statusPath)
+        checkAll("console: the signed release's status and its reviewer approval", [
+                contains(page, "<div id=\"release-status\"><div data-console-load=\"receipt\" data-console-target=\"release-status\"><input type=\"hidden\" name=\"release\" value=\"${intent}\">"),
+                contains(page, "<h2>Release status</h2>"), contains(page, "Request release"),
+                hasAll(Console::reply("account", 200, "{\"organizations\":[],\"packages\":[]}", statusPath), ["<h2>Release status</h2>", "You do not administer @acme/net."]),
+                isEmpty(filterList([releasePath, releasePath + "?release=nope"], fn(p) => contains(Console::reply("account", 200, account, p), "release-status"))),
+                request("receipt", statusPath, [intent]) == "GET\n/v1/publications/${intent}\n",
+                invalid("receipt", statusPath, ["nope"], "This release link is not valid. Open the release from your packages."),
+                request("approve", statusPath, [intent, reviewed]) == "POST\n/v1/reviews/${intent}/${reviewed}/approve\n",
+                invalid("approve", statusPath, [intent, "sha256:zz"], badDigest), invalid("approve", statusPath, ["nope", reviewed], badDigest),
+                fetching == "ok\n\n\n<p role=\"status\">Signed. The registry is fetching this commit from GitHub. Reload in a minute to follow it.</p>",
+                hasAll(scanning, ["ok\n\n\n", "<dt>Version</dt><dd>e2.r7</dd>", "<dt>Digest</dt><dd><code>${reviewed}</code></dd>", "Fetched and frozen. The security scan is running."]),
+                hasAll(waiting, ["Scan passed. Waiting for a release reviewer to approve it."]), !contains(waiting, "<form"),
+                hasAll(approvable, ["Scan passed. Waiting for a release reviewer to approve it.",
+                        "<form class=\"console-form\" data-console-action=\"approve\" data-console-target=\"release-status\">",
+                        "<input type=\"hidden\" name=\"release\" value=\"${intent}\"><input type=\"hidden\" name=\"digest\" value=\"${reviewed}\">", "Approve e2.r7"]),
+                hasAll(approved, ["Approved. The registry publishes it shortly, then it appears on <a href=\"/packages/@acme/net/\">its package page</a>."]), !contains(approved, "<form"),
+                hasAll(rejected, ["The security scan rejected this release.", "<li>Spawns &lt;a shell&gt;</li><li>Reads ~/.ssh</li>"]), !contains(rejected, "<form"),
+                status("{\"status\":\"approved\"}") == unavailable,
+                status("{\"digest\":\"${reviewed}\",\"epoch\":2,\"ordinal\":7,\"status\":\"lost\"}") == unavailable,
+                done == "ok\n\n\n<p role=\"status\">Approved. The registry publishes it shortly, then it appears on <a href=\"/packages/@acme/net/\">its package page</a>.</p>",
+                Console::reply("approve", 403, "", statusPath) + Console::reply("approve", 400, "", statusPath) == "error\nOnly an appointed release reviewer can approve, and only once the scan accepts the release."
+                + "error\n" + badDigest,
+                standardRefusals("receipt", statusPath), standardRefusals("approve", statusPath)
         ])
     }
 
@@ -392,6 +435,7 @@ module ConsoleTests {
             { name: "sign-in passkey", check: signInPasskey },
             { name: "signing requests", check: signRequests },
             { name: "signing replies", check: signReplies },
+            { name: "release status", check: releaseStatus },
             { name: "requests", check: requests },
             { name: "malformed requests", check: malformed },
             { name: "replies", check: replies },
