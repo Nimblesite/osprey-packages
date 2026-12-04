@@ -348,8 +348,9 @@ _registry-website _registry-website-fixture _registry-website-release: $(TOOLCHA
 	@set -eu; out=$$(mktemp -d target/registry-site-build/pages.XXXXXX); \
 	  trap 'rm -rf "$$out"' EXIT; \
 	  render() { printf '%s\n' "$$1" | wasmtime target/registry-site-build/site.wasm; }; \
-	  for page in guide publishing; do \
-	    mkdir "$$out/$$page"; render "$$page" > "$$out/$$page/index.html"; \
+	  mkdir "$$out/docs"; render docs > "$$out/docs/index.html"; \
+	  for page in packages publishing package-manager; do \
+	    mkdir "$$out/docs/$$page"; render "docs-$$page" > "$$out/docs/$$page/index.html"; \
 	  done; \
 	  mkdir "$$out/release"; origin="$${REGISTRY_API_ORIGIN:-}"; content="$${REGISTRY_CONTENT_ORIGIN:-}"; \
 	  if [ "$@" = _registry-website-release ] && { [ -z "$$origin" ] || [ -z "$$content" ]; }; then echo "Set REGISTRY_API_ORIGIN and REGISTRY_CONTENT_ORIGIN." >&2; exit 1; fi; \

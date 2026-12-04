@@ -134,7 +134,7 @@ async function checkLocalLicense(browser) {
 async function checkCoverGeometry(browser) {
   const base = 'http://127.0.0.1:4187';
   const paths = ['/', '/publishers/', '/publishers/osprey-repository/', '/tags/',
-    '/tags/python-flavor/', '/packages/@osprey/flash-attn/', '/packages/mine/', '/guide/', '/publishing/'];
+    '/tags/python-flavor/', '/packages/@osprey/flash-attn/', '/packages/mine/', '/docs/', '/docs/packages/', '/docs/publishing/', '/docs/package-manager/'];
   for (const width of [320, 390, 768, 1440, 1600]) {
     const page = await browser.newPage({viewport:{width, height:900}});
     let origin;
@@ -247,7 +247,7 @@ async function checkMobileMenu(browser) {
       const cover = await box('.prose-intro');
       await page.evaluate(() => scrollTo(0, 600));
       assert.deepEqual(await box('.prose-bar'), header, 'Header stays anchored while scrolling');
-      for (const path of ['/packages/mine/', '/guide/', '/publishing/', '/tags/', '/publishers/', '/packages/@osprey/express/e1.r1/docs/api/index.html']) {
+      for (const path of ['/packages/mine/', '/docs/packages/', '/docs/publishing/', '/tags/', '/publishers/', '/packages/@osprey/express/e1.r1/docs/api/index.html']) {
         await page.goto(new URL(path, page.url()).href);
         assert.deepEqual(await box('.prose-bar'), header, path);
         assert.equal((await box('main')).x, cover.x, path);
