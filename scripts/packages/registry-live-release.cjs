@@ -115,11 +115,45 @@ async function releaseLatest(page, website, seen) {
 // No passkey is enrolled yet: Request release reached the challenge; one tap enrols a passkey and signing follows on its own.
 async function signRelease(page, website, seen) {
   await submit(page, 'enrol', 'Enrol a passkey');
-  await page.waitForURL(website + '/packages/@atlas/net/');
+  await landsOnStatus(page, website, seen);
   assert.deepEqual(statusOf(seen, /\/(enrollment-challenges|enrollments|challenges|authorizations) \d+$/).map(line => line.replace(/[0-9a-f-]{36}/, 'I')), [
     'POST /v1/releases/I/challenges 200', 'POST /v1/auth/webauthn/enrollment-challenges 200', 'POST /v1/auth/webauthn/enrollments 200',
     'POST /v1/releases/I/challenges 200', 'POST /v1/releases/I/authorizations 200']);
 }
+
+// [PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE-STATUS]: signing lands on the release page following that release, never on
+// the public package page that has nothing published yet; the collector has not fetched it, so it says so.
+const statusUrl = (website, id) => `${website}/packages/@atlas/net/release/?release=${id}`;
+async function landsOnStatus(page, website, seen) {
+  await page.waitForURL(/\/packages\/@atlas\/net\/release\/\?release=[0-9a-f-]{36}$/);
+  const id = new URL(page.url()).searchParams.get('release');
+  assert.equal(page.url(), statusUrl(website, id));
+  await page.getByText('Signed. The registry is fetching this commit from GitHub. Reload in a minute to follow it.', {exact:true}).waitFor();
+  for (const [role, name] of [['heading', 'Release status'], ['button', 'Request release']]) await page.getByRole(role, {name, exact:true}).waitFor();
+  assert.equal(await page.getByText('Package not found').count(), 0);
+  assert.ok(seen.includes(`GET /v1/publications/${id} 404`), seen.join(', '));
+}
+
+// After the collector froze and the scanner accepted release `id` (`version`), Wren, an appointed reviewer who
+// administers nothing in @atlas/net, opens its status page, sees the exact digest and approves it.
+const checkLiveReview = (browser, port, id, version, digest) => signedIn(browser, port, 'fixture-callback-code-2', async ({page, website, seen}) => {
+  assert.match(id, /^[0-9a-f-]{36}$/);
+  await page.goto(statusUrl(website, id));
+  await page.getByText('Scan passed. Waiting for a release reviewer to approve it.', {exact:true}).waitFor()
+    .catch(async error => { throw new Error(`${error.message}\npage: ${await page.locator('main').innerText()}\nAPI: ${seen.join(', ')}`); });
+  const facts = await page.locator('#release-status dl').innerText();
+  assert.match(facts, new RegExp(`Version\\s+${version}\\s+Digest\\s+${digest}`));
+  await submit(page, 'approve', 'Approve ' + version);
+  // Approved, then still approved from the server after a reload: no Approve control either time.
+  for (const reload of [false, true]) {
+    if (reload) await page.reload();
+    await page.getByText('Approved. The registry publishes it shortly, then it appears on its package page.', {exact:true}).waitFor();
+    assert.equal(await page.getByRole('link', {name:'its package page', exact:true}).getAttribute('href'), '/packages/@atlas/net/');
+    assert.equal(await page.getByRole('button', {name:'Approve ' + version}).count(), 0);
+  }
+  assert.deepEqual(statusOf(seen, /(publications|reviews)\//).map(line => line.replace(id, 'I').replace(digest, 'D')),
+    ['GET /v1/publications/I 200', 'POST /v1/reviews/I/D/approve 204', 'GET /v1/publications/I 200']);
+});
 
 async function signInAs(page, api, seen, code) {
   for (const [hop, query] of [['start', ''], ['callback', '?code=' + code]]) {
@@ -252,17 +286,22 @@ async function laterOneTapRelease(page, website, seen) {
   await page.getByText('Version e1.r2', {exact:true}).waitFor();
   const before = seen.length;
   await submit(page, 'release', 'Request release');
-  await page.waitForURL(website + '/packages/@atlas/net/');
+  await landsOnStatus(page, website, seen);
   assert.equal(statusOf(seen.slice(before), /^POST \/v1\/packages\/[^/]+\/releases 201$/).length, 1, seen.slice(before).join(', '));
   assert.deepEqual(statusOf(seen.slice(before), /\/(enrollment-challenges|enrollments|challenges|authorizations) \d+$/).map(line => line.replace(/[0-9a-f-]{36}/, 'I')), [
     'POST /v1/releases/I/challenges 200', 'POST /v1/releases/I/authorizations 200']);
 }
 
-const checkLiveRelease = (browser, port) => withHostedPage(browser, async ({page, website, api}) => {
+// One fixture person (`code`) signed in on a page whose API requests reach the live listener on `port`.
+const signedIn = (browser, port, code, journey) => withHostedPage(browser, async ({page, website, api}) => {
   assert.match(port, /^[0-9]{4,5}$/);
   const seen = [];
   await proxyApi(page, api, port, seen);
-  await signInAs(page, api, seen, 'fixture-callback-code');
+  await signInAs(page, api, seen, code);
+  await journey({page, website, seen});
+});
+
+const checkLiveRelease = (browser, port) => signedIn(browser, port, 'fixture-callback-code', async ({page, website, seen}) => {
   await createPublisher(page, website, seen);
   await linkRepository(page, website, seen);
   await twoPersonPublishers(browser, port, page, website, seen);
@@ -273,4 +312,4 @@ const checkLiveRelease = (browser, port) => withHostedPage(browser, async ({page
   console.error('live release: ' + statusOf(seen, /releases 201$/)[0]);
 });
 
-module.exports = { checkLiveRelease };
+module.exports = { checkLiveRelease, checkLiveReview };

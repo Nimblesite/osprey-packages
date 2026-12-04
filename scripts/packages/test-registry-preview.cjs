@@ -193,6 +193,7 @@ async function checkMobileMenu(browser) {
 (async () => {
   const browser = await playwright[process.env.REGISTRY_BROWSER ?? 'chromium'].launch();
   try {
+    if (process.argv[2] === '--live-review') return await require('./registry-live-release.cjs').checkLiveReview(browser, ...process.argv.slice(3, 7));
     if (process.argv[2] === '--live-release') return await require('./registry-live-release.cjs').checkLiveRelease(browser, process.argv[3]);
     if (process.argv[2] === '--database-catalog') return await checkHostedAccount(browser, process.argv[3]);
     if (process.argv.includes('--built-hosted-account')) return await checkHostedAccount(browser);
