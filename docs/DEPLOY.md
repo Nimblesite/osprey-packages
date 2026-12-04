@@ -91,6 +91,46 @@ jobs:
 
 The action records the version and receipt in the run summary. For `@osprey`, a second seated publisher follows the cosign link and signs with their passkey. Once the registry has collected the source and completed the configured review checks, an appointed reviewer approves the exact version from the receipt. Confirm publication with a fresh client fetch.
 
+`Nimblesite/perception` can use the same workflow path and the `registry-release` environment, which admits only `main`. Use a separate signed registry grant for `@osprey/osc` and `@osprey/synth`, both with repository ID `1474208454` and ref `refs/heads/main`. The following caller publishes one package per dispatch. Use the full commit of the published package-manager release for the action pin.
+
+```yaml
+name: Publish Perception package to Osprey Packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      package:
+        description: Package to publish
+        type: choice
+        required: true
+        options: [osc, synth]
+
+permissions: {}
+
+concurrency:
+  group: registry-release-perception-${{ inputs.package }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main' && github.repository_id == '1474208454' && (inputs.package == 'osc' || inputs.package == 'synth')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: registry-release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: Nimblesite/osprey-packages/.github/actions/release@PUBLISHED_ACTION_COMMIT_SHA
+        with:
+          project: src/${{ inputs.package }}
+```
+
+For the 30 packages bound to `Nimblesite/osprey`, use the same caller with repository ID `1000493053`, concurrency group `registry-release-core-${{ inputs.package }}`, and the `registry-release` environment restricted to `main`. Set the choice options to the folder basenames in the core inventory in the [package-manager plan](plans/package-manager.md). Replace the two Perception input comparisons with the core folder allowlist before invoking the action, and set `project` to `src/osprey/packages/${{ inputs.package }}`. Each package needs its own grant signed for `.github/workflows/registry-release.yml`, `refs/heads/main`, and `registry-release`.
+
 ## 6. Check
 
 - [ ] `curl https://packages-api.ospreylang.dev/v1/packages` lists `@osprey/<name>`.
