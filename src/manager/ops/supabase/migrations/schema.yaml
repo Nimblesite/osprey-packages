@@ -1921,7 +1921,9 @@ functions:
       EXCEPTION WHEN unique_violation THEN RETURN NULL;
       END
 
-  # A signed-in publisher names a commit of the package's bound repository for one version; NULL when unbound, quarantined or taken.
+  # A signed-in publisher names a commit of the package's bound repository for one version, taking the next free
+  # ordinal of that epoch when the one asked for is already reserved, or getting back the live intent that already
+  # names that commit; NULL when unbound, quarantined or not allowed to release.
   - schema: registry
     name: request_release
     arguments: [{name: pkg, type: uuid}, {name: sha, type: text}, {name: release_epoch, type: bigint}, {name: release_ordinal, type: bigint}]
@@ -1930,10 +1932,15 @@ functions:
     volatility: volatile
     executeRoles: [registry_session_runtime]
     body: >-
-      DECLARE me uuid := registry.review_session_principal(); made uuid;
+      DECLARE me uuid := registry.review_session_principal(); made uuid; free bigint;
       BEGIN
         IF me IS NULL THEN RETURN NULL; END IF;
         PERFORM pg_advisory_xact_lock(hashtextextended(pkg::text,0)) WHERE registry.can_submit_version(me,pkg);
+        SELECT i.id INTO made FROM registry.release_intents i JOIN registry.package_repositories r ON r.package_id=i.package_id AND r.repository_id=i.repository_id
+        WHERE i.package_id=pkg AND i.commit_sha=sha AND i.invalidated_at IS NULL AND registry.can_submit_version(me,pkg) AND (r.quarantine_until IS NULL OR r.quarantine_until<=statement_timestamp());
+        IF made IS NOT NULL THEN RETURN made; END IF;
+        SELECT COALESCE(max(i.ordinal),0)+1 INTO free FROM registry.release_intents i WHERE i.package_id=pkg AND i.epoch=release_epoch;
+        release_ordinal := GREATEST(release_ordinal,free);
         INSERT INTO registry.release_intents(id,package_id,publisher_id,repository_id,commit_sha,epoch,ordinal,requested_at)
         SELECT gen_random_uuid(),r.package_id,me,r.repository_id,sha,release_epoch,release_ordinal,statement_timestamp()
         FROM registry.package_repositories r WHERE r.package_id=pkg AND (r.quarantine_until IS NULL OR r.quarantine_until<=statement_timestamp()) RETURNING id INTO made;

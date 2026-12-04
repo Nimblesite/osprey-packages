@@ -248,6 +248,28 @@ DO $$ BEGIN
     RAISE EXCEPTION 'valid publisher could not reserve the version after denied attempts';
   END IF;
 END $$;
+-- A version someone already reserved never dead-ends the publisher: the registry takes the next free ordinal
+-- of the same epoch, under the package lock. A higher free ordinal is kept as asked; asking again for a commit
+-- already reserved hands back that same intent.
+DO $$
+DECLARE taken uuid; ahead uuid; fresh uuid; breaking uuid; again uuid;
+  top bigint := (SELECT max(ordinal) FROM registry.release_intents WHERE package_id=md5('pkg')::uuid AND epoch=1);
+BEGIN
+  taken := registry.request_release(md5('pkg')::uuid,repeat('1',40),1,1);
+  ahead := registry.request_release(md5('pkg')::uuid,repeat('2',40),1,top+5);
+  fresh := registry.request_release(md5('pkg')::uuid,repeat('3',40),1,2);
+  breaking := registry.request_release(md5('pkg')::uuid,repeat('4',40),2,1);
+  again := registry.request_release(md5('pkg')::uuid,repeat('5',40),2,1);
+  IF top IS NULL OR taken IS NULL OR (SELECT ordinal FROM registry.release_intents WHERE id=taken) IS DISTINCT FROM top+1
+    OR (SELECT ordinal FROM registry.release_intents WHERE id=ahead) IS DISTINCT FROM top+5
+    OR (SELECT ordinal FROM registry.release_intents WHERE id=fresh) IS DISTINCT FROM top+6
+    OR (SELECT epoch||'.'||ordinal FROM registry.release_intents WHERE id=breaking) IS DISTINCT FROM '2.1'
+    OR (SELECT epoch||'.'||ordinal FROM registry.release_intents WHERE id=again) IS DISTINCT FROM '2.2'
+    OR (SELECT commit_sha FROM registry.release_intents WHERE id=taken) IS DISTINCT FROM repeat('1',40)
+    OR registry.request_release(md5('pkg')::uuid,repeat('1',40),1,7) IS DISTINCT FROM taken
+    OR (SELECT count(*) FROM registry.release_intents WHERE commit_sha=repeat('1',40)) <> 1
+    THEN RAISE EXCEPTION 'a taken version dead-ended the release instead of taking the next free ordinal'; END IF;
+END $$;
 -- Existing bindings have no account until their original administrator confirms the exact tuple.
 RESET SESSION AUTHORIZATION;
 UPDATE registry.release_intents SET authorized_at=now(),credential_id=md5('alice-key')::uuid,authenticator_data=repeat('A',50),client_data_json=repeat('A',20),signature=repeat('A',8) WHERE ordinal=4;
