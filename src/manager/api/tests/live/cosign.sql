@@ -28,6 +28,31 @@ BEGIN
   END LOOP;
 END $$;
 GRANT SELECT ON cosign_case TO registry_session_runtime, registry_publication_collector;
+-- Without a roster seat, a publisher of the package still cannot be the second principal.
+SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
+DO $$ BEGIN
+  IF registry.cosign_eligible(md5('alice')::uuid,(SELECT intent FROM cosign_case WHERE handle='osprey'))
+    THEN RAISE EXCEPTION 'a publisher without a roster seat may cosign'; END IF;
+END $$;
+RESET SESSION AUTHORIZATION;
+DO $$ BEGIN
+  IF registry.appoint_publication_principal('osprey',1,'issuer','123') IS DISTINCT FROM md5('alice')::uuid
+    OR registry.appoint_publication_principal('osprey',1,'issuer','123') IS DISTINCT FROM md5('alice')::uuid
+    OR registry.appoint_publication_principal('osprey',2,'issuer','999') IS NOT NULL
+    OR registry.appoint_publication_principal('nobody-org',1,'issuer','123') IS NOT NULL
+    THEN RAISE EXCEPTION 'incorrect roster appointment'; END IF;
+  BEGIN
+    PERFORM registry.appoint_publication_principal('osprey',4,'issuer','123');
+    RAISE EXCEPTION 'a fourth roster slot was accepted';
+  EXCEPTION WHEN check_violation THEN NULL; END;
+  BEGIN
+    PERFORM registry.appoint_publication_principal('osprey',2,'issuer','123');
+    RAISE EXCEPTION 'one person took two roster slots';
+  EXCEPTION WHEN unique_violation THEN NULL; END;
+  IF (SELECT count(*) FROM registry.publication_roster) <> 1 THEN RAISE EXCEPTION 'roster holds more than the one seat'; END IF;
+END $$;
+SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
+SELECT pg_temp.require_denied($q$INSERT INTO registry.publication_roster SELECT id,2,md5('bob')::uuid,now() FROM registry.organizations WHERE handle='osprey'$q$);
 SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
 DO $$ BEGIN
   IF registry.pending_release_intent()::jsonb->>'id' IS DISTINCT FROM (SELECT intent::text FROM cosign_case WHERE handle='cosign-team')
@@ -82,7 +107,16 @@ BEGIN
     OR pending->'cosign'->>'signed' IS DISTINCT FROM '{"intent":"cosign"}' OR pending->'cosign'->>'publicKey' = ''
     THEN RAISE EXCEPTION 'collector did not receive the cosigned @osprey intent with its evidence: %',pending; END IF;
 END $$;
--- Revoking the cosigner's key withdraws the second principal.
+-- Unseating the cosigner, or revoking their key, withdraws the second principal.
+SAVEPOINT unseat;
+RESET SESSION AUTHORIZATION;
+SELECT registry.remove_publication_principal('osprey',1);
+SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
+DO $$ BEGIN
+  IF registry.pending_release_intent()::jsonb->>'id' IS NOT DISTINCT FROM (SELECT intent::text FROM cosign_case WHERE handle='osprey')
+    THEN RAISE EXCEPTION 'an unseated cosigner still satisfied the threshold'; END IF;
+END $$;
+ROLLBACK TO unseat;
 RESET SESSION AUTHORIZATION;
 UPDATE registry.publisher_credentials SET revoked_at=now() WHERE id=md5('alice-key')::uuid;
 SET LOCAL SESSION AUTHORIZATION registry_publication_collector;

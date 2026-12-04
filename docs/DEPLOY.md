@@ -45,6 +45,9 @@ Do this before the site is announced: a handle goes to the first account that as
 - [ ] ✅ Make the user a release reviewer. Owning a package grants no review authority; only the database owner appoints one, from a clean `main`, after the user's first sign-in:
   - `REVIEWER_GITHUB_ID=$(gh api users/<login> --jq .id) make deploy STEP=reviewer`
 
+- [ ] ✅ Seat @osprey's publication principals for GitHub Actions releases [PACKAGE-HOSTED-PUBLISH-CI-COSIGN]. An @osprey workflow release waits for a passkey cosignature from a seated publisher; there are three seats, and only the database owner fills them, from a clean `main`:
+  - `ROSTER_GITHUB_ID=$(gh api users/<login> --jq .id) ROSTER_SLOT=1 make deploy STEP=roster`
+
 ## 5. Release
 
 - [ ] ✅ On `/packages/@osprey/<name>/release/`, name a commit, tag or branch, check the exact commit shown, and sign with the passkey. The registry fetches, freezes and scans that commit.

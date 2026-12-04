@@ -610,6 +610,28 @@ tables:
           withCheck: "current_setting('session_authorization') = 'registry_session_runtime' AND workflow_grant_id = registry.context_uuid('registry.workflow_grant') AND authorized_at = statement_timestamp() AND invalidated_at IS NULL AND sigstore_bundle IS NOT NULL AND credential_id IS NULL AND registry.can_submit_version(publisher_id, package_id)"
         - { name: collector_intents, permissive: true, operations: [Select], roles: [registry_publication_collector], using: "current_setting('session_authorization') = 'registry_publication_collector'" }
 
+  # [PACKAGE-HOSTED-PUBLISH-CI-COSIGN] The reserved organization's publication principals: at most three slots,
+  # appointed only by the database owner. Only a roster member may give an @osprey workflow intent its second principal.
+  - name: publication_roster
+    schema: registry
+    columns:
+      - { name: organization_id, type: Uuid, isNullable: false }
+      - { name: slot, type: SmallInt, isNullable: false, checkConstraint: "slot BETWEEN 1 AND 3" }
+      - { name: principal_id, type: Uuid, isNullable: false }
+      - { name: appointed_at, type: DateTimeOffset, isNullable: false }
+    primaryKey: { columns: [organization_id, slot] }
+    uniqueConstraints:
+      - { name: uq_publication_roster_principal, columns: [organization_id, principal_id] }
+    foreignKeys:
+      - { columns: [organization_id], referencedSchema: registry, referencedTable: organizations, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
+      - { columns: [principal_id], referencedSchema: registry, referencedTable: principals, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
+    rowLevelSecurity:
+      enabled: true
+      forced: true
+      policies:
+        - { name: own_roster_seat, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND principal_id = registry.review_session_principal()" }
+        - { name: collector_reads_roster, permissive: true, operations: [Select], roles: [registry_publication_collector], using: "current_setting('session_authorization') = 'registry_publication_collector'" }
+
   # [PACKAGE-HOSTED-PUBLISH-CI-COSIGN] The second principal of an @osprey workflow intent: a different, enrolled
   # human publisher's passkey assertion over the same intent, kept as evidence the collector re-verifies.
   - name: intent_cosignatures
@@ -1342,6 +1364,7 @@ grants:
   - { schema: registry, target: Table, objectName: release_intents, privileges: [SELECT], roles: [registry_publication_collector] }
   - { schema: registry, target: Table, objectName: intent_cosignatures, privileges: [SELECT, INSERT], roles: [registry_session_runtime] }
   - { schema: registry, target: Table, objectName: intent_cosignatures, privileges: [SELECT], roles: [registry_publication_collector] }
+  - { schema: registry, target: Table, objectName: publication_roster, privileges: [SELECT], roles: [registry_session_runtime, registry_publication_collector] }
   - { schema: registry, target: Table, objectName: browser_sessions, privileges: [INSERT], roles: [registry_session_issuer] }
   - { schema: registry, target: Table, objectName: browser_sessions, privileges: [UPDATE], roles: [registry_session_revoker] }
   - { schema: registry, target: Table, objectName: browser_sessions, privileges: [SELECT, UPDATE], roles: [registry_session_runtime] }
@@ -1583,6 +1606,30 @@ functions:
       enrolled AS (INSERT INTO registry.release_reviewers(principal_id) SELECT id FROM candidate
       ON CONFLICT(principal_id) DO NOTHING)
       SELECT id FROM candidate
+
+  # [PACKAGE-HOSTED-PUBLISH-CI-COSIGN] The owner seats a signed-in GitHub account in one of an organization's three
+  # publication roster slots, replacing its previous holder; NULL when the account or organization is unknown.
+  - schema: registry
+    name: appoint_publication_principal
+    arguments: [{ name: org_handle, type: text }, { name: seat, type: integer }, { name: verified_issuer, type: text }, { name: github_account, type: text }]
+    returns: uuid
+    volatility: volatile
+    executeRoles: []
+    body: >-
+      INSERT INTO registry.publication_roster(organization_id,slot,principal_id,appointed_at)
+      SELECT o.id,seat,registry.release_reviewer_candidate(verified_issuer,github_account),statement_timestamp()
+      FROM registry.organizations o WHERE o.handle=org_handle AND o.state='active'
+      AND registry.release_reviewer_candidate(verified_issuer,github_account) IS NOT NULL
+      ON CONFLICT (organization_id,slot) DO UPDATE SET principal_id=EXCLUDED.principal_id, appointed_at=EXCLUDED.appointed_at
+      RETURNING principal_id
+
+  - schema: registry
+    name: remove_publication_principal
+    arguments: [{ name: org_handle, type: text }, { name: seat, type: integer }]
+    returns: void
+    volatility: volatile
+    executeRoles: []
+    body: DELETE FROM registry.publication_roster r USING registry.organizations o WHERE o.id=r.organization_id AND o.handle=org_handle AND r.slot=seat
 
   - schema: registry
     name: remove_release_reviewer
@@ -2004,7 +2051,8 @@ functions:
       LEFT JOIN registry.publisher_credentials ck ON ck.id=cs.credential_id AND ck.principal_id=cs.principal_id AND ck.revoked_at IS NULL
       JOIN registry.packages p ON p.id=i.package_id JOIN registry.organizations o ON o.id=p.organization_id
       WHERE i.authorized_at IS NOT NULL AND i.invalidated_at IS NULL
-      AND (i.workflow_grant_id IS NULL OR o.handle<>'osprey' OR (cw.id IS NOT NULL AND ck.id IS NOT NULL AND registry.can_submit_version(cs.principal_id,i.package_id)))
+      AND (i.workflow_grant_id IS NULL OR o.handle<>'osprey' OR (cw.id IS NOT NULL AND ck.id IS NOT NULL AND registry.can_submit_version(cs.principal_id,i.package_id)
+      AND EXISTS (SELECT FROM registry.publication_roster seat WHERE seat.organization_id=o.id AND seat.principal_id=cs.principal_id)))
       AND ((i.workflow_grant_id IS NULL AND w.id IS NOT NULL AND k.id IS NOT NULL) OR (i.workflow_grant_id IS NOT NULL AND wp.id IS NOT NULL AND i.sigstore_bundle IS NOT NULL))
       AND (r.quarantine_until IS NULL OR r.quarantine_until<=statement_timestamp()) AND registry.can_submit_version(i.publisher_id,i.package_id) AND NOT registry.intent_is_frozen(i.id,i.publisher_id)
       AND NOT EXISTS (SELECT 1 FROM registry.collection_rejections rejected WHERE rejected.intent_id = i.id)
@@ -2366,7 +2414,8 @@ functions:
       SELECT c.public_key FROM registry.publisher_credentials c WHERE c.credential_id=credential AND c.revoked_at IS NULL
 
   # [PACKAGE-HOSTED-PUBLISH-CI-COSIGN] True when `person` may cosign `intent`: a Sigstore-authorized, live @osprey
-  # workflow intent with no cosignature yet, and `person` a human other than its publisher who may publish the package.
+  # workflow intent with no cosignature yet, and `person` a human on its organization's publication roster, other
+  # than its publisher, who may publish the package.
   - schema: registry
     name: cosign_eligible
     arguments: [{name: person, type: uuid}, {name: intent, type: uuid}]
@@ -2379,6 +2428,7 @@ functions:
       WHERE i.id=intent AND i.workflow_grant_id IS NOT NULL AND i.authorized_at IS NOT NULL AND i.sigstore_bundle IS NOT NULL
       AND i.invalidated_at IS NULL AND o.handle='osprey' AND a.kind='human' AND a.state='active' AND i.publisher_id<>person
       AND registry.can_submit_version(person,i.package_id)
+      AND EXISTS (SELECT FROM registry.publication_roster s WHERE s.organization_id=o.id AND s.principal_id=person)
       AND NOT EXISTS (SELECT FROM registry.intent_cosignatures c WHERE c.intent_id=i.id)),false)
 
   # Which passkey step the live session's person takes on `intent`: 'release' for their own unsigned intent,
