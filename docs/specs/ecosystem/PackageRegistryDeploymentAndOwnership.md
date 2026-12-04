@@ -344,7 +344,7 @@ A workflow can initiate a package release automatically. Every version still goe
   - the Rekor entry's signed timestamp, checked against the pinned Rekor key, falls inside the certificate's validity.
 
   The registry refuses a mismatched bundle. The collector independently repeats the checks against the stored invocation and grant. A workflow intent without recorded invocation evidence cannot advance. Accepted bundles are retained as authorization evidence like passkey assertions.
-- The composite action emits an intent and links only after the client process succeeds and reports an unambiguous authorized intent. The public registry receipt tracks scan and reviewer approval. The first-party cosignation link opens the exact intent for the second publisher's passkey.
+- The client reports success only after the registry returns HTTP 200 with the submitted intent ID and status `authorized`. The composite action emits that intent and its links only after the client process succeeds and reports an unambiguous authorized intent. The public registry receipt tracks scan and reviewer approval. The first-party cosign link opens the exact intent for the second publisher's passkey.
 - **Limits.**
   - A GitHub account takeover that can push to the granted ref, or edit the granted workflow, can release through this path. Branch protection on GitHub and the registry's scan and review are the controls.
   - The passkey path has no such exposure, so the console marks each version with how it was signed.

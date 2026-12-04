@@ -212,21 +212,22 @@ module PublishTests {
         let grantId = "55555555-5555-4555-8555-555555555555"
         let signed = "{\"commit\":\"${commitHash}\",\"epoch\":2,\"intent\":\"${intentId}\",\"ordinal\":8,\"package\":\"@demo/one\"}"
         let pae = Dsse::base64(Dsse::workflowIntentPae(signed))
-        let runCase = fn(args, oidcOk, signOk, intentStatus, authStatus, framing, runnerSha) => hostedWith(args, fn(cmd) =>
+        let runCase = fn(args, oidcOk, signOk, framing, runnerSha, acknowledgment) => hostedWith(args, fn(cmd) =>
             if contains(cmd, "GITHUB_SHA") { registry_host::Host::Run { status: 0, stdout: runnerSha, stderr: "" } }
             else if contains(cmd, "ACTIONS_ID_TOKEN_REQUEST_URL") {
                 if oidcOk { registry_host::Host::Run { status: 0, stdout: "{\"value\":\"gh-oidc-jwt\"}", stderr: "" } }
                 else { registry_host::Host::Run { status: 1, stdout: "", stderr: "no oidc" } }
             } else if signOk { registry_host::Host::Run { status: 0, stdout: "{\"mediaType\":\"application/vnd.dev.sigstore.bundle.v0.3+json\"}", stderr: "" } }
             else { registry_host::Host::Run { status: 1, stdout: "", stderr: "cosign failed" } }, fn(path) =>
-            if endsWith(path, "/intents") { registry_host::Host::Reply { status: intentStatus, etag: "", body: "{\"grantId\":\"${grantId}\",\"intent\":\"${intentId}\",\"paeBase64\":\"${framing}\",\"payload\":${signed}}" } }
-            else { registry_host::Host::Reply { status: authStatus, etag: "", body: "{\"id\":\"${intentId}\",\"status\":\"authorized\"}" } }, [])
+            if endsWith(path, "/intents") { registry_host::Host::Reply { status: 201, etag: "", body: "{\"grantId\":\"${grantId}\",\"intent\":\"${intentId}\",\"paeBase64\":\"${framing}\",\"payload\":${signed}}" } }
+            else { registry_host::Host::Reply { status: 200, etag: "", body: acknowledgment } }, [])
         let ciArgs = ["--ci", "--registry", apiOrigin, "--project", project]
-        let normal = fn(args, oidc, sign, framing) => runCase(args, oidc, sign, 201, 200, framing, commitHash)
+        let accepted = "{\"id\":\"${intentId}\",\"status\":\"authorized\"}"
+        let normal = fn(args, oidc, sign, framing) => runCase(args, oidc, sign, framing, commitHash, accepted)
         let ok = normal(ciArgs, true, true, pae)
         let badMix = normal(["--ci", "--branch", "main", "--project", project], true, true, pae)
-        let changedCommit = runCase(ciArgs, true, true, 201, 200, pae, "fedcba9876543210fedcba9876543210fedcba98")
-        let noRunnerCommit = runCase(ciArgs, true, true, 201, 200, pae, "")
+        let changedCommit = runCase(ciArgs, true, true, pae, "fedcba9876543210fedcba9876543210fedcba98", accepted)
+        let noRunnerCommit = runCase(ciArgs, true, true, pae, "", accepted)
         let forOrigin = fn(origin) => normal(["--ci", "--registry", origin, "--project", project], true, true, pae)
         let alternate = forOrigin("https://staging.example.test:8443/")
         let badOrigins = ["http://packages-api.example.test", "packages-api.example.test", "https://",
@@ -256,6 +257,13 @@ module PublishTests {
                 contains(listGet(alternate.commands, 1) ?: "", "audience=staging.example.test:8443"),
                 contains(postOf(alternate, 0), "https://staging.example.test:8443/v1/ci/packages/")
         ])
+        forEachList(["{}", "[]", "{\"status\":\"authorized\"}", "{\"id\":\"${intentId}\"}",
+                "{\"id\":\"${grantId}\",\"status\":\"authorized\"}", "{\"id\":\"${intentId}\",\"status\":\"pending\"}"], fn(body) => {
+                let rejected = runCase(ciArgs, true, true, pae, commitHash, body)
+                checkAll("publish --ci requires authorization of the exact intent", [
+                        refusedWith(rejected, "publish.ci-authorization"), length(rejected.posted) == 2, !contains(linesOf(rejected), "release authorized")
+                ])
+        })
         forEachList(badOrigins, fn(origin) => {
                 let rejected = forOrigin(origin)
                 checkAll("publish --ci refuses ${origin} before requesting a credential", [
