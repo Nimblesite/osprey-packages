@@ -74,6 +74,8 @@ module DatabaseSuite {
 
     let connectRefused = "psql: error: connection to server at \"pooler.example\" (10.0.0.1), port 5432 failed: FATAL:  Max client connections reached"
     let refusedOnce = "database.transaction-failed|1"
+    let failedTwice = "database.transaction-failed|2"
+    let scriptExit = "database: script exit 3"
     let lostMidway = "psql:<stdin>:9: server closed the connection unexpectedly"
 
     /// psql that fails `failures` times with `stderr` and `status`, then answers "ok".
@@ -101,12 +103,17 @@ module DatabaseSuite {
     fn connectRetry() = {
         attempts("healthy", 0, "", 0, "ok|1")
         attempts("unopened then open", 1, connectRefused, 2, "ok|2")
-        attempts("unopened twice", 2, connectRefused, 2, "database.transaction-failed|2")
+        attempts("unopened twice", 2, connectRefused, 2, failedTwice)
         attempts("unresolved host then open", 1, unresolved, 2, "ok|2")
         attempts("lost then open", 1, lostMidway, 2, "ok|2")
-        attempts("lost twice", 2, lostMidway, 2, "database.transaction-failed|2")
+        attempts("lost twice", 2, lostMidway, 2, failedTwice)
         attempts("SQL error", 1, "psql:<stdin>:9: ERROR:  permission denied for function", 3, refusedOnce)
         attempts("script exit with connect text", 1, connectRefused, 3, refusedOnce)
+        attempts("serialization failure then committed", 1, "psql:<stdin>:9: ERROR:  40001", 3, "ok|2")
+        attempts("deadlock then committed", 1, "psql:<stdin>:4: ERROR:  40P01", 3, "ok|2")
+        attempts("serialization failure twice", 2, "psql:<stdin>:9: ERROR:  40001", 3, failedTwice)
+        attempts("permission denied by SQLSTATE", 1, "psql:<stdin>:9: ERROR:  42501", 3, refusedOnce)
+        attempts("statement timeout", 1, "psql:<stdin>:9: ERROR:  57014", 3, refusedOnce)
     }
 
     /// The log names why a connection failed with psql's first line, bounded and printable; never a script's text.
@@ -117,7 +124,11 @@ module DatabaseSuite {
             Database::failureLine(Host::Run { status: 2, stdout: "", stderr: "psql:<stdin>:3: FATAL:  " + (repeat("x", 300) ?: "") }) == "database: lost exit 2: psql:<stdin>:3: FATAL:  " + (repeat("x", 136) ?: ""),
             Database::failureLine(Host::Run { status: 2, stdout: "", stderr: "bad\tbyte\e[31m" }) == "database: lost exit 2: bad?byte?[31m",
             Database::failureLine(Host::Run { status: 2, stdout: "", stderr: "" }) == "database: lost exit 2: ",
-            Database::failureLine(Host::Run { status: 3, stdout: "", stderr: "psql:<stdin>:9: ERROR:  duplicate key (token)=(abc)" }) == "database: script exit 3",
+            isEmpty(filterList([
+                        { stderr: "psql:<stdin>:9: ERROR:  duplicate key (token)=(abc)", line: "" }, { stderr: "psql:<stdin>:9: ERROR:  23505\n", line: " sqlstate 23505" },
+                        { stderr: "psql:<stdin>:2: ERROR:  40P01", line: " sqlstate 40P01" }, { stderr: "psql:<stdin>:9: ERROR:  dupli", line: "" },
+                        { stderr: "ERROR:  23505", line: " sqlstate 23505" }, { stderr: "42501", line: "" }
+                    ], fn(c) => Database::failureLine(Host::Run { status: 3, stdout: "", stderr: c.stderr }) != scriptExit + c.line)),
             Database::failureLine(Host::Run { status: 1, stdout: "", stderr: connectRefused }) == "database: script exit 1"
     ])
 
