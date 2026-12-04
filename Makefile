@@ -244,7 +244,12 @@ _registry-migration-verify:
 	  grep -Fq 'No operations to apply' "$$db/replay.log"; \
 	  git show "$(REGISTRY_MIGRATION_BASE):src/manager/ops/supabase/migrations/schema.yaml" > "$$db/base.yaml"; \
 	  "$$pg/psql" -Xq -v ON_ERROR_STOP=1 -c 'CREATE DATABASE upgrade'; "$$pg/psql" -Xq -v ON_ERROR_STOP=1 -d upgrade -c 'CREATE SCHEMA registry'; \
-	  migrate upgrade "$$db/base.yaml" >/dev/null; migrate upgrade >/dev/null; \
+	  identities() { "$$pg/psql" -Xq -f src/manager/api/tests/live/session-identity.sql "$$@"; }; \
+	  migrate upgrade "$$db/base.yaml" >/dev/null; \
+	  identities -d upgrade -v seed_identity_fixture=1; \
+	  migrate upgrade >/dev/null; \
+	  identities -d upgrade; \
+	  identities -v seed_identity_fixture=1; identities; \
 	  definitions() { "$$pg/psql" -XAt -v ON_ERROR_STOP=1 -d "$$1" -f scripts/packages/registry-catalog-definitions.sql; }; \
 	  definitions "$$PGDATABASE" > "$$db/fresh.txt"; definitions upgrade > "$$db/upgraded.txt"; \
 	  diff -u --label fresh --label "upgraded from $(REGISTRY_MIGRATION_BASE)" "$$db/fresh.txt" "$$db/upgraded.txt"; \
@@ -281,7 +286,7 @@ _registry-infra-check:
 
 .PHONY: deploy
 ## deploy: Stand up or converge a hosted environment: Cloudflare → Cloud Run → Supabase (src/manager/ops/README.md).
-##         make deploy [STEP=local|supabase|infra|github|database|reviewer|publisher|release|ship|forge|smoke] (production only)
+##         make deploy [STEP=local|supabase|infra|github|database|reviewer|publisher|roster|release|ship|forge|smoke] (production only)
 ENV ?= production
 STEP ?= all
 deploy:

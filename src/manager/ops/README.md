@@ -56,6 +56,8 @@ The only operator-held credentials are the Cloudflare tokens, the Supabase acces
 
 Every merge to `main` migrates before the API rolls (the Deploy workflow's `database` job builds the migrator from that commit and Cloud Build applies `schema.yaml` as the migration identity); `make deploy STEP=database` runs the same migration by hand. Never at image build or startup.
 
+For first-party workflow publication [PACKAGE-HOSTED-PUBLISH-CI-COSIGN], the registry owner seats approved GitHub accounts with `make deploy STEP=roster ROSTER_GITHUB_ID=<numeric-id> ROSTER_SLOT=<1-3>` after those accounts sign in. The command replaces the named slot. Confirm whose seat is being changed before running it. A seated package administrator then signs the grant for the exact workflow path, ref and GitHub environment. For Native, the `registry-release` environment allows only `main`; grant `refs/heads/main`. After each run, a different seated publisher with `publish-release` signs the intent from the cosign link in the Actions summary. The release receipt tracks scanning and the appointed reviewer's approval of that version.
+
 ## Edge credential rotation [PACKAGE-HOSTED-EDGE]
 
 `terraform apply -replace=random_password.edge_secret` writes the new secret to the Worker and to a new runtime config version together, so expect a few seconds of 403s while the revision rolls. For a zero-403 cutover, first deploy a runtime config with `edgeSecretOverlap: { secret: <old>, expiresAtUnixSeconds: <deadline> }`. The API accepts the retiring value only in the 15 minutes before that deadline.
