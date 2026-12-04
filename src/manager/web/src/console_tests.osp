@@ -3,6 +3,7 @@ namespace registry_web;
 /// Guest contract for the publisher, package and release console. The browser adapter has no route,
 /// validation or wording policy of its own [PACKAGE-HOSTED-ROUTES-CONSOLE].
 module ConsoleTests {
+    let releaseControl = "data-console-action=\"release\""
     let mainBranch = "?branch=main"
     let unknownRef = "{\"code\":\"source.unknown-ref\"}"
     let publishRequired = "error\nYou need the publish-release permission for this package."
@@ -90,33 +91,55 @@ module ConsoleTests {
             invalid(permissionRenew, publisherPath, ["@ghost/nope", grant, ""], "You do not administer @ghost/nope.")
     ])
 
-    fn replies() = checkAll("console: replies name success and each refusal", [
-            replyEq(publisherCreate, 201, "{\"id\":\"${org}\",\"handle\":\"acme\"}", newPublisherPath + "?next=package", "ok\nPublisher created. Create its first package.\n/publishers/acme/packages/new/\n"),
-            replyEq(packageCreate, 201, "{\"id\":\"${pkg}\",\"name\":\"net\"}", newPackagePath, "ok\nPackage created. Link its GitHub repository.\n/packages/@acme/net/settings/\n"),
-            replyEq("release", 201, "{}", releasePath, unavailable),
-            replyEq(publisherEdit, 204, "", publisherPath, "ok\nPublisher settings saved.\n\n"),
-            replyEq("resolve", 409, "{\"code\":\"source.outside-branch\"}", releasePath + mainBranch, "error\nThat tag/commit is not on the release branch main."),
-            replyEq("resolve", 404, unknownRef, releasePath + "?branch=history", "error\nThe bound repository has no such commit, tag or branch. Check it was pushed there."),
-            replyEq("latest", 404, unknownRef, releasePath + mainBranch, "error\nThe bound repository has no such commit, tag or branch. Check it was pushed there."),
-            replyEq("latest", 403, "", releasePath, publishRequired),
-            replyEq("latest", 400, "", releasePath, "error\nCheck the release source."),
-            replyEq("latest", 503, "", releasePath, unavailable),
-            replyEq(repositoryLink, 404, unknownRef, packagePath, "error\nThe selected branch and folder have no osprey.toml. Check the repository, branch, and subdirectory."),
-            replyEq(repositoryLink, 409, "{\"code\":\"source.package-mismatch @acme/net @acme/web\"}", packagePath, "error\nThis package needs @acme/net. The selected folder declares @acme/web."),
-            replyEq(repositoryLink, 409, "{\"code\":\"ownership.refused\"}", packagePath, "error\nOnly an admin of that GitHub repository can link it."),
-            replyEq("member-remove", 409, "{\"code\":\"organization.last-custodian\"}", publisherPath, "error\nA publisher must keep at least one custodian. Hand over custodianship first."),
-            replyEq(publisherEdit, 400, "", publisherPath, "error\nCheck the display name and description."),
-            replyEq(publisherEdit, 401, "", publisherPath, sessionEnded),
-            replyEq("invite", 403, "", publisherPath, "error\nOnly a publisher custodian can manage members."),
-            replyEq(permissionGrant, 403, "", publisherPath, "error\nOnly the package administrator can manage package permissions."),
-            replyEq("members", 404, "", publisherPath, "error\nThe registry could not find this publisher, package or member."),
-            replyEq(permissionRenew, 200, "{\"id\":\"${grant}\"}", publisherPath, "ok\nPublish-release permission renewed.\n\n"),
-            replyEq(permissionRenew, 400, "", publisherPath, "error\nCheck the expiry date."),
-            replyEq(permissionRenew, 403, "", publisherPath, "error\nOnly the package administrator can manage package permissions."),
-            replyEq(permissionRenew, 409, "{\"code\":\"publisher.conflict\"}", publisherPath, "error\nChoose an expiry date after today."),
-            replyEq(permissionGrant, 409, "{\"code\":\"publisher.conflict\"}", publisherPath, "error\nThat member already holds publish-release. Renew it instead."),
-            replyEq("release", 503, "", releasePath, unavailable)
-    ])
+    fn replyCases(code, cases) = mapList(cases, fn(fields) =>
+        replyEq(listGet(fields, 0) ?: "", code, listGet(fields, 1) ?: "",
+            listGet(fields, 2) ?: "", listGet(fields, 3) ?: ""))
+
+    fn replies() = checkAll("console: replies name success and each refusal", [foldList([
+                    replyCases(201, [
+                            [publisherCreate, "{\"id\":\"${org}\",\"handle\":\"acme\"}", newPublisherPath + "?next=package", "ok\nPublisher created. Create its first package.\n/publishers/acme/packages/new/\n"],
+                            [packageCreate, "{\"id\":\"${pkg}\",\"name\":\"net\"}", newPackagePath, "ok\nPackage created. Link its GitHub repository.\n/packages/@acme/net/settings/\n"],
+                            ["release", "{}", releasePath, unavailable]
+                    ]),
+                    replyCases(204, [
+                            [publisherEdit, "", publisherPath, "ok\nPublisher settings saved.\n\n"]
+                    ]),
+                    replyCases(409, [
+                            ["resolve", "{\"code\":\"source.outside-branch\"}", releasePath + mainBranch, "error\nThat tag/commit is not on the release branch main."],
+                            [repositoryLink, "{\"code\":\"source.package-mismatch @acme/net @acme/web\"}", packagePath, "error\nThis package needs @acme/net. The selected folder declares @acme/web."],
+                            [repositoryLink, "{\"code\":\"ownership.refused\"}", packagePath, "error\nOnly an admin of that GitHub repository can link it."],
+                            ["member-remove", "{\"code\":\"organization.last-custodian\"}", publisherPath, "error\nA publisher must keep at least one custodian. Hand over custodianship first."],
+                            [permissionRenew, "{\"code\":\"publisher.conflict\"}", publisherPath, "error\nChoose an expiry date after today."],
+                            [permissionGrant, "{\"code\":\"publisher.conflict\"}", publisherPath, "error\nThat member already holds publish-release. Renew it instead."]
+                    ]),
+                    replyCases(404, [
+                            ["resolve", unknownRef, releasePath + "?branch=history", "error\nThe bound repository has no such commit, tag or branch. Check it was pushed there."],
+                            ["latest", unknownRef, releasePath + mainBranch, "error\nThe bound repository has no such commit, tag or branch. Check it was pushed there."],
+                            [repositoryLink, unknownRef, packagePath, "error\nThe selected branch and folder have no osprey.toml. Check the repository, branch, and subdirectory."],
+                            ["members", "", publisherPath, "error\nThe registry could not find this publisher, package or member."]
+                    ]),
+                    replyCases(403, [
+                            ["latest", "", releasePath, publishRequired],
+                            ["invite", "", publisherPath, "error\nOnly a publisher custodian can manage members."],
+                            [permissionGrant, "", publisherPath, "error\nOnly the package administrator can manage package permissions."],
+                            [permissionRenew, "", publisherPath, "error\nOnly the package administrator can manage package permissions."]
+                    ]),
+                    replyCases(400, [
+                            ["latest", "", releasePath, "error\nCheck the release source."],
+                            [publisherEdit, "", publisherPath, "error\nCheck the display name and description."],
+                            [permissionRenew, "", publisherPath, "error\nCheck the expiry date."]
+                    ]),
+                    replyCases(503, [
+                            ["latest", "", releasePath, unavailable],
+                            ["release", "", releasePath, unavailable]
+                    ]),
+                    replyCases(401, [
+                            [publisherEdit, "", publisherPath, sessionEnded]
+                    ]),
+                    replyCases(200, [
+                            [permissionRenew, "{\"id\":\"${grant}\"}", publisherPath, "ok\nPublish-release permission renewed.\n\n"]
+                    ])
+                ], [], listConcat) |> foldList(true, fn(ok, matched) => ok && matched)])
 
     /// Active grants offer renew and revoke; retired grants stay listed without actions.
     /// Pending invitations read the API's `pending_invitations` shape: publisher handle, name and offered role.
@@ -142,7 +165,16 @@ module ConsoleTests {
         let mine = Console::reply("account", 200, account, "/publishers/mine/?publisher=atlas")
         let packages = Console::reply("account", 200, account, "/packages/mine/?publisher=atlas")
         let release = Console::reply("account", 200, account, releasePath)
+        let pausedAccount = replace(account, "\"bound\":true", "\"bound\":true,\"quarantineUntil\":\"2026-12-05T09:00:00Z\"") ?: ""
+        let paused = Console::reply("account", 200, pausedAccount, releasePath)
+        let multiline = Console::reply("latest", 200,
+            "{\"commit\":\"${commit}\",\"message\":\"Fix <release>\\r\\n\\n**Checked** locally\",\"author\":\"Ada\",\"date\":\"2026-12-04\"}", releasePath + mainBranch)
         checkAll("console: account pages and release defaults", [
+                contains(paused, "The repository was rebound, so releases are paused until 2026-12-05T09:00:00Z UTC. Request this release after then."),
+                !contains(paused, releaseControl), !contains(paused, "Request release"),
+                !contains(release, "releases are paused"),
+                contains(multiline, "<dt>Message</dt><dd>Fix &lt;release&gt;<br><br>**Checked** locally</dd>"),
+                !contains(multiline, "\r"), !contains(multiline, "?<"),
                 Console::page("/packages/@acme/net/release/") != "none",
                 Console::page("/packages/@acme/net/") == "none",
                 contains(mine, "<h1 class=\"console-heading\">Your publishers</h1>"),
@@ -157,7 +189,7 @@ module ConsoleTests {
                 contains(release, "<input type=\"radio\" name=\"commit\" value=\"\" data-console-dialog=\"source-dialog\"> Another commit, tag or branch…"),
                 contains(release, "<dialog id=\"source-dialog\""), before(release, "<dialog", "Source value"), before(release, "<dialog", "name=\"source\" value=\"commit\""),
                 contains(release, "data-console-action=\"resolve\" data-console-target=\"chosen-commit\""), contains(release, "Use this commit"),
-                before(release, "data-console-action=\"release\"", "Request release</button>"),
+                before(release, releaseControl, "Request release</button>"),
                 !contains(release, ">Resolve<") && !contains(release, "Release latest from") && !contains(release, "disabled") && !contains(release, "Resolve a source"),
                 !contains(release, "release-branches") && !contains(release, "<select"),
                 contains(release, "href=\"/packages/@acme/net/settings/\">Change the release branch in settings</a>"),
@@ -233,7 +265,7 @@ module ConsoleTests {
         let resumedPanel = Console::reply("account", 200, account, resumePath)
         let queue = Console::reply("account", 200, reviewAccount, packagesMinePath)
         checkAll("console: the signed release's status and its reviewer approval", [
-                hasAll(resumedPanel, ["Sign with your passkey", "value=\"${intent}\""]), !contains(resumedPanel, "data-console-action=\"release\""),
+                hasAll(resumedPanel, ["Sign with your passkey", "value=\"${intent}\""]), !contains(resumedPanel, releaseControl),
                 request("sign", resumePath, [intent]) == "POST\n/v1/releases/${intent}/challenges\n{}",
                 hasAll(queue, ["Releases awaiting approval", "href=\"${statusPath}\">Review @acme/net e2.r7</a>"]),
                 !contains(queue, "Review @acme/net e2.r8"),
@@ -436,6 +468,12 @@ module ConsoleTests {
         ])
     }
 
+    fn unchangedRebind() = checkAll("settings: a rebind that changes nothing is refused in words before any request", [
+            request(repositoryLink, packagePath, ["4242", "main", ""]) == "invalid\nNothing changed: this is already the package's repository, branch and subdirectory. Choose a different repository to rebind.",
+            startsWith(request(repositoryLink, packagePath, ["4343", "main", ""]), "POST\n/v1/packages/${pkg}/repository\n"),
+            startsWith(request(repositoryLink, packagePath, ["4242", "release", ""]), "POST\n"), startsWith(request(repositoryLink, packagePath, ["4242", "main", "src"]), "POST\n")
+    ])
+
     /// Every console case, registered under one prefix.
     export fn run() = forEachList([
             { name: "package and publisher editors", check: editors },
@@ -451,6 +489,7 @@ module ConsoleTests {
             { name: "malformed requests", check: malformed },
             { name: "replies", check: replies },
             { name: "pages", check: pages },
+            { name: "unchanged rebind", check: unchangedRebind },
             { name: "link every unlinked package", check: linkEvery }
         ], fn(c) => test("console: " + c.name, c.check))
 }

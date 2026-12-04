@@ -20,9 +20,6 @@ module ConsoleWorkflows {
     let badGrant = "Check the repository (owner/name), workflow path (.github/workflows/<file>.yml), ref (refs/heads/<branch> or refs/tags/<prefix>*) and days (1 to 365)."
 
     fn esc(text) = Html::escape(text)
-    fn ok(message, next, html) = "ok\n${message}\n${next}\n${html}"
-    fn error(message) = "error\n${message}"
-    fn invalid(message) = "invalid\n${message}"
 
     fn settingsPath(path) = "/packages/${ConsoleData::packageKey(path)}/settings/"
 
@@ -68,10 +65,10 @@ module ConsoleWorkflows {
 
     fn sent(result, pkg, rest, refusal) = match result {
         Success { value } => post(pkg, rest, value)
-        Error => invalid(refusal)
+        Error => ConsoleMessage::invalid(refusal)
     }
 
-    fn revoke(pkg, id) = if ConsoleData::uuid(id) { post(pkg, "/${id}/revoke", "") } else { invalid("Choose a grant to revoke.") }
+    fn revoke(pkg, id) = if ConsoleData::uuid(id) { post(pkg, "/${id}/revoke", "") } else { ConsoleMessage::invalid("Choose a grant to revoke.") }
 
     fn forPackage(pkg, action, fields) = if action == listAction { "GET\n/v1/packages/${ConsoleData::text(pkg, "id")}${suffix}\n" }
     else if action == grantAction { sent(grantOf(pkg, fields), pkg, "/challenges", badGrant) }
@@ -81,7 +78,7 @@ module ConsoleWorkflows {
     /// `METHOD\npath\nbody` for one workflow grant action on the page's package.
     export fn request(action, path, account, fields) = {
         let pkg = ConsoleData::packageAt(account, path)
-        if Json::isNull(pkg) { invalid("You do not administer ${ConsoleData::packageKey(path)}.") } else { forPackage(pkg, action, fields) }
+        if Json::isNull(pkg) { ConsoleMessage::invalid("You do not administer ${ConsoleData::packageKey(path)}.") } else { forPackage(pkg, action, fields) }
     }
 
     fn row(g) = {
@@ -94,31 +91,23 @@ module ConsoleWorkflows {
         "${esc(ConsoleData::text(g, "refPattern"))}${if env == "" { "" } else { " · environment ${esc(env)}" }} · ${status}</p>${revoke}</article>"
     }
 
-    fn listed(body) = match Json::parse(body) {
-        Success { value } => ok("", "", ConsolePages::listed(ConsoleData::items(value, "workflows"), "<p>No workflow can release this package yet.</p>", row))
-        Error => error(ConsoleData::unavailable)
-    }
+    fn listed(body) = ConsoleMessage::fromJson(body, fn(value) => ConsoleMessage::ok("", "", ConsolePages::listed(ConsoleData::items(value, "workflows"), "<p>No workflow can release this package yet.</p>", row)))
 
-    fn challenged(body) = match Json::parse(body) {
-        Success { value } => if isEmpty(JsonRead::items(JsonRead::at(value, "publicKey/allowCredentials"))) {
-            error("Enrol a passkey first: release this package once from its release page, which enrols one.")
+    fn challenged(body) = ConsoleMessage::fromJson(body, fn(value) => if isEmpty(JsonRead::items(JsonRead::at(value, "publicKey/allowCredentials"))) {
+            ConsoleMessage::error("Enrol a passkey first: release this package once from its release page, which enrols one.")
         } else {
-            match andThen(Canonical::serialize(JsonRead::field(value, "publicKey")), fn(options) =>
-                andThen(Canonical::serialize(JsonRead::field(value, "grant")), fn(grant) =>
-                    Success { value: "webauthn\nget\n${options}\n${grantedAction}\n${grant}\nThe passkey step was cancelled or failed. Try again." })) {
-                Success { value: step } => step
-                Error => error(ConsoleData::unavailable)
+            match Canonical::serialize(JsonRead::field(value, "grant")) {
+                Success { value: grant } => ConsoleSigning::ceremony("get", value, grantedAction, grant)
+                Error => ConsoleMessage::unavailable
             }
-        }
-        Error => error(ConsoleData::unavailable)
-    }
+    })
 
-    export fn reply(action, code, body, path) = if code == 401 { error("Your session has ended. Sign in again.") }
+    export fn reply(action, code, body, path) = if code == 401 { ConsoleMessage::sessionEnded }
     else if action == listAction && code == 200 { listed(body) }
     else if action == grantAction && code == 200 { challenged(body) }
-    else if action == grantedAction && code == 201 { ok("Workflow granted. It can release this package from the named ref.", settingsPath(path), "") }
-    else if action == revokeAction && code == 200 { ok("Workflow grant revoked.", settingsPath(path), "") }
-    else if code == 400 { error(badGrant) }
-    else if code == 403 { error("Only the package administrator can grant a workflow, only for the bound repository, and only with their enrolled passkey.") }
-    else { error(ConsoleData::unavailable) }
+    else if action == grantedAction && code == 201 { ConsoleMessage::ok("Workflow granted. It can release this package from the named ref.", settingsPath(path), "") }
+    else if action == revokeAction && code == 200 { ConsoleMessage::ok("Workflow grant revoked.", settingsPath(path), "") }
+    else if code == 400 { ConsoleMessage::error(badGrant) }
+    else if code == 403 { ConsoleMessage::error("Only the package administrator can grant a workflow, only for the bound repository, and only with their enrolled passkey.") }
+    else { ConsoleMessage::unavailable }
 }

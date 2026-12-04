@@ -8,23 +8,22 @@ import registry::Names
 module ConsoleRequests {
     let chooseRepository = "Choose a repository from the list."
     let subdirectoryKey = "subdirectory"
-    fn invalid(message) = "invalid\n${message}"
     fn empty(method, path) = "${method}\n${path}\n"
     fn body(method, path, members) = match Canonical::serialize(Json::obj(members)) {
         Success { value } => "${method}\n${path}\n${value}"
-        Error => invalid(ConsoleData::unavailable)
+        Error => ConsoleMessage::invalid(ConsoleData::unavailable)
     }
     fn text(fields, i) = Json::str(ConsoleData::field(fields, i))
     fn member(key, fields, i) = Json::member(key, text(fields, i))
 
     fn withOrg(account, path, build) = {
         let org = ConsoleData::organizationAt(account, path)
-        if Json::isNull(org) { invalid(ConsoleData::missingPublisher(path)) } else { build(ConsoleData::text(org, "id")) }
+        if Json::isNull(org) { ConsoleMessage::invalid(ConsoleData::missingPublisher(path)) } else { build(ConsoleData::text(org, "id")) }
     }
     fn withPackage(account, path, build) = withNamedPackage(account, ConsoleData::packageKey(path), build)
     fn withNamedPackage(account, key, build) = {
         let pkg = ConsoleData::package(account, key)
-        if Json::isNull(pkg) { invalid("You do not administer ${key}.") } else { build(pkg) }
+        if Json::isNull(pkg) { ConsoleMessage::invalid("You do not administer ${key}.") } else { build(pkg) }
     }
 
     /// `GET` the scoped package's `suffix` route, with no body.
@@ -32,21 +31,21 @@ module ConsoleRequests {
     /// `POST /v1/organizations/{id}{suffix}` with trimmed field `i` as member `key`, once `accepts` admits it.
     fn orgForm(account, path, fields, i, accepts, refusal, suffix, key) = {
         let value = ConsoleData::field(fields, i)
-        if !accepts(value) { invalid(refusal) }
+        if !accepts(value) { ConsoleMessage::invalid(refusal) }
         else { withOrg(account, path, fn(id) => body("POST", "/v1/organizations/${id}${suffix}", [member(key, fields, i)])) }
     }
 
     fn pair(fields, next) = next(ConsoleData::field(fields, 0), ConsoleData::field(fields, 1))
 
     fn createPublisher(fields) = pair(fields, fn(orgHandle, name) =>
-        if Names::scopeCode(orgHandle) != "" { invalid("Use a lowercase handle of letters, digits and interior hyphens.") }
-        else if !ConsoleData::displayNameOk(name) { invalid("Enter a display name of 1 to 128 characters.") }
+        if Names::scopeCode(orgHandle) != "" { ConsoleMessage::invalid("Use a lowercase handle of letters, digits and interior hyphens.") }
+        else if !ConsoleData::displayNameOk(name) { ConsoleMessage::invalid("Enter a display name of 1 to 128 characters.") }
         else { body("POST", "/v1/organizations", [member("handle", fields, 0), member("name", fields, 1)]) })
 
     fn editPublisher(account, path, fields) = {
         let name = ConsoleData::field(fields, 0)
-        if !ConsoleData::displayNameOk(name) { invalid("Enter a display name of 1 to 128 characters.") }
-        else if !ConsoleData::descriptionOk(ConsoleData::field(fields, 1)) { invalid("Use a description of at most 512 characters.") }
+        if !ConsoleData::displayNameOk(name) { ConsoleMessage::invalid("Enter a display name of 1 to 128 characters.") }
+        else if !ConsoleData::descriptionOk(ConsoleData::field(fields, 1)) { ConsoleMessage::invalid("Use a description of at most 512 characters.") }
         else { withOrg(account, path, fn(id) => body("PATCH", "/v1/organizations/${id}", [member("name", fields, 0), member("description", fields, 1)])) }
     }
 
@@ -65,13 +64,13 @@ module ConsoleRequests {
     fn candidates(account, path, fields) = scoped(account, path, fields, fn(pkg, _rest) => packageGet(pkg, "/repository-candidates"))
     fn branches(account, path, fields) = scoped(account, path, fields, fn(pkg, rest) => {
             let id = ConsoleData::field(rest, 0)
-            if !ConsoleData::repositoryIdOk(id) { invalid(chooseRepository) } else { packageGet(pkg, "/repository-candidates/${id}/branches") }
+            if !ConsoleData::repositoryIdOk(id) { ConsoleMessage::invalid(chooseRepository) } else { packageGet(pkg, "/repository-candidates/${id}/branches") }
     })
 
     /// The bind of `pkg` to `repository`, `branch` and `folder`, once each passes its grammar.
-    fn bind(pkg, repository, branch, folder) = if !ConsoleData::repositoryIdOk(repository) { invalid(chooseRepository) }
-    else if !ConsoleData::gitRefOk(branch) { invalid("Enter a valid Git branch name.") }
-    else if byteLength(folder) > 255 { invalid("Use a subdirectory of at most 255 characters.") }
+    fn bind(pkg, repository, branch, folder) = if !ConsoleData::repositoryIdOk(repository) { ConsoleMessage::invalid(chooseRepository) }
+    else if !ConsoleData::gitRefOk(branch) { ConsoleMessage::invalid("Enter a valid Git branch name.") }
+    else if byteLength(folder) > 255 { ConsoleMessage::invalid("Use a subdirectory of at most 255 characters.") }
     else { body("POST", "/v1/packages/${ConsoleData::text(pkg, "id")}/repository",
             [Json::member("repositoryId", Json::str(repository)), Json::member("branch", Json::str(branch)), Json::member(subdirectoryKey, Json::str(folder))]) }
 
@@ -80,7 +79,7 @@ module ConsoleRequests {
     && ConsoleData::field(fields, 1) == ConsoleData::text(pkg, "branch") && ConsoleData::field(fields, 2) == ConsoleData::text(pkg, subdirectoryKey)
 
     fn link(account, path, fields) = withPackage(account, path, fn(pkg) =>
-        if unchanged(pkg, fields) { invalid("Nothing changed: this is already the package's repository, branch and subdirectory. Choose a different repository to rebind.") }
+        if unchanged(pkg, fields) { ConsoleMessage::invalid("Nothing changed: this is already the package's repository, branch and subdirectory. Choose a different repository to rebind.") }
         else { bind(pkg, ConsoleData::field(fields, 0), ConsoleData::field(fields, 1), ConsoleData::field(fields, 2)) })
 
     /// `pattern` with `{name}` as the package's name and `{name_}` as that name with `_` for each `-`.
@@ -92,7 +91,7 @@ module ConsoleRequests {
     /// One bind of the packages page's link-every form: fields are the package key, repository, branch and folder pattern.
     /// An already linked package is changed only in its own settings, where a rebinding is deliberate.
     fn linkEach(account, fields) = withNamedPackage(account, ConsoleData::field(fields, 0), fn(pkg) =>
-        if ConsoleData::bool(pkg, "bound") { invalid("${ConsoleData::text(pkg, "key")} is already linked. Change it in its settings.") }
+        if ConsoleData::bool(pkg, "bound") { ConsoleMessage::invalid("${ConsoleData::text(pkg, "key")} is already linked. Change it in its settings.") }
         else { bind(pkg, ConsoleData::field(fields, 1), ConsoleData::field(fields, 2), folderOf(ConsoleData::field(fields, 3), ConsoleData::text(pkg, "key"))) })
 
     fn sourceRef(kind, value) = if kind == "commit" {
@@ -107,7 +106,7 @@ module ConsoleRequests {
     fn resolve(account, path, fields) = {
         let kind = ConsoleData::field(fields, 0)
         let reference = sourceRef(kind, ConsoleData::field(fields, 1))
-        if reference == "" { invalid(sourceMessage(kind)) }
+        if reference == "" { ConsoleMessage::invalid(sourceMessage(kind)) }
         else { withPackage(account, path, fn(pkg) => empty("GET", ConsoleData::scopedPackage(pkg) + "/source-resolutions?ref=${reference}")) }
     }
 
@@ -117,20 +116,20 @@ module ConsoleRequests {
     ]
 
     fn release(account, path, fields) = pair(fields, fn(commit, version) =>
-        if !ConsoleData::commitOk(commit) { invalid("Choose the commit to release.") }
-        else if !ConsoleData::versionOk(version) { invalid("Write the version as e<epoch>.r<release>, for example e1.r1.") }
+        if !ConsoleData::commitOk(commit) { ConsoleMessage::invalid("Choose the commit to release.") }
+        else if !ConsoleData::versionOk(version) { ConsoleMessage::invalid("Write the version as e<epoch>.r<release>, for example e1.r1.") }
         else { withPackage(account, path, fn(pkg) => body("POST", "/v1/packages/${ConsoleData::text(pkg, "id")}/releases", releaseMembers(fields, version))) })
 
     fn invite(account, path, fields) = orgForm(account, path, fields, 0, ConsoleData::loginOk, "Enter a valid GitHub login.", "/invitations", "githubLogin")
 
     fn role(account, path, fields) = pair(fields, fn(membership, role) =>
-        if !ConsoleData::uuid(membership) { invalid("Choose a member from the table.") }
-        else if !listContains(["member", "custodian"], role) { invalid("Choose member or custodian.") }
+        if !ConsoleData::uuid(membership) { ConsoleMessage::invalid("Choose a member from the table.") }
+        else if !listContains(["member", "custodian"], role) { ConsoleMessage::invalid("Choose member or custodian.") }
         else { withOrg(account, path, fn(id) => body("POST", "/v1/organizations/${id}/memberships/${membership}/role", [member("role", fields, 1)])) })
 
     fn remove(account, path, fields) = {
         let membership = ConsoleData::field(fields, 0)
-        if !ConsoleData::uuid(membership) { invalid("Choose a member from the table.") }
+        if !ConsoleData::uuid(membership) { ConsoleMessage::invalid("Choose a member from the table.") }
         else { withOrg(account, path, fn(id) => empty("POST", "/v1/organizations/${id}/memberships/${membership}/revoke")) }
     }
 
@@ -143,29 +142,29 @@ module ConsoleRequests {
 
     fn grant(account, fields) = {
         let membership = ConsoleData::field(fields, 1)
-        if !ConsoleData::uuid(membership) { invalid("Choose a member for this grant.") }
-        else if !ConsoleData::dateOk(ConsoleData::field(fields, 2)) { invalid(badDate) }
+        if !ConsoleData::uuid(membership) { ConsoleMessage::invalid("Choose a member for this grant.") }
+        else if !ConsoleData::dateOk(ConsoleData::field(fields, 2)) { ConsoleMessage::invalid(badDate) }
         else { withNamedPackage(account, ConsoleData::field(fields, 0), fn(pkg) => body("POST", ConsoleData::scopedPackage(pkg) + "/permissions", listConcat([
                             Json::member("membershipId", text(fields, 1)), Json::member("permission", Json::str("publish-release"))], expiry(fields)))) }
     }
 
     fn renew(account, fields) = {
         let grant = ConsoleData::field(fields, 1)
-        if !ConsoleData::uuid(grant) { invalid("Choose a grant to renew.") }
-        else if !ConsoleData::dateOk(ConsoleData::field(fields, 2)) { invalid(badDate) }
+        if !ConsoleData::uuid(grant) { ConsoleMessage::invalid("Choose a grant to renew.") }
+        else if !ConsoleData::dateOk(ConsoleData::field(fields, 2)) { ConsoleMessage::invalid(badDate) }
         else { withNamedPackage(account, ConsoleData::field(fields, 0), fn(pkg) => body("POST", ConsoleData::scopedPackage(pkg) + "/permissions/${grant}/renew", expiry(fields))) }
     }
 
     fn revoke(account, fields) = {
         let grant = ConsoleData::field(fields, 1)
-        if !ConsoleData::uuid(grant) { invalid("Choose a grant to revoke.") }
+        if !ConsoleData::uuid(grant) { ConsoleMessage::invalid("Choose a grant to revoke.") }
         else { withNamedPackage(account, ConsoleData::field(fields, 0), fn(pkg) => empty("POST", ConsoleData::scopedPackage(pkg) + "/permissions/${grant}/revoke")) }
     }
 
     fn invitation(action, fields) = {
         let id = ConsoleData::field(fields, 0)
         let suffix = if action == "invitation-accept" { "accept" } else { "decline" }
-        if !ConsoleData::uuid(id) { invalid("Choose an invitation.") } else { empty("POST", "/v1/invitations/${id}/${suffix}") }
+        if !ConsoleData::uuid(id) { ConsoleMessage::invalid("Choose an invitation.") } else { empty("POST", "/v1/invitations/${id}/${suffix}") }
     }
 
     export fn request(action, path, account, fields) = match action {
@@ -194,6 +193,6 @@ module ConsoleRequests {
         "invitation-decline" => invitation(action, fields)
         _ => if listContains(ConsoleSigning::actions, action) { ConsoleSigning::request(action, fields) }
         else if listContains(ConsoleReview::actions, action) { ConsoleReview::request(action, fields) }
-        else if listContains(ConsoleWorkflows::actions, action) { ConsoleWorkflows::request(action, path, account, fields) } else { invalid(ConsoleData::unavailable) }
+        else if listContains(ConsoleWorkflows::actions, action) { ConsoleWorkflows::request(action, path, account, fields) } else { ConsoleMessage::invalid(ConsoleData::unavailable) }
     }
 }

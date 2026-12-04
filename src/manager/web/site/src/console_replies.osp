@@ -10,49 +10,37 @@ module ConsoleReplies {
     let linkEachAction = "link-each"
     let renewAction = "permission-renew"
     let sources = ["resolve", "latest"]
-    fn ok(message, next, fragment) = "ok\n${message}\n${next}\n${fragment}"
-    fn error(message) = "error\n${message}"
     fn problem(body) = match Json::parse(body) {
         Success { value } => ConsoleData::text(value, "code")
         Error => ""
     }
     fn document(body) = Json::parse(body)
-    fn fragment(message, html) = ok(message, "", html)
+    fn fragment(message, html) = ConsoleMessage::ok(message, "", html)
 
-    fn createdPublisher(body, path) = match document(body) {
-        Success { value } => {
+    fn createdPublisher(body, path) = ConsoleMessage::fromJson(body, fn(value) => {
             let orgHandle = ConsoleData::text(value, "handle")
             let next = if ConsoleData::query(path, "next") == "package" { "/publishers/${orgHandle}/packages/new/" } else { "/publishers/${orgHandle}/settings/" }
-            if Names::scopeCode(orgHandle) == "" { ok("Publisher created. Create its first package.", next, "") } else { error(ConsoleData::unavailable) }
-        }
-        Error => error(ConsoleData::unavailable)
-    }
+            if Names::scopeCode(orgHandle) == "" { ConsoleMessage::ok("Publisher created. Create its first package.", next, "") } else { ConsoleMessage::unavailable }
+    })
 
-    fn requested(body) = match document(body) {
-        Success { value } => if ConsoleData::uuid(ConsoleData::text(value, "id")) {
-            ok("Release requested. Confirm it with your passkey.", "", ConsoleSigning::started(ConsoleData::text(value, "id")))
-        } else { error(ConsoleData::unavailable) }
-        Error => error(ConsoleData::unavailable)
-    }
+    fn requested(body) = ConsoleMessage::fromJson(body, fn(value) => if ConsoleData::uuid(ConsoleData::text(value, "id")) {
+            ConsoleMessage::ok("Release requested. Confirm it with your passkey.", "", ConsoleSigning::started(ConsoleData::text(value, "id")))
+        } else { ConsoleMessage::unavailable })
 
-    fn createdPackage(body, path) = match document(body) {
-        Success { value } => {
+    fn createdPackage(body, path) = ConsoleMessage::fromJson(body, fn(value) => {
             let key = "@${ConsoleData::publisherHandle(path)}/${ConsoleData::text(value, "name")}"
             match Names::parse(key) {
-                Success => ok("Package created. Link its GitHub repository.", "/packages/${key}/settings/", "")
-                Error => error(ConsoleData::unavailable)
+                Success => ConsoleMessage::ok("Package created. Link its GitHub repository.", "/packages/${key}/settings/", "")
+                Error => ConsoleMessage::unavailable
             }
-        }
-        Error => error(ConsoleData::unavailable)
-    }
+    })
 
     fn account(path, body) = match document(body) {
         Success { value } => fragment("", ConsolePages::account(path, value))
-        Error => error("Your publishers and packages could not be loaded. Reload to retry.")
+        Error => ConsoleMessage::error("Your publishers and packages could not be loaded. Reload to retry.")
     }
 
-    fn loaded(action, path, body) = match document(body) {
-        Success { value } => fragment("", match action {
+    fn loaded(action, path, body) = ConsoleMessage::fromJson(body, fn(value) => fragment("", match action {
                 "invitations" => ConsoleFragments::invitations(value)
                 "members" => ConsoleFragments::members(value)
                 "permissions" => ConsoleFragments::permissions(path, value)
@@ -60,16 +48,11 @@ module ConsoleReplies {
                 "manifest" => ConsoleFragments::manifest(value)
                 "branches" => ConsoleFragments::branches(value)
                 _ => ""
-        })
-        Error => error(ConsoleData::unavailable)
-    }
+    }))
 
     /// The branch head loads silently as the panel's default; the modal's choice says it is ready to sign.
-    fn resolved(action, path, body) = match document(body) {
-        Success { value } => if action == "latest" { fragment("", ConsoleFragments::resolved("Latest on ${ConsoleData::query(path, "branch")}", value)) }
-        else { fragment("", ConsoleFragments::resolved("Chosen commit", value)) }
-        Error => error(ConsoleData::unavailable)
-    }
+    fn resolved(action, path, body) = ConsoleMessage::fromJson(body, fn(value) => if action == "latest" { fragment("", ConsoleFragments::resolved("Latest on ${ConsoleData::query(path, "branch")}", value)) }
+        else { fragment("", ConsoleFragments::resolved("Chosen commit", value)) })
 
     fn success(action, code, body, path) = if action == "account" { account(path, body) }
     else if listContains(["invitations", "members", "permissions", "candidates", "branches", "manifest"], action) && code == 200 { loaded(action, path, body) }
@@ -78,19 +61,19 @@ module ConsoleReplies {
     else if action == "package-create" && code == 201 { createdPackage(body, path) }
     else if action == "release" && code == 201 { requested(body) }
     else if listContains(ConsoleSigning::actions, action) && code == 200 { ConsoleSigning::reply(action, body, path) }
-    else if action == "passkey-saved" { ok("Passkey added. Next time, sign in with it.", "", "") }
-    else if action == "publisher-edit" { ok("Publisher settings saved.", "", "") }
-    else if action == linkEachAction { ok("Linked.", "", "") }
-    else if action == linkAction { ok("Repository linked. You can now release from its release branch.", "/packages/${ConsoleData::packageKey(path)}/release/", "") }
-    else if action == "invite" { ok("Invitation sent.", "", "") }
-    else if action == "member-role" { ok("Member role changed.", "", "") }
-    else if action == "member-remove" { ok("Member removed.", "", "") }
-    else if action == grantAction { ok("Publish-release permission granted.", "", "") }
-    else if action == "permission-revoke" { ok("Publish-release permission revoked.", "", "") }
-    else if action == renewAction { ok("Publish-release permission renewed.", "", "") }
-    else if action == "invitation-accept" { ok("Invitation accepted.", "/publishers/mine/", "") }
-    else if action == "invitation-decline" { ok("Invitation declined.", "", "") }
-    else { error(ConsoleData::unavailable) }
+    else if action == "passkey-saved" { ConsoleMessage::ok("Passkey added. Next time, sign in with it.", "", "") }
+    else if action == "publisher-edit" { ConsoleMessage::ok("Publisher settings saved.", "", "") }
+    else if action == linkEachAction { ConsoleMessage::ok("Linked.", "", "") }
+    else if action == linkAction { ConsoleMessage::ok("Repository linked. You can now release from its release branch.", "/packages/${ConsoleData::packageKey(path)}/release/", "") }
+    else if action == "invite" { ConsoleMessage::ok("Invitation sent.", "", "") }
+    else if action == "member-role" { ConsoleMessage::ok("Member role changed.", "", "") }
+    else if action == "member-remove" { ConsoleMessage::ok("Member removed.", "", "") }
+    else if action == grantAction { ConsoleMessage::ok("Publish-release permission granted.", "", "") }
+    else if action == "permission-revoke" { ConsoleMessage::ok("Publish-release permission revoked.", "", "") }
+    else if action == renewAction { ConsoleMessage::ok("Publish-release permission renewed.", "", "") }
+    else if action == "invitation-accept" { ConsoleMessage::ok("Invitation accepted.", "/publishers/mine/", "") }
+    else if action == "invitation-decline" { ConsoleMessage::ok("Invitation declined.", "", "") }
+    else { ConsoleMessage::unavailable }
 
     let linkDetails = "Check the repository, release branch and subdirectory."
     let sourceDetails = "Check the release source."
@@ -146,12 +129,12 @@ module ConsoleReplies {
     export fn reply(action, code, body, path) = if listContains(ConsoleReview::actions, action) { ConsoleReview::reply(action, code, body, path) }
     else if listContains(ConsoleWorkflows::actions, action) { ConsoleWorkflows::reply(action, code, body, path) }
     else if code >= 200 && code < 300 { success(action, code, body, path) }
-    else if code == 400 { error(badRequest(action)) }
-    else if code == 401 { error("Your session has ended. Sign in again.") }
-    else if code == 403 { error(forbidden(action)) }
-    else if code == 404 { error(if action == "manifest" { "The release branch has no osprey.toml in the package subdirectory." }
+    else if code == 400 { ConsoleMessage::error(badRequest(action)) }
+    else if code == 401 { ConsoleMessage::sessionEnded }
+    else if code == 403 { ConsoleMessage::error(forbidden(action)) }
+    else if code == 404 { ConsoleMessage::error(if action == "manifest" { "The release branch has no osprey.toml in the package subdirectory." }
             else if (action == linkAction || action == linkEachAction) && problem(body) == "source.unknown-ref" { "The selected branch and folder have no osprey.toml. Check the repository, branch, and subdirectory." }
             else if listContains(sources, action) { "The bound repository has no such commit, tag or branch. Check it was pushed there." } else { "The registry could not find this publisher, package or member." }) }
-    else if code == 409 { error(conflict(action, body, path)) }
-    else { error(ConsoleData::unavailable) }
+    else if code == 409 { ConsoleMessage::error(conflict(action, body, path)) }
+    else { ConsoleMessage::unavailable }
 }

@@ -32,14 +32,17 @@ function rateLimited(request, env) {
   return new Response("rate limited\n", { status: 429, headers });
 }
 
+function allowed(request, env) {
+  return env.LIMITER.limit({ key: request.headers.get("CF-Connecting-IP") ?? "unknown" });
+}
+
 // [PACKAGE-HOSTED-ROUTES-CATALOG] Keep the Pages shell and take the navigation status
 // from the public package lookup. The lookup carries only the Worker-issued origin headers.
 async function websitePackage(request, url, env) {
   const match = /^\/packages\/(@[a-z0-9-]{1,39}\/[a-z0-9-]{1,63})\/?$/.exec(url.pathname);
   if (!match || !["GET", "HEAD"].includes(request.method)) return fetch(request);
 
-  const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
-  if (!(await env.LIMITER.limit({ key: ip })).success) return rateLimited(request, env);
+  if (!(await allowed(request, env)).success) return rateLimited(request, env);
   const lookup = await fetch(`https://${env.RUN_HOST}/v1/packages/${match[1]}`, {
     method: "GET",
     headers: { "X-Edge-Secret": env.EDGE_SECRET, "X-Edge-Host": env.API_HOST },
@@ -77,8 +80,7 @@ export default {
       const hit = await cache.match(cacheKey);
       if (hit) return hit;
     }
-    const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
-    if (!(await env.LIMITER.limit({ key: ip })).success) return rateLimited(request, env);
+    if (!(await allowed(request, env)).success) return rateLimited(request, env);
     const headers = new Headers(request.headers);
     headers.set("X-Edge-Secret", env.EDGE_SECRET);
     headers.set("X-Edge-Host", url.hostname);

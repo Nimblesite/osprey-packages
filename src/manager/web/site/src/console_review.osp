@@ -1,6 +1,5 @@
 namespace registry_web;
 import registry::Digests
-import registry::Json
 import registry::JsonRead
 
 /// After signing, the release page follows that release through fetch, scan, review and publication, and an
@@ -13,7 +12,6 @@ module ConsoleReview {
 
     fn esc(text) = Html::escape(text)
     fn ok(html) = "ok\n\n\n${html}"
-    fn error(message) = "error\n${message}"
     fn words(text) = "<p role=\"status\">${text}</p>"
 
     /// The release the page follows: its `release` query parameter, when it names one.
@@ -58,20 +56,17 @@ module ConsoleReview {
     fn receipt(doc, path) = {
         let version = ConsoleData::versionOf(doc, "ordinal")
         let shown = progress(doc, path, version)
-        if shown == "" || !Digests::isValid(ConsoleData::text(doc, "digest")) || !ConsoleData::versionOk(version) { error(ConsoleData::unavailable) }
+        if shown == "" || !Digests::isValid(ConsoleData::text(doc, "digest")) || !ConsoleData::versionOk(version) { ConsoleMessage::unavailable }
         else { ok("<dl><dt>Version</dt><dd>${version}</dd><dt>Digest</dt><dd><code>${ConsoleData::text(doc, "digest")}</code></dd></dl>${shown}") }
     }
 
-    fn received(body, path) = match Json::parse(body) {
-        Success { value } => receipt(value, path)
-        Error => error(ConsoleData::unavailable)
-    }
+    fn received(body, path) = ConsoleMessage::fromJson(body, fn(value) => receipt(value, path))
 
-    export fn reply(action, code, body, path) = if code == 401 { error("Your session has ended. Sign in again.") }
+    export fn reply(action, code, body, path) = if code == 401 { ConsoleMessage::sessionEnded }
     else if action == "receipt" && code == 200 { received(body, path) }
     else if action == "receipt" && code == 404 { ok(words("Signed. The registry is fetching this commit from GitHub. Reload in a minute to follow it.")) }
     else if action == "approve" && code == 204 { ok(approved(path)) }
-    else if action == "approve" && code == 403 { error("Only an appointed release reviewer can approve, and only once the scan accepts the release.") }
-    else if action == "approve" && code == 400 { error(badDigest) }
-    else { error(ConsoleData::unavailable) }
+    else if action == "approve" && code == 403 { ConsoleMessage::error("Only an appointed release reviewer can approve, and only once the scan accepts the release.") }
+    else if action == "approve" && code == 400 { ConsoleMessage::error(badDigest) }
+    else { ConsoleMessage::unavailable }
 }

@@ -282,17 +282,36 @@ async function rebindPackage(page, website, seen) {
   assert.ok(!seen.slice(before).some(line => /^POST \/v1\/packages\/[^/]+\/releases /.test(line)), seen.slice(before).join(', '));
 }
 
-// A later one-tap release [PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE]: Version defaults to e1.r2 and signs
-// directly with the already-enrolled passkey (no second enrolment).
+// A session refusal during signing returns to the same unsigned intent and obtains a fresh challenge.
 async function laterOneTapRelease(page, website, seen) {
   await page.goto(website + '/packages/@atlas/net/release/');
   await latestChecked(page, 'main');
   await page.getByText('Version e1.r2', {exact:true}).waitFor();
   const before = seen.length;
+  let refusedIntent;
+  await page.route('**/v1/releases/*/authorizations', async route => {
+    if (route.request().method() !== 'POST' || refusedIntent) return route.fallback();
+    const path = new URL(route.request().url()).pathname;
+    refusedIntent = path.split('/')[3];
+    seen.push('POST ' + path + ' 401');
+    await route.fulfill({
+      status: 401,
+      headers: {'Access-Control-Allow-Origin': website, 'Access-Control-Allow-Credentials': 'true'},
+      json: {code: 'auth.session-required', status: 401},
+    });
+  });
   await submit(page, 'release', 'Request release');
+  // The fixture session is valid at sign-in, so the real console resumes immediately.
+  await page.getByRole('button', {name:'Sign with your passkey', exact:true}).waitFor();
+  await page.waitForFunction(() => new URLSearchParams(location.search).has('intent'));
+  assert.equal(new URL(page.url()).searchParams.get('intent'), refusedIntent);
+  assert.equal(await page.getByRole('button', {name:'Request release', exact:true}).count(), 0);
+  await submit(page, 'sign', 'Sign with your passkey');
   await landsOnStatus(page, website, seen);
+  assert.equal(new URL(page.url()).searchParams.get('release'), refusedIntent);
   assert.equal(statusOf(seen.slice(before), /^POST \/v1\/packages\/[^/]+\/releases 201$/).length, 1, seen.slice(before).join(', '));
-  assert.deepEqual(statusOf(seen.slice(before), /\/(enrollment-challenges|enrollments|challenges|authorizations) \d+$/).map(line => line.replace(/[0-9a-f-]{36}/, 'I')), [
+  assert.deepEqual(statusOf(seen.slice(before), /\/(enrollment-challenges|enrollments|challenges|authorizations) \d+$/).map(line => line.replace(refusedIntent, 'I')), [
+    'POST /v1/releases/I/challenges 200', 'POST /v1/releases/I/authorizations 401',
     'POST /v1/releases/I/challenges 200', 'POST /v1/releases/I/authorizations 200']);
 }
 
