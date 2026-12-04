@@ -2,8 +2,21 @@
 # Install the compiler and runtime archives of a pinned public release [PACKAGE-RELEASED-OSPREY].
 # Registry packages are distributed separately. To bump, verify the new archives and pin both
 # each archive digest and its extracted tree digest.
-# Usage: scripts/osprey-toolchain.sh [--verify-only] [dir]
+# Usage: scripts/osprey-toolchain.sh [--verify-only] [dir] | --verify-host-paths < member-list
 set -euo pipefail
+verify_host_paths() {
+    local status=0
+    LC_ALL=C grep -Ei '\.osp(ml)?/?$|(^|/)osprey\.toml/?$|(^|/)@osprey(/|$)' >/dev/null || status=$?
+    if [[ $status != 1 ]]; then
+        echo 'osprey-toolchain: host distributions must exclude Osprey sources and packages' >&2
+        return 1
+    fi
+}
+if [[ ${1:-} == --verify-host-paths ]]; then
+    verify_host_paths
+    exit
+fi
+
 here=$(cd "$(dirname "$0")/.." && pwd)
 verify_only=false
 if [[ ${1:-} == --verify-only ]]; then
@@ -44,6 +57,7 @@ verify_tree() (
     if command -v shasum >/dev/null; then hash=(shasum -b -a 256); fi
     special=$(find . ! -type d ! -type f -print -quit) || return 1
     [[ -z "$special" ]] || return 1
+    find . -print | verify_host_paths || return 1
     actual=$(find . -type f ! -path './.release' -exec "${hash[@]}" {} + | LC_ALL=C sort | "${hash[@]}") || return 1
     [[ "${actual%% *}" == "$tree" ]] || { echo "osprey-toolchain: $platform tree digest is ${actual%% *}, expected $tree" >&2; return 1; }
 )
@@ -59,6 +73,7 @@ scratch=$(mktemp -d "${TMPDIR:-/tmp}/osprey-toolchain.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 curl -fsSL --retry 3 -o "$scratch/$name.tar.gz" "https://github.com/Nimblesite/osprey/releases/download/$tag/$name.tar.gz"
 sha256_check "$sha" "$scratch/$name.tar.gz"
+tar -tzf "$scratch/$name.tar.gz" | verify_host_paths
 tar -xzf "$scratch/$name.tar.gz" -C "$scratch"
 verify_tree "$scratch/$name" || { echo "osprey-toolchain: installed tree differs from its reviewed digest" >&2; exit 1; }
 echo "$tag-$platform-$sha" > "$scratch/$name/.release"

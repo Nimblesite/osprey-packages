@@ -276,6 +276,20 @@ test('deploy verifies the live catalog after Cloud Run rolls [PACKAGE-HOSTED-REL
   assert.notEqual(check('{"packages":[]}', 22), 0, 'HTTP failure must fail the step even with a valid body')
 })
 
+test('host archives exclude registry package files before unpacking or packaging [PACKAGE-RELEASED-OSPREY]', () => {
+  const installer = readFileSync('scripts/osprey-toolchain.sh', 'utf8')
+  const verified = installer.indexOf('sha256_check "$sha" "$scratch/$name.tar.gz"')
+  const listed = installer.indexOf('tar -tzf "$scratch/$name.tar.gz" | verify_host_paths')
+  assert.ok(verified >= 0 && verified < listed && listed < installer.indexOf('tar -xzf'), 'verify the digest and inspect member names before unpacking')
+  assert.match(installer, /find \. -print \| verify_host_paths/)
+
+  const release = readFileSync('.github/workflows/release.yml', 'utf8')
+  const archive = release.match(/    - name: Archive\n[\s\S]*?(?=\n      - uses:)/)?.[0] ?? ''
+  const checked = archive.indexOf('find "dist/$name" -print | bash scripts/osprey-toolchain.sh --verify-host-paths')
+  assert.ok(checked > archive.indexOf('cp LICENSE') && checked < archive.indexOf('7z a') && checked < archive.indexOf('tar -czf'),
+    'verify the complete client staging directory before creating ZIP or tar assets')
+})
+
 test('the release action emits links only for a successful, unambiguous intent [PACKAGE-HOSTED-PUBLISH-CI]', () => {
   const action = readFileSync('.github/actions/release/action.yml', 'utf8')
   const publish = action.match(/    - name: Request and sign release intent\n[\s\S]*?      run: \|\n([\s\S]*)/)?.[1]
