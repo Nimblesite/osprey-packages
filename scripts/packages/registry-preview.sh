@@ -11,8 +11,7 @@ api=http://127.0.0.1:8787/v1
 render() { printf '%s\n' "$@" | wasmtime target/registry-site-build/site.wasm; }
 fetch() { curl --noproxy '*' --fail --silent --show-error --max-time 120 "$api/$1"; }
 pkg() {
-  printf '%s\n' "$*" | "$client" > "$report"
-  if ! grep -Fxq 'status: 0' "$report"; then cat "$report" >&2; return 1; fi
+  printf '%s\n' "$*" | "$client" > "$report" || { cat "$report" >&2; return 1; }
 }
 release_docs() {
   if [[ $(yq -o yaml -p toml '.dependencies | length' "$work/manifest.toml") -gt 0 ]]; then
