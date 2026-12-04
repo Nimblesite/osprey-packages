@@ -287,6 +287,7 @@ Owner order 2026-11-29: the single four-step `/release/` form is replaced by edi
     - replayed `jti`.
     - [x] Signed API fixtures issue an intent from `workflow_ref` on its own or with an identical `job_workflow_ref`. A missing `workflow_ref` and mismatched, empty or malformed job identities are refused.
     - [x] Require an HTTPS origin before the client requests an OIDC credential ([#101](https://github.com/Nimblesite/osprey-packages/issues/101)). Tests check that the audience matches the registry authority and that malformed or cleartext destinations start no process and send no request.
+    - [x] Send the GitHub runner's OIDC request credential to curl on standard input. The CLI test checks that the header comes from standard input and preserves the HTTPS audience and registry destination.
   - [x] Signature `[PACKAGE-HOSTED-PUBLISH-CI-SIGNATURE]`:
     - pinned Fulcio roots and Rekor key under `src/manager/api/trust/sigstore/`;
     - chain verification through the runtime's OpenSSL;
