@@ -2340,7 +2340,8 @@ functions:
       END
 
   # [PACKAGE-OWNERSHIP-RLS] The live session's organizations and their packages, each with its bound repository
-  # and the next version to request, as `{"organizations":[...],"packages":[...]}`; RLS limits every row.
+  # the next version to request and the newest signed release still fetching, scanning or awaiting review
+  # (`inFlight`), as `{"organizations":[...],"packages":[...]}`; RLS limits every row.
   - schema: registry
     name: account_listing
     returns: text
@@ -2358,7 +2359,12 @@ functions:
       FROM registry.organizations o WHERE o.state='active'),'[]'::json),
       'packages',COALESCE((SELECT json_agg(json_build_object('id',p.id,'key','@'||o.handle||'/'||p.name,'organizationId',o.id,
       'epoch',v.epoch,'nextOrdinal',COALESCE((SELECT max(i.ordinal) FROM registry.release_intents i WHERE i.package_id=p.id AND i.epoch=v.epoch),0)+1,
-      'bound',r.package_id IS NOT NULL AND (r.bound_by<>registry.review_session_principal() OR EXISTS (SELECT FROM registry.repository_binding_accounts b WHERE b.package_id=r.package_id)),'repositoryId',r.repository_id::text,'branch',r.branch,'subdirectory',r.subdirectory,'quarantineUntil',CASE WHEN r.quarantine_until>statement_timestamp() THEN to_char(r.quarantine_until AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"') ELSE NULL END) ORDER BY o.handle,p.name)
+      'bound',r.package_id IS NOT NULL AND (r.bound_by<>registry.review_session_principal() OR EXISTS (SELECT FROM registry.repository_binding_accounts b WHERE b.package_id=r.package_id)),'repositoryId',r.repository_id::text,'branch',r.branch,'subdirectory',r.subdirectory,'quarantineUntil',CASE WHEN r.quarantine_until>statement_timestamp() THEN to_char(r.quarantine_until AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"') ELSE NULL END,
+      'inFlight',(SELECT json_build_object('id',i.id,'version','e'||i.epoch||'.r'||i.ordinal) FROM registry.release_intents i
+      WHERE i.package_id=p.id AND i.authorized_at IS NOT NULL AND i.invalidated_at IS NULL
+      AND NOT EXISTS (SELECT FROM registry.release_approvals a WHERE a.submission_id=i.id)
+      AND NOT EXISTS (SELECT FROM registry.review_scans s WHERE s.submission_id=i.id AND s.verdict<>'accepted')
+      ORDER BY i.authorized_at DESC LIMIT 1)) ORDER BY o.handle,p.name)
       FROM registry.packages p JOIN registry.organizations o ON o.id=p.organization_id
       LEFT JOIN registry.package_repositories r ON r.package_id=p.id
       CROSS JOIN LATERAL (SELECT COALESCE(max(i.epoch),1) AS epoch FROM registry.release_intents i WHERE i.package_id=p.id) v
