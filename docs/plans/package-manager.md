@@ -207,6 +207,7 @@ Found by the owner while releasing @osprey/native. Each fix ships with a Chromiu
 - [ ] Render every hero block from static HTML on first paint; show a labelled spinner wherever content waits on the API [PACKAGE-HOSTED-ROUTES-CONSOLE-FRAME] (#70).
 - [ ] Hide **Add a passkey for sign-in** once a sign-in passkey is enrolled; show the enrolled passkey instead [PACKAGE-HOSTED-AUTH] (#71).
 - [ ] Docs section with a header entry and sub-navigation; move `/publishing/` and `/guide/` under it [PACKAGE-HOSTED-ROUTES-CONSOLE-DOCS] (#72).
+- [ ] Footer **Package manager docs** opens the registry's own Docs page, not ospreylang.dev [PACKAGE-HOSTED-ROUTES-CONSOLE-DOCS] (#77).
 - [ ] Replace “link/unlinked” with “source repository” wording that says what connecting does and why [PACKAGE-HOSTED-ROUTES-CONSOLE-WORDS] (#74).
 - [ ] `/packages/mine/` as a compact one-row-per-package list [PACKAGE-HOSTED-ROUTES-CONSOLE-PACKAGES] (#68).
 - [ ] `/publishers/` lists every active publisher from the API, with an explicit empty state [PACKAGE-HOSTED-ROUTES-CONSOLE-PUBLISHERS] (#75).
