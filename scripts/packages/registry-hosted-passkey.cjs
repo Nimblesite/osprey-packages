@@ -46,6 +46,8 @@ async function routeApi(page, website, api, state) {
   await page.route(api + '/v1/packages', route => route.fulfill({headers, json:{packages:[]}}));
   await page.route(api + '/v1/account', route => route.fulfill({headers, json:{organizations:[], packages:[]}}));
   await page.route(api + '/v1/invitations', route => route.fulfill({headers, json:{invitations:[]}}));
+  await page.route(api + '/v1/auth/passkey/enrollment/list', route => state.listStatus === 200
+    ? route.fulfill({headers, json:{passkeys:state.passkeys}}) : problem(route, 'auth.passkey-unavailable', state.listStatus));
   // A stalled probe never answers; a failed one is the cold-start 503.
   await page.route(api + '/v1/auth/session', route => state.session === 'stall' ? undefined
     : state.session === 'fail' ? problem(route, 'registry.not-ready', 503)
@@ -110,6 +112,23 @@ async function assertEnrols(page, state, website, cdp, authenticatorId) {
   assert.equal(state.enrolled.length, before, 'a refused ceremony never reaches the API');
   await cdp.send('WebAuthn.setUserVerified', {authenticatorId, isUserVerified:true});
   state.enrolStatus = 204;
+  await assertEnrolled(page, state, website, section, add);
+}
+
+// #71: an enrolled person sees their passkeys, not the call to add one; an unreadable list still offers it.
+async function assertEnrolled(page, state, website, section, add) {
+  state.passkeys = [{name:'Chromium <virtual>', createdAt:'2026-12-04T08:00:00Z'}];
+  await page.goto(website + '/publishers/mine/');
+  await section.getByText('Chromium <virtual>, added 2026-12-04', {exact:true}).waitFor();
+  assert.equal(await add.count(), 0, 'no primary Add button once a passkey is enrolled');
+  await section.getByText('Add a passkey on another device', {exact:true}).click();
+  await section.getByRole('button', {name:'Add this device'}).waitFor();
+  state.listStatus = 503;
+  await page.goto(website + '/publishers/mine/');
+  await section.getByText('Your sign-in passkeys could not be read just now.', {exact:true}).waitFor();
+  await add.waitFor();
+  state.passkeys = [];
+  state.listStatus = 200;
 }
 
 function actions(page) {
@@ -193,7 +212,7 @@ async function assertSignedIn(page, state, website, credentialId) {
 async function checkPasskeySignIn({page, website, api, failures}) {
   const rpId = new URL(website).hostname;
   const state = {rpId, session:'answer', signedIn:false, options:0, optionsStatus:200, verifyStatus:204, verified:[], challenge:'',
-    enrolChallenge:'', enrolStatus:204, enrolled:[], enrolHeaders:[]};
+    enrolChallenge:'', enrolStatus:204, enrolled:[], enrolHeaders:[], passkeys:[], listStatus:200};
   page.api = api;
   await routeApi(page, website, api, state);
   const {cdp, authenticatorId, credentialId} = await virtualAuthenticator(page, rpId);

@@ -150,7 +150,7 @@ module HostedService {
         else if method == "POST" && path == logoutPath { logoutRequest(headers, session, cors) }
         else if method == "POST" && path == passkeyOptionsPath { passkeyOptions(passkeys.options, cors) }
         else if method == "POST" && path == passkeyVerifyPath { passkeyVerify(passkeys.verify, HostedLogin::passkeyChallenge(headers), body, cors) }
-        else if method == "POST" && startsWith(path, enrollmentPrefix) { enrollmentRequest(headers, drop(path, byteLength(enrollmentPrefix)), body, cors, passkeys) }
+        else if (method == "GET" || method == "POST") && startsWith(path, enrollmentPrefix) { enrollmentRequest(headers, method + " " + drop(path, byteLength(enrollmentPrefix)), body, cors, passkeys) }
         else if method == "POST" && HostedOwnership::owns(path) { ownershipRequest(headers, path, body, cors, reviews) }
         else if method == "POST" && PublisherSigning::owns(path) { publisherRequest(headers, path, body, cors, reviews.publisher) }
         else if (method == "GET" || method == "POST") && WorkflowRoutes::ownsAdmin(path) { workflowAdminRequest(headers, method, path, body, cors, reviews.workflowAdmin) }
@@ -295,13 +295,14 @@ module HostedService {
         } }
 
     /// A passkey the signed-in person adds for sign-in [PACKAGE-HOSTED-AUTH]: `options` starts Supabase's
-    /// registration challenge, `verify` keeps the credential answering it; the challenge cookie answers once.
+    /// registration challenge, `verify` keeps the credential answering it; the challenge cookie answers once; `list` names those kept.
     fn enrollmentRequest(headers, step, body, cors, passkeys: HostedLogin::Passkeys) = signedIn(headers, cors, fn(token) =>
-        if step == "options" { match passkeys.enroll(token) {
+        if step == "GET list" { actionReply(passkeys.listed(token), cors, "", HostedLogin::sessionRequired, 401, jsonOk(cors)) }
+        else if step == "POST options" { match passkeys.enroll(token) {
                 Success { value } => challengeSet(value, cors)
                 Error { message } => enrollmentRefusal(message, cors)
             } }
-        else if step == "verify" { match passkeys.enrolled(token, HostedLogin::passkeyChallenge(headers), body) {
+        else if step == "POST verify" { match passkeys.enrolled(token, HostedLogin::passkeyChallenge(headers), body) {
                 Success => replyWith(204, "text/plain", "", cors + expiredPasskey)
                 Error { message } => enrollmentRefusal(message, cors + expiredPasskey)
             } }

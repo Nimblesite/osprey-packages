@@ -176,6 +176,21 @@ module Supabase {
     export fn passkeyRegistered(config, access, challenge, credential) = if bearerCode(access) != "" { Error { message: passkeyRejected } }
     else { answered(config, registrations + "verify", bearer(access), challenge, credential, registrationReply) }
 
+    fn passkeyOf(row) = Json::obj([Json::strMember("name", JsonRead::textOf(row, "friendly_name")), Json::strMember("createdAt", JsonRead::textOf(row, "created_at"))])
+
+    fn listReply(reply: Reply) = if reply.status != 200 { Error { message: passkeyUnavailable } }
+    else { match Json::parse(reply.body) {
+            Success { value } => Canonical::serialize(Json::obj([Json::member("passkeys", Json::arr(mapList(JsonRead::items(value), passkeyOf)))]))
+            Error => Error { message: passkeyUnavailable }
+        } }
+
+    /// The sign-in passkeys Supabase keeps for the person holding `access`: only each one's name and when it was added [PACKAGE-HOSTED-AUTH].
+    export fn passkeyList(config, access) = if OAuth::configCode(config) != "" || bearerCode(access) != "" { Error { message: passkeyUnavailable } }
+    else { match perform Provider.request("GET", config.supabaseOrigin, "/auth/v1/passkeys", "apikey: ${config.publishableKey}\r\nAuthorization: Bearer ${access}", "") {
+            Success { value } => listReply(value)
+            Error => Error { message: passkeyUnavailable }
+        } }
+
     /// The caller must hold the database refresh claim for the stored credential pair.
     export fn refresh(config, token) = if OAuth::configCode(config) != "" || bearerCode(token) != "" {
         Error { message: "auth.refresh-rejected" }
