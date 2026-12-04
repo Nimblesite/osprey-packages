@@ -358,6 +358,7 @@ Governed by the Organization Package Governance spec and `src/manager/ops/supaba
   - [ ] Verify automatic catalog freshness in production. The first native release needed a scoped catalog writer refresh before it became public (#79).
   - [x] Inventory all 30 named `Nimblesite/osprey` registry manifests at `v0.36.0`. The source folder is `src/osprey/packages/<name>` with hyphens replaced by underscores. The registry key uses the manifest's spelling.
   - [ ] Bind and sign the reviewed commit for each package in `Nimblesite/osprey` on branch `main`. The first four are Perception prerequisites in #30.
+  - 2026-12-04 production check: 29 package bindings point to `Nimblesite/osprey`. Graphics points to `Nimblesite/osprey-native`, which has no graphics manifest. Move it to `Nimblesite/osprey` while keeping the graphics folder below. Native e1.r3 has an accepted scan and awaits reviewer approval.
 
     | Package settings | Repository folder |
     | --- | --- |
