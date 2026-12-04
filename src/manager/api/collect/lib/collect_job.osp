@@ -31,9 +31,10 @@ module CollectJob {
     }
 
     fn query(statement, values) = perform Inputs.query(Database::collectorScript(statement, values))
+    fn routine(name, casts, values) = query(Database::routine(name, casts), values)
     fn refused() = Error { message: "publication.collect-intent" }
 
-    fn submitted(id, doc, digest, listing: FrozenListing::Listing) = andThen(query(Database::routine("submit_frozen_version", ["uuid", "uuid", "bigint", "bigint", "", "uuid", "", "", "", ""]),
+    fn submitted(id, doc, digest, listing: FrozenListing::Listing) = andThen(routine("submit_frozen_version", ["uuid", "uuid", "bigint", "bigint", "", "uuid", "", "", "", ""],
             [id, JsonRead::textOf(doc, "packageId"), JsonRead::textOf(doc, "epoch"), JsonRead::textOf(doc, "ordinal"), digest, JsonRead::textOf(doc, "publisherId"),
                 listing.license, listing.summary, listing.keywords, listing.notices]), fn(_) => Success { value: id })
 
@@ -43,11 +44,13 @@ module CollectJob {
                 andThen(perform Inputs.quarantine(id, digest, bytes), fn(_) => submitted(id, doc, digest, listing))))
     }
 
-    fn authorizedFiles(repository, doc, commit) = {
-        let account = JsonRead::textOf(doc, "bindingAccount")
-        if !Forge::repositoryOk(account) { refused() }
-        else { perform Forge::Repository.files(repository, account, JsonRead::textOf(doc, "branch"), commit, JsonRead::textOf(doc, subdirectoryKey)) }
-    }
+    fn authorizedFiles(repository, doc, commit) =
+    andThen(perform Forge::Repository.files(repository, JsonRead::textOf(doc, "bindingAccount"), JsonRead::textOf(doc, "branch"), commit, JsonRead::textOf(doc, subdirectoryKey)), fn(source) =>
+        andThen(recordAuthority("remember_publication_source", ["uuid", "bigint", "bigint"],
+                [JsonRead::textOf(doc, "id"), source.ownerId, source.installationId]), fn(_) => Success { value: source.files }))
+
+    fn recordAuthority(name, casts, values) = andThen(routine(name, casts, values),
+        Database::confirmedRow(listGet(values, 0) ?: "", Forge::repositoryAuthority))
 
     fn workflowIntentJson(doc) = {
         let number = fn(key) => Json::num(parseInt(JsonRead::textOf(doc, key)) ?: 0)
@@ -90,7 +93,7 @@ module CollectJob {
 
     fn rejectUnclassified(id, code) =
     if code == "source.unclassified-builtin" {
-        andThen(query(Database::routine("reject_collection", ["uuid"]), [id]), fn(_) => Error { message: code })
+        andThen(routine("reject_collection", ["uuid"], [id]), fn(_) => Error { message: code })
     } else { Error { message: code } }
 
     /// The commit's files the package ships under its own `osprey.toml`, as `osprey-pkg publish` selects them;
@@ -132,7 +135,7 @@ module CollectJob {
 
     fn notify(id) = if !Bytes::canonicalUuid(id) { refused() }
     else { andThen(perform Inputs.dispatch(id), fn(_) =>
-            andThen(query(Database::routine("acknowledge_scan_dispatch", ["uuid"]), [id]), fn(_) => Success { value: id })) }
+            andThen(routine("acknowledge_scan_dispatch", ["uuid"], [id]), fn(_) => Success { value: id })) }
 
     /// Nothing new to freeze: still wake the scanner, which publishes any approved version [PACKAGE-HOSTED-PUBLISH-FLOW].
     fn idle() = andThen(perform Inputs.dispatch(""), fn(_) => Success { value: "idle" })
@@ -141,22 +144,38 @@ module CollectJob {
         if pending != "" { notify(pending) }
         else { andThen(takeIntent(), fn(id) => if id == "idle" { idle() } else { notify(id) }) })
 
+    fn verifiedPublication(doc) = withRepository(doc, fn(id, repository) => {
+            let ticket = JsonRead::textOf(doc, "ticket")
+            let owner = JsonRead::textOf(doc, "ownerId")
+            let installation = JsonRead::textOf(doc, "installationId")
+            if !Bytes::canonicalUuid(ticket) { refused() }
+            else { andThen(perform Forge::Repository.recheck(repository, JsonRead::textOf(doc, "bindingAccount"), JsonRead::textOf(doc, "branch"), JsonRead::textOf(doc, "commit"), owner, installation), fn(current) =>
+                    if current { recordAuthority("verify_publication_source", ["uuid", "uuid", "bigint", "bigint"], [id, ticket, owner, installation]) }
+                    else { Error { message: Forge::repositoryAuthority } }) }
+    })
+
+    fn checkedOrContinue(result, label, done, next) = match result {
+        Success { value } => done(value)
+        Error { message } => {
+            print(label + registry_api::AuthText::logCode(message))
+            next()
+        }
+    }
+
+    fn verifyOrPublish(doc) = checkedOrContinue(verifiedPublication(doc), "publication source: ",
+        fn(id) => andThen(idle(), fn(_) => Success { value: id }), publications)
+    fn recheckPublications() = nextDocument("SELECT registry.claim_publication_source_check()", publications, verifyOrPublish)
+
     fn verifiedBinding(doc) = withRepository(doc, fn(id, repository) => {
             let account = JsonRead::textOf(doc, "account")
             if !Forge::repositoryOk(account) { refused() }
             else { andThen(perform Forge::Repository.admin(repository, account), fn(admin) =>
-                    andThen(query(Database::routine("decide_binding_check", ["uuid", "boolean"]), [id, toString(admin)]),
+                    andThen(routine("decide_binding_check", ["uuid", "boolean"], [id, toString(admin)]),
                         fn(_) => Success { value: id })) }
     })
 
-    fn verifyOrCollect(doc) = match verifiedBinding(doc) {
-        Success { value } => Success { value: value }
-        Error { message } => {
-            print("binding check: " + registry_api::AuthText::logCode(message))
-            publications()
-        }
-    }
+    fn verifyOrCollect(doc) = checkedOrContinue(verifiedBinding(doc), "binding check: ", fn(id) => Success { value: id }, recheckPublications)
 
     /// Attest repository administration under the collector's independent GitHub and database identity.
-    export fn run() = nextDocument("SELECT registry.pending_binding_check()", publications, verifyOrCollect)
+    export fn run() = nextDocument("SELECT registry.pending_binding_check()", recheckPublications, verifyOrCollect)
 }

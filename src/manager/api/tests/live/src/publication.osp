@@ -45,20 +45,24 @@ module Publication {
                 ["src/.osprey/cache.osp", "extern fn cached() -> string\n"], ["tests/main_test.osp", "extern fn probe() -> int\n"]
             ], fn(pair) => Release::File { relPath: listGet(pair, 0) ?: "", content: listGet(pair, 1) ?: "" }))
     fn worker(job, digest, bytes, work) = ScanWorkerTests::mounts(job, digest, bytes)(work)
+    let evidenceOwner = "7201"
+    let evidenceInstallation = "8800"
+    fn sourceRead(files) = Forge::SourceRead { files: files, ownerId: evidenceOwner, installationId: evidenceInstallation }
 
     /// GitHub as the fixture: repository 4242's `main` reaches `commit` (`e1.r1`) and `commit2` (`e1.r2`),
     /// even after `main` moves to a newer commit after signing.
     export fn forge(expectedAdmin) = handler Forge::Repository {
         admin repository github => Success { value: listContains(["4242", "4243", nativeRepository], repository) && github == expectedAdmin }
         files repository account branch sha dir => if account != expectedAdmin { Error { message: Forge::repositoryAuthority } }
-        else if repository == nativeRepository && branch == "main" && dir == nativeDirectory && sha == commit {
-            Success { value: nativeTree() }
-        } else if repository == "4242" && branch == "main" && dir == "" {
-            if sha == commit { Success { value: files() } }
-            else if sha == commit2 { Success { value: files2() } }
-            else { Error { message: "fixture.forge-unreachable" } }
-        } else { Error { message: "fixture.forge-unreachable" } }
+        else { andThen(fixtureFiles(repository, branch, sha, dir), fn(files) => Success { value: sourceRead(files) }) }
+        recheck repository account branch sha owner installation => Success { value: account == expectedAdmin
+            && listContains(["4242", nativeRepository], repository) && branch == "main" && listContains([commit, commit2], sha)
+            && owner == evidenceOwner && installation == evidenceInstallation }
     }
+
+    fn fixtureFiles(repository, branch, sha, dir) = if repository == nativeRepository && branch == "main" && dir == nativeDirectory && sha == commit { Success { value: nativeTree() } }
+    else if repository == "4242" && branch == "main" && dir == "" && listContains([commit, commit2], sha) { Success { value: if sha == commit { files() } else { files2() } } }
+    else { Error { message: "fixture.forge-unreachable" } }
     let scanDispatchFailed = "fixture.scan-dispatch"
     /// The collector's real login, with quarantine accepting only the expected frozen bytes.
     fn collected(digest, bytes, online) = handler CollectJob::Inputs {
@@ -74,6 +78,7 @@ module Publication {
             admin _repo _account => authority
             files _repo _account _branch _sha _dir => andThen(authority, fn(allowed) =>
                 if allowed { Error { message: "fixture.unexpected-source-read" } } else { Error { message: Forge::repositoryAuthority } })
+            recheck _repo _account _branch _sha _owner _installation => authority
         }
         match unavailable(fn() => collected(digest, bytes, true)(CollectJob::run)) {
             Error { message } => message == expected
@@ -87,7 +92,7 @@ module Publication {
     }
     fn collect(digest, bytes) = collectAs(digest, bytes, "7201") ?: "error"
     fn scanner(call) = Ownership::selectAs("registry_scan_worker", call)
-    let cleanup = "DELETE FROM registry.public_catalog; DELETE FROM registry.releases; DELETE FROM registry.release_approvals; DELETE FROM registry.release_reviewers; DELETE FROM registry.review_scans; DELETE FROM registry.scan_claims; DELETE FROM registry.review_submissions; DELETE FROM registry.release_intents; DELETE FROM registry.repository_binding_events; DELETE FROM registry.package_repositories; DELETE FROM registry.repository_binding_checks; DELETE FROM registry.package_permissions; DELETE FROM registry.packages; DELETE FROM registry.invitations; DELETE FROM registry.memberships; DELETE FROM registry.organizations; DELETE FROM registry.browser_sessions; DELETE FROM registry.auth_bindings WHERE provider_subject IN ('7201','7202','7203'); DELETE FROM registry.principals p WHERE NOT EXISTS (SELECT FROM registry.auth_bindings b WHERE b.principal_id=p.id);"
+    let cleanup = "DELETE FROM registry.public_catalog; DELETE FROM registry.releases; DELETE FROM registry.release_approvals; DELETE FROM registry.release_reviewers; DELETE FROM registry.review_scans; DELETE FROM registry.scan_claims; DELETE FROM registry.review_submissions; DELETE FROM registry.publication_source_authorities; DELETE FROM registry.release_intents; DELETE FROM registry.repository_binding_events; DELETE FROM registry.package_repositories; DELETE FROM registry.repository_binding_checks; DELETE FROM registry.package_permissions; DELETE FROM registry.packages; DELETE FROM registry.invitations; DELETE FROM registry.memberships; DELETE FROM registry.organizations; DELETE FROM registry.browser_sessions; DELETE FROM registry.auth_bindings WHERE provider_subject IN ('7201','7202','7203'); DELETE FROM registry.principals p WHERE NOT EXISTS (SELECT FROM registry.auth_bindings b WHERE b.principal_id=p.id);"
 
     fn listedEntry(entry, digest, adaId) = CatalogReleases::atlasNet(entry, "HTTP tools", "http,web") && match PublicCatalog::field(entry, "releases") {
         Json::Arr { items } => length(items) == 1 && match listGet(items, 0) {
@@ -154,6 +159,8 @@ module Publication {
         let strangerDenied = approval(eve, job, digest) == ""
         let substituted = approval(rex, job, unknownDigest()) == ""
         let approved = approval(rex, job, digest) == job
+        let waitsForForge = unpublishable(job, digest, bytes, "HTTP tools")
+        let verified = collect(digest, bytes) == job
         let forged = scanner("1; INSERT INTO registry.releases VALUES ('${job}','${org}','${pkg}',1,2,'${digest}','${adaId}','Atlas Engineering','MIT','x','[]','[]','[]','eligible',statement_timestamp())") == "error"
         let outageVisible = ScanWorkerTests::claimOutageReported(job, digest, bytes)
         let published = outageVisible && Ownership::answers("SELECT count(*) FROM registry.releases WHERE id='${job}' AND digest='${digest}'", "1")
@@ -167,7 +174,7 @@ module Publication {
         let clean = cleaned()
         checkAll("an approved version reaches the public catalog", [ada.digest != "", rex.digest != "", eve.digest != "", reviewer, unbound, strangerBinds, bound, noOpRebind, rebindInitial, rebound,
                 strangerRequests, registry::Bytes::canonicalUuid(job), duplicate, notFlying, flying, landed, lostForgeAuthority, forgeOffline, stillPending, submitted, accounted, private, scanned,
-                early, strangerDenied, substituted, approved, forged, published, replayed, listed, downloaded, rejected, secondRepository, clean])
+                early, strangerDenied, substituted, approved, waitsForForge, verified, forged, published, replayed, listed, downloaded, rejected, secondRepository, clean])
     }
 
     fn boundRoot(ada, org, name) = {
@@ -187,7 +194,8 @@ module Publication {
         let signed = registry::Bytes::canonicalUuid(job)
         let forge = handler Forge::Repository {
             admin _repository _account => Success { value: true }
-            files _repository _account _branch _commit _dir => Success { value: filesFor("extern fn hostSlice(value: string) -> string") }
+            files _repository _account _branch _commit _dir => Success { value: sourceRead(filesFor("extern fn hostSlice(value: string) -> string")) }
+            recheck _repository _account _branch _commit _owner _installation => Success { value: false }
         }
         let refusal = forge(fn() => collected("", "", false)(CollectJob::run))
         let remembered = Ownership::answers("SELECT count(*) FROM registry.collection_rejections WHERE intent_id='${job}' AND reason='source.unclassified-builtin'", "1")
@@ -208,7 +216,7 @@ module Publication {
             let job = signedJob(ada, pkg, "@atlas/native")
             let signed = registry::Bytes::canonicalUuid(job)
             let steps = [bound, signed, (collectAs(digest, bytes, "7201") ?: "error") == job, scannedAs(job, digest, bytes), approval(rex, job, digest) == job,
-                publishing(job, digest, bytes) == job, CatalogWriter::refreshed(),
+                collect(digest, bytes) == job, publishing(job, digest, bytes) == job, CatalogWriter::refreshed(),
                 Consume::fromPublished(fn() => Success { value: CatalogWriter::readerBody() }, "@atlas/native", "e1.r1", digest, unknownDigest())]
             eachStep("a package in a second repository's subdirectory reaches each publication step", steps)
         }
@@ -259,11 +267,12 @@ module Publication {
         let job = collectAs(digest, bytes, "421") ?: "error"
         let scanned = scannedAs(job, digest, bytes)
         let approved = review(job, version, digest)
+        let verified = (collectAs(digest, bytes, "421") ?: "") == job
         let published = publishing(job, digest, bytes) == job
         let listed = CatalogWriter::refreshed()
         let downloaded = consumedVersion(version, digest)
         eachStep("the browser release ${version} reaches each publication step",
-            [registry::Bytes::canonicalUuid(job), scanned, approved, published, listed, downloaded])
+            [registry::Bytes::canonicalUuid(job), scanned, approved, verified, published, listed, downloaded])
     }
 
     fn carried(review, digest, bytes, digest2, bytes2) = {

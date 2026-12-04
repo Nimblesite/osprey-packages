@@ -20,6 +20,7 @@ SELECT pg_temp.require_denied($cmd$SELECT registry.submit_frozen_version(md5('ot
 RESET SESSION AUTHORIZATION;
 UPDATE release_intents SET authorized_at=statement_timestamp() WHERE id=md5('other-job')::uuid;
 SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
+SELECT registry.remember_publication_source(md5('other-job')::uuid,98,88);
 SELECT registry.submit_frozen_version(md5('other-job')::uuid,md5('other-pkg')::uuid,1,1,'sha256:'||repeat('1',64),md5('bob')::uuid,'MIT','Test package','[]','[]');
 SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
 DO $$ BEGIN

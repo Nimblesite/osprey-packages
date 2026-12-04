@@ -65,6 +65,7 @@ module ForgeTests {
     else if path == "/user/7204" { person("ada", 7201) }
     else if path == repo + "/collaborators/ada/permission" { permission("admin", if variant == "impostor" { 7202 } else { 7201 }) }
     else if path == repo + "/collaborators/rex/permission" { permission("write", 7202) }
+    else if path == repo { Fixture::ok(if variant == "transferred" { "{\"id\":4242,\"owner\":{\"id\":99}}" } else { "{\"id\":4242,\"owner\":{\"id\":98}}" }) }
     else if path == repo + "/git/ref/heads/main" { Fixture::ok("{\"ref\":\"refs/heads/main\",\"object\":{\"sha\":\"${head}\"}}") }
     else if path == repo + "/compare/${commit}...${head}" || path == repo + "/compare/${diverged}...${head}" { mergeBase() }
     else if path == repo + "/git/trees/${commit}" || path == repo + "/git/trees/${head}" { listing("false", tree("docs", net) + "," + file("packages", "100644", mainBlob, 1) + "," + tree("packages", packages)) }
@@ -77,7 +78,7 @@ module ForgeTests {
     /// Which installation holds each repository: 4242 and the paged ones are in 88, 6161 and 7171 in 89; any other is uninstalled.
     fn installationOf(path, variant) = if path == "/app/installations?per_page=100&page=1" { installations(variant) }
     else if variant == "uninstalled" || path == "/repositories/9999/installation" { Fixture::status(404) }
-    else if path == "/repositories/6161/installation" || path == "/repositories/7171/installation" { Fixture::ok("{\"id\":89}") }
+    else if path == "/repositories/6161/installation" || path == "/repositories/7171/installation" || variant == "reinstalled" { Fixture::ok("{\"id\":89}") }
     else if variant == "installation-shape" { Fixture::ok("{\"id\":\"88\"}") }
     else if startsWith(path, "/repositories/") && endsWith(path, "/installation") { Fixture::ok("{\"id\":88}") }
     else { Fixture::status(404) }
@@ -114,7 +115,7 @@ module ForgeTests {
         }
         else if method == "GET" && body == "" {
             if headers == jwtHeaders { installationOf(path, variant) }
-            else if headers == secondHeaders { secondReads(path) }
+            else if headers == secondHeaders { if variant == "reinstalled" { reads(path, variant) } else { secondReads(path) } }
             else if headers == readHeaders { reads(path, variant) }
             else { rest(method, path, headers, body) }
         }
@@ -152,7 +153,8 @@ module ForgeTests {
 
     fn collected(result) = match result {
         Error { message } => message
-        Success { value } => join(mapList(value, fn(f) => "${f.relPath}=${f.content}"), "|")
+        Success { value } => if value.ownerId == "98" && value.installationId == "88" { join(mapList(value.files, fn(f) => "${f.relPath}=${f.content}"), "|") }
+        else { "fixture.forge-evidence" }
     }
 
     fn observedFiles(variant, account) = {
@@ -198,6 +200,18 @@ module ForgeTests {
                 rejectsSourceInputs(),
                 isEmpty(filterList(["truncated", "symlink", "executable", "missing-tree", "oversize", "short"], fn(variant) => fileCode(variant, "main", commit, dir) != refusal)),
                 isEmpty(filterList(["shapeless", "outage"], fn(variant) => fileCode(variant, "main", commit, dir) != ForgeGithub::unavailable))
+        ])
+    }
+
+    fn publicationRecheck() = {
+        let check = fn(variant, account, sha) => with(variant, fn() => perform Forge::Repository.recheck("4242", account, "main", sha, "98", "88"))
+        checkAll("after approval GitHub must confirm the original owner, App installation, administrator and commit", [
+                check("", "7201", commit) ?: false,
+                isEmpty(filterList(["transferred", "reinstalled"], fn(variant) => check(variant, "7201", commit) ?: true)),
+                Fixture::code(check("uninstalled", "7201", commit)) == refusal,
+                Fixture::code(check("", "7201", diverged)) == refusal,
+                Fixture::code(check("", "7202", commit)) == Forge::repositoryAuthority,
+                Fixture::code(check("outage", "7201", commit)) == ForgeGithub::unavailable
         ])
     }
 
@@ -261,6 +275,7 @@ module ForgeTests {
         test("forge: repository administration", administration)
         test("forge: runtime configuration", runtimeConfiguration)
         test("forge: commit collection", collection)
+        test("forge: publication recheck", publicationRecheck)
         test("forge: App configuration", configuration)
     }
 }

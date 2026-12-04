@@ -70,6 +70,14 @@ INSERT INTO package_permissions VALUES (md5('grant')::uuid,md5('org')::uuid,md5(
 'publish-release','active',md5('member')::uuid,1,1,now(),NULL);
 SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
 SELECT pg_temp.require_denied('SELECT registry.submit_frozen_version(md5(''1'')::uuid,md5(''pkg'')::uuid,2,1,''sha256:''||repeat(''1'',64),md5(''alice'')::uuid,''MIT'',''Test package'',''[]'',''[]'')');
+SELECT pg_temp.require_denied('SELECT registry.submit_frozen_version(md5(''1'')::uuid,md5(''pkg'')::uuid,1,1,''sha256:''||repeat(''1'',64),md5(''alice'')::uuid,''MIT'',''Test package'',''[]'',''[]'')');
+SELECT registry.remember_publication_source(md5(n::text)::uuid,98,88) FROM generate_series(1,3) n;
+DO $$ BEGIN
+  IF registry.remember_publication_source(md5('1')::uuid,98,88) IS DISTINCT FROM md5('1')::uuid
+     OR registry.remember_publication_source(md5('1')::uuid,99,88) IS NOT NULL
+     OR registry.remember_publication_source(md5('1')::uuid,98,89) IS NOT NULL THEN
+    RAISE EXCEPTION 'the collector changed the original source authority'; END IF;
+END $$;
 SELECT registry.submit_frozen_version(md5(n::text)::uuid,md5('pkg')::uuid,1,n,'sha256:'||repeat(n::text,64),md5('alice')::uuid,'MIT','Test package','[]','[]') FROM generate_series(1,3) n;
 -- Dispatch is a delivery receipt only. A lost response may repeat the same acknowledgement.
 SAVEPOINT dispatch_receipt;
@@ -454,6 +462,65 @@ DO $$ BEGIN
   IF (SELECT count(*) FROM release_approvals) <> 1 OR EXISTS (SELECT FROM review_submissions WHERE ordinal=99)
   THEN RAISE EXCEPTION 'immutable decision or submission changed'; END IF;
 END $$;
+-- An approval cannot publish before the collector independently rechecks GitHub.
+SAVEPOINT legacy_source_receipt;
+DELETE FROM publication_source_authorities WHERE intent_id=md5('1')::uuid;
+SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
+DO $$
+DECLARE receipt jsonb := registry.publication_receipt(md5('1')::uuid)::jsonb;
+BEGIN
+  IF receipt->>'status' IS DISTINCT FROM 'resubmit-source' OR receipt->>'canApprove' IS DISTINCT FROM 'false' THEN
+    RAISE EXCEPTION 'a legacy unpublished receipt did not ask for resubmission: %',receipt; END IF;
+END $$;
+ROLLBACK TO legacy_source_receipt;
+RELEASE SAVEPOINT legacy_source_receipt;
+SET LOCAL SESSION AUTHORIZATION registry_scan_worker;
+SELECT pg_temp.require_denied('SELECT registry.publish_approved_release(md5(''1'')::uuid,''MIT'',''Test package'',''[]'',''[]'')');
+SELECT pg_temp.require_denied('SELECT registry.claim_publication_source_check()');
+RESET SESSION AUTHORIZATION;
+INSERT INTO repository_binding_accounts VALUES(md5('pkg')::uuid,'123');
+SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
+DO $$
+DECLARE job jsonb := registry.claim_publication_source_check()::jsonb; ticket uuid := (job->>'ticket')::uuid;
+BEGIN
+  IF job->>'id' IS DISTINCT FROM md5('1')::uuid::text OR job->>'ownerId' IS DISTINCT FROM '98'
+     OR job->>'installationId' IS DISTINCT FROM '88' OR job->>'bindingAccount' IS DISTINCT FROM '123'
+     OR job->>'commit' IS DISTINCT FROM repeat('a',40) OR job->>'branch' IS DISTINCT FROM 'main' THEN
+    RAISE EXCEPTION 'incorrect post-approval recheck identity'; END IF;
+  IF registry.claim_publication_source_check() IS NOT NULL
+     OR registry.verify_publication_source(md5('1')::uuid,gen_random_uuid(),98,88) IS NOT NULL
+     OR registry.verify_publication_source(md5('1')::uuid,ticket,99,88) IS NOT NULL
+     OR registry.verify_publication_source(md5('1')::uuid,ticket,98,89) IS NOT NULL
+     OR registry.verify_publication_source(md5('1')::uuid,ticket,98,88) IS DISTINCT FROM md5('1')::uuid
+     OR registry.verify_publication_source(md5('1')::uuid,ticket,98,88) IS NOT NULL THEN
+    RAISE EXCEPTION 'the source check accepted a changed identity or replay'; END IF;
+END $$;
+RESET SESSION AUTHORIZATION;
+SAVEPOINT expired_source_check;
+UPDATE publication_source_authorities SET check_started_at=statement_timestamp()-interval '4 minutes',verified_at=NULL WHERE intent_id=md5('1')::uuid;
+UPDATE publication_source_authorities SET verified_at=statement_timestamp()-interval '3 minutes' WHERE intent_id=md5('1')::uuid;
+SET LOCAL SESSION AUTHORIZATION registry_scan_worker;
+DO $$ BEGIN
+  IF registry.approved_release_job() IS NOT NULL THEN RAISE EXCEPTION 'an expired check reached the publication queue'; END IF;
+END $$;
+SELECT pg_temp.require_denied('SELECT registry.publish_approved_release(md5(''1'')::uuid,''MIT'',''Test package'',''[]'',''[]'')');
+SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
+DO $$
+DECLARE prior uuid; fresh uuid;
+BEGIN
+  SELECT check_id INTO prior FROM registry.publication_source_authorities WHERE intent_id=md5('1')::uuid;
+  fresh := (registry.claim_publication_source_check()::jsonb->>'ticket')::uuid;
+  IF fresh IS NULL OR fresh=prior OR registry.verify_publication_source(md5('1')::uuid,prior,98,88) IS NOT NULL
+     OR registry.verify_publication_source(md5('1')::uuid,fresh,98,88) IS DISTINCT FROM md5('1')::uuid THEN
+    RAISE EXCEPTION 'expired verification could not be renewed safely'; END IF;
+END $$;
+SET LOCAL SESSION AUTHORIZATION registry_scan_worker;
+DO $$ BEGIN
+  IF registry.approved_release_job()::jsonb->>'id' IS DISTINCT FROM md5('1')::uuid::text THEN
+    RAISE EXCEPTION 'a renewed verification did not restore publication'; END IF;
+END $$;
+ROLLBACK TO expired_source_check;
+RELEASE SAVEPOINT expired_source_check;
 SAVEPOINT final_publish_authority;
 UPDATE package_permissions SET state='revoked' WHERE id=md5('grant')::uuid;
 SET LOCAL SESSION AUTHORIZATION registry_scan_worker;
@@ -467,7 +534,6 @@ ROLLBACK TO final_publish_authority;
 RELEASE SAVEPOINT final_publish_authority;
 -- [PACKAGE-HOSTED-PUBLISH-FLOW] A frozen approval still depends on the exact source binding.
 SAVEPOINT final_binding_authority;
-INSERT INTO repository_binding_accounts VALUES(md5('pkg')::uuid,'123');
 SET LOCAL SESSION AUTHORIZATION registry_scan_worker;
 DO $$ BEGIN
   IF registry.approved_release_job()::jsonb->>'id' IS DISTINCT FROM md5('1')::uuid::text THEN
@@ -597,6 +663,16 @@ DO $$ BEGIN
 END $$;
 SELECT pg_temp.require_denied('UPDATE registry.public_catalog SET body = ''{"packages":[]}''');
 SELECT pg_temp.require_denied('DELETE FROM registry.catalog_dirty WHERE id=1');
+RESET SESSION AUTHORIZATION;
+SAVEPOINT published_legacy_receipt;
+DELETE FROM publication_source_authorities WHERE intent_id=md5('1')::uuid;
+SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
+DO $$ BEGIN
+  IF registry.publication_receipt(md5('1')::uuid)::jsonb->>'status' IS DISTINCT FROM 'approved' THEN
+    RAISE EXCEPTION 'an already published version lost its receipt after the migration'; END IF;
+END $$;
+ROLLBACK TO published_legacy_receipt;
+RELEASE SAVEPOINT published_legacy_receipt;
 SET LOCAL SESSION AUTHORIZATION registry_catalog_reader;
 SELECT pg_temp.require_denied('INSERT INTO registry.catalog_dirty(id) VALUES(1)');
 DO $$ BEGIN
