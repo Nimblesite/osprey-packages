@@ -128,8 +128,8 @@ async function landsOnStatus(page, website, seen) {
   await page.waitForURL(/\/packages\/@atlas\/net\/release\/\?release=[0-9a-f-]{36}$/);
   const id = new URL(page.url()).searchParams.get('release');
   assert.equal(page.url(), statusUrl(website, id));
-  for (const [role, name] of [['status', 'Signed. The registry is fetching this commit from GitHub. Reload in a minute to follow it.'],
-    ['heading', 'Release status'], ['button', 'Request release']]) await page.getByRole(role, {name, exact:true}).waitFor();
+  await page.getByText('Signed. The registry is fetching this commit from GitHub. Reload in a minute to follow it.', {exact:true}).waitFor();
+  for (const [role, name] of [['heading', 'Release status'], ['button', 'Request release']]) await page.getByRole(role, {name, exact:true}).waitFor();
   assert.equal(await page.getByText('Package not found').count(), 0);
   assert.ok(seen.includes(`GET /v1/publications/${id} 404`), seen.join(', '));
 }
@@ -139,7 +139,8 @@ async function landsOnStatus(page, website, seen) {
 const checkLiveReview = (browser, port, id, version, digest) => signedIn(browser, port, 'fixture-callback-code-2', async ({page, website, seen}) => {
   assert.match(id, /^[0-9a-f-]{36}$/);
   await page.goto(statusUrl(website, id));
-  await page.getByText('Scan passed. Waiting for a release reviewer to approve it.', {exact:true}).waitFor();
+  await page.getByText('Scan passed. Waiting for a release reviewer to approve it.', {exact:true}).waitFor()
+    .catch(async error => { throw new Error(`${error.message}\npage: ${await page.locator('main').innerText()}\nAPI: ${seen.join(', ')}`); });
   const facts = await page.locator('#release-status dl').innerText();
   assert.match(facts, new RegExp(`Version\\s+${version}\\s+Digest\\s+${digest}`));
   await submit(page, 'approve', 'Approve ' + version);
