@@ -58,10 +58,11 @@ module Publication {
             else { Error { message: "fixture.forge-unreachable" } }
         } else { Error { message: "fixture.forge-unreachable" } }
     }
+    let scanDispatchFailed = "fixture.scan-dispatch"
     /// The collector's real login, with quarantine accepting only the expected frozen bytes.
     fn collected(digest, bytes, online) = handler CollectJob::Inputs {
         query script => FixtureJobs::answered("registry_publication_collector", script)
-        dispatch id => if online && Ownership::answers("SELECT count(*) FROM registry.review_submissions WHERE id='${id}'", "1") { Success { value: id } } else { Error { message: "fixture.scan-dispatch" } }
+        dispatch id => if online && (id == "" || Ownership::answers("SELECT count(*) FROM registry.review_submissions WHERE id='${id}'", "1")) { Success { value: id } } else { Error { message: scanDispatchFailed } }
         quarantine _id pinned frozen => if pinned == digest && frozen == bytes { Success { value: "quarantined" } } else { Error { message: "fixture.quarantine" } }
         origin => Passkeys::origin
     }
@@ -75,6 +76,11 @@ module Publication {
             Error { message } => message == expected
             Success => false
         }
+    }
+    /// A collector run whose scanner wakeup cannot be delivered fails, so the scheduler retries it.
+    fn wakeFails(digest, bytes) = match forge("7201")(fn() => collected(digest, bytes, false)(CollectJob::run)) {
+        Error { message } => message == scanDispatchFailed
+        Success => false
     }
     fn collect(digest, bytes) = collectAs(digest, bytes, "7201") ?: "error"
     fn scanner(call) = Ownership::selectAs("registry_scan_worker", call)
@@ -124,12 +130,13 @@ module Publication {
         let lostForgeAuthority = blockedCollection(digest, bytes, Success { value: false }, "publication.repository-authority")
         let forgeOffline = blockedCollection(digest, bytes, Error { message: "fixture.forge-offline" }, "fixture.forge-offline")
         let stillPending = Ownership::answers("SELECT count(*) FROM registry.review_submissions", "0")
-        let offline = forge("7201")(fn() => collected(digest, bytes, false)(CollectJob::run))
-        let dispatchFailed = match offline { Error { message } => message == "fixture.scan-dispatch" Success => false }
+        let dispatchFailed = wakeFails(digest, bytes)
         let durable = Ownership::answers("SELECT count(*) FROM registry.review_submissions", "1")
         && Ownership::answers("SELECT count(*) FROM registry.scan_dispatches", "0")
         let retried = Forge::closed()(fn() => collected(digest, bytes, true)(CollectJob::run)) ?: ""
-        let submitted = dispatchFailed && durable && retried == job && collect(digest, bytes) == "idle"
+        // With nothing new to freeze, the run still wakes the scanner, which publishes any approved version.
+        let idleWakes = wakeFails(digest, bytes)
+        let submitted = dispatchFailed && durable && retried == job && collect(digest, bytes) == "idle" && idleWakes
         let listing = Ownership::asSession(ada, accountListing)
         let accounted = Ownership::textAt(listing, "packages/0/key") == "@atlas/net" && contains(listing, "\"bound\" : true") && Ownership::textAt(listing, "packages/0/repositoryId") == "4242"
         && contains(listing, "\"nextOrdinal\" : 2") && contains(listing, "\"handle\" : \"atlas\"")
