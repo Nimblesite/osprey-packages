@@ -292,6 +292,9 @@ A publisher releases from GitHub: they submit a signed intent for a commit in th
 
 ### Releasing from a GitHub repository `[PACKAGE-HOSTED-PUBLISH-FLOW]`
 
+Before a bind or rebind, the registry reads the proposed folder’s `osprey.toml` at the resolved branch head and compares its declared package key with the target package. A missing, malformed or mismatched manifest refuses the request before any binding, intent or quarantine change. Collection must independently validate the frozen commit.
+
+
 This is the only way a package version enters the public registry: the website, the CLI, operators and tests all go through it. Every step fails closed: a failure publishes nothing.
 
 1. **Bind the repository, once,** in the package editor `[PACKAGE-HOSTED-ROUTES-CONSOLE-PACKAGES]`. An organization admin installs the registry's GitHub App on the one selected repository and enrolls it for the package. The API and repository table accept branch names of 1–255 ASCII bytes using letters, digits, hyphens, underscores, dots and slash separators. Reject `HEAD`, a leading hyphen, a trailing dot, consecutive dots, and any component that is empty, starts with a dot or ends in `.lock`. Enrollment records GitHub's stable numeric repository ID, the subdirectory and the branch, and proves registry publication authority and GitHub admin authority over the same expiring nonce `[PACKAGE-HOSTED-AUTH]`.

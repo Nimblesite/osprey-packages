@@ -1,4 +1,6 @@
 namespace registry_live_tests;
+import registry_api::HostedLogin
+import registry_api::HostedRepositories
 import registry::Bytes
 import registry::Digests
 import registry::Sha256
@@ -41,6 +43,33 @@ module MountedSessions {
         Error { message } => message
     }
 
+    fn bindAt(pkg, dir) = Publication::forge(github)(fn() => folderGateway()(fn() =>
+        HostedLogin::bound(cookie, issuer, subject, github, pkg, "4242", "main", dir)))
+
+    fn folderGateway() = handler HostedRepositories::Gateway {
+        candidates _account => Error { message: "unused" }
+        branches _repo => Error { message: "unused" }
+        resolve _repo _branch _kind _name => Error { message: "unused" }
+        install => ""
+        manifest _repo _branch dir => Success { value: HostedRepositories::Head { commit: Publication::commit,
+            content: if dir == "mounted" { replace(Publication::manifest, "@atlas/net", "@socket-test/mounted") ?: "" } else { Publication::manifest } } }
+    }
+
+    fn folderBindings(pkg) = {
+        let mismatch = "source.package-mismatch @socket-test/mounted @atlas/net"
+        let first = code(bindAt(pkg, "wrong"))
+        let before = code(BrowserSessions::releaseSource(cookie, issuer, subject, github, pkg))
+        let matching = bindAt(pkg, "mounted") ?: ""
+        let confirmed = BrowserSessions::account(cookie, issuer, subject, github) ?: ""
+        let second = code(bindAt(pkg, "wrong"))
+        let unchanged = BrowserSessions::account(cookie, issuer, subject, github) ?: ""
+        let after = BrowserSessions::releaseSource(cookie, issuer, subject, github, pkg) ?: ""
+        checkAll("a wrong folder leaves a new package unbound and preserves its confirmed binding", [
+                first == mismatch, before == "source.publish-required", matching == pkg,
+                second == mismatch, confirmed != "", confirmed == unchanged, contains(after, "mounted"), !contains(after, "wrong")
+        ])
+    }
+
     fn ownership() = {
         let org = BrowserSessions::createOrganization(cookie, issuer, subject, github, "socket-test", "Socket Test") ?: ""
         let pkg = BrowserSessions::createPackage(cookie, issuer, subject, github, org, "mounted") ?: ""
@@ -48,6 +77,7 @@ module MountedSessions {
         let dup = code(BrowserSessions::createPackage(cookie, issuer, subject, github, org, "mounted"))
         let approved = code(BrowserSessions::approve(cookie, issuer, subject, github, object, cookie))
         let receipt = code(BrowserSessions::receipt(cookie, issuer, subject, github, object))
+        folderBindings(pkg)
         checkAll("session runtime writes receive only their own organization, package and account", [
                 Bytes::canonicalUuid(org), Bytes::canonicalUuid(pkg), contains(account, org), contains(account, pkg),
                 dup == "ownership.refused", approved == "publication.review-denied", receipt == "publication.unknown-submission"
@@ -85,6 +115,9 @@ module MountedSessions {
         let org = "(SELECT id FROM registry.organizations WHERE handle='socket-test')"
         let principal = Ownership::principalOf(github)
         let sql = join(["DELETE FROM registry.package_permissions WHERE package_id IN (SELECT id FROM registry.packages WHERE organization_id=" + org + ")",
+                "DELETE FROM registry.repository_binding_events WHERE package_id IN (SELECT id FROM registry.packages WHERE organization_id=" + org + ")",
+                "DELETE FROM registry.repository_binding_accounts WHERE package_id IN (SELECT id FROM registry.packages WHERE organization_id=" + org + ")",
+                "DELETE FROM registry.package_repositories WHERE package_id IN (SELECT id FROM registry.packages WHERE organization_id=" + org + ")",
                 "DELETE FROM registry.packages WHERE organization_id=" + org, "DELETE FROM registry.memberships WHERE organization_id=" + org,
                 "DELETE FROM registry.organizations WHERE id=" + org, "DELETE FROM registry.browser_sessions WHERE principal_id=" + principal,
                 "WITH removed AS (DELETE FROM registry.auth_bindings WHERE provider_subject='8301' RETURNING principal_id) DELETE FROM registry.principals WHERE id IN (SELECT principal_id FROM removed)"], ";")
