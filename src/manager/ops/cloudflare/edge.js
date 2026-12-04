@@ -48,11 +48,15 @@ async function websitePackage(request, url, env) {
     headers: { "X-Edge-Secret": env.EDGE_SECRET, "X-Edge-Host": env.API_HOST },
     redirect: "manual",
   }).catch(() => null);
-  await lookup?.body?.cancel();
+  await lookup?.body?.cancel().catch(() => {});
 
   const status = lookup?.status === 200 ? 200 : lookup?.status === 404 ? 404 : 503;
-  const shell = await fetch(new URL("/404.html", env.WEBSITE_ORIGIN), { method: request.method, redirect: "manual" });
-  if (shell.status !== 200) return new Response(null, { status: 503, headers: { "Cache-Control": "no-store" } });
+  const shell = await fetch(new URL("/404.html", env.WEBSITE_ORIGIN), { method: request.method, redirect: "manual" }).catch(() => null);
+  const mediaType = shell?.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase();
+  if (shell?.status !== 200 || mediaType !== "text/html") {
+    await shell?.body?.cancel().catch(() => {});
+    return new Response(null, { status: 503, headers: { "Cache-Control": "no-store" } });
+  }
   const headers = new Headers(shell.headers);
   headers.set("Cache-Control", "no-store");
   return new Response(request.method === "HEAD" ? null : shell.body, { status, headers });

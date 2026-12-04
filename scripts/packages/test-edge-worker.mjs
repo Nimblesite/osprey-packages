@@ -112,17 +112,16 @@ assert.deepEqual(await probe.json(), { authenticated: false });
 assert.equal(originHits, before + 1);
 assert.equal(store.size, 2, 'a signed-out session probe must never enter cache');
 
-console.log('edge.js cache and security tests passed');
-
 // Public detail navigations use the catalog status and the existing Pages shell.
 const websiteRequests = [];
+let pagesReply = () => new Response('package shell', { headers: { 'Content-Type': 'text/html' } });
 globalThis.fetch = async (input, init) => {
   const url = new URL(input.url ?? input);
   websiteRequests.push({ url, headers: new Headers(init?.headers ?? input.headers), method: init?.method ?? input.method });
   if (url.hostname === env.RUN_HOST) {
     return new Response(null, { status: url.pathname.endsWith('/one') ? 200 : url.pathname.endsWith('/busy') ? 503 : 404 });
   }
-  return new Response('package shell', { status: 200, headers: { 'Content-Type': 'text/html' } });
+  return pagesReply();
 };
 env.API_HOST = 'packages-api.ospreylang.dev';
 for (const [path, method, expected] of [
@@ -146,3 +145,17 @@ for (const [path, method, expected] of [
 await worker.fetch(req(env.WEBSITE_ORIGIN + '/packages/@demo/one/settings/'), env, ctx);
 assert.equal(websiteRequests.length, 1);
 assert.equal(websiteRequests[0].url.pathname, '/packages/@demo/one/settings/');
+
+for (const failure of [
+  () => { throw new Error('Pages unreachable'); },
+  () => new Response('not found', { status: 404, headers: { 'Content-Type': 'text/html' } }),
+  () => new Response('unexpected data', { headers: { 'Content-Type': 'application/json' } }),
+]) {
+  pagesReply = failure;
+  const response = await worker.fetch(req(env.WEBSITE_ORIGIN + '/packages/@demo/one/'), env, ctx);
+  assert.equal(response.status, 503, 'a valid catalog record alone cannot serve a package page');
+  assert.equal(response.headers.get('Cache-Control'), 'no-store');
+  assert.equal(await response.text(), '');
+}
+
+console.log('edge.js cache, security and package navigation checks passed');

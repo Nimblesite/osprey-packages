@@ -122,6 +122,8 @@ Osprey Packages is the public website for finding, evaluating and downloading Os
 
 The registry owns its navigation, search results, package descriptions, release pages, publisher profiles and package-management help on its own website. The download button may deliver bytes from the dedicated content origin. A link to the Osprey Language website is appropriate for optional language reference material; every registry journey must work when that website is unavailable.
 
+For a public package navigation, the edge returns 200 when the public API lists the package, 404 when the API reports it missing, and 503 when the catalog lookup or HTML shell is unavailable. A missing or non-HTML shell receives a 503 with `Cache-Control: no-store`. The deployment smoke follows a published package link in Chromium and checks its HTTP status as well as the rendered package.
+
 | Page or action | Required visitor experience |
 | --- | --- |
 | Browse at `/` | Open directly on a browsable catalog of published packages with a prominent search field. Each result links to the package and shows its scoped name, short description, latest release’s SPDX license badge and known security warnings. Visitors can browse further results without entering a query. Documentation is secondary navigation. |
