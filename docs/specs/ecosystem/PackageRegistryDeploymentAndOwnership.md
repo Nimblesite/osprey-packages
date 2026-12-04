@@ -359,7 +359,7 @@ A submission row is admitted only when it matches an authorized release intent's
 
 Forced RLS serializes final release insertion against authority changes and checks the grant again with a fresh PostgreSQL snapshot. When revocation commits first, insertion is denied even after review. When insertion takes the lock first, revocation waits for that transaction to finish. Publication requires read-committed isolation.
 
-The collector obtains the binding administrator’s numeric GitHub account from the database and checks its current administration of the bound repository before reading the commit. An absent account, refusal or unavailable forge leaves the intent pending. The original administrator can confirm an older binding through the same binding operation for the exact repository, branch and subdirectory.
+The collector obtains the binding administrator’s numeric GitHub account from the database. It checks that account's current administration and reads the exact commit through the same read-only installation token scoped to the bound repository. The collector reads source only after GitHub confirms administration. An absent account, refusal or unavailable forge leaves the intent pending. The original administrator can confirm an older binding through the same binding operation for the exact repository, branch and subdirectory.
 
 The registry rechecks the App installation, the repository's stable owner and ID, branch reachability and the publisher's grant before the fetch and again before publishing. Uninstalling the App, transferring or deleting the repository, or revoking the grant stops the release.
 

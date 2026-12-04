@@ -50,7 +50,8 @@ module Publication {
     /// even after `main` moves to a newer commit after signing.
     export fn forge(expectedAdmin) = handler Forge::Repository {
         admin repository github => Success { value: listContains(["4242", "4243", nativeRepository], repository) && github == expectedAdmin }
-        files repository branch sha dir => if repository == nativeRepository && branch == "main" && dir == nativeDirectory && sha == commit {
+        files repository account branch sha dir => if account != expectedAdmin { Error { message: Forge::repositoryAuthority } }
+        else if repository == nativeRepository && branch == "main" && dir == nativeDirectory && sha == commit {
             Success { value: nativeTree() }
         } else if repository == "4242" && branch == "main" && dir == "" {
             if sha == commit { Success { value: files() } }
@@ -71,7 +72,8 @@ module Publication {
     fn blockedCollection(digest, bytes, authority, expected) = {
         let unavailable = handler Forge::Repository {
             admin _repo _account => authority
-            files _repo _branch _sha _dir => Error { message: "fixture.unexpected-source-read" }
+            files _repo _account _branch _sha _dir => andThen(authority, fn(allowed) =>
+                if allowed { Error { message: "fixture.unexpected-source-read" } } else { Error { message: Forge::repositoryAuthority } })
         }
         match unavailable(fn() => collected(digest, bytes, true)(CollectJob::run)) {
             Error { message } => message == expected
@@ -185,7 +187,7 @@ module Publication {
         let signed = registry::Bytes::canonicalUuid(job)
         let forge = handler Forge::Repository {
             admin _repository _account => Success { value: true }
-            files _repository _branch _commit _dir => Success { value: filesFor("extern fn hostSlice(value: string) -> string") }
+            files _repository _account _branch _commit _dir => Success { value: filesFor("extern fn hostSlice(value: string) -> string") }
         }
         let refusal = forge(fn() => collected("", "", false)(CollectJob::run))
         let remembered = Ownership::answers("SELECT count(*) FROM registry.collection_rejections WHERE intent_id='${job}' AND reason='source.unclassified-builtin'", "1")

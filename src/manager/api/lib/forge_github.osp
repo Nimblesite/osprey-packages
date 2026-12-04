@@ -188,9 +188,11 @@ module ForgeGithub {
         else { Checked::collectAll(leaves, fn(entry) => blob(token, repository, entry)) }
     }
 
-    fn filesWith(token, repository, branch, commit, subdirectory) = andThen(reachable(token, repository, branch, commit), fn(sha) =>
-        andThen(subtree(token, repository, sha, JsonRead::tokens(subdirectory), 0), fn(tree) =>
-            andThen(entries(token, repository, tree, "?recursive=1"), fn(listed) => fetched(token, repository, listed))))
+    fn filesWith(token, repository, account, branch, commit, subdirectory) = andThen(adminWith(token, repository, account), fn(admin) =>
+        if !admin { Error { message: Forge::repositoryAuthority } }
+        else { andThen(reachable(token, repository, branch, commit), fn(sha) =>
+                andThen(subtree(token, repository, sha, JsonRead::tokens(subdirectory), 0), fn(tree) =>
+                    andThen(entries(token, repository, tree, "?recursive=1"), fn(listed) => fetched(token, repository, listed)))) })
 
     /// The App's own ten-minute JWT; an unconfigured App never reaches GitHub.
     fn jwtFor(app, clock: fn() -> Result<int, string>) = if !configured(app) { Error { message: Forge::unconfigured } }
@@ -202,8 +204,10 @@ module ForgeGithub {
     /// The production forge. Install inside a `Supabase::Provider` transport.
     export fn github(app: App, clock) = handler Forge::Repository {
         admin repository account => andThen(token(app, repository, clock), fn(granted) => adminWith(granted, repository, account))
-        files repository branch commit subdirectory => andThen(token(app, repository, clock), fn(granted) =>
-            if Forge::commitOk(commit) { filesWith(granted, repository, branch, commit, subdirectory) } else { Error { message: refused } })
+        files repository account branch commit subdirectory =>
+        if !Forge::repositoryOk(account) || !HostedOwnership::branchOk(branch) || !Forge::commitOk(commit) || !HostedOwnership::subdirectoryOk(subdirectory) {
+            Error { message: refused }
+        } else { andThen(token(app, repository, clock), fn(granted) => filesWith(granted, repository, account, branch, commit, subdirectory)) }
     }
 
     // ---- package-editor repository picking and release-source resolution ----
