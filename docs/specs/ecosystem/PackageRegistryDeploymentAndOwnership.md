@@ -350,7 +350,9 @@ A workflow can initiate a package release automatically. Every version still goe
 
 The repository table admits a binding only with an independently issued GitHub verification record for the same repository ID and numeric GitHub account as the enrolling administrator's session. An API assertion of GitHub administration alone never satisfies the insert policy.
 
-A submission row is admitted only when it matches its release intent's ID, publisher, package, epoch and ordinal exactly and the publisher's `publish-release` grant is still current. Intent admission, submission admission, release insertion and publication queue selection share that one current-grant predicate, so a grant revoked at any point before the release row commits stops the version, including after approval.
+A submission row is admitted only when it matches an authorized release intent's ID, publisher, package, epoch and ordinal exactly. Intent admission, submission admission, release insertion and queue selection share the current-grant predicate. After signing, the grant must have existed when the intent was authorized. A workflow must also retain the exact grant recorded on the intent. Reissuing a grant permits new authorizations and leaves prior approvals ineligible.
+
+Forced RLS serializes final release insertion against authority changes and checks the grant again with a fresh PostgreSQL snapshot. When revocation commits first, insertion is denied even after review. When insertion takes the lock first, revocation waits for that transaction to finish. Publication requires read-committed isolation.
 
 The collector obtains the binding administrator’s numeric GitHub account from the database and checks its current administration of the bound repository before reading the commit. An absent account, refusal or unavailable forge leaves the intent pending. The original administrator can confirm an older binding through the same binding operation for the exact repository, branch and subdirectory.
 

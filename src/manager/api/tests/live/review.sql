@@ -411,6 +411,16 @@ DO $$ BEGIN
 END $$;
 ROLLBACK TO final_publish_authority;
 RELEASE SAVEPOINT final_publish_authority;
+\if :{?commit_approved_fixture}
+  -- Only the disposable upgrade database exposes the approved fixture to peer connections.
+  SELECT current_database() = 'upgrade' AS race_database \gset
+  \if :race_database
+    COMMIT;
+    \quit
+  \else
+    SELECT 1 / 0;
+  \endif
+\endif
 CREATE FUNCTION pg_temp.listing(license text, about text, tags text, flags text, attributions text) RETURNS void LANGUAGE sql AS $$
   INSERT INTO registry.releases(id,organization_id,package_id,epoch,ordinal,digest,publisher_principal_id,publisher_name,
     license_expression,summary,keywords,warnings,notices,state,published_at)

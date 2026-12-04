@@ -15,6 +15,12 @@ tables:
     primaryKey: { columns: [id] }
     uniqueConstraints:
       - { name: uq_principals_id_kind, columns: [id, kind] }
+    triggers:
+      - &serialize_publication_authority
+        name: serialize_publication_authority
+        events: [Update, Delete]
+        raiseWhen: registry.lock_publication_authority_change()
+        errorMessage: publication authority lock unavailable
     rowLevelSecurity:
       enabled: true
       forced: true
@@ -135,6 +141,7 @@ tables:
         events: [Update]
         raiseWhen: "old.id <> new.id or old.handle <> new.handle"
         errorMessage: organization identity is immutable
+      - *serialize_publication_authority
     rowLevelSecurity:
       enabled: true
       forced: true
@@ -190,6 +197,8 @@ tables:
     foreignKeys:
       - { columns: [organization_id], referencedSchema: registry, referencedTable: organizations, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
       - { columns: [principal_id, principal_kind], referencedSchema: registry, referencedTable: principals, referencedColumns: [id, kind], onDelete: Restrict, onUpdate: Restrict }
+    triggers:
+      - *serialize_publication_authority
     rowLevelSecurity:
       enabled: true
       forced: true
@@ -254,6 +263,7 @@ tables:
         events: [Update]
         raiseWhen: "old.id <> new.id or old.name <> new.name or old.organization_id <> new.organization_id"
         errorMessage: package identity is immutable
+      - *serialize_publication_authority
     rowLevelSecurity:
       enabled: true
       forced: true
@@ -281,6 +291,8 @@ tables:
     foreignKeys:
       - { columns: [package_id], referencedSchema: registry, referencedTable: packages, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
       - { columns: [bound_by], referencedSchema: registry, referencedTable: principals, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
+    triggers:
+      - *serialize_publication_authority
     rowLevelSecurity:
       enabled: true
       forced: true
@@ -462,6 +474,7 @@ tables:
         events: [Update]
         raiseWhen: "old.id <> new.id or old.package_id <> new.package_id or old.principal_id <> new.principal_id or old.principal_kind <> new.principal_kind or old.repository_id <> new.repository_id or old.repository_full_name <> new.repository_full_name or old.workflow_path <> new.workflow_path or old.ref_pattern <> new.ref_pattern or old.environment <> new.environment or (old.environment is null) <> (new.environment is null) or old.granted_by <> new.granted_by or old.credential_id <> new.credential_id or old.authenticator_data <> new.authenticator_data or old.client_data_json <> new.client_data_json or old.signature <> new.signature or old.created_at <> new.created_at or old.expires_at <> new.expires_at"
         errorMessage: workflow publisher grant identity is immutable
+      - *serialize_publication_authority
     rowLevelSecurity:
       enabled: true
       forced: true
@@ -615,6 +628,7 @@ tables:
           using: "current_setting('session_authorization') = 'registry_session_runtime' AND workflow_grant_id IS NOT NULL AND workflow_grant_id = registry.context_uuid('registry.workflow_grant') AND authorized_at IS NULL AND invalidated_at IS NULL"
           withCheck: "current_setting('session_authorization') = 'registry_session_runtime' AND workflow_grant_id = registry.context_uuid('registry.workflow_grant') AND authorized_at = statement_timestamp() AND invalidated_at IS NULL AND sigstore_bundle IS NOT NULL AND workflow_invocation IS NOT NULL AND credential_id IS NULL AND registry.can_submit_version(publisher_id, package_id)"
         - { name: collector_intents, permissive: true, operations: [Select], roles: [registry_publication_collector], using: "current_setting('session_authorization') = 'registry_publication_collector'" }
+        - { name: scanner_approved_intent, permissive: true, operations: [Select], roles: [registry_scan_worker], using: "current_setting('session_authorization') = 'registry_scan_worker' AND EXISTS (SELECT 1 FROM registry.release_approvals a WHERE a.submission_id = release_intents.id)" }
 
   # [PACKAGE-HOSTED-PUBLISH-CI-COSIGN] The reserved organization's publication principals: at most three slots,
   # appointed only by the database owner. Only a roster member may give an @osprey workflow intent its second principal.
@@ -696,6 +710,8 @@ tables:
       - { columns: [organization_id, package_id], referencedSchema: registry, referencedTable: packages, referencedColumns: [organization_id, id], onDelete: Restrict, onUpdate: Restrict }
       - { columns: [organization_id, membership_id], referencedSchema: registry, referencedTable: memberships, referencedColumns: [organization_id, id], onDelete: Restrict, onUpdate: Restrict }
       - { columns: [organization_id, granted_by_membership_id], referencedSchema: registry, referencedTable: memberships, referencedColumns: [organization_id, id], onDelete: Restrict, onUpdate: Restrict }
+    triggers:
+      - *serialize_publication_authority
     rowLevelSecurity:
       enabled: true
       forced: true
@@ -1053,7 +1069,7 @@ tables:
           withCheck: >-
             current_setting('session_authorization') = 'registry_publication_collector'
             AND NOT EXISTS (SELECT 1 FROM registry.collection_rejections rejected WHERE rejected.intent_id = review_submissions.id)
-            AND listing_hash ~ '^[0-9a-f]{64}$' AND registry.can_submit_version(publisher_id,package_id)
+            AND listing_hash ~ '^[0-9a-f]{64}$' AND registry.can_submit_intent(id,publisher_id,package_id)
             AND EXISTS (SELECT 1 FROM registry.release_intents i WHERE
             (i.id,i.package_id,i.publisher_id,i.epoch,i.ordinal) =
             (review_submissions.id,review_submissions.package_id,review_submissions.publisher_id,review_submissions.epoch,review_submissions.ordinal))
@@ -1272,11 +1288,9 @@ tables:
             current_setting('session_authorization') = 'registry_scan_worker' AND state = 'eligible' AND published_at = statement_timestamp()
             AND warnings = '[]' AND EXISTS (SELECT 1 FROM registry.review_submissions j WHERE j.id = releases.id
             AND j.listing_hash = registry.listing_hash(releases.license_expression,releases.summary,releases.keywords,releases.notices))
-            AND registry.can_submit_version(publisher_principal_id,package_id)
+            AND registry.final_publication_authority(id,publisher_principal_id,package_id,publisher_name)
             AND EXISTS (SELECT 1 FROM registry.release_approvals a WHERE a.submission_id = releases.id AND a.package_id = releases.package_id
             AND a.epoch = releases.epoch AND a.ordinal = releases.ordinal AND a.digest = releases.digest)
-            AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = releases.package_id AND p.organization_id = releases.organization_id AND p.state = 'active')
-            AND EXISTS (SELECT 1 FROM registry.organizations o WHERE o.id = releases.organization_id AND o.display_name = releases.publisher_name AND o.state = 'active')
 
 # Implements [PACKAGE-OWNERSHIP-RLS]: one restricted login per workload, none with BYPASSRLS or a role
 # membership. Deploy sets each password; the migration owns existence and every privilege, and revokes
@@ -1368,6 +1382,7 @@ grants:
   - { schema: registry, target: Table, objectName: webauthn_challenges, privileges: [SELECT], roles: [registry_publication_collector] }
   - { schema: registry, target: Table, objectName: package_repositories, privileges: [SELECT], roles: [registry_publication_collector, registry_scan_worker] }
   - { schema: registry, target: Table, objectName: release_intents, privileges: [SELECT], roles: [registry_publication_collector] }
+  - { schema: registry, target: Table, objectName: release_intents, privileges: [SELECT], roles: [registry_scan_worker] }
   - { schema: registry, target: Table, objectName: intent_cosignatures, privileges: [SELECT, INSERT], roles: [registry_session_runtime] }
   - { schema: registry, target: Table, objectName: intent_cosignatures, privileges: [SELECT], roles: [registry_publication_collector] }
   - { schema: registry, target: Table, objectName: publication_roster, privileges: [SELECT], roles: [registry_session_runtime, registry_publication_collector] }
@@ -1722,9 +1737,39 @@ functions:
       FROM registry.review_submissions j LEFT JOIN registry.review_scans s ON s.submission_id=j.id
       LEFT JOIN registry.release_approvals a ON a.submission_id=j.id WHERE j.id=job_id
 
+  # [PACKAGE-HOSTED-PUBLISH-FLOW] Authority mutations hold an exclusive transaction lock.
+  # Final insertion takes its shared counterpart and refreshes the authority read under RLS.
   - schema: registry
-    name: can_submit_version
-    arguments: [{ name: publisher, type: uuid }, { name: pkg, type: uuid }]
+    name: lock_publication_authority_change
+    returns: boolean
+    language: plpgsql
+    volatility: volatile
+    executeRoles: [registry_session_runtime]
+    body: >-
+      BEGIN
+        PERFORM pg_advisory_xact_lock(1095798864,1);
+        RETURN false;
+      END
+
+  - schema: registry
+    name: final_publication_authority
+    arguments: [{ name: job, type: uuid }, { name: publisher, type: uuid }, { name: pkg, type: uuid }, { name: credited_to, type: text }]
+    returns: boolean
+    language: plpgsql
+    volatility: volatile
+    executeRoles: [registry_scan_worker]
+    body: >-
+      BEGIN
+        IF current_setting('transaction_isolation') <> 'read committed' THEN RETURN false; END IF;
+        PERFORM pg_advisory_xact_lock_shared(1095798864,1);
+        RETURN registry.can_submit_intent(job,publisher,pkg) AND EXISTS (
+          SELECT FROM registry.packages p JOIN registry.organizations o ON o.id=p.organization_id
+          WHERE p.id=pkg AND p.state='active' AND o.display_name=credited_to);
+      END
+
+  - schema: registry
+    name: can_submit_version_at
+    arguments: [{ name: publisher, type: uuid }, { name: pkg, type: uuid }, { name: signed_at, type: timestamp with time zone }, { name: workflow_grant, type: uuid }]
     returns: boolean
     executeRoles: [registry_session_runtime, registry_publication_collector, registry_scan_worker]
     body: >-
@@ -1732,7 +1777,7 @@ functions:
       JOIN registry.package_permissions g ON g.organization_id=o.id AND g.package_id=p.id AND g.authority_epoch=p.authority_epoch
       JOIN registry.memberships m ON m.id=g.membership_id AND m.organization_id=o.id AND m.authority_epoch=g.membership_authority_epoch
       JOIN registry.principals a ON a.id=m.principal_id AND a.kind=m.principal_kind
-      WHERE p.id=pkg AND a.id=publisher AND g.permission='publish-release' AND g.state='active'
+      WHERE workflow_grant IS NULL AND p.id=pkg AND a.id=publisher AND g.permission='publish-release' AND g.state='active' AND g.granted_at<=signed_at
       AND (g.expires_at IS NULL OR g.expires_at>statement_timestamp()) AND a.state='active' AND m.state='active'
       AND p.state IN ('active','draft') AND o.state='active')
       OR EXISTS (SELECT FROM registry.workflow_publishers wp JOIN registry.packages p ON p.id=wp.package_id
@@ -1740,7 +1785,25 @@ functions:
       JOIN registry.package_repositories r ON r.package_id=p.id AND r.repository_id=wp.repository_id
       JOIN registry.principals a ON a.id=wp.principal_id AND a.kind=wp.principal_kind
       WHERE wp.package_id=pkg AND wp.principal_id=publisher AND wp.revoked_at IS NULL AND wp.expires_at>statement_timestamp()
+      AND wp.created_at<=signed_at AND (workflow_grant IS NULL OR wp.id=workflow_grant)
       AND a.kind='workflow' AND a.state='active' AND p.state IN ('active','draft') AND o.state='active')
+
+  - schema: registry
+    name: can_submit_version
+    arguments: [{ name: publisher, type: uuid }, { name: pkg, type: uuid }]
+    returns: boolean
+    executeRoles: [registry_session_runtime, registry_publication_collector, registry_scan_worker]
+    body: SELECT registry.can_submit_version_at(publisher,pkg,'infinity',NULL)
+
+  - schema: registry
+    name: can_submit_intent
+    arguments: [{ name: job, type: uuid }, { name: publisher, type: uuid }, { name: pkg, type: uuid }]
+    returns: boolean
+    executeRoles: [registry_publication_collector, registry_scan_worker]
+    body: >-
+      SELECT EXISTS (SELECT FROM registry.release_intents i WHERE i.id=job AND i.publisher_id=publisher AND i.package_id=pkg
+      AND i.authorized_at IS NOT NULL AND i.invalidated_at IS NULL
+      AND registry.can_submit_version_at(publisher,pkg,i.authorized_at,i.workflow_grant_id))
 
   - schema: registry
     name: listing_hash
@@ -1854,7 +1917,7 @@ functions:
       SELECT json_build_object('id',a.submission_id,'dir','@'||o.handle||'/'||p.name||'/'||a.epoch||'.'||a.ordinal,'digest',a.digest)::text
       FROM registry.release_approvals a JOIN registry.review_submissions j ON j.id=a.submission_id
       JOIN registry.packages p ON p.id=a.package_id JOIN registry.organizations o ON o.id=p.organization_id
-      WHERE j.listing_hash IS NOT NULL AND registry.can_submit_version(j.publisher_id,a.package_id) AND p.state='active' AND o.state='active' AND NOT EXISTS (SELECT FROM registry.releases r WHERE r.id=a.submission_id)
+      WHERE j.listing_hash IS NOT NULL AND registry.can_submit_intent(j.id,j.publisher_id,a.package_id) AND p.state='active' AND o.state='active' AND NOT EXISTS (SELECT FROM registry.releases r WHERE r.id=a.submission_id)
       ORDER BY a.approved_at,a.submission_id LIMIT 1
 
   # Publish the approved version with the discovery text its frozen manifest declares; a replay answers the same id.
@@ -2072,7 +2135,7 @@ functions:
       AND EXISTS (SELECT FROM registry.publication_roster seat WHERE seat.organization_id=o.id AND seat.principal_id=wp.granted_by)))
       AND ((i.workflow_grant_id IS NULL AND w.id IS NOT NULL AND k.id IS NOT NULL)
       OR (i.workflow_grant_id IS NOT NULL AND wp.id IS NOT NULL AND i.sigstore_bundle IS NOT NULL AND i.workflow_invocation IS NOT NULL))
-      AND (r.quarantine_until IS NULL OR r.quarantine_until<=statement_timestamp()) AND registry.can_submit_version(i.publisher_id,i.package_id) AND NOT registry.intent_is_frozen(i.id,i.publisher_id)
+      AND (r.quarantine_until IS NULL OR r.quarantine_until<=statement_timestamp()) AND registry.can_submit_version_at(i.publisher_id,i.package_id,i.authorized_at,i.workflow_grant_id) AND NOT registry.intent_is_frozen(i.id,i.publisher_id)
       AND NOT EXISTS (SELECT 1 FROM registry.collection_rejections rejected WHERE rejected.intent_id = i.id)
       ORDER BY i.requested_at,i.id LIMIT 1
 

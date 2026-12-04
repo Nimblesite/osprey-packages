@@ -251,6 +251,8 @@ _registry-migration-verify:
 	  "$$pg/psql" -XAt -v ON_ERROR_STOP=1 -f scripts/packages/registry-table-inventory.sql > "$$db/tables.jsonl"; \
 	  ruby scripts/packages/check-registry-tables.rb < "$$db/tables.jsonl"; \
 	  "$$pg/psql" -Xq -f src/manager/api/tests/live/review.sql; \
+	  "$$pg/psql" -Xq -d upgrade -v commit_approved_fixture=1 -f src/manager/api/tests/live/review.sql > "$$db/race-fixture.log"; \
+	  PATH="$$pg:$$PATH" PGDATABASE=upgrade bash scripts/packages/test-publication-authority-race.sh; \
 	  $(if $(REGISTRY_COVERAGE),mkdir -p $(REGISTRY_COVERAGE);) $(OSPREY) test src/manager/api/tests/live --memory=$(API_MEMORY) $(call registry_coverage,api-tests-live)
 
 .PHONY: _registry-integration-check _registry-integration-verify
