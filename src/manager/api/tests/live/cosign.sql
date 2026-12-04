@@ -53,6 +53,17 @@ DO $$ BEGIN
 END $$;
 SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
 SELECT pg_temp.require_denied($q$INSERT INTO registry.publication_roster SELECT id,2,md5('bob')::uuid,now() FROM registry.organizations WHERE handle='osprey'$q$);
+-- A grant signed by an unseated administrator gives the workflow no standing either.
+SAVEPOINT unseated_grantor;
+RESET SESSION AUTHORIZATION;
+ALTER TABLE registry.workflow_publishers DISABLE TRIGGER USER; -- rolled back with the savepoint
+UPDATE registry.workflow_publishers SET granted_by=md5('bob')::uuid WHERE package_id=(SELECT pkg FROM cosign_case WHERE handle='osprey');
+SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
+DO $$ BEGIN
+  IF registry.cosign_eligible(md5('alice')::uuid,(SELECT intent FROM cosign_case WHERE handle='osprey'))
+    THEN RAISE EXCEPTION 'a workflow granted by an unseated administrator may be cosigned'; END IF;
+END $$;
+ROLLBACK TO unseated_grantor;
 SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
 DO $$ BEGIN
   IF registry.pending_release_intent()::jsonb->>'id' IS DISTINCT FROM (SELECT intent::text FROM cosign_case WHERE handle='cosign-team')

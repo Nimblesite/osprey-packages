@@ -629,7 +629,7 @@ tables:
       enabled: true
       forced: true
       policies:
-        - { name: own_roster_seat, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND principal_id = registry.review_session_principal()" }
+        - { name: member_sees_roster, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND EXISTS (SELECT 1 FROM registry.organizations o WHERE o.id = publication_roster.organization_id)" }
         - { name: collector_reads_roster, permissive: true, operations: [Select], roles: [registry_publication_collector], using: "current_setting('session_authorization') = 'registry_publication_collector'" }
 
   # [PACKAGE-HOSTED-PUBLISH-CI-COSIGN] The second principal of an @osprey workflow intent: a different, enrolled
@@ -2052,7 +2052,8 @@ functions:
       JOIN registry.packages p ON p.id=i.package_id JOIN registry.organizations o ON o.id=p.organization_id
       WHERE i.authorized_at IS NOT NULL AND i.invalidated_at IS NULL
       AND (i.workflow_grant_id IS NULL OR o.handle<>'osprey' OR (cw.id IS NOT NULL AND ck.id IS NOT NULL AND registry.can_submit_version(cs.principal_id,i.package_id)
-      AND EXISTS (SELECT FROM registry.publication_roster seat WHERE seat.organization_id=o.id AND seat.principal_id=cs.principal_id)))
+      AND EXISTS (SELECT FROM registry.publication_roster seat WHERE seat.organization_id=o.id AND seat.principal_id=cs.principal_id)
+      AND EXISTS (SELECT FROM registry.publication_roster seat WHERE seat.organization_id=o.id AND seat.principal_id=wp.granted_by)))
       AND ((i.workflow_grant_id IS NULL AND w.id IS NOT NULL AND k.id IS NOT NULL) OR (i.workflow_grant_id IS NOT NULL AND wp.id IS NOT NULL AND i.sigstore_bundle IS NOT NULL))
       AND (r.quarantine_until IS NULL OR r.quarantine_until<=statement_timestamp()) AND registry.can_submit_version(i.publisher_id,i.package_id) AND NOT registry.intent_is_frozen(i.id,i.publisher_id)
       AND NOT EXISTS (SELECT 1 FROM registry.collection_rejections rejected WHERE rejected.intent_id = i.id)
@@ -2414,8 +2415,8 @@ functions:
       SELECT c.public_key FROM registry.publisher_credentials c WHERE c.credential_id=credential AND c.revoked_at IS NULL
 
   # [PACKAGE-HOSTED-PUBLISH-CI-COSIGN] True when `person` may cosign `intent`: a Sigstore-authorized, live @osprey
-  # workflow intent with no cosignature yet, and `person` a human on its organization's publication roster, other
-  # than its publisher, who may publish the package.
+  # workflow intent whose grant a seated roster member signed, with no cosignature yet, and `person` a human on
+  # its organization's publication roster, other than its publisher, who may publish the package.
   - schema: registry
     name: cosign_eligible
     arguments: [{name: person, type: uuid}, {name: intent, type: uuid}]
@@ -2429,6 +2430,8 @@ functions:
       AND i.invalidated_at IS NULL AND o.handle='osprey' AND a.kind='human' AND a.state='active' AND i.publisher_id<>person
       AND registry.can_submit_version(person,i.package_id)
       AND EXISTS (SELECT FROM registry.publication_roster s WHERE s.organization_id=o.id AND s.principal_id=person)
+      AND EXISTS (SELECT FROM registry.workflow_publishers wp JOIN registry.publication_roster g ON g.organization_id=o.id AND g.principal_id=wp.granted_by
+      WHERE wp.id=i.workflow_grant_id)
       AND NOT EXISTS (SELECT FROM registry.intent_cosignatures c WHERE c.intent_id=i.id)),false)
 
   # Which passkey step the live session's person takes on `intent`: 'release' for their own unsigned intent,
