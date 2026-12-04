@@ -45,5 +45,24 @@ BEGIN
     OR registry.request_workflow_release(md5('versions-grant-3')::uuid,repeat('c',40),0,0) IS NOT NULL
   THEN RAISE EXCEPTION 'duplicate explicit version or revoked grant admitted'; END IF;
 END $$;
+-- The human may sign the same commit, but cannot receive the workflow's intent or an older epoch's intent.
+SET LOCAL registry.workflow_grant = '';
+SET LOCAL registry.session_issuer = 'issuer';
+SET LOCAL registry.session_provider = '123';
+SELECT set_config('registry.session_subject',md5('subject')::uuid::text,true),
+       set_config('registry.session_digest','sha256:'||repeat('c',64),true);
+DO $$
+DECLARE pkg uuid; human uuid; breaking uuid;
+BEGIN
+  SELECT p.id INTO pkg FROM registry.packages p JOIN registry.organizations o ON o.id=p.organization_id
+  WHERE o.handle='versions' AND p.name='library';
+  human := registry.request_release(pkg,repeat('b',40),3,1);
+  breaking := registry.request_release(pkg,repeat('b',40),4,1);
+  IF (SELECT publisher_id FROM registry.release_intents WHERE id=human) IS DISTINCT FROM md5('alice')::uuid
+    OR (SELECT epoch||'.'||ordinal FROM registry.release_intents WHERE id=human) IS DISTINCT FROM '3.4'
+    OR (SELECT epoch||'.'||ordinal FROM registry.release_intents WHERE id=breaking) IS DISTINCT FROM '4.1'
+    OR registry.request_release(pkg,repeat('b',40),4,9) IS DISTINCT FROM breaking
+  THEN RAISE EXCEPTION 'the portal resumed an intent from another publisher or epoch'; END IF;
+END $$;
 ROLLBACK TO workflow_versions;
 RELEASE SAVEPOINT workflow_versions;
