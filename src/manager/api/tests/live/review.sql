@@ -37,6 +37,28 @@ DO $$ BEGIN
   END;
 END $$;
 INSERT INTO publisher_credentials VALUES (md5('alice-key')::uuid,md5('alice')::uuid,'YWxpY2Uta2V5LWZpeHR1cmU','MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE'||repeat('A',86),now(),NULL);
+-- [PACKAGE-HOSTED-PUBLISH-CI] Existing workflow grants require a live scope check too.
+SAVEPOINT workflow_scope;
+DO $$
+DECLARE org uuid; pkg uuid; wf uuid; handle text;
+BEGIN
+  FOREACH handle IN ARRAY ARRAY['osprey','other-team'] LOOP
+    org := registry.found_organization(md5('alice')::uuid,handle,handle);
+    pkg := registry.found_package(md5('alice')::uuid,org,'library');
+    wf := gen_random_uuid();
+    INSERT INTO registry.principals VALUES (wf,'workflow','active',1,now());
+    INSERT INTO registry.package_repositories(package_id,repository_id,branch,subdirectory,bound_by,bound_at)
+      VALUES(pkg,42,'main','library',md5('alice')::uuid,now());
+    INSERT INTO registry.workflow_publishers VALUES(gen_random_uuid(),pkg,wf,'workflow',42,'example/library',
+      '.github/workflows/release.yml','refs/heads/main',NULL,md5('alice')::uuid,md5('alice-key')::uuid,
+      repeat('A',50),repeat('A',20),repeat('A',8),now(),now()+interval '1 day',NULL);
+    IF registry.can_submit_version(wf,pkg) IS DISTINCT FROM (handle <> 'osprey')
+      OR NOT registry.can_submit_version(md5('alice')::uuid,pkg) THEN
+      RAISE EXCEPTION 'incorrect workflow or human publication authority for %',handle;
+    END IF;
+  END LOOP;
+END $$;
+ROLLBACK TO workflow_scope;
 INSERT INTO release_intents(id,package_id,publisher_id,repository_id,commit_sha,epoch,ordinal,requested_at,authorized_at,credential_id,authenticator_data,client_data_json,signature) SELECT md5(n::text)::uuid,md5('pkg')::uuid,md5('alice')::uuid,42,repeat('a',40),1,n,now(),now(),md5('alice-key')::uuid,repeat('A',50),repeat('A',20),repeat('A',8) FROM generate_series(1,3) n;
 SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
 SELECT pg_temp.require_denied('SELECT registry.submit_frozen_version(md5(''1'')::uuid,md5(''pkg'')::uuid,1,1,''sha256:''||repeat(''1'',64),md5(''alice'')::uuid,''MIT'',''Test package'',''[]'',''[]'')');
