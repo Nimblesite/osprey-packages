@@ -45,9 +45,13 @@ module Database {
 
     fn contextValues(ctx: Context) = [ctx.principalId, ctx.sessionId, ctx.organizationId, ctx.authSubject, "${ctx.authorityEpoch}"]
 
+    /// Every transaction's local settings: catalog-only name resolution, and no JIT. The RLS policies make
+    /// registry plans look costly, and an LLVM compile of one can outlast the statement timeout.
+    let local = "SET LOCAL search_path = pg_catalog; SET LOCAL jit = off;"
+
     let roleGuard = "SELECT 1 / ((NOT r.rolsuper AND NOT r.rolbypassrls AND NOT r.rolcreaterole AND NOT r.rolcreatedb AND r.rolname NOT IN ('postgres','service_role','authenticated','anon') AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace n WHERE n.nspname = 'registry' AND pg_catalog.pg_has_role(current_user, n.nspowner, 'MEMBER')) AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles elevated WHERE (elevated.rolsuper OR elevated.rolbypassrls) AND pg_catalog.pg_has_role(current_user, elevated.oid, 'MEMBER')))::integer) FROM pg_catalog.pg_roles r WHERE r.rolname = current_user;\n"
 
-    fn transaction(ctx, statement, values) = "BEGIN ISOLATION LEVEL SERIALIZABLE;\nSET LOCAL statement_timeout = '5s';\nSET LOCAL lock_timeout = '2s';\nSET LOCAL idle_in_transaction_session_timeout = '10s';\nSET LOCAL search_path = pg_catalog;\n\\o /dev/null\n" + roleGuard + contextSql() + " " + binding(contextValues(ctx)) + "\\o\n" + statement + " " + binding(values) + "COMMIT;\n"
+    fn transaction(ctx, statement, values) = "BEGIN ISOLATION LEVEL SERIALIZABLE;\nSET LOCAL statement_timeout = '5s';\nSET LOCAL lock_timeout = '2s';\nSET LOCAL idle_in_transaction_session_timeout = '10s';\n" + local + "\n\\o /dev/null\n" + roleGuard + contextSql() + " " + binding(contextValues(ctx)) + "\\o\n" + statement + " " + binding(values) + "COMMIT;\n"
 
     /// A whole transaction is sent to one psql process/connection. On any
     /// statement error ON_ERROR_STOP exits and disconnect rolls it back.
@@ -126,7 +130,7 @@ module Database {
     fn executed(config, source) = attempted(fn() => perform Host::Process.run(command(config, source)), "database.transaction-failed")
 
     /// The anonymous API reads only the live verified projection, through its stored function.
-    fn readerScript(query) = "BEGIN READ ONLY; SET LOCAL search_path=pg_catalog; SET LOCAL statement_timeout='3s';\n\\o /dev/null\n" + roleGuard + "SELECT 1/((current_user='registry_catalog_reader')::int);\n\\o\n" + query + "; COMMIT;\n"
+    fn readerScript(query) = "BEGIN READ ONLY; " + local + " SET LOCAL statement_timeout='3s';\n\\o /dev/null\n" + roleGuard + "SELECT 1/((current_user='registry_catalog_reader')::int);\n\\o\n" + query + "; COMMIT;\n"
     /// `<expires_at unix seconds> <body>`, or an empty line when no row is live.
     export fn timedCatalogScript() = readerScript("SELECT registry.public_catalog_timed()")
     /// A dedicated service file mounted at `serviceFile`, verified against the catalog CA.
@@ -138,11 +142,11 @@ module Database {
 
     export fn timedPublicCatalog() = executed(mountedConnection("catalog"), timedCatalogScript())
     /// Re-attest the public catalog from its eligible releases, as the catalog writer login.
-    export fn refreshCatalogScript() = "BEGIN; SET LOCAL search_path=pg_catalog; SET LOCAL statement_timeout='3s';\n\\o /dev/null\n" + roleGuard + "SELECT 1/((current_user='registry_catalog_writer')::int);\nSELECT registry.refresh_public_catalog();\n\\o\nCOMMIT;\n"
+    export fn refreshCatalogScript() = "BEGIN; " + local + " SET LOCAL statement_timeout='3s';\n\\o /dev/null\n" + roleGuard + "SELECT 1/((current_user='registry_catalog_writer')::int);\nSELECT registry.refresh_public_catalog();\n\\o\nCOMMIT;\n"
     export fn refreshPublicCatalog() = executed(mountedConnection("catalog-writer"), refreshCatalogScript())
 
     fn preAuthScript(role, keys, scope, statement, values) =
-    "BEGIN; SET LOCAL search_path=pg_catalog; SET LOCAL statement_timeout='3s'; SET LOCAL lock_timeout='2s';\n\\o /dev/null\n"
+    "BEGIN; " + local + " SET LOCAL statement_timeout='3s'; SET LOCAL lock_timeout='2s';\n\\o /dev/null\n"
     + roleGuard + "SELECT 1/((current_user='${role}')::int);\n"
     + settingsSql(keys) + " " + binding(scope) + "\\o\n" + statement + " " + binding(values) + "COMMIT;\n"
 
