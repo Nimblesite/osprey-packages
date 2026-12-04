@@ -354,8 +354,41 @@ Governed by the Organization Package Governance spec and `src/manager/ops/supaba
   - [x] Catalog invalidation on publication. The fresh and upgrade migration checks and PostgreSQL suite pass. The review journey seeds an empty view, publishes an approved version, asserts forced RLS withholds the old view, and proves that the writer rebuilds it and exact retries leave it fresh. Scanner and reader attempts to exceed their new marker grants are denied.
   - [ ] Verify automatic catalog freshness in production. The first native release needed a scoped catalog writer refresh before it became public (#79).
   - [x] Inventory all 30 named `Nimblesite/osprey` registry manifests at `v0.36.0`. The source folder is `src/osprey/packages/<name>` with hyphens replaced by underscores. The registry key uses the manifest's spelling.
-  - [ ] `Nimblesite/osprey` Perception prerequisites in #30: `@osprey/graphics`, `@osprey/json`, `@osprey/signal-flow`, `@osprey/uitest`.
-  - [ ] `Nimblesite/osprey` remaining packages: `@osprey/chromecast`, `@osprey/einops`, `@osprey/express`, `@osprey/faiss`, `@osprey/fastapi`, `@osprey/flash-attn`, `@osprey/fs`, `@osprey/gguf`, `@osprey/jinja2`, `@osprey/math`, `@osprey/micrograd`, `@osprey/numpy`, `@osprey/pydantic-ai`, `@osprey/re`, `@osprey/rouge-score`, `@osprey/sacrebleu`, `@osprey/safetensors`, `@osprey/scipy`, `@osprey/sklearn`, `@osprey/testing`, `@osprey/tiktoken`, `@osprey/tokenizers`, `@osprey/torch`, `@osprey/transformers`, `@osprey/vscode`, `@osprey/xdsl`.
+  - [ ] Bind and sign the reviewed commit for each package in `Nimblesite/osprey` on branch `main`. The first four are Perception prerequisites in #30.
+
+    | Package settings | Repository folder |
+    | --- | --- |
+    | [@osprey/graphics](https://packages.ospreylang.dev/packages/@osprey/graphics/settings/) | `src/osprey/packages/graphics` |
+    | [@osprey/json](https://packages.ospreylang.dev/packages/@osprey/json/settings/) | `src/osprey/packages/json` |
+    | [@osprey/signal-flow](https://packages.ospreylang.dev/packages/@osprey/signal-flow/settings/) | `src/osprey/packages/signal_flow` |
+    | [@osprey/uitest](https://packages.ospreylang.dev/packages/@osprey/uitest/settings/) | `src/osprey/packages/uitest` |
+    | [@osprey/chromecast](https://packages.ospreylang.dev/packages/@osprey/chromecast/settings/) | `src/osprey/packages/chromecast` |
+    | [@osprey/einops](https://packages.ospreylang.dev/packages/@osprey/einops/settings/) | `src/osprey/packages/einops` |
+    | [@osprey/express](https://packages.ospreylang.dev/packages/@osprey/express/settings/) | `src/osprey/packages/express` |
+    | [@osprey/faiss](https://packages.ospreylang.dev/packages/@osprey/faiss/settings/) | `src/osprey/packages/faiss` |
+    | [@osprey/fastapi](https://packages.ospreylang.dev/packages/@osprey/fastapi/settings/) | `src/osprey/packages/fastapi` |
+    | [@osprey/flash-attn](https://packages.ospreylang.dev/packages/@osprey/flash-attn/settings/) | `src/osprey/packages/flash_attn` |
+    | [@osprey/fs](https://packages.ospreylang.dev/packages/@osprey/fs/settings/) | `src/osprey/packages/fs` |
+    | [@osprey/gguf](https://packages.ospreylang.dev/packages/@osprey/gguf/settings/) | `src/osprey/packages/gguf` |
+    | [@osprey/jinja2](https://packages.ospreylang.dev/packages/@osprey/jinja2/settings/) | `src/osprey/packages/jinja2` |
+    | [@osprey/math](https://packages.ospreylang.dev/packages/@osprey/math/settings/) | `src/osprey/packages/math` |
+    | [@osprey/micrograd](https://packages.ospreylang.dev/packages/@osprey/micrograd/settings/) | `src/osprey/packages/micrograd` |
+    | [@osprey/numpy](https://packages.ospreylang.dev/packages/@osprey/numpy/settings/) | `src/osprey/packages/numpy` |
+    | [@osprey/pydantic-ai](https://packages.ospreylang.dev/packages/@osprey/pydantic-ai/settings/) | `src/osprey/packages/pydantic_ai` |
+    | [@osprey/re](https://packages.ospreylang.dev/packages/@osprey/re/settings/) | `src/osprey/packages/re` |
+    | [@osprey/rouge-score](https://packages.ospreylang.dev/packages/@osprey/rouge-score/settings/) | `src/osprey/packages/rouge_score` |
+    | [@osprey/sacrebleu](https://packages.ospreylang.dev/packages/@osprey/sacrebleu/settings/) | `src/osprey/packages/sacrebleu` |
+    | [@osprey/safetensors](https://packages.ospreylang.dev/packages/@osprey/safetensors/settings/) | `src/osprey/packages/safetensors` |
+    | [@osprey/scipy](https://packages.ospreylang.dev/packages/@osprey/scipy/settings/) | `src/osprey/packages/scipy` |
+    | [@osprey/sklearn](https://packages.ospreylang.dev/packages/@osprey/sklearn/settings/) | `src/osprey/packages/sklearn` |
+    | [@osprey/testing](https://packages.ospreylang.dev/packages/@osprey/testing/settings/) | `src/osprey/packages/testing` |
+    | [@osprey/tiktoken](https://packages.ospreylang.dev/packages/@osprey/tiktoken/settings/) | `src/osprey/packages/tiktoken` |
+    | [@osprey/tokenizers](https://packages.ospreylang.dev/packages/@osprey/tokenizers/settings/) | `src/osprey/packages/tokenizers` |
+    | [@osprey/torch](https://packages.ospreylang.dev/packages/@osprey/torch/settings/) | `src/osprey/packages/torch` |
+    | [@osprey/transformers](https://packages.ospreylang.dev/packages/@osprey/transformers/settings/) | `src/osprey/packages/transformers` |
+    | [@osprey/vscode](https://packages.ospreylang.dev/packages/@osprey/vscode/settings/) | `src/osprey/packages/vscode` |
+    | [@osprey/xdsl](https://packages.ospreylang.dev/packages/@osprey/xdsl/settings/) | `src/osprey/packages/xdsl` |
+
   - `osprey-lead-3` coordinates the 30 release submissions, starting with the four Perception prerequisites. Production lists `MelbourneDeveloper` as the package administrator for all 30 and the only active release reviewer. Twenty-nine of the packages have no binding or signed intent. Their next action is a repository binding and passkey signature from the administrator for each reviewed commit. Publication times depend on approved frozen receipts. The next receipt checkpoint is 09:00 UTC.
   - `@osprey/graphics e1.r1` was signed on 2026-12-02 at 10:19 UTC. Production refused it before freezing source because its bound folder was `src/osprey/packages/native` (`source.unclassified-builtin`). The administrator must correct the binding to `src/osprey/packages/graphics`, wait through the specified 24-hour rebind quarantine, then sign a new version for review.
   - [ ] Perception: `@osprey/synth` is bound and has no signed intent. `@osprey/osc` has no production package row in the `osprey` organization. Confirm the intended commit and coordinate the signing receipts with the Perception release owner.
