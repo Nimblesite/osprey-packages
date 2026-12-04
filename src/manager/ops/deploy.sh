@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Implements [PACKAGE-HOSTED-TOPOLOGY] and [PACKAGE-HOSTED-RELEASE]: one idempotent operator command
 # that stands up (or converges) an environment: Cloudflare → Cloud Run → Supabase.
-#   src/manager/ops/deploy.sh production [all|local|supabase|infra|github|database|reviewer|release|ship|smoke]
+#   src/manager/ops/deploy.sh production [all|local|supabase|infra|github|database|reviewer|unquarantine|release|ship|smoke]
 # Reads src/manager/ops/deploy.env (template: deploy.env.example). Secrets go through stdin,
 # environment variables or Secret Manager, never argv. Every step is safe to re-run.
 set -euo pipefail
@@ -328,6 +328,26 @@ PSQL
   log "GitHub account $REVIEWER_GITHUB_ID is a release reviewer"
 )
 
+# [PACKAGE-HOSTED-PUBLISH-FLOW] The owner ends the 24-hour rebind quarantine of PACKAGE_KEY early, only while it is
+# bound to PACKAGE_SUBDIRECTORY, so an owner-verified rebind releases at once. The binding itself is unchanged.
+step_unquarantine() (
+  [[ "${PACKAGE_KEY:-}" =~ ^@([a-z0-9-]+)/([a-z0-9_-]+)$ && -n "${PACKAGE_SUBDIRECTORY:-}" ]] || die "set PACKAGE_KEY=@scope/name and PACKAGE_SUBDIRECTORY"
+  local ref pooler password lifted
+  ref="$(supabase_ref)" && pooler="$(supabase_pooler "$ref")" || die "cannot resolve registry database"
+  owner_connection "$pooler" "$ref"
+  password="$(owner_password "$(owner_version)")"
+  lifted="$(PGPASSWORD="$password" psql -XAtq -v ON_ERROR_STOP=1 -v handle="${BASH_REMATCH[1]}" -v name="${BASH_REMATCH[2]}" -v folder="$PACKAGE_SUBDIRECTORY" <<'PSQL'
+UPDATE registry.package_repositories r SET quarantine_until = statement_timestamp()
+FROM registry.packages p JOIN registry.organizations o ON o.id = p.organization_id
+WHERE r.package_id = p.id AND o.handle = :'handle' AND p.name = :'name' AND r.subdirectory = :'folder'
+  AND r.quarantine_until > statement_timestamp()
+RETURNING r.repository_id || ' ' || r.branch || ' ' || r.subdirectory;
+PSQL
+)"
+  [[ -n "$lifted" ]] || die "$PACKAGE_KEY is not quarantined while bound to $PACKAGE_SUBDIRECTORY"
+  log "$PACKAGE_KEY quarantine lifted; bound to $lifted"
+)
+
 # [PACKAGE-OWNERSHIP-RLS] The owner founds PUBLISHER_HANDLE for a signed-in GitHub account as custodian and
 # creates PUBLISHER_PACKAGES under it, each with that person as sole admin and publisher. Binding and
 # releases stay with the person: every release still needs their passkey and a reviewer's approval.
@@ -470,7 +490,7 @@ main() {
     all|release) step_supabase; step_infra; step_github; step_database; dispatch; step_smoke ;;
     # Straight from this checkout's HEAD, without the GitHub workflow.
     local) step_supabase; step_infra; step_database; step_smoke ;;
-    supabase|infra|github|database|reviewer|publisher|ship|forge) "step_$STEP" ;;
+    supabase|infra|github|database|reviewer|publisher|unquarantine|ship|forge) "step_$STEP" ;;
     *) die "unknown step $STEP" ;;
   esac
   log "$STEP done"
