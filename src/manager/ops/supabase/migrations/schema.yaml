@@ -804,6 +804,21 @@ tables:
           roles: []
           withCheck: *login_scope
 
+  # Publication may only mark the projection dirty. Only its writer can clear the marker.
+  - name: catalog_dirty
+    schema: registry
+    columns:
+      - { name: id, type: Int, isNullable: false, checkConstraint: "id = 1" }
+    primaryKey: { columns: [id] }
+    rowLevelSecurity:
+      enabled: true
+      forced: true
+      policies:
+        - { name: catalog_dirty_read, permissive: true, operations: [Select], roles: [registry_catalog_reader, registry_catalog_writer, registry_scan_worker], using: "id = 1" }
+        - { name: catalog_dirty_create, permissive: true, operations: [Insert], roles: [registry_scan_worker], withCheck: "id = 1" }
+        - { name: catalog_dirty_keep, permissive: true, operations: [Update], roles: [registry_scan_worker], using: "id = 1", withCheck: "id = 1" }
+        - { name: catalog_dirty_clear, permissive: true, operations: [Delete], roles: [registry_catalog_writer], using: "id = 1" }
+
   # Materialized only by the trusted publication pipeline after evidence verification.
   - name: public_catalog
     schema: registry
@@ -823,9 +838,8 @@ tables:
           permissive: true
           operations: [Select]
           roles: []
-          using: "current_setting('session_authorization') = 'registry_catalog_reader' AND verified_at <= statement_timestamp() AND expires_at > statement_timestamp()"
-        # The one writer, registry.refresh_public_catalog() (src/manager/ops/supabase/catalog.sql), runs as
-        # its NOLOGIN owner: an upsert of the single row needs all three.
+          using: "current_setting('session_authorization') = 'registry_catalog_reader' AND verified_at <= statement_timestamp() AND expires_at > statement_timestamp() AND NOT EXISTS (SELECT 1 FROM registry.catalog_dirty)"
+        # The catalog writer upserts the one row from the eligible projection.
         - name: catalog_writer_select
           permissive: true
           operations: [Select]
@@ -1260,6 +1274,9 @@ grants:
   - { schema: registry, target: Schema, privileges: [USAGE], roles: [registry_catalog_reader, registry_login_runtime, registry_session_issuer, registry_session_runtime, registry_session_revoker, registry_publication_collector, registry_scan_worker, registry_catalog_writer] }
   - { schema: registry, target: Table, objectName: public_catalog, privileges: [SELECT], roles: [registry_catalog_reader] }
   - { schema: registry, target: Table, objectName: public_catalog, privileges: [SELECT, INSERT, UPDATE], roles: [registry_catalog_writer] }
+  - { schema: registry, target: Table, objectName: catalog_dirty, privileges: [SELECT], roles: [registry_catalog_reader, registry_catalog_writer, registry_scan_worker] }
+  - { schema: registry, target: Table, objectName: catalog_dirty, privileges: [INSERT, UPDATE], roles: [registry_scan_worker] }
+  - { schema: registry, target: Table, objectName: catalog_dirty, privileges: [DELETE], roles: [registry_catalog_writer] }
   - { schema: registry, target: Table, objectName: pending_logins, privileges: [INSERT, SELECT, DELETE], roles: [registry_login_runtime] }
   - { schema: registry, target: Table, objectName: auth_bindings, privileges: [SELECT], roles: [registry_session_issuer, registry_session_runtime, registry_session_revoker] }
   - { schema: registry, target: Table, objectName: auth_bindings, privileges: [UPDATE], roles: [registry_session_issuer] }
@@ -1488,13 +1505,18 @@ functions:
   - schema: registry
     name: refresh_public_catalog
     returns: void
-    language: sql
+    language: plpgsql
     volatility: volatile
     executeRoles: [registry_catalog_writer]
+    # A concurrent publication either serialized on the marker before the rebuild or leaves a fresh
+    # marker. Both the marker removal and the projection commit together.
     body: >-
-      INSERT INTO registry.public_catalog (id, verified_at, expires_at, body)
-      VALUES (1,statement_timestamp(),statement_timestamp()+interval '1 hour',registry.approved_catalog_body())
-      ON CONFLICT (id) DO UPDATE SET verified_at = excluded.verified_at, expires_at = excluded.expires_at, body = excluded.body
+      BEGIN
+        DELETE FROM registry.catalog_dirty WHERE id=1;
+        INSERT INTO registry.public_catalog (id, verified_at, expires_at, body)
+        VALUES (1,statement_timestamp(),statement_timestamp()+interval '1 hour',registry.approved_catalog_body())
+        ON CONFLICT (id) DO UPDATE SET verified_at = excluded.verified_at, expires_at = excluded.expires_at, body = excluded.body;
+      END
 
 # [PACKAGE-SECURITY-SCAN-APPROVAL] Invoker rights preserve the caller's grants
 # and row policies throughout admission, scanning and approval.
@@ -1760,7 +1782,9 @@ functions:
       FROM registry.release_approvals a JOIN registry.review_submissions j ON j.id=a.submission_id
       JOIN registry.packages p ON p.id=a.package_id JOIN registry.organizations o ON o.id=p.organization_id
       WHERE a.submission_id=job_id AND j.listing_hash=registry.listing_hash(license,about,tags,attributions)
-      ON CONFLICT DO NOTHING RETURNING id)
+      ON CONFLICT DO NOTHING RETURNING id), dirty AS (
+      INSERT INTO registry.catalog_dirty(id) SELECT 1 FROM published
+      ON CONFLICT (id) DO UPDATE SET id=excluded.id)
       SELECT id FROM published UNION ALL SELECT r.id FROM registry.releases r WHERE r.id=job_id
       AND r.state='eligible' AND (r.license_expression,r.summary,r.keywords,r.notices)=(license,about,tags,attributions) LIMIT 1
 
