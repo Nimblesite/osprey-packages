@@ -270,12 +270,15 @@ async function rebindPackage(page, website, seen) {
   await label(page, 'Release branch').selectOption('release');
   await submitAndLand(page, website, 'repository-link', 'Rebind repository', '/packages/@atlas/rebind/release/');
   await page.goto(website + '/packages/@atlas/rebind/settings/');
-  await page.getByText(/Rebinding quarantine active until .*; releases are paused for 24 hours\./).waitFor();
-  await page.goto(website + '/packages/@atlas/rebind/release/');
-  await latestChecked(page, 'release');
+  const paused = /^The repository was rebound, so releases are paused until \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ UTC\. Request this release after then\.$/;
+  await page.getByText(paused).waitFor();
+  // The release page says why and when, and offers no Request release the registry would refuse.
   const before = seen.length;
-  await submitSeeing(page, 'release', 'Request release', 'That version already exists, or the resolved commit is no longer eligible.');
-  assert.ok(seen.slice(before).some(line => /^POST \/v1\/packages\/[^/]+\/releases 409$/.test(line)), seen.slice(before).join(', '));
+  await page.goto(website + '/packages/@atlas/rebind/release/');
+  await page.getByText(paused).waitFor();
+  assert.equal(await page.getByRole('button', {name:'Request release'}).count(), 0);
+  assert.equal(await page.locator('form[data-console-action="release"]').count(), 0);
+  assert.ok(!seen.slice(before).some(line => /^POST \/v1\/packages\/[^/]+\/releases /.test(line)), seen.slice(before).join(', '));
 }
 
 // A later one-tap release [PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE]: Version defaults to e1.r2 and signs
