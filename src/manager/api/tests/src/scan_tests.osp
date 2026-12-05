@@ -1,6 +1,9 @@
 namespace registry_api_tests;
 import registry_scan::PublicationScan
+import registry_scan::ReleaseDocs
+import registry_api::HostedDocs
 import registry_api::Supabase
+import registry_host::Host
 import registry::Release
 import registry::ReleaseFiles
 import registry::Bundle
@@ -100,6 +103,41 @@ module ScanTests {
 
     let manifest = "[project]\nname = \"one\"\nsource_roots = [\"src\"]\n[package]\nname = \"@team/one\"\nlicense = \"MIT\"\nsummary = \"Fixture\"\nkeywords = [\"test\"]\n"
 
+    fn releaseDocsCheck(release: Release::Served, bytes) = {
+        let rawHtml = "<html><body><script src=\"../assets/search-index.js\"></script>\n<script>initDocs();</script>\n</body></html>"
+        let runWith = fn(compilerStatus, regularFiles, sourceBytes) => {
+            handle Host::Tree {
+                ensure _dir => Success { value: 0 }
+                walk _dir => Success { value: Host::Walk { regular: regularFiles, executable: [], special: [] } }
+            }
+            handle Host::Files {
+                write _path _text => Success { value: 0 }
+                exists _path => Success { value: true }
+                remove _path => Success { value: 0 }
+                read path => if endsWith(path, "/api/index.html") { Success { value: rawHtml } }
+                else if endsWith(path, "/assets/theme.css") { Success { value: "body{}" } }
+                else { Error { message: "missing" } }
+            }
+            handle Host::Process {
+                run cmd => Host::Run { status: if startsWith(cmd, "rm -rf ") { 0 } else { compilerStatus }, stdout: "", stderr: "" }
+            }
+            ReleaseDocs::generate("/usr/local/bin/osprey", release.id.digest, sourceBytes)
+        }
+        let generated = runWith(0, ["api/index.html", "assets/theme.css", ".osprey-html-pages.json"], bytes) ?: ""
+        let missingIndex = Fixture::code(runWith(0, ["assets/theme.css"], bytes))
+        let compilerFailed = Fixture::code(runWith(1, ["api/index.html"], bytes))
+        let tampered = Fixture::code(runWith(0, ["api/index.html"], replace(bytes, "REVIEW_THIS_BYTE", "CHANGED") ?: ""))
+        checkAll("ReleaseDocs::generate extracts verified source, strips inline scripts and rejects broken output (#104)", [
+                (HostedDocs::lookup(generated, "assets/reference.js") ?: "") == "initDocs();",
+                contains(HostedDocs::lookup(generated, "api/index.html") ?: "", "<script src=\"../assets/reference.js\"></script>"),
+                (HostedDocs::lookup(generated, "assets/theme.css") ?: "") == "body{}",
+                Fixture::code(HostedDocs::lookup(generated, ".osprey-html-pages.json")) == HostedDocs::unavailable,
+                missingIndex == "docs.generate-failed",
+                compilerFailed == "docs.generate-failed",
+                tampered != ""
+        ])
+    }
+
     export fn run() = test("publication scan gates frozen bytes [PACKAGE-SECURITY-SCAN-VERDICT]", fn() => {
             let file = mainFile()
             checkAll("the immutable source manifest identifies the requested package", [
@@ -107,7 +145,11 @@ module ScanTests {
                     blocked([file, Release::File { relPath: "osprey.toml", content: replace(manifest, "@team/one", "@foreign/one") ?: "" }])
             ])
             match assemble(manifest) {
-                Success { value } => outcomes(value, Bundle::encode(value) ?: "")
+                Success { value } => {
+                    let encoded = Bundle::encode(value) ?: ""
+                    outcomes(value, encoded)
+                    releaseDocsCheck(value, encoded)
+                }
                 Error { message } => check("frozen fixture", "ok", message)
             }
     })
