@@ -119,9 +119,33 @@ module Lock {
 
     fn fetchedOne(base, project, marked, release) = Folds::mapped(Fetch::fetched(project, base, Identity::digestOf(release)), fn(value) => Fetched { fetchedRelease: release, bundle: value, activation: activationOf(marked, release) })
 
-    /// Every listed release fetched in listing order, yanked ones included so a
-    /// locked yank stays reproducible; the first failure stops the run.
-    fn fetchAll(base, project, marked) = Checked::collectAll(Listing::releasesOf(marked), fn(release) => fetchedOne(base, project, marked, release))
+    fn keyIn(keys, key) = Folds::any(keys, fn(k) => Names::same(k, key))
+
+    fn withKey(keys, key) = if keyIn(keys, key) { keys } else { listAppend(keys, key) }
+
+    fn edgeKeys(edges) = foldList(edges, [], fn(keys, edge) => withKey(keys, ManifestModel::requirementKey(edge)))
+
+    /// The keys a fetched release's accepted manifest depends on; a rejected manifest names none (it is excluded with a warning).
+    fn dependencyKeys(fetched) = foldList(fetched, [], fn(keys, f: Fetched) =>
+        match Manifest::accepted(Manifest::parse(Install::manifestTextIn(Release::filesOf(f.bundle)))) {
+            Success { value } => foldList(edgeKeys(ManifestModel::edgesOf(value)), keys, withKey)
+            Error => keys
+    })
+
+    /// Every listed release of the `frontier` keys, yanked ones included so a locked yank stays reproducible,
+    /// then the keys those releases depend on, round by round until no new key appears. Only what the
+    /// project can reach is downloaded: never the whole registry. The first failure stops the run.
+    fn fetchRounds(base, project, marked, frontier, seen, fetched) = if isEmpty(frontier) { Success { value: fetched } }
+    else { andThen(Checked::collectAll(filterList(Listing::releasesOf(marked), fn(r) => keyIn(frontier, Identity::keyOf(r))), fn(release) => fetchedOne(base, project, marked, release)),
+            fn(round) => nextRound(base, project, marked, listConcat(seen, frontier), listConcat(fetched, round), dependencyKeys(round))) }
+
+    fn nextRound(base, project, marked, known, fetched, wanted) = fetchRounds(base, project, marked, filterList(wanted, fn(k) => !keyIn(known, k)), known, fetched)
+
+    /// The keys the root manifest and every local checkout depend on: where fetching starts.
+    fn rootKeys(manifest, locals) = foldList(treesOf(locals), edgeKeys(ManifestModel::edgesOf(manifest)),
+        fn(keys, t) => foldList(edgeKeys(Candidates::edgesOf(candidateOf(t))), keys, withKey))
+
+    fn fetchReachable(base, project, marked, manifest, locals) = fetchRounds(base, project, marked, rootKeys(manifest, locals), [], [])
 
     // ---- the catalog ----
 
@@ -302,7 +326,7 @@ module Lock {
         }
     }
 
-    fn resolved(cmd, manifest, prev, locals, listing, warnings) = Reports::checked(fetchAll(cmd.base, cmd.project, listing), fn(value) => solved(cmd, manifest, prev, withLocals(catalogOf(value, warnings), locals), locals, value))
+    fn resolved(cmd, manifest, prev, locals, listing, warnings) = Reports::checked(fetchReachable(cmd.base, cmd.project, listing, manifest, locals), fn(value) => solved(cmd, manifest, prev, withLocals(catalogOf(value, warnings), locals), locals, value))
 
     fn withRemovals(cmd, manifest, prev, locals, listing) = {
         let gone = vanished(published(prev.current, locals), Listing::releasesOf(listing))
