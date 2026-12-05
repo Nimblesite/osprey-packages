@@ -31,9 +31,16 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
   if (livePort) {
     assert.match(livePort, /^[0-9]{4,5}$/);
     await page.route(url => url.origin === api && (url.pathname.startsWith('/v1/packages') || url.pathname.startsWith('/v1/publishers/')), async route => {
-      const upstream = await page.request.get('http://127.0.0.1:' + livePort + new URL(route.request().url()).pathname, {
-        headers:{'X-Edge-Host':'127.0.0.1','X-Edge-Secret':'fixture-edge-secret-at-least-32-bytes',Origin:website}, timeout:5000,
-      });
+      let upstream;
+      try {
+        upstream = await page.request.get('http://127.0.0.1:' + livePort + new URL(route.request().url()).pathname, {
+          headers:{'X-Edge-Host':'127.0.0.1','X-Edge-Secret':'fixture-edge-secret-at-least-32-bytes',Origin:website}, timeout:5000,
+        });
+      } catch (error) {
+        // A read still in flight when the check closes its page has no one left to answer.
+        if (page.isClosed()) return;
+        throw error;
+      }
       assert.equal(upstream.status(), 200);
       assert.equal(upstream.headers()['access-control-allow-origin'], website);
       await route.fulfill({response:upstream});
@@ -51,6 +58,8 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
       assert.equal(await page.getByRole('link', {name:label, exact:true}).getAttribute('href'), href);
     await browseFrom(page, website, 'By publisher');
     await page.getByRole('heading', {name:'Publishers'}).waitFor();
+    // The hero is static (#70): wait for the directory the catalog renders under it.
+    await page.locator('#package-details .prose-credits').waitFor();
     assert.equal(await linkCount(page, 'Atlas Engineering'), 1);
     await page.goto(website + '/?q=http');
     await page.getByRole('link', {name:'@atlas/net'}).click();

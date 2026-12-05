@@ -85,12 +85,12 @@ async function linkRepository(page, website, seen) {
     'https://github.com/apps/osprey-packages-fixture/installations/new');
   await chooseRepository(page, 'atlas/other');
   await submit(page, 'repository-link', 'Connect source repository');
-  await page.getByText('Only an admin of that GitHub repository can link it.', {exact:true}).waitFor();
+  await page.getByText('GitHub does not list your signed-in account as an admin of that repository. Sign in with an account that administers it, or ask its owner for admin access.', {exact:true}).waitFor();
   assert.equal(page.url(), website + '/packages/@atlas/net/settings/');
   await chooseRepository(page, 'atlas/net');
   assert.equal(await label(page, 'Release branch').inputValue(), 'main');
   await submitAndLand(page, website, 'repository-link', 'Connect source repository', '/packages/@atlas/net/release/');
-  assert.deepEqual(statusOf(seen, /\/repository \d+$/).map(line => line.slice(-3)), ['409', '201']);
+  assert.deepEqual(statusOf(seen, /\/repository \d+$/).map(line => line.slice(-3)), ['403', '201']);
 }
 
 // The bound editor reads the release branch head's osprey.toml through the real route and session grant.
