@@ -66,8 +66,8 @@ function prepareMount() {
 
 assert.equal(docker(['image', 'inspect', '--format', '{{.Os}}/{{.Architecture}}', image]), 'linux/amd64');
 assert.match(docker(['image', 'inspect', '--format', '{{ index .Config.Labels "org.opencontainers.image.revision" }}', image]), /^[a-f0-9]{40}$/);
-const dependencies = docker(['run', '--rm', '--entrypoint', 'sh', image, '-ec', 'id -u; psql --version; openssl version; pgbouncer --version | head -1']);
-assert.match(dependencies, /^65532\npsql \(PostgreSQL\) 17\..*\nOpenSSL 3\..*\nPgBouncer 1\./s);
+const dependencies = docker(['run', '--rm', '--entrypoint', 'sh', image, '-ec', 'id -u; psql --version; openssl version; pgbouncer --version | head -1; /usr/local/bin/osprey --version']);
+assert.match(dependencies, /^65532\npsql \(PostgreSQL\) 17\..*\nOpenSSL 3\..*\nPgBouncer 1\..*\nosprey /s);
 for (const name of ['scan', 'collect']) {
   const worker = '/usr/local/bin/registry-' + name + '-once';
   const command = 'test -x /usr/local/bin/osprey-registry-' + name + ' && test -x ' + worker +
@@ -79,6 +79,7 @@ let container;
 try {
   prepareMount();
   container = docker(['run', '-d', '--read-only', '--tmpfs', '/tmp:nosuid,nodev',
+    '-e', 'REGISTRY_WARMUP_ATTEMPTS=1',
     '-p', '127.0.0.1::8080', '-p', '127.0.0.1::8081', ...mounted('/run/registry'),
     ...mounted('/run/catalog-ca'), ...mounted('/run/catalog-service'), ...mounted('/run/registry-source'), image]);
   const ingress = port(container, 8080);
