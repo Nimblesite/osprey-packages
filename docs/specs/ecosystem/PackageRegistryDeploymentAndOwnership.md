@@ -319,11 +319,13 @@ This is the only way a package version enters the public registry: the website, 
 A workflow can initiate a package release automatically. Every version still goes through `[PACKAGE-HOSTED-PUBLISH-FLOW]`: the registry fetches, freezes and scans the source, and an appointed reviewer must approve that version before it becomes public. The workflow signs with an ephemeral key certified by Sigstore's Fulcio under `[PACKAGE-TRUST]`. First-party workflows also require the passkey cosignature specified below.
 
 - **Workflow grant `[PACKAGE-HOSTED-PUBLISH-CI-GRANT]`.** A package admin creates a workflow publisher in the package editor and signs the grant with their passkey. The grant names:
-  - the bound repository's numeric ID, which must equal the package binding;
+  - the bound repository's numeric ID, which must equal the package binding, and its `owner/name` as the registry's GitHub App reads it for that ID when the challenge is issued (the admin never types it);
   - one workflow file path (e.g. `.github/workflows/release.yml`);
   - one exact ref: `refs/heads/<release branch>`, or a tag pattern `refs/tags/<prefix>*`;
   - optionally a GitHub environment name;
   - an expiry of at most 365 days.
+
+  The database stores exactly the grant the passkey signed: a grant whose fields differ from the signed challenge payload is refused.
 
   It is stored as a `workflow` principal holding `publish-release` for that one package. A workflow principal is never a custodian, never administers and never grants. Revoking the grant, rebinding the package or changing its release branch ends it at once.
 - **Workflow identity `[PACKAGE-HOSTED-PUBLISH-CI-IDENTITY]`.** The job requests a GitHub Actions OIDC token with audience `packages-api.ospreylang.dev`. The API verifies it against GitHub's published keys (issuer `https://token.actions.githubusercontent.com`, RS256, lifetime of 10 minutes or less, `nbf`/`exp` checked). It then matches `repository_id`, `workflow_ref`, `ref` and `environment` to exactly one current grant. When GitHub also supplies `job_workflow_ref`, it must equal `workflow_ref`. A grant authorizes one workflow identity.

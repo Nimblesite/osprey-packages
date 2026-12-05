@@ -10,9 +10,11 @@ module ConsoleWorkflowTests {
     let path = "/packages/@acme/net/settings/"
     let grants = "/v1/packages/${pkg}/workflow-publishers"
     let account = "{\"organizations\":[{\"id\":\"${org}\",\"handle\":\"acme\",\"name\":\"Acme\"}],\"packages\":[{\"id\":\"${pkg}\",\"key\":\"@acme/net\",\"organizationId\":\"${org}\",\"epoch\":1,\"nextOrdinal\":1,\"bound\":true,\"repositoryId\":\"4242\",\"branch\":\"main\",\"subdirectory\":\"\"},{\"id\":\"${grantId}\",\"key\":\"@acme/fs\",\"organizationId\":\"${org}\",\"epoch\":1,\"nextOrdinal\":1,\"bound\":false}]}"
-    let valid = ["acme/net", ".github/workflows/release.yml", "refs/tags/v*", "prod", "30"]
+    let valid = [".github/workflows/release.yml", "refs/tags/v*", "prod", "30"]
+    /// The request names the bound repository by ID only; the API adds its GitHub name to the grant it signs.
+    let requested = "{\"environment\":\"prod\",\"expiresDays\":30,\"refPattern\":\"refs/tags/v*\",\"repositoryId\":\"4242\",\"workflowPath\":\".github/workflows/release.yml\"}"
     let canonical = "{\"environment\":\"prod\",\"expiresDays\":30,\"refPattern\":\"refs/tags/v*\",\"repositoryFullName\":\"acme/net\",\"repositoryId\":\"4242\",\"workflowPath\":\".github/workflows/release.yml\"}"
-    let badGrant = "invalid\nCheck the repository (owner/name), workflow path (.github/workflows/<file>.yml), ref (refs/heads/<branch> or refs/tags/<prefix>*) and days (1 to 365)."
+    let badGrant = "invalid\nCheck the workflow path (.github/workflows/<file>.yml), ref (refs/heads/<branch> or refs/tags/<prefix>*) and days (1 to 365)."
     let credential = "{\"id\":\"k\",\"response\":{\"signature\":\"s\"}}"
 
     let grantAction = "workflow-grant"
@@ -26,13 +28,13 @@ module ConsoleWorkflowTests {
 
     fn requests() = checkAll("workflow grants: requests carry the canonical grant and refuse every malformed field", [
             request("workflows", []) == "GET\n${grants}\n",
-            request(grantAction, valid) == "POST\n${grants}/challenges\n${canonical}",
+            request(grantAction, valid) == "POST\n${grants}/challenges\n${requested}",
             request(grantedAction, [canonical, credential]) == "POST\n${grants}\n{\"credential\":${credential},\"grant\":${canonical}}",
             request(revokeAction, [grantId]) == "POST\n${grants}/${grantId}/revoke\n",
             request(revokeAction, ["nope"]) == "invalid\nChoose a grant to revoke.",
             request(grantedAction, [canonical, "not json"]) == "invalid\nYour passkey returned no credential. Try again.",
             Console::request("workflows", "/packages/@ghost/nope/settings/", account, []) == "invalid\nYou do not administer @ghost/nope.",
-            isEmpty(filterList([with(0, "net"), with(0, "a/b/c"), with(1, "release.yml"), with(2, "main"), with(4, "0"), with(4, "366"), with(4, "x")],
+            isEmpty(filterList([with(0, "release.yml"), with(0, "workflows/release.yml"), with(1, "main"), with(1, "heads/main"), with(3, "0"), with(3, "366"), with(3, "x"), with(3, "")],
                     fn(fields) => request(grantAction, fields) != badGrant))
     ])
 
@@ -64,7 +66,8 @@ module ConsoleWorkflowTests {
         let unbound = Console::reply("account", 200, account, "/packages/@acme/fs/settings/")
         checkAll("workflow grants: only a bound package offers them, with its release branch as the default ref", [
                 contains(bound, "<h2>Release from GitHub Actions</h2>"), contains(bound, "value=\"refs/heads/main\""),
-                contains(bound, "data-console-load=\"workflows\""), !contains(unbound, "Release from GitHub Actions")
+                contains(bound, "data-console-load=\"workflows\""), !contains(unbound, "Release from GitHub Actions"),
+                contains(bound, "bound repository (GitHub ID 4242)"), !contains(bound, "GitHub repository (owner/name)"), !contains(bound, "name=\"repositoryFullName\"")
         ])
     }
 

@@ -79,9 +79,9 @@ module WorkflowRoutes {
 
     type GrantRequest = { repositoryId: string, fullName: string, workflowPath: string, refPattern: string, environment: string, days: int }
 
-    /// The requested grant once every field is in bounds, else `badRequest`.
-    fn grantOf(doc) = {
-        let g = GrantRequest { repositoryId: JsonRead::textOf(doc, repositoryIdKey), fullName: JsonRead::textOf(doc, fullNameKey),
+    /// The requested grant for repository `fullName` once every field is in bounds, else `badRequest`.
+    fn grantOf(doc, fullName) = {
+        let g = GrantRequest { repositoryId: JsonRead::textOf(doc, repositoryIdKey), fullName: fullName,
             workflowPath: JsonRead::textOf(doc, workflowPathKey), refPattern: JsonRead::textOf(doc, "refPattern"),
             environment: JsonRead::textOf(doc, "environment"), days: JsonRead::number(JsonRead::field(doc, "expiresDays")) }
         if !Forge::repositoryOk(g.repositoryId) || !validRepoName(g.fullName) || !validWorkflowPath(g.workflowPath)
@@ -105,8 +105,12 @@ module WorkflowRoutes {
     fn listGrants(s: PublisherSigning::Signer, pkg) = andThen(s.call("list_workflow_publishers", ["uuid"], [pkg]), fn(rows) =>
         andThen(JsonRead::parsed(rows, badRequest), fn(arr) => Canonical::serialize(Json::obj([Json::member("workflows", arr)]))))
 
+    /// The signed grant names the bound repository as GitHub spells it now, never as typed [PACKAGE-HOSTED-PUBLISH-CI-GRANT].
     fn grantChallenge(s, pkg, body) = {
-        use g <- andThen(andThen(requestDoc(body), grantOf))
+        use doc <- andThen(requestDoc(body))
+        let repository = JsonRead::textOf(doc, repositoryIdKey)
+        use fullName <- andThen(if Forge::repositoryOk(repository) { perform HostedRepositories::Gateway.name(repository) } else { Error { message: badRequest } })
+        use g <- andThen(grantOf(doc, fullName))
         use payload <- andThen(grantPayload(pkg, g))
         use nonced <- andThen(PublisherSigning::withNonce(payload, s.nonce()))
         use challenge <- andThen(WebAuthn::intentChallenge(nonced))
@@ -115,7 +119,8 @@ module WorkflowRoutes {
 
     fn createGrant(s, pkg, body) = {
         use doc <- andThen(requestDoc(body))
-        use g <- andThen(grantOf(JsonRead::field(doc, "grant")))
+        let signed = JsonRead::field(doc, "grant")
+        use g <- andThen(grantOf(signed, JsonRead::textOf(signed, fullNameKey)))
         use credJson <- andThen(Canonical::serialize(JsonRead::field(doc, "credential")))
         use a <- andThen(PublisherSigning::verifyGrantCredential(s, credJson))
         andThen(s.call("create_workflow_publisher", ["uuid", "bigint", "", "", "", "", "integer", "", "", "", "", ""], [

@@ -1,6 +1,7 @@
 namespace registry_live_tests;
 import registry::Bundle
 import registry::Bytes
+import registry::Canonical
 import registry::JsonRead
 import registry::Release
 import registry::ReleaseFiles
@@ -69,9 +70,19 @@ module WorkflowCi {
         }
     }
 
-    fn grantBody(repoId, env) = "{\"repositoryId\":\"${repoId}\",\"repositoryFullName\":\"acme/net\",\"workflowPath\":\".github/workflows/release.yml\",\"refPattern\":\"refs/heads/main\",\"environment\":\"${env}\",\"expiresDays\":30}"
+    fn grantBody(repoId, env) = "{\"repositoryId\":\"${repoId}\",\"workflowPath\":\".github/workflows/release.yml\",\"refPattern\":\"refs/heads/main\",\"environment\":\"${env}\",\"expiresDays\":30}"
 
-    fn admin(who, method, path, body) = match WorkflowRoutes::routeAdmin(Passkeys::signer(who, Passkeys::origin), method, path, body) {
+    /// The GitHub App reads repository 4242 as acme/net, the name its OIDC tokens carry.
+    fn named() = handler HostedRepositories::Gateway {
+        candidates _account => Error { message: "unused" }
+        branches _repo => Error { message: "unused" }
+        resolve _repo _branch _kind _name => Error { message: "unused" }
+        install => ""
+        manifest _repo _branch _dir => Error { message: "unused" }
+        name repo => if repo == "4242" { Success { value: "acme/net" } } else { Error { message: HostedRepositories::unknownRepository } }
+    }
+
+    fn admin(who, method, path, body) = match named()(fn() => WorkflowRoutes::routeAdmin(Passkeys::signer(who, Passkeys::origin), method, path, body)) {
         Success { value } => value
         Error { message } => "!" + message
     }
@@ -81,12 +92,15 @@ module WorkflowCi {
         admin(who, "POST", WorkflowRoutes::packagesPrefix + pkg + WorkflowRoutes::grantsSuffix, "{\"grant\":${spec},\"credential\":${cred}}")
     }
 
-    fn createGrant(who, pkg, repoId, env) = {
-        let spec = grantBody(repoId, env)
-        let ch = admin(who, "POST", WorkflowRoutes::packagesPrefix + pkg + WorkflowRoutes::challengesSuffix, spec)
+    /// Request a grant, then submit the grant the API signed, passed through `edit`.
+    fn createGrantAs(who, pkg, repoId, env, edit) = {
+        let ch = admin(who, "POST", WorkflowRoutes::packagesPrefix + pkg + WorkflowRoutes::challengesSuffix, grantBody(repoId, env))
         let challenge = Ownership::textAt(ch, "publicKey/challenge")
-        if challenge == "" { ch } else { submitGrant(who, pkg, spec, challenge) }
+        if challenge == "" { ch } else { submitGrant(who, pkg, edit(Canonical::serialize(Ownership::at(ch, "grant")) ?: ""), challenge) }
     }
+    fn createGrant(who, pkg, repoId, env) = createGrantAs(who, pkg, repoId, env, fn(grant) => grant)
+    /// The stored grant is the signed grant: any field changed after signing is refused.
+    fn tamperedGrant(who, pkg) = createGrantAs(who, pkg, "4242", "prod", fn(grant) => replace(grant, "release.yml", "other.yml") ?: "") == "!" + WorkflowRoutes::grantDenied
 
     fn bindPackage(ada, pkg) = {
         let req = Ownership::asSession(ada, "registry.request_binding_check('${pkg}',4242,'main','packages/net')")
@@ -223,7 +237,8 @@ module WorkflowCi {
         let pkg = setupPkg(ada, "acme", "Acme Corp")
         let enrolled = Passkeys::enrolFresh(ada)
         let grantProd = prodGrant(ada, pkg)
-        let adminOk = Bytes::canonicalUuid(grantProd) && refusedGrant(ada, pkg, "9999") && refusedGrant(eve, pkg, "4242")
+        let adminOk = Bytes::canonicalUuid(grantProd) && refusedGrant(ada, pkg, "9999") && refusedGrant(eve, pkg, "4242") && tamperedGrant(ada, pkg)
+        && Ownership::textAt(admin(ada, "GET", WorkflowRoutes::packagesPrefix + pkg + WorkflowRoutes::grantsSuffix, ""), "workflows/0/repositoryFullName") == "acme/net"
         && contains(admin(ada, "GET", WorkflowRoutes::packagesPrefix + pkg + WorkflowRoutes::grantsSuffix, ""), grantProd)
         let refusals = verifyIdentityRefusals(cell, count)
         let created = autoIntent(cell, count, true, "prod")

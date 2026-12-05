@@ -2892,12 +2892,15 @@ functions:
     volatility: volatile
     executeRoles: [registry_session_runtime]
     body: >-
-      DECLARE me uuid := registry.review_session_principal(); used uuid; cred uuid; wf_principal uuid := gen_random_uuid(); made uuid;
+      DECLARE me uuid := registry.review_session_principal(); used uuid; signed text; cred uuid; wf_principal uuid := gen_random_uuid(); made uuid;
       BEGIN
         IF me IS NULL OR days < 1 OR days > 365 THEN RETURN NULL; END IF;
         UPDATE registry.webauthn_challenges SET consumed_at=statement_timestamp()
-        WHERE challenge=value AND purpose='workflow-grant' AND principal_id=me AND consumed_at IS NULL AND expires_at>statement_timestamp() RETURNING id INTO used;
+        WHERE challenge=value AND purpose='workflow-grant' AND principal_id=me AND consumed_at IS NULL AND expires_at>statement_timestamp() RETURNING id, payload INTO used, signed;
         IF used IS NULL THEN RETURN NULL; END IF;
+        -- The grant stored is exactly the grant the passkey signed: every field, never what the request claims beside it.
+        IF signed::jsonb - 'nonce' IS DISTINCT FROM jsonb_build_object('environment',env_name,'expiresDays',days,'packageId',pkg::text,'refPattern',ref_pat,
+          'repositoryFullName',full_name,'repositoryId',repo::text,'workflowPath',wf_path) THEN RETURN NULL; END IF;
         SELECT c.id INTO cred FROM registry.publisher_credentials c WHERE c.credential_id=credential AND c.principal_id=me AND c.revoked_at IS NULL;
         IF cred IS NULL THEN RETURN NULL; END IF;
         INSERT INTO registry.principals(id,kind,state,credential_epoch,created_at) VALUES (wf_principal,'workflow','active',1,statement_timestamp());

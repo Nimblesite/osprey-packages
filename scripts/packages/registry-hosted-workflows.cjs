@@ -12,7 +12,7 @@ const unbound = '44444444-4444-4444-8444-444444444444';
 const org = '22222222-2222-4222-8222-222222222222';
 const grantId = '66666666-6666-4666-8666-666666666666';
 const grants = `/v1/packages/${pkg}/workflow-publishers`;
-const badGrant = 'Check the repository (owner/name), workflow path (.github/workflows/<file>.yml), ref (refs/heads/<branch> or refs/tags/<prefix>*) and days (1 to 365).';
+const badGrant = 'Check the workflow path (.github/workflows/<file>.yml), ref (refs/heads/<branch> or refs/tags/<prefix>*) and days (1 to 365).';
 const failed = 'The passkey step was cancelled or failed. Try again.';
 const b64u = bytes => Buffer.from(bytes).toString('base64url');
 
@@ -51,7 +51,9 @@ function challenge(state, json, grant) {
   const allow = state.answers.shift() ?? 'known';
   if (allow === 403) return json({code:'ci.grant-denied', status:403}, 403);
   const allowCredentials = allow === 'none' ? [] : [{type:'public-key', id:allow === 'known' ? state.credentialId : b64u(randomBytes(16))}];
-  return json({publicKey:{challenge:state.challenge, rpId:state.rpId, allowCredentials, userVerification:'required', timeout:3000}, grant});
+  // The API names the bound repository as GitHub spells it; the request never carries a name.
+  assert.equal(grant.repositoryFullName, undefined);
+  return json({publicKey:{challenge:state.challenge, rpId:state.rpId, allowCredentials, userVerification:'required', timeout:3000}, grant:{...grant, repositoryFullName:'Nimblesite/osprey'}});
 }
 
 function granted(state, json, body) {
@@ -68,12 +70,12 @@ async function grantWith(page, fields, words) {
   if (words) await page.locator('form[data-console-action="workflow-grant"] [data-console-error]').getByText(words, {exact:true}).waitFor();
 }
 
-const valid = {'GitHub repository (owner/name)':'Nimblesite/osprey', 'Workflow file':'.github/workflows/publish-packages.yml', 'Ref':'refs/heads/main', 'GitHub environment (optional)':'', 'Days valid':'365'};
-const canonical = '{"environment":"","expiresDays":365,"refPattern":"refs/heads/main","repositoryFullName":"Nimblesite/osprey","repositoryId":"4242","workflowPath":".github/workflows/publish-packages.yml"}';
+const valid = {'Workflow file':'.github/workflows/publish-packages.yml', 'Ref':'refs/heads/main', 'GitHub environment (optional)':'', 'Days valid':'365'};
+const canonical = '{"environment":"","expiresDays":365,"refPattern":"refs/heads/main","repositoryId":"4242","workflowPath":".github/workflows/publish-packages.yml"}';
 
 // Every malformed field is refused by the guest with the same guidance, and nothing is sent.
 async function refusals(page, state) {
-  for (const wrong of [{'GitHub repository (owner/name)':'osprey'}, {'GitHub repository (owner/name)':'a/b/c'}, {'Workflow file':'publish.yml'}, {'Workflow file':'.github/publish.yml'},
+  for (const wrong of [{'Workflow file':'publish.yml'}, {'Workflow file':'.github/publish.yml'},
     {'Ref':'main'}, {'Ref':'heads/main'}]) {
     await grantWith(page, {...valid, ...wrong}, badGrant);
     assert.equal(state.posts.length, 0, JSON.stringify(wrong));
@@ -105,7 +107,8 @@ const checkHostedWorkflows = browser => withHostedPage(browser, async ({page, we
   await page.locator('.console-flash[role=status]').getByText('Workflow granted. It can release this package from the named ref.', {exact:true}).waitFor();
   const signed = JSON.parse(state.posts.at(-1).body);
   assert.equal(state.posts.at(-1).path, grants);
-  assert.deepEqual(signed.grant, {...JSON.parse(canonical), environment:'release'});
+  assert.deepEqual(signed.grant, {...JSON.parse(canonical), environment:'release', repositoryFullName:'Nimblesite/osprey'});
+  assert.equal(await page.getByLabel('GitHub repository (owner/name)').count(), 0, 'the repository is the bound one, never typed');
   const row = page.locator('.console-grant').first();
   assert.match(await row.innerText(), /refs\/heads\/main · environment release · active until 2027-12-04T09:00:00Z/);
   await row.getByRole('button', {name:'Revoke', exact:true}).click();
