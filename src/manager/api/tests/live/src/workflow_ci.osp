@@ -1,13 +1,19 @@
 namespace registry_live_tests;
+import registry::Bundle
 import registry::Bytes
 import registry::JsonRead
+import registry::Release
+import registry::ReleaseFiles
+import registry_api::Forge
 import registry_api::HostedHeaders
 import registry_api::HostedRepositories
 import registry_api::JwksMemo
 import registry_api::WorkflowOidc
 import registry_api::WorkflowRoutes
 import registry_api::WorkflowSignature
+import registry_collect::CollectJob
 import registry_host::Host
+import registry_scan::ScanJob
 
 /// End-to-end GitHub Actions workflow publishing on real PostgreSQL [PACKAGE-HOSTED-PUBLISH-CI]
 /// [PACKAGE-HOSTED-PUBLISH-CI-GRANT] [PACKAGE-HOSTED-PUBLISH-CI-IDENTITY] [PACKAGE-HOSTED-PUBLISH-CI-SIGNATURE]:
@@ -32,8 +38,9 @@ module WorkflowCi {
         if res.status == 0 { Success { value: trim(res.stdout) } } else { Error { message: "db.refused" } }
     }
 
-    fn ops(reachable) = WorkflowRoutes::ciOperations(audience, jwksOrigin,
-        WorkflowSignature::Trust { root: dir + "root.pem", intermediate: dir + "intermediate.pem", rekorKey: dir + "rekor.pub.pem", rekorLogId: trim(readFile(dir + "rekor.logid") ?: "") },
+    fn ciTrust() = WorkflowSignature::Trust { root: dir + "root.pem", intermediate: dir + "intermediate.pem", rekorKey: dir + "rekor.pub.pem", rekorLogId: trim(readFile(dir + "rekor.logid") ?: "") }
+
+    fn ops(reachable) = WorkflowRoutes::ciOperations(audience, jwksOrigin, ciTrust(),
         fn() => Success { value: loggedAt },
         fn(routine, casts, values) => workflowCall(routine, casts, values),
         fn(_repo, _branch, sha) => Success { value: reachable && sha == commit },
@@ -118,20 +125,49 @@ module WorkflowCi {
         wrongRun && wrongEnv && ok && handedOff
     }
 
+    fn ciFiles() = Publication::packageFiles("@acme/net", "net", "CI tools", "ci", "Acme attribution.\n", "// scan fixture ci\nfn main() = 1\n")
+
+    fn collectCi(digest, bytes) = {
+        let onMain = fn(r, a, b, s) => r == "4242" && a == "7401" && b == "main" && s == commit
+        let f = handler Forge::Repository {
+            admin repo account => Success { value: repo == "4242" && account == "7401" }
+            files repo account branch sha sub => if onMain(repo, account, branch, sha) && sub == "packages/net" {
+                Success { value: Forge::SourceRead { files: ciFiles(), ownerId: "7401", installationId: "8801" } }
+            } else { Error { message: Forge::repositoryAuthority } }
+            recheck repo account branch sha owner inst => Success { value: onMain(repo, account, branch, sha) && owner == "7401" && inst == "8801" }
+        }
+        match f(fn() => Publication::collected(digest, bytes, true)(fn() => CollectJob::runWithTrust(ciTrust()))) {
+            Success { value } => value
+            Error { message } => "!" + message
+        }
+    }
+
+    fn deliverRelease(intentId, digest, bytes) = {
+        let rex = Ownership::person("c", "6a1f0e8e-1c1d-4f3a-9b5e-1e2d3c4b7403", "7403")
+        let appointed = Ownership::owner("INSERT INTO registry.release_reviewers VALUES (${Ownership::principalOf("7403")})").status == 0
+        let withBundle = fn(work) => ScanWorkerTests::mounts(intentId, digest, bytes)(work) ?: ""
+        appointed && collectCi(digest, bytes) == intentId
+        && withBundle(fn() => ScanWorkerTests::agent("accepted")(fn() => ScanJob::run(intentId))) == intentId
+        && Ownership::asSession(rex, "registry.approve_submission('${intentId}','${digest}')") == intentId
+        && collectCi(digest, bytes) == intentId
+        && withBundle(ScanJob::publish) == intentId
+        && CatalogWriter::refreshed()
+        && Consume::fromPublished(fn() => Success { value: CatalogWriter::readerBody() }, "@acme/net", "e1.r1", digest, FixtureJobs::digestOf("0"))
+    }
+
+    fn verifyPipeline(intentId) = match ReleaseFiles::assemble("@acme/net/1.1", ciFiles()) {
+        Error => false
+        Success { value: rel } => deliverRelease(intentId, Release::digestOf(rel), Bundle::encode(rel) ?: "")
+    }
+
     fn cleanup() = join([
-            "DELETE FROM registry.workflow_oidc_jtis;",
-            "DELETE FROM registry.release_intents;",
-            "DELETE FROM registry.workflow_publishers;",
-            "DELETE FROM registry.repository_binding_events;",
-            "DELETE FROM registry.package_repositories;",
-            "DELETE FROM registry.repository_binding_checks;",
+            "DELETE FROM registry.public_catalog; DELETE FROM registry.releases; DELETE FROM registry.release_approvals; DELETE FROM registry.release_reviewers;",
+            "DELETE FROM registry.review_scans; DELETE FROM registry.scan_claims; DELETE FROM registry.review_submissions; DELETE FROM registry.publication_source_authorities;",
+            "DELETE FROM registry.workflow_oidc_jtis; DELETE FROM registry.release_intents; DELETE FROM registry.workflow_publishers;",
+            "DELETE FROM registry.repository_binding_events; DELETE FROM registry.package_repositories; DELETE FROM registry.repository_binding_checks;",
             Passkeys::cleanup,
-            "DELETE FROM registry.package_permissions;",
-            "DELETE FROM registry.packages;",
-            "DELETE FROM registry.memberships;",
-            "DELETE FROM registry.organizations;",
-            "DELETE FROM registry.browser_sessions;",
-            "DELETE FROM registry.auth_bindings WHERE provider_subject IN ('7401','7402');",
+            "DELETE FROM registry.package_permissions; DELETE FROM registry.packages; DELETE FROM registry.memberships; DELETE FROM registry.organizations;",
+            "DELETE FROM registry.browser_sessions; DELETE FROM registry.auth_bindings WHERE provider_subject IN ('7401','7402','7403');",
             "DELETE FROM registry.principals p WHERE NOT EXISTS (SELECT FROM registry.auth_bindings b WHERE b.principal_id=p.id);"
         ], " ")
 
@@ -169,6 +205,7 @@ module WorkflowCi {
         && numAt(created, "payload/epoch") == 1 && numAt(created, "payload/ordinal") == 1
         let replayed = autoIntent(cell, count, true, "prod") == "!" + WorkflowRoutes::jtiReplayed
         let authorized = verifyAuthorization(cell, count, grantProd, intentId, Ownership::textAt(created, "paeBase64"))
+        let delivered = verifyPipeline(intentId)
         let followUp = verifyRevokeAndBump(cell, count, ada, pkg, grantProd)
         let cachedJwks = {
             let n = recv(count)
@@ -177,7 +214,7 @@ module WorkflowCi {
         }
         checkAll("GitHub Actions workflow release E2E on real PostgreSQL [PACKAGE-HOSTED-PUBLISH-CI-IDENTITY]", [
                 bound, enrolled, Bytes::canonicalUuid(grantProd), adminOk, refusals,
-                Bytes::canonicalUuid(intentId), version1, replayed, authorized, followUp, cachedJwks
+                Bytes::canonicalUuid(intentId), version1, replayed, authorized, delivered, followUp, cachedJwks
         ])
     }
 
