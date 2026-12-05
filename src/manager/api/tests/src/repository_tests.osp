@@ -26,25 +26,24 @@ module RepositoryTests {
     let sourceOutage = "source-outage"
     let stamp = "2026-11-29T10:00:00Z"
     let installUrl = "https://github.com/apps/osprey-packages/installations/new"
-    /// The binding document of the fixture package: organization `org` on repository 4242, branch `main`.
-    let bindingDoc = "{\"organizationId\":\"${org}\",\"repositoryId\":\"4242\",\"branch\":\"main\"}"
+    fn bindJson(repoId, branch) = "{\"organizationId\":\"${org}\",\"repositoryId\":\"${repoId}\",\"branch\":\"${branch}\"}"
     let sourceJson = "{\"author\":\"Ada\",\"commit\":\"${ForgeTests::commit}\",\"date\":\"${stamp}\",\"message\":\"Release source\"}"
 
     /// The bound package's manifest on the release branch, and a sibling's.
     export let netManifest = "[project]\nname = \"net\"\nsource_roots = [\"src\"]\n[package]\nname = \"@atlas/net\"\nlicense = \"MIT\"\nsummary = \"HTTP tools\"\nkeywords = [\"http\", \"web\"]\n"
-    let webManifest = "[project]\nname = \"web\"\nsource_roots = [\"src\"]\n[package]\nname = \"@atlas/web\"\nlicense = \"MIT\"\nsummary = \"HTTP tools\"\nkeywords = [\"http\", \"web\"]\n"
+    fn webManifest() = replace(netManifest, "net", "web") ?: ""
     let contentsPath = "${repoPath}/contents/"
 
     fn commitDoc(sha) = "{\"sha\":\"${sha}\",\"commit\":{\"message\":\"Release source\",\"author\":{\"name\":\"Ada\",\"date\":\"${stamp}\"}}}"
 
+    fn comparePair(sha, status) = ["${repoPath}/compare/${sha}...main", "{\"status\":\"${status}\"}"]
     /// GitHub's fixed answers for the commits and comparisons the fixture serves.
     fn fixedAnswers() = [
         ["${repoPath}/commits/${ForgeTests::commit}", commitDoc(ForgeTests::commit)], ["${repoPath}/commits/v1", commitDoc(ForgeTests::commit)],
         ["${repoPath}/commits/main", commitDoc(ForgeTests::head)], ["${repoPath}/commits/v2", commitDoc(outside)], ["${repoPath}/commits/v3", commitDoc(newer)],
-        ["${repoPath}/compare/${newer}...main", "{\"status\":\"behind\"}"], ["${repoPath}/compare/${ForgeTests::head}...main", "{\"status\":\"identical\"}"],
-        ["${repoPath}/compare/${outside}...main", "{\"status\":\"diverged\"}"],
-        [repoPath, repo(4242, "net")], ["${contentsPath}osprey.toml?ref=${ForgeTests::head}", netManifest], ["${contentsPath}web/osprey.toml?ref=${ForgeTests::head}", webManifest],
-        ["${contentsPath}big/osprey.toml?ref=${ForgeTests::head}", "#" + join(mapList(toList(range(0, 65537)), fn(_i) => "#"), "")], ["${repoPath}/commits/release/v1", commitDoc("not-a-sha")]
+        comparePair(newer, "behind"), comparePair(ForgeTests::head, "identical"), comparePair(outside, "diverged"),
+        [repoPath, repo(4242, "net")], ["${contentsPath}osprey.toml?ref=${ForgeTests::head}", netManifest], ["${contentsPath}web/osprey.toml?ref=${ForgeTests::head}", webManifest()],
+        ["${contentsPath}big/osprey.toml?ref=${ForgeTests::head}", repeat("#", 65538) ?: ""], ["${repoPath}/commits/release/v1", commitDoc("not-a-sha")]
     ]
 
     /// The bound commit's comparison depends on the variant; every other path has a fixed answer, or the variant's failure.
@@ -64,14 +63,15 @@ module RepositoryTests {
     else if path == "${route}?per_page=100&page=${page}" { Fixture::ok(full(page)) }
     else { pages(path, page + 1, route, full) }
 
+    fn repoPage(total, items) = Fixture::ok("{\"total_count\":${total},\"repositories\":[" + items + "]}")
     /// GitHub's installation repository list; `variant` changes one fact about the page.
     fn candidateRead(variant) = if variant == candidateMissing { Fixture::status(404) }
     else if variant == candidateServer { Fixture::status(500) }
-    else if variant == candidateMixed { Fixture::ok("{\"total_count\":4,\"repositories\":[" + repo(4242, "net")
+    else if variant == candidateMixed { repoPage(4, repo(4242, "net")
             + ",{\"id\":7373,\"full_name\":\"atlas/odd\",\"default_branch\":\"bad..branch\",\"private\":false},{\"id\":0,\"full_name\":\"atlas/zero\",\"default_branch\":\"main\",\"private\":false},"
-            + "{\"id\":7474,\"full_name\":\"noslash\",\"default_branch\":\"main\",\"private\":false}]}") }
-    else if variant == candidateShape { Fixture::ok("{\"total_count\":1,\"repositories\":[{\"id\":4242,\"full_name\":\"atlas/net\",\"default_branch\":\"main\",\"private\":\"yes\"}]}") }
-    else { Fixture::ok("{\"total_count\":2,\"repositories\":[" + repo(4242, "net") + "," + repo(5252, "web") + "]}") }
+            + "{\"id\":7474,\"full_name\":\"noslash\",\"default_branch\":\"main\",\"private\":false}") }
+    else if variant == candidateShape { repoPage(1, "{\"id\":4242,\"full_name\":\"atlas/net\",\"default_branch\":\"main\",\"private\":\"yes\"}") }
+    else { repoPage(2, repo(4242, "net") + "," + repo(5252, "web")) }
 
     /// GitHub's branch list; `branch-shape` answers an object where the array of names belongs.
     fn branchRead(variant) = if variant == "branch-shape" { Fixture::ok("{\"branches\":[\"main\"]}") }
@@ -118,6 +118,8 @@ module RepositoryTests {
     /// The codes of resolving each `{ variant, kind, name }` in `refs`, in order.
     fn resolutionCodes(refs) = mapList(refs, fn(r) => Fixture::code(resolve(r.variant, r.kind, r.name)))
 
+    fn matchesAda(r: HostedRepositories::Resolution) = r.commit == ForgeTests::commit && r.author == "Ada" && r.date == stamp
+
     fn wireSources() = {
         let picked = candidates("") ?: []
         let resolved = resolve("", "tag", "v1") ?: HostedRepositories::Resolution { commit: "", message: "", author: "", date: "" }
@@ -127,7 +129,7 @@ module RepositoryTests {
                 (listGet(picked, 1) ?: absent()).private && (listGet(picked, 1) ?: absent()).id == "6161",
                 structuralEquals(branches("", "4242") ?: [], ["main", "release/v1"]),
                 (resolve("", "commit", ForgeTests::commit) ?: resolved).commit == ForgeTests::commit,
-                resolved.commit == ForgeTests::commit && resolved.author == "Ada" && resolved.date == stamp,
+                matchesAda(resolved),
                 (resolve("", "branch", "main") ?: resolved).commit == ForgeTests::head,
                 Fixture::code(resolve("identical", "commit", ForgeTests::commit)) == "",
                 resolutionCodes([
@@ -143,34 +145,37 @@ module RepositoryTests {
 
     /// Every installation the App has is listed, but only repositories the session's account administers on GitHub:
     /// another account's private repository never reaches the picker, and anything GitHub does not confirm fails closed.
-    fn installationScope() = checkAll("candidates span installations and keep only what the caller administers", [
-            !contains(join(names(candidates("")), ","), "atlas/web") && !contains(join(names(candidates("")), ","), "beacon/secret"),
-            Fixture::code(candidatesOf("", "7203")) == ForgeGithub::refused,
-            Fixture::code(candidatesOf("", "x")) == ForgeGithub::refused,
-            isEmpty(filterList(["installations-server", "installations-shape", "permission-server"], fn(variant) => Fixture::code(candidates(variant)) != ForgeGithub::unavailable)),
-            structuralEquals(names(candidates("uninstalled")), ["atlas/net", "beacon/lamp"]),
-            Fixture::code(branches("uninstalled", "4242")) == ForgeGithub::refused,
-            Fixture::code(resolve("uninstalled", "tag", "v1")) == ForgeGithub::refused,
-            // A workflow grant names the bound repository as GitHub spells it; one the App cannot read is unknown.
-            (nameOf("") ?: "") == "atlas/net",
-            Fixture::code(nameOf("uninstalled")) == HostedRepositories::unknownRepository
-    ])
+    fn installationScope() = {
+        let visible = join(names(candidates("")), ",")
+        checkAll("candidates span installations and keep only what the caller administers", [
+                !contains(visible, "atlas/web") && !contains(visible, "beacon/secret"),
+                isEmpty(filterList(["7203", "x"], fn(acct) => Fixture::code(candidatesOf("", acct)) != ForgeGithub::refused)),
+                isEmpty(filterList(["installations-server", "installations-shape", "permission-server"], fn(variant) => Fixture::code(candidates(variant)) != ForgeGithub::unavailable)),
+                structuralEquals(names(candidates("uninstalled")), ["atlas/net", "beacon/lamp"]),
+                Fixture::code(branches("uninstalled", "4242")) == ForgeGithub::refused,
+                Fixture::code(resolve("uninstalled", "tag", "v1")) == ForgeGithub::refused,
+                // A workflow grant names the bound repository as GitHub spells it; one the App cannot read is unknown.
+                (nameOf("") ?: "") == "atlas/net",
+                Fixture::code(nameOf("uninstalled")) == HostedRepositories::unknownRepository
+        ])
+    }
 
     fn pickerRead(variant, picker, now, account) = withPicker(variant, picker, fn() => Success { value: now }, fn() => perform HostedRepositories::Gateway.candidates(account))
+    fn serverUnavailable(picker, now, account) = Fixture::code(pickerRead("installations-server", picker, now, account)) == ForgeGithub::unavailable
 
     /// #56: one account's picker is served from memory for 60 seconds, then read again; no other account ever sees it,
     /// and a failed read is never remembered.
     fn pickerMemo() = match CandidatesMemo::create() {
         Error => checkAll("the picker memo opens", [false])
         Success { value: picker } => {
-            let failed = Fixture::code(pickerRead("installations-server", picker, 1000, ReviewHttpTests::github)) == ForgeGithub::unavailable
+            let failed = serverUnavailable(picker, 1000, ReviewHttpTests::github)
             let first = names(pickerRead("", picker, 1000, ReviewHttpTests::github))
             checkAll("the repository picker memo keeps one account's list for 60 seconds", [
                     failed, structuralEquals(first, ["atlas/net", "beacon/lamp"]),
                     structuralEquals(names(pickerRead("installations-server", picker, 1059, ReviewHttpTests::github)), first),
-                    Fixture::code(pickerRead("installations-server", picker, 1060, ReviewHttpTests::github)) == ForgeGithub::unavailable,
-                    Fixture::code(pickerRead("installations-server", picker, 1001, "7203")) == ForgeGithub::unavailable,
-                    Fixture::code(pickerRead("installations-server", picker, 999, ReviewHttpTests::github)) == ForgeGithub::unavailable
+                    serverUnavailable(picker, 1060, ReviewHttpTests::github),
+                    serverUnavailable(picker, 1001, "7203"),
+                    serverUnavailable(picker, 999, ReviewHttpTests::github)
             ])
         }
     }
@@ -203,7 +208,7 @@ module RepositoryTests {
         name repository => if repository == "4242" && variant != "missing" { Success { value: "atlas/net" } } else { Error { message: HostedRepositories::unknownRepository } }
     }
 
-    fn previewContent(variant) = if variant == "other-key" { webManifest }
+    fn previewContent(variant) = if variant == "other-key" { webManifest() }
     else if variant == "no-package" { take(netManifest, indexOf(netManifest, "[package]") ?: 0) }
     else if variant == "broken" { "[package\n" } else { netManifest }
 
@@ -240,8 +245,10 @@ module RepositoryTests {
             isEmpty(filterList(names(candidates(candidateMixed)), fn(n) => listContains(["atlas/odd", "atlas/zero", "noslash"], n))),
             ForgeGithub::replyLine("GET", "/installation/repositories?per_page=100&page=1", Fixture::status(500)) == "forge: GET /installation/repositories status 500",
             ForgeGithub::replyLine("POST", "/app/installations/77/access_tokens", Fixture::status(403)) == "forge: POST /app/installations/77/access_tokens status 403",
-            ForgeGithub::replyLine("GET", "/user/7201", Error { message: "fixture.outage" }) == "forge: GET /user/7201 transport fixture.outage",
-            ForgeGithub::replyLine("GET", "/user/7201", Error { message: "free text with a token ghs_x" }) == "forge: GET /user/7201 transport unclassified",
+            isEmpty(filterList([
+                        { msg: "fixture.outage", expected: "fixture.outage" },
+                        { msg: "free text with a token ghs_x", expected: "unclassified" }
+                    ], fn(c) => ForgeGithub::replyLine("GET", "/user/7201", Error { message: c.msg }) != "forge: GET /user/7201 transport ${c.expected}")),
             ForgeGithub::replyLine("GET", "/user/7201", Fixture::ok("{}")) == "",
             ForgeGithub::unusableLine("json-227334", "json.unexpected-byte") == "forge: unusable reply: json-227334 json.unexpected-byte",
             ForgeGithub::unusableLine("kms-sign", "auth.unavailable") == "forge: unusable reply: kms-sign auth.unavailable",
@@ -291,10 +298,11 @@ module RepositoryTests {
 
     /// The release page resolves a ref on the bound repository alone: no caller-supplied repository exists.
     fn exactResolutions() = {
+        let bindingDoc = bindJson("4242", "main")
         let resolution = exact("", bindingDoc, "tag:v1")
         checkAll("exact and serialized resolutions come from the bound repository's gateway", [
                 match resolution {
-                    Success { value } => value.commit == ForgeTests::commit && value.author == "Ada" && value.date == stamp
+                    Success { value } => matchesAda(value)
                     Error => false
                 },
                 (resolvedDocument("", bindingDoc, "tag:v1") ?: "") == sourceJson,
@@ -303,8 +311,7 @@ module RepositoryTests {
                 Fixture::code(exact("denied", bindingDoc, "tag:v1")) == HostedRepositories::publishRequired,
                 Fixture::code(exact("", bindingDoc, "tag:v2")) == HostedRepositories::outsideBranch,
                 isEmpty(filterList(["", "tag:", "tag:HEAD", "commit:abc", "other:main"], fn(ref) => Fixture::code(exact("", bindingDoc, ref)) != HostedRepositories::badRequest)),
-                isEmpty(filterList(["not-json", "{}", "{\"organizationId\":\"${org}\",\"repositoryId\":\"042\",\"branch\":\"main\"}",
-                            "{\"organizationId\":\"${org}\",\"repositoryId\":\"4242\",\"branch\":\"HEAD\"}"],
+                isEmpty(filterList(["not-json", "{}", bindJson("042", "main"), bindJson("4242", "HEAD")],
                         fn(source) => Fixture::code(exact("", source, "tag:v1")) != HostedRepositories::publishRequired))
         ])
     }
@@ -333,7 +340,7 @@ module RepositoryTests {
         check("branch head manifest", netManifest, head.content)
         checkAll("the release branch manifest comes from the head commit alone", [
                 head.commit == ForgeTests::head,
-                headOf(manifestRead("", "main", "web")).content == webManifest,
+                headOf(manifestRead("", "main", "web")).content == webManifest(),
                 mapList([["", "main", "absent"], ["", "missing", ""], ["server", "main", "absent"], [sourceOutage, "main", ""],
                         ["", "main", "big"], ["", "release/v1", ""], ["", "HEAD", ""], ["", "main", "../up"], ["", "main", "/abs"]],
                     fn(c) => Fixture::code(manifestRead(listGet(c, 0) ?: "", listGet(c, 1) ?: "", listGet(c, 2) ?: "")))
