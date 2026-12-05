@@ -1,0 +1,53 @@
+namespace registry_api;
+import registry::Json
+
+/// In-process memo of GitHub Actions OIDC JWKS [PACKAGE-HOSTED-PUBLISH-CI-IDENTITY].
+/// One `Channel(1)` cell serializes reads and refreshes: valid responses stay cached for
+/// `refreshSeconds`, unknown-`kid` refreshes wait `minRefreshSeconds` to stop amplification,
+/// and failed, malformed or oversized responses are never cached.
+module JwksMemo {
+    export type Entry = { origin: string, body: string, fetchedAt: int }
+    export let refreshSeconds = 300
+    export let minRefreshSeconds = 30
+    export let maxBytes = 65536
+
+    fn empty() = Entry { origin: "", body: "", fetchedAt: 0 }
+
+    export fn create() = andThen(Channel(1), fn(cell) => {
+            send(cell, empty())
+            Success { value: cell }
+    })
+
+    fn valid(body) = body != "" && byteLength(body) <= maxBytes && match Json::parse(body) {
+        Success => true
+        Error => false
+    }
+
+    fn within(entry: Entry, origin, now, window) = entry.body != "" && entry.origin == origin
+    && now >= entry.fetchedAt && now - entry.fetchedAt < window
+
+    fn reply(cell, next: Entry, out) = {
+        send(cell, next)
+        out
+    }
+
+    fn store(cell, fallback, origin, fetch, now) = match fetch() {
+        Success { value } => if valid(value) { reply(cell, Entry { origin: origin, body: value, fetchedAt: now }, Success { value: value }) }
+        else { reply(cell, fallback, Error { message: WorkflowOidc::keyFailed }) }
+        Error => reply(cell, fallback, Error { message: WorkflowOidc::keyFailed })
+    }
+
+    fn direct(fetch) = andThen(fetch(), fn(value) =>
+        if valid(value) { Success { value: value } } else { Error { message: WorkflowOidc::keyFailed } })
+
+    /// Read (`force = false`) or force-refresh (`force = true`) cached JWKS for `origin`.
+    export fn access(cell, origin, fetch, clock, force) = match clock() {
+        Error => direct(fetch)
+        Success { value: now } => {
+            let held = recv(cell)
+            if force && within(held, origin, now, minRefreshSeconds) { reply(cell, held, Error { message: WorkflowOidc::keyFailed }) }
+            else if !force && within(held, origin, now, refreshSeconds) { reply(cell, held, Success { value: held.body }) }
+            else { store(cell, if force { held } else { empty() }, origin, fetch, now) }
+        }
+    }
+}

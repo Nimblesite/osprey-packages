@@ -3,6 +3,34 @@
 # Regenerated on every run into target/; never committed. `.hex` files carry DER the Osprey runtime can read.
 set -euo pipefail
 
+make_bundle_json() {
+  local out=$1 leaf_name=$2 rekor_key=$3 log_id_hex=$4 int_time=$5 data_file=$6 sig_file=$7 tmp=$8
+  local leaf_b64 sig_b64 leaf_pem_b64 data_hash body_json body_b64 set_json set_sig_b64 log_id_b64 digest_b64
+  leaf_b64=$(openssl x509 -in "$out/leaf-$leaf_name.pem" -outform DER | openssl base64 -A)
+  leaf_pem_b64=$(openssl base64 -A -in "$out/leaf-$leaf_name.pem")
+  sig_b64=$(openssl base64 -A -in "$sig_file")
+  data_hash=$(openssl dgst -sha256 -binary "$data_file" | od -An -tx1 -v | tr -d ' \n')
+  digest_b64=$(openssl dgst -sha256 -binary "$data_file" | openssl base64 -A)
+  log_id_b64=$(printf '%s' "$log_id_hex" | xxd -r -p | openssl base64 -A)
+  body_json=$(printf '{"apiVersion":"0.0.1","kind":"hashedrekord","spec":{"data":{"hash":{"algorithm":"sha256","value":"%s"}},"signature":{"content":"%s","publicKey":{"content":"%s"}}}}' "$data_hash" "$sig_b64" "$leaf_pem_b64")
+  body_b64=$(printf '%s' "$body_json" | openssl base64 -A)
+  set_json=$(printf '{"body":"%s","integratedTime":%s,"logID":"%s","logIndex":42}' "$body_b64" "$int_time" "$log_id_hex")
+  printf '%s' "$set_json" > "$tmp/set.json"
+  openssl dgst -sha256 -sign "$rekor_key" -out "$tmp/set.sig" "$tmp/set.json"
+  set_sig_b64=$(openssl base64 -A -in "$tmp/set.sig")
+  printf '{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json","verificationMaterial":{"certificate":{"rawBytes":"%s"},"tlogEntries":[{"logIndex":"42","logId":{"keyId":"%s"},"kindVersion":{"kind":"hashedrekord","version":"0.0.1"},"integratedTime":"%s","inclusionPromise":{"signedEntryTimestamp":"%s"},"canonicalizedBody":"%s"}]},"messageSignature":{"messageDigest":{"algorithm":"SHA2_256","digest":"%s"},"signature":"%s"}}\n' \
+    "$leaf_b64" "$log_id_b64" "$int_time" "$set_sig_b64" "$body_b64" "$digest_b64" "$sig_b64"
+}
+
+if [[ "${1:-}" == "--sign" ]]; then
+  out=${2:?missing fixture dir} leaf=${3:?missing leaf} pae_b64=${4:?missing pae}
+  d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
+  printf '%s' "$pae_b64" | openssl base64 -d -A > "$d/pae"
+  openssl dgst -sha256 -sign "$out/leaf-$leaf.key" -out "$d/sig" "$d/pae"
+  make_bundle_json "$out" "$leaf" "$out/rekor.key" "$(cat "$out/rekor.logid")" 1796083260 "$d/pae" "$d/sig" "$d" | tr -d '\n'
+  exit 0
+fi
+
 out=${1:-target/sigstore-fixture}
 case "$out" in ""|/|//|.|..) echo "unsafe output directory: $out" >&2; exit 2;; esac
 rm -rf -- "$out"
@@ -172,22 +200,8 @@ openssl ecparam -name prime256v1 -genkey -noout -out "$out/foreign-rekor.key"
 openssl pkey -in "$out/foreign-rekor.key" -pubout -out "$out/foreign-rekor.pub.pem"
 
 make_bundle() {
-  local name=$1 leaf_name=$2 rekor_key=$3 log_id_hex=$4 int_time=$5 data_file=$6 sig_file=$7
-  local leaf_b64 sig_b64 leaf_pem_b64 data_hash body_json body_b64 set_json set_sig_b64 log_id_b64 digest_b64
-  leaf_b64=$(openssl x509 -in "$out/leaf-$leaf_name.pem" -outform DER | openssl base64 -A)
-  leaf_pem_b64=$(openssl base64 -A -in "$out/leaf-$leaf_name.pem")
-  sig_b64=$(openssl base64 -A -in "$sig_file")
-  data_hash=$(openssl dgst -sha256 -binary "$data_file" | od -An -tx1 -v | tr -d ' \n')
-  digest_b64=$(openssl dgst -sha256 -binary "$data_file" | openssl base64 -A)
-  log_id_b64=$(printf '%s' "$log_id_hex" | xxd -r -p | openssl base64 -A)
-  body_json=$(printf '{"apiVersion":"0.0.1","kind":"hashedrekord","spec":{"data":{"hash":{"algorithm":"sha256","value":"%s"}},"signature":{"content":"%s","publicKey":{"content":"%s"}}}}' "$data_hash" "$sig_b64" "$leaf_pem_b64")
-  body_b64=$(printf '%s' "$body_json" | openssl base64 -A)
-  set_json=$(printf '{"body":"%s","integratedTime":%s,"logID":"%s","logIndex":42}' "$body_b64" "$int_time" "$log_id_hex")
-  printf '%s' "$set_json" > "$ca/set.json"
-  openssl dgst -sha256 -sign "$rekor_key" -out "$ca/set.sig" "$ca/set.json"
-  set_sig_b64=$(openssl base64 -A -in "$ca/set.sig")
-  printf '{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json","verificationMaterial":{"certificate":{"rawBytes":"%s"},"tlogEntries":[{"logIndex":"42","logId":{"keyId":"%s"},"kindVersion":{"kind":"hashedrekord","version":"0.0.1"},"integratedTime":"%s","inclusionPromise":{"signedEntryTimestamp":"%s"},"canonicalizedBody":"%s"}]},"messageSignature":{"messageDigest":{"algorithm":"SHA2_256","digest":"%s"},"signature":"%s"}}\n' \
-    "$leaf_b64" "$log_id_b64" "$int_time" "$set_sig_b64" "$body_b64" "$digest_b64" "$sig_b64" > "$out/bundle-$name.json"
+  local name=$1; shift
+  make_bundle_json "$out" "$@" "$ca" > "$out/bundle-$name.json"
 }
 
 rekor_id=$(cat "$out/rekor.logid")
@@ -258,6 +272,8 @@ oidc workflow workflow=.github/workflows/other.yml
 oidc dev ref=refs/heads/dev
 oidc stranger repo=evil/net
 oidc prod environment=prod
+oidc osprey environment=prod
+oidc revoked
 oidc kid header='{"alg":"RS256","kid":"other-key","typ":"JWT"}'
 oidc hs256 header='{"alg":"HS256","kid":"oidc-fixture","typ":"JWT"}'
 oidc jku header='{"alg":"RS256","kid":"oidc-fixture","jku":"https://evil.example/jwks"}'

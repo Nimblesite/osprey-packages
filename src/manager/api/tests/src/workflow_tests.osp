@@ -6,6 +6,7 @@ import registry::Dsse
 import registry::Sha256
 import registry_api::HostedHeaders
 import registry_api::HostedRepositories
+import registry_api::JwksMemo
 import registry_api::WorkflowBundle
 import registry_api::WorkflowClaims
 import registry_api::WorkflowOidc
@@ -239,7 +240,7 @@ module WorkflowTests {
 
     /// GitHub's key set at each origin: the fixture key, an EC key under the same id, unparsable, and an outage.
     fn jwks() = handler WorkflowOidc::Jwks {
-        fetch origin path => if path != WorkflowOidc::jwksPath { Error { message: "fixture.path" } }
+        fetch origin path _fresh => if path != WorkflowOidc::jwksPath { Error { message: "fixture.path" } }
         else if origin == jwksOk { Success { value: readFile(dir + "oidc-jwks.json") ?: "" } }
         else if origin == "https://ec.example.test" { Success { value: "{\"keys\":[{\"kty\":\"EC\",\"kid\":\"oidc-fixture\",\"crv\":\"P-256\",\"x\":\"AA\",\"y\":\"AA\"}]}" } }
         else if origin == "https://broken.example.test" { Success { value: "not-json" } }
@@ -373,6 +374,55 @@ module WorkflowTests {
         ciGrantPermutations()
         ciAuthorization()
         ciStatuses()
+        jwksCachePermutations()
+    }
+
+    fn jwksRotationCheck(goodKeys, emptyKeys) = MemoTests::counter(fn(fetches) => match JwksMemo::create() {
+            Error { message } => check("jwks rotation cell", "", message)
+            Success { value: rotCell } => {
+                let h = handler WorkflowOidc::Jwks {
+                    fetch origin _path fresh => {
+                        let pullRot = fn() => {
+                            MemoTests::bump(fetches)
+                            Success { value: if MemoTests::seen(fetches) == 1 { emptyKeys } else { goodKeys } }
+                        }
+                        JwksMemo::access(rotCell, origin, pullRot, fn() => Success { value: if fresh { 1030 } else { 1000 } }, fresh)
+                    }
+                }
+                let ok = match h(fn() => WorkflowOidc::verify(jwksOk, audience, loggedAt, token("good"))) {
+                    Success => true
+                    Error => false
+                }
+                checkAll("jwks: unknown kid refreshes cache once after cooldown", [ok, MemoTests::seen(fetches) == 2])
+            }
+    })
+
+    fn jwksStep(cell, count, origin, body, now, force) = {
+        let pull = fn() => {
+            MemoTests::bump(count)
+            Success { value: body }
+        }
+        let clock = if now < 0 { fn() => Error { message: "host.clock-unavailable" } } else { fn() => Success { value: now } }
+        Fixture::answer(JwksMemo::access(cell, origin, pull, clock, force)) + "|" + toString(MemoTests::seen(count))
+    }
+
+    /// [PACKAGE-HOSTED-PUBLISH-CI-IDENTITY]: JWKS memo caches valid responses, expires on TTL, refreshes rotated keys after cooldown, and never caches errors.
+    fn jwksCachePermutations() = match JwksMemo::create() {
+        Error { message } => check("jwks memo cell", "", message)
+        Success { value: cell } => MemoTests::counter(fn(count) => {
+                let good = readFile(dir + "oidc-jwks.json") ?: ""
+                let empty = "{\"keys\":[]}"
+                let err = refusedWith(WorkflowOidc::keyFailed)
+                let other = "https://other.example.test"
+                let _r = jwksRotationCheck(good, empty)
+                let step = fn(o, b, t, f) => jwksStep(cell, count, o, b, t, f)
+                let actual = join([step(jwksOk, good, 1000, false), step(jwksOk, empty, 1100, false), step(jwksOk, empty, 1010, true),
+                        step(jwksOk, empty, 1030, true), step(jwksOk, good, 1330, false), step(jwksOk, good, 1200, false),
+                        step(other, "not-json", 1200, false), step(other, "{\"k\":\"" + (repeat("a", 65536) ?: "") + "\"}", 1200, false),
+                        step(jwksOk, good, -1, false)], ";")
+                let expected = join([good + "|1", good + "|1", err + "|1", empty + "|2", good + "|3", good + "|4", err + "|5", err + "|6", good + "|7"], ";")
+                check("jwks: cached within TTL, refreshed on rotation/expiry, errors never cached", expected, actual)
+        })
     }
 
     export fn run() = {

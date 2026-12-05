@@ -20,11 +20,14 @@ module Publication {
     export let commit = "0123456789abcdef0123456789abcdef01234567"
     export let commit2 = "1111111111111111111111111111111111111111"
     export let manifest = "[project]\nname = \"net\"\nsource_roots = [\"src\"]\n[package]\nname = \"@atlas/net\"\nlicense = \"MIT\"\nsummary = \"HTTP tools\"\nkeywords = [\"http\", \"web\"]\n"
-    fn filesFor(source) = [
-        Release::File { relPath: "osprey.toml", content: manifest },
-        Release::File { relPath: "NOTICE.md", content: "Atlas attribution.\n" },
+    fn bundleFiles(toml, notice, source) = [
+        Release::File { relPath: "osprey.toml", content: toml },
+        Release::File { relPath: "NOTICE.md", content: notice },
         Release::File { relPath: "src/main.osp", content: source }
     ]
+    export fn packageFiles(key, name, summary, keyword, notice, source) =
+    bundleFiles("[project]\nname = \"${name}\"\nsource_roots = [\"src\"]\n[package]\nname = \"${key}\"\nlicense = \"MIT\"\nsummary = \"${summary}\"\nkeywords = [\"${keyword}\"]\n", notice, source)
+    fn filesFor(source) = bundleFiles(manifest, "Atlas attribution.\n", source)
     fn files() = filesFor("// scan fixture\nfn main() = 1\n")
     fn files2() = filesFor("// scan fixture v2\nfn main() = 2\n")
     fn frozen() = ReleaseFiles::assemble("@atlas/net/1.1", files())
@@ -32,11 +35,8 @@ module Publication {
     /// A second package of the same publisher, kept in another repository's subdirectory, as `@osprey/native` is.
     let nativeRepository = "5151"
     let nativeDirectory = "src/osprey/packages/native"
-    fn nativeFiles() = [
-        Release::File { relPath: "osprey.toml", content: "[project]\nname = \"native\"\nsource_roots = [\"src\"]\n[package]\nname = \"@atlas/native\"\nlicense = \"MIT\"\nsummary = \"Native hosts\"\nkeywords = [\"ui\"]\n" },
-        Release::File { relPath: "NOTICE.md", content: "Atlas attribution.\n" },
-        Release::File { relPath: "src/main.osp", content: "// scan fixture native\nfn main() = 3\n" }
-    ]
+    let nativeKey = "@atlas/native"
+    fn nativeFiles() = packageFiles(nativeKey, "native", "Native hosts", "ui", "Atlas attribution.\n", "// scan fixture native\nfn main() = 3\n")
     /// The bound subdirectory as GitHub holds it: the shipped files plus repository-only files outside
     /// `source_roots` (host bindings, build kit, tool caches) that the package never ships, so never freezes.
     fn nativeTree() = listConcat(nativeFiles(), mapList([
@@ -65,7 +65,7 @@ module Publication {
     else { Error { message: "fixture.forge-unreachable" } }
     let scanDispatchFailed = "fixture.scan-dispatch"
     /// The collector's real login, with quarantine accepting only the expected frozen bytes.
-    fn collected(digest, bytes, online) = handler CollectJob::Inputs {
+    export fn collected(digest, bytes, online) = handler CollectJob::Inputs {
         query script => FixtureJobs::answered("registry_publication_collector", script)
         dispatch id => if online && (id == "" || Ownership::answers("SELECT count(*) FROM registry.review_submissions WHERE id='${id}'", "1")) { Success { value: id } } else { Error { message: scanDispatchFailed } }
         quarantine _id pinned frozen => if pinned == digest && frozen == bytes { Success { value: "quarantined" } } else { Error { message: "fixture.quarantine" } }
@@ -235,11 +235,11 @@ module Publication {
             let bytes = Bundle::encode(value) ?: ""
             let pkg = packageOf(ada, org, "native")
             let bound = bindDirectory(ada, pkg, nativeRepository, "main", nativeDirectory) == pkg
-            let job = signedJob(ada, pkg, "@atlas/native")
+            let job = signedJob(ada, pkg, nativeKey)
             let signed = registry::Bytes::canonicalUuid(job)
             let steps = [bound, signed, (collectAs(digest, bytes, "7201") ?: "error") == job, scannedAs(job, digest, bytes), approval(rex, job, digest) == job,
                 collect(digest, bytes) == job, publishing(job, digest, bytes) == job, CatalogWriter::refreshed(),
-                Consume::fromPublished(fn() => Success { value: CatalogWriter::readerBody() }, "@atlas/native", "e1.r1", digest, unknownDigest())]
+                Consume::fromPublished(fn() => Success { value: CatalogWriter::readerBody() }, nativeKey, "e1.r1", digest, unknownDigest())]
             eachStep("a package in a second repository's subdirectory reaches each publication step", steps)
         }
     }

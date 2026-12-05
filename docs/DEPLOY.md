@@ -129,7 +129,7 @@ jobs:
           project: src/${{ inputs.package }}
 ```
 
-For the 30 packages bound to `Nimblesite/osprey`, use the same caller with repository ID `1000493053`, concurrency group `registry-release-core-${{ inputs.package }}`, and the `registry-release` environment restricted to `main`. Set the choice options to the folder basenames in the core inventory in the [package-manager plan](plans/package-manager.md). Replace the two Perception input comparisons with the core folder allowlist before invoking the action, and set `project` to `src/osprey/packages/${{ inputs.package }}`. Each package needs its own grant signed for `.github/workflows/registry-release.yml`, `refs/heads/main`, and `registry-release`.
+For the 30 packages bound to `Nimblesite/osprey`, use `.github/workflows/publish-packages.yml` with repository ID `1000493053` and the `registry-release` environment restricted to `main`. Each package needs its own grant signed for `.github/workflows/publish-packages.yml`, `refs/heads/main`, and `registry-release`.
 
 ## 6. Check
 

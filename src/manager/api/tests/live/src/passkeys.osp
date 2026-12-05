@@ -23,13 +23,13 @@ module Passkeys {
 
     fn quoted(value, cast) = "$v$" + value + "$v$" + (if cast == "" { "" } else { "::" + cast })
 
-    fn sql(name, casts, values) = "registry." + name + "(" + join(mapList(range(0, length(values)) |> toList, fn(i) =>
+    export fn callSql(name, casts, values) = "registry." + name + "(" + join(mapList(range(0, length(values)) |> toList, fn(i) =>
             quoted(listGet(values, i) ?: "", listGet(casts, i) ?: "")), ",") + ")"
 
     /// The real passkey routes over PostgreSQL in `who`'s session scope, at `at` origin.
     export fn signer(who: Ownership::Person, at) = PublisherSigning::Signer { origin: at, rpId: rpId, person: "ada", nonce: OAuth::nonce, verify: PublisherSigning::openssl,
         call: fn(name, casts, values) => {
-            let answer = Ownership::asSession(who, sql(name, casts, values))
+            let answer = Ownership::asSession(who, callSql(name, casts, values))
             if answer == "error" { Error { message: "fixture.refused" } } else { Success { value: answer } }
         } }
 
@@ -143,6 +143,16 @@ module Passkeys {
         checkAll("a publisher signs the exact release intent with an enrolled passkey", [strangerChallenge, challenge != "", shown, wrongOrigin, unverified, forged,
                 otherChallenge, pending, runtimeOnly, authorized, replayed, evidence])
     }
+
+    /// Enrol a fresh P-256 passkey for `who` without running the full refusal assertions.
+    export fn enrolFresh(who) = {
+        let spki = newKey()
+        let challenge = Ownership::textAt(ok(route(who, origin, PublisherSigning::enrollmentChallenges, "{}")), challengeAt)
+        spki != "" && challenge != "" && Bytes::canonicalUuid(Ownership::textAt(ok(enrolAs(who, challenge, spki, spki, 69)), "id"))
+    }
+
+    /// Sign `challenge` with the enrolled key in `keyDir` for `origin`.
+    export fn assertChallenge(challenge) = assertion(challenge, origin, 5, false)
 
     /// The live rows this module adds.
     export let cleanup = "DELETE FROM registry.webauthn_challenges; UPDATE registry.release_intents SET credential_id = NULL; DELETE FROM registry.publisher_credentials;"

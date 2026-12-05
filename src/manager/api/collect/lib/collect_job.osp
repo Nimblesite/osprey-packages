@@ -61,8 +61,7 @@ module CollectJob {
             number("epoch"), number("ordinal")) ?: ""
     }
 
-    fn workflowSigned(doc) = {
-        let trust = WorkflowSignature::productionTrust(sigstoreTrust)
+    fn workflowSigned(trust, doc) = {
         let grant = WorkflowClaims::fromIntent(doc)
         let pae = WorkflowBundle::intentPae(workflowIntentJson(doc))
         match WorkflowBundle::verify(trust, grant, JsonRead::textOf(doc, "commit"), pae, JsonRead::textOf(doc, "sigstoreBundle")) {
@@ -85,7 +84,7 @@ module CollectJob {
     }
 
     /// Nothing is fetched until the publisher's recorded passkey or workflow Sigstore signature over this exact intent verifies here.
-    fn signed(doc) = if JsonRead::textOf(doc, "signatureKind") == "workflow" { andThen(workflowSigned(doc), cosigned) }
+    fn signed(trust, doc) = if JsonRead::textOf(doc, "signatureKind") == "workflow" { andThen(workflowSigned(trust, doc), cosigned) }
     else { passkeySigned(doc, doc) }
 
     /// The log line for a refused tree: the bound subdirectory, its file count and the first files the scan cannot classify.
@@ -137,17 +136,17 @@ module CollectJob {
         if Bytes::canonicalUuid(id) && Forge::repositoryOk(repository) { work(id, repository) } else { refused() }
     }
 
-    fn collect(doc) = withRepository(doc, fn(id, repository) => {
+    fn collect(trust, doc) = withRepository(doc, fn(id, repository) => {
             let commit = JsonRead::textOf(doc, "commit")
             if !Forge::commitOk(commit) { refused() }
-            else { andThen(signed(doc), fn(_) => andThen(authorizedFiles(repository, doc, commit), fn(files) =>
+            else { andThen(signed(trust, doc), fn(_) => andThen(authorizedFiles(repository, doc, commit), fn(files) =>
                         andThen(assembled(doc, files), fn(release) => frozen(id, doc, release)))) }
     })
 
     fn nextDocument(statement, empty, work) = andThen(query(statement, []), fn(raw) =>
         if raw == "" { empty() } else { andThen(JsonRead::parsed(raw, "publication.collect-intent"), work) })
 
-    fn takeIntent() = nextDocument("SELECT registry.pending_release_intent()", fn() => Success { value: "idle" }, collect)
+    fn takeIntent(trust) = nextDocument("SELECT registry.pending_release_intent()", fn() => Success { value: "idle" }, fn(doc) => collect(trust, doc))
 
     fn notify(id) = if !Bytes::canonicalUuid(id) { refused() }
     else { andThen(perform Inputs.dispatch(id), fn(_) =>
@@ -156,9 +155,9 @@ module CollectJob {
     /// Nothing new to freeze: still wake the scanner, which publishes any approved version [PACKAGE-HOSTED-PUBLISH-FLOW].
     fn idle() = andThen(perform Inputs.dispatch(""), fn(_) => Success { value: "idle" })
 
-    fn publications() = andThen(query("SELECT registry.pending_scan_dispatch()", []), fn(pending) =>
+    fn publications(trust) = andThen(query("SELECT registry.pending_scan_dispatch()", []), fn(pending) =>
         if pending != "" { notify(pending) }
-        else { andThen(takeIntent(), fn(id) => if id == "idle" { idle() } else { notify(id) }) })
+        else { andThen(takeIntent(trust), fn(id) => if id == "idle" { idle() } else { notify(id) }) })
 
     fn verifiedPublication(doc) = withRepository(doc, fn(id, repository) => {
             let ticket = JsonRead::textOf(doc, "ticket")
@@ -178,9 +177,9 @@ module CollectJob {
         }
     }
 
-    fn verifyOrPublish(doc) = checkedOrContinue(verifiedPublication(doc), "publication source: ",
-        fn(id) => andThen(idle(), fn(_) => Success { value: id }), publications)
-    fn recheckPublications() = nextDocument("SELECT registry.claim_publication_source_check()", publications, verifyOrPublish)
+    fn verifyOrPublish(trust, doc) = checkedOrContinue(verifiedPublication(doc), "publication source: ",
+        fn(id) => andThen(idle(), fn(_) => Success { value: id }), fn() => publications(trust))
+    fn recheckPublications(trust) = nextDocument("SELECT registry.claim_publication_source_check()", fn() => publications(trust), fn(doc) => verifyOrPublish(trust, doc))
 
     fn verifiedBinding(doc) = withRepository(doc, fn(id, repository) => {
             let account = JsonRead::textOf(doc, "account")
@@ -190,8 +189,11 @@ module CollectJob {
                         fn(_) => Success { value: id })) }
     })
 
-    fn verifyOrCollect(doc) = checkedOrContinue(verifiedBinding(doc), "binding check: ", fn(id) => Success { value: id }, recheckPublications)
+    fn verifyOrCollect(trust, doc) = checkedOrContinue(verifiedBinding(doc), "binding check: ", fn(id) => Success { value: id }, fn() => recheckPublications(trust))
+
+    /// Run with an explicit Fulcio/Rekor trust bundle (for live integration tests over fixture PKI).
+    export fn runWithTrust(trust) = nextDocument("SELECT registry.pending_binding_check()", fn() => recheckPublications(trust), fn(doc) => verifyOrCollect(trust, doc))
 
     /// Attest repository administration under the collector's independent GitHub and database identity.
-    export fn run() = nextDocument("SELECT registry.pending_binding_check()", recheckPublications, verifyOrCollect)
+    export fn run() = runWithTrust(WorkflowSignature::productionTrust(sigstoreTrust))
 }

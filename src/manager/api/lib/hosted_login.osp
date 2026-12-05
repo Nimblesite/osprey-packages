@@ -278,55 +278,53 @@ module HostedLogin {
 
     fn ciAudience(oauth: OAuth::Config) = Bytes::before(drop(oauth.callback, byteLength("https://")), "/")
 
-    fn jwksFetcher() = handler WorkflowOidc::Jwks {
-        fetch origin path => andThen(perform Supabase::Provider.request("GET", origin, path, "", ""), fn(reply) =>
-            if reply.status == 200 { Success { value: reply.body } } else { Error { message: WorkflowOidc::keyFailed } })
+    fn jwksFetcher(memo) = handler WorkflowOidc::Jwks {
+        fetch origin path fresh => {
+            let pull = fn() => andThen(perform Supabase::Provider.request("GET", origin, path, "", ""), fn(reply) =>
+                if reply.status == 200 { Success { value: reply.body } } else { Error { message: WorkflowOidc::keyFailed } })
+            match memo {
+                Error => pull()
+                Success { value } => JwksMemo::access(value, origin, pull, now, fresh)
+            }
+        }
     }
 
-    fn ciOps(config: Settings) = WorkflowRoutes::CiOperations {
-        audience: ciAudience(config.oauth),
-        jwksOrigin: WorkflowOidc::issuer,
-        trust: WorkflowSignature::productionTrust("/etc/osprey-registry/trust/sigstore"),
-        now: now,
-        claimJti: fn(digest, exp) => andThen(BrowserSessions::workflowRoutine("claim_workflow_oidc_jti", ["", "bigint"], [digest, toString(exp)]),
-            fn(r) => Success { value: r == "t" || r == "true" }),
-        matchGrants: fn(repoId, scopeName, name) => BrowserSessions::workflowRoutine("match_workflow_grants", ["bigint", "", ""], [repoId, scopeName, name]),
-        commitReachable: fn(repoId, branch, sha) => match perform HostedRepositories::Gateway.resolve(repoId, branch, "commit", sha) {
+    fn ciOps(config: Settings) = WorkflowRoutes::ciOperations(ciAudience(config.oauth), WorkflowOidc::issuer,
+        WorkflowSignature::productionTrust("/etc/osprey-registry/trust/sigstore"), now, BrowserSessions::workflowRoutine,
+        fn(repoId, branch, sha) => match perform HostedRepositories::Gateway.resolve(repoId, branch, "commit", sha) {
             Success => Success { value: true }
             Error { message } => if message == HostedRepositories::outsideBranch { Success { value: false } } else { Error { message: message } }
-        },
-        requestIntent: fn(grantId, sha, epoch, ordinal, invocation) => BrowserSessions::workflowRoutine("request_workflow_release",
-            ["uuid", "", "bigint", "bigint", ""], [grantId, sha, toString(epoch), toString(ordinal), invocation]),
-        intentDetails: fn(intentId, grantId) => BrowserSessions::workflowRoutine("workflow_intent_details", ["uuid", "uuid"], [intentId, grantId]),
-        authorizeIntent: fn(intentId, grantId, bundle) => BrowserSessions::workflowRoutine("authorize_workflow_release", ["uuid", "uuid", ""], [intentId, grantId, bundle])
-    }
+        }, fn(exp) => exp)
 
-    fn workflowCiCall(config, headers, path, body) =
-    ProviderNative::transport()(fn() => consoleForge(config)(fn() => jwksFetcher()(fn() =>
+    fn workflowCiCall(config, memo, headers, path, body) =
+    ProviderNative::transport()(fn() => consoleForge(config)(fn() => jwksFetcher(memo)(fn() =>
                 andThen(WorkflowRoutes::routeCi(ciOps(config), headers, path, body), fn(reply) =>
                     if endsWith(path, "/authorize") { collected(reply) } else { Success { value: reply } }))))
 
-    export fn reviewOperations(config) = HostedReview::Operations {
-        approve: fn(token, id, digest) => approve(config, token, id, digest),
-        receipt: fn(token, id) => owned1(config, token, BrowserSessions::receipt, id),
-        organize: fn(token, slug, name) => owned2(config, token, BrowserSessions::createOrganization, slug, name),
-        createPackage: fn(token, org, name) => owned2(config, token, BrowserSessions::createPackage, org, name),
-        bind: fn(token, pkg, repository, branch, dir) => ProviderNative::transport()(fn() => forge(config)(fn() => owned(config, token, fn(cookie, issuer, subject, github) =>
-                    bound(cookie, issuer, subject, github, pkg, repository, branch, dir)))),
-        release: fn(token, pkg, commit, epoch, ordinal) => owned(config, token, fn(cookie, issuer, subject, github) => BrowserSessions::requestRelease(cookie, issuer, subject, github, pkg, commit, epoch, ordinal)),
-        releaseRef: fn(token, pkg, ref, epoch, ordinal) => releaseRef(config, token, pkg, ref, epoch, ordinal),
-        repositoryAdmin: fn(token, org, pkg) => owned(config, token, fn(cookie, issuer, subject, github) =>
-            andThen(BrowserSessions::repositoryAdmin(cookie, issuer, subject, github, org, pkg), fn(_package) => Success { value: github })),
-        releaseSource: fn(token, pkg) => releaseSource(config, token, pkg),
-        account: fn(token) => owned(config, token, BrowserSessions::account),
-        publishers: fn(token, routine, casts, values) => owned(config, token, fn(cookie, issuer, subject, github) =>
-            BrowserSessions::publisherRoutine(cookie, issuer, subject, github, routine, casts, values)),
-        publisher: fn(token, path, body) => andThen(owned(config, token, fn(cookie, issuer, subject, github) =>
-                PublisherSigning::route(signer(config, cookie, issuer, subject, github), path, body)), fn(reply) =>
-            if endsWith(path, PublisherSigning::authorizationsSuffix) { collected(reply) } else { Success { value: reply } }),
-        workflowAdmin: fn(token, method, path, body) => owned(config, token, fn(cookie, issuer, subject, github) =>
-            WorkflowRoutes::routeAdmin(signer(config, cookie, issuer, subject, github), method, path, body)),
-        workflowCi: fn(headers, path, body) => workflowCiCall(config, headers, path, body)
+    export fn reviewOperations(config) = {
+        let jwks = JwksMemo::create()
+        HostedReview::Operations {
+            approve: fn(token, id, digest) => approve(config, token, id, digest),
+            receipt: fn(token, id) => owned1(config, token, BrowserSessions::receipt, id),
+            organize: fn(token, slug, name) => owned2(config, token, BrowserSessions::createOrganization, slug, name),
+            createPackage: fn(token, org, name) => owned2(config, token, BrowserSessions::createPackage, org, name),
+            bind: fn(token, pkg, repository, branch, dir) => ProviderNative::transport()(fn() => forge(config)(fn() => owned(config, token, fn(cookie, issuer, subject, github) =>
+                        bound(cookie, issuer, subject, github, pkg, repository, branch, dir)))),
+            release: fn(token, pkg, commit, epoch, ordinal) => owned(config, token, fn(cookie, issuer, subject, github) => BrowserSessions::requestRelease(cookie, issuer, subject, github, pkg, commit, epoch, ordinal)),
+            releaseRef: fn(token, pkg, ref, epoch, ordinal) => releaseRef(config, token, pkg, ref, epoch, ordinal),
+            repositoryAdmin: fn(token, org, pkg) => owned(config, token, fn(cookie, issuer, subject, github) =>
+                andThen(BrowserSessions::repositoryAdmin(cookie, issuer, subject, github, org, pkg), fn(_package) => Success { value: github })),
+            releaseSource: fn(token, pkg) => releaseSource(config, token, pkg),
+            account: fn(token) => owned(config, token, BrowserSessions::account),
+            publishers: fn(token, routine, casts, values) => owned(config, token, fn(cookie, issuer, subject, github) =>
+                BrowserSessions::publisherRoutine(cookie, issuer, subject, github, routine, casts, values)),
+            publisher: fn(token, path, body) => andThen(owned(config, token, fn(cookie, issuer, subject, github) =>
+                    PublisherSigning::route(signer(config, cookie, issuer, subject, github), path, body)), fn(reply) =>
+                if endsWith(path, PublisherSigning::authorizationsSuffix) { collected(reply) } else { Success { value: reply } }),
+            workflowAdmin: fn(token, method, path, body) => owned(config, token, fn(cookie, issuer, subject, github) =>
+                WorkflowRoutes::routeAdmin(signer(config, cookie, issuer, subject, github), method, path, body)),
+            workflowCi: fn(headers, path, body) => workflowCiCall(config, jwks, headers, path, body)
+        }
     }
 
     fn releaseSource(config, token, pkg) = owned1(config, token, BrowserSessions::releaseSource, pkg)
