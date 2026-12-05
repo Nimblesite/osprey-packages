@@ -1,5 +1,6 @@
 namespace registry_api_tests;
 import registry_api::Forge
+import registry_api::CandidatesMemo
 import registry_api::ForgeGithub
 import registry_api::HostedLogin
 import registry_api::HostedRepositories
@@ -99,7 +100,11 @@ module RepositoryTests {
         fn(method, path, headers, body) => if method == "GET" && headers == ForgeTests::rawHeaders && body == "" && startsWith(path, contentsPath) { sourceRead(path, variant) }
         else { Fixture::status(401) })
 
-    fn withGateway(variant, action) = github(variant)(fn() => ForgeGithub::console(ForgeTests::app(), ForgeTests::clock)(action))
+    fn withPicker(variant, picker, clock, action) = github(variant)(fn() => ForgeGithub::console(ForgeTests::app(), clock, picker)(action))
+    fn withGateway(variant, action) = match CandidatesMemo::create() {
+        Success { value } => withPicker(variant, value, ForgeTests::clock, action)
+        Error { message } => Error { message: message }
+    }
     fn candidatesOf(variant, account) = withGateway(variant, fn() => perform HostedRepositories::Gateway.candidates(account))
     fn candidates(variant) = candidatesOf(variant, ReviewHttpTests::github)
     fn names(result) = mapList(result ?: [], fn(c: HostedRepositories::Candidate) => c.fullName)
@@ -150,6 +155,25 @@ module RepositoryTests {
             (nameOf("") ?: "") == "atlas/net",
             Fixture::code(nameOf("uninstalled")) == HostedRepositories::unknownRepository
     ])
+
+    fn pickerRead(variant, picker, now, account) = withPicker(variant, picker, fn() => Success { value: now }, fn() => perform HostedRepositories::Gateway.candidates(account))
+
+    /// #56: one account's picker is served from memory for 60 seconds, then read again; no other account ever sees it,
+    /// and a failed read is never remembered.
+    fn pickerMemo() = match CandidatesMemo::create() {
+        Error => checkAll("the picker memo opens", [false])
+        Success { value: picker } => {
+            let failed = Fixture::code(pickerRead("installations-server", picker, 1000, ReviewHttpTests::github)) == ForgeGithub::unavailable
+            let first = names(pickerRead("", picker, 1000, ReviewHttpTests::github))
+            checkAll("the repository picker memo keeps one account's list for 60 seconds", [
+                    failed, structuralEquals(first, ["atlas/net", "beacon/lamp"]),
+                    structuralEquals(names(pickerRead("installations-server", picker, 1059, ReviewHttpTests::github)), first),
+                    Fixture::code(pickerRead("installations-server", picker, 1060, ReviewHttpTests::github)) == ForgeGithub::unavailable,
+                    Fixture::code(pickerRead("installations-server", picker, 1001, "7203")) == ForgeGithub::unavailable,
+                    Fixture::code(pickerRead("installations-server", picker, 999, ReviewHttpTests::github)) == ForgeGithub::unavailable
+            ])
+        }
+    }
 
     fn pagination() = {
         let repositories = candidates("paged") ?: []
@@ -206,8 +230,6 @@ module RepositoryTests {
     /// The codes of routing each `{ variant, path }` in `requests`, in order.
     fn routedCodes(requests) = mapList(requests, fn(r) => Fixture::code(route(r.variant, r.path)))
 
-    /// The codes of each `{ variant, kind, name }` in `refs` through the console gateway, in order.
-    fn gatewayCodes(refs) = mapList(refs, fn(r) => Fixture::code(resolve(r.variant, r.kind, r.name)))
 
     /// One unusable repository (bad default branch, id or name) is left out of the picker; it never takes the
     /// whole list down. Wrong-shaped listings, or a transport that fails mid-read, still fail closed.
@@ -228,7 +250,7 @@ module RepositoryTests {
             ForgeGithub::unusableLine("array-page", "free text ghs_secret") == "forge: unusable reply: array-page unclassified",
             ForgeGithub::replyLine("GET", "/a\tb", Fixture::status(302)) == "forge: GET /a?b status 302",
             Fixture::code(branches("branch-shape", "4242")) == ForgeGithub::unavailable,
-            gatewayCodes([
+            resolutionCodes([
                     { variant: sourceOutage, kind: "tag", name: "v1" }, { variant: sourceOutage, kind: "branch", name: "main" }
             ]) |> structuralEquals([ForgeGithub::unavailable, ForgeGithub::unavailable])
     ])
@@ -367,6 +389,7 @@ module RepositoryTests {
         test("repositories: GitHub candidates, branches and resolutions", wireSources)
         test("repositories: pagination bounds and GitHub failures", pagination)
         test("repositories: candidates span installations, scoped to the caller", installationScope)
+        test("repositories: the picker memo is per account and expires", pickerMemo)
         test("repositories: scoped console routes", routes)
         test("repositories: exact source resolution of the bound repository", exactResolutions)
         test("repositories: malformed listings, a missing App, authorization and malformed refs fail closed", failures)

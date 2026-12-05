@@ -260,10 +260,11 @@ module HostedLogin {
 
     /// GitHub through the registry's App once it is provisioned; until then every forge call fails closed.
     fn forge(config: Settings) = if ForgeGithub::configured(config.forge) { ForgeGithub::github(config.forge, now) } else { Forge::closed() }
-    fn consoleForge(config: Settings) = if ForgeGithub::configured(config.forge) { ForgeGithub::console(config.forge, now) } else { HostedRepositories::closed() }
+    fn consoleForge(config: Settings, picker) = if ForgeGithub::configured(config.forge) { ForgeGithub::console(config.forge, now, picker) } else { HostedRepositories::closed() }
 
-    /// Install the read-only console gateway for the lifetime of the hosted listener.
-    export fn withRepositories(config: Settings, action) = ProviderNative::transport()(fn() => consoleForge(config)(action))
+    /// Install the read-only console gateway, with its repository picker memo, for the lifetime of `action`.
+    export fn withRepositories(config: Settings, action) = andThen(CandidatesMemo::create(), fn(picker) =>
+        ProviderNative::transport()(fn() => consoleForge(config, picker)(action)))
 
     /// One signed-in person's passkey context: the RP ID is the website's host.
     fn signer(config: Settings, cookie, issuer, subject, github) = PublisherSigning::Signer { origin: config.oauth.websiteOrigin,
@@ -296,10 +297,9 @@ module HostedLogin {
             Error { message } => if message == HostedRepositories::outsideBranch { Success { value: false } } else { Error { message: message } }
         }, fn(exp) => exp)
 
-    fn workflowCiCall(config, memo, headers, path, body) =
-    ProviderNative::transport()(fn() => consoleForge(config)(fn() => jwksFetcher(memo)(fn() =>
-                andThen(WorkflowRoutes::routeCi(ciOps(config), headers, path, body), fn(reply) =>
-                    if endsWith(path, "/authorize") { collected(reply) } else { Success { value: reply } }))))
+    fn workflowCiCall(config, memo, headers, path, body) = withRepositories(config, fn() => jwksFetcher(memo)(fn() =>
+            andThen(WorkflowRoutes::routeCi(ciOps(config), headers, path, body), fn(reply) =>
+                if endsWith(path, "/authorize") { collected(reply) } else { Success { value: reply } })))
 
     export fn reviewOperations(config) = {
         let jwks = JwksMemo::create()
