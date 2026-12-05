@@ -40,11 +40,12 @@ module PasskeyTests {
 
     fn assertion(credential) = "{\"challenge_id\":\"${challenge}\",\"credential\":{\"id\":\"${credential}\"}}"
 
+    fn outageOr(payload, fallback) = if payload == assertion("outage") { Fixture::reply(500, "{}") } else { fallback }
+
     /// Supabase keeps credential `new` for the bearer of `access-known`; it already holds `taken`.
     fn registered(headers, payload) = if !contains(headers, "Authorization: Bearer ${knownAccess}\r\n") { Fixture::reply(401, "{}") }
     else if payload == assertion("new") { Fixture::reply(200, "{\"id\":\"factor\"}") }
-    else if payload == assertion("outage") { Fixture::reply(500, "{}") }
-    else { Fixture::reply(422, "{\"error_code\":\"webauthn_credential_exists\"}") }
+    else { outageOr(payload, Fixture::reply(422, "{\"error_code\":\"webauthn_credential_exists\"}")) }
 
     let listedJson = "{\"passkeys\":[{\"createdAt\":\"2026-12-01T09:00:00Z\",\"name\":\"MacBook <Touch ID>\"},{\"createdAt\":\"2026-12-03T10:30:00Z\",\"name\":\"\"}]}"
     fn listing(headers) = if endsWith(headers, "Authorization: Bearer ${knownAccess}") {
@@ -60,7 +61,7 @@ module PasskeyTests {
 
     fn verified(payload) = match Checked::firstMatch(credentials, fn(name) => payload == assertion(name), "") {
         Success { value } => Fixture::reply(200, tokens("access-${value}"))
-        Error => if payload == assertion("outage") { Fixture::reply(500, "{}") } else { Fixture::reply(400, "{\"error_code\":\"webauthn_verification_failed\"}") }
+        Error => outageOr(payload, Fixture::reply(400, "{\"error_code\":\"webauthn_verification_failed\"}"))
     }
 
     fn user(headers) = match Checked::firstMatch(credentials, fn(name) => contains(headers, "Authorization: Bearer access-${name}"), "") {
@@ -141,18 +142,19 @@ module PasskeyTests {
             code(offline(fn() => HostedLogin::passkeyAssertion(config(), challenge, known))) == providerDown
     ])
 
-    fn enrol(access, id, body) = code(withProvider(fn() => HostedLogin::enrollment(config(), access, id, body)))
+    fn enrolCall(access, id, body) = HostedLogin::enrollment(config(), access, id, body)
+    fn enrol(access, id, body) = code(withProvider(fn() => enrolCall(access, id, body)))
+    fn enrolStartCode(access) = code(withProvider(fn() => Supabase::passkeyEnrollment(config(), access)))
+    fn listAnswered(status, body) = answering(status, body, fn() => Supabase::passkeyList(config(), knownAccess))
 
     fn enrolments() = checkAll("a signed-in person's new passkey is registered with Supabase under their own token only", [
             match withProvider(fn() => HostedLogin::enrollmentStart(config(), knownAccess)) {
                 Success { value } => value.body == creation && value.cookie == "__Host-registry-passkey=${challenge}${cookieSuffix}"
                 Error => false
             },
-            code(withProvider(fn() => Supabase::passkeyEnrollment(config(), strangerAccess))) == unavailable,
-            code(withProvider(fn() => Supabase::passkeyEnrollment(config(), ""))) == unavailable,
-            code(withProvider(fn() => Supabase::passkeyEnrollment(config(), "two words"))) == unavailable,
+            mapList([strangerAccess, "", "two words"], enrolStartCode) |> structuralEquals([unavailable, unavailable, unavailable]),
             code(offline(fn() => Supabase::passkeyEnrollment(config(), knownAccess))) == unavailable,
-            match withProvider(fn() => HostedLogin::enrollment(config(), knownAccess, challenge, fresh)) {
+            match withProvider(fn() => enrolCall(knownAccess, challenge, fresh)) {
                 Success { value } => value == "enrolled"
                 Error => false
             },
@@ -162,13 +164,13 @@ module PasskeyTests {
                     { access: knownAccess, id: "latest", body: fresh }, { access: knownAccess, id: "", body: fresh },
                     { access: knownAccess, id: challenge, body: "{}" }, { access: knownAccess, id: challenge, body: "[]" }, { access: knownAccess, id: challenge, body: "" }
                 ], fn(e) => enrol(e.access, e.id, e.body)) |> structuralEquals([rejected, providerDown, rejected, rejected, rejected, rejected, rejected, rejected, rejected]),
-            code(offline(fn() => HostedLogin::enrollment(config(), knownAccess, challenge, fresh))) == providerDown,
+            code(offline(fn() => enrolCall(knownAccess, challenge, fresh))) == providerDown,
             (withProvider(fn() => Supabase::passkeyList(config(), knownAccess)) ?: "") == listedJson,
-            (answering(200, "[]", fn() => Supabase::passkeyList(config(), knownAccess)) ?: "") == "{\"passkeys\":[]}",
+            (listAnswered(200, "[]") ?: "") == "{\"passkeys\":[]}",
             mapList([strangerAccess, "", "two words"], listCode) |> structuralEquals([unavailable, unavailable, unavailable]),
             code(offline(fn() => Supabase::passkeyList(config(), knownAccess))) == unavailable,
-            code(answering(200, "not json", fn() => Supabase::passkeyList(config(), knownAccess))) == unavailable,
-            code(answering(503, "[]", fn() => Supabase::passkeyList(config(), knownAccess))) == unavailable
+            code(listAnswered(200, "not json")) == unavailable,
+            code(listAnswered(503, "[]")) == unavailable
     ])
 
     fn started() = match withProvider(fn() => HostedLogin::passkeyStart(config())) {
@@ -189,24 +191,24 @@ module PasskeyTests {
         verify: fn(id, body) => withProvider(fn() => andThen(HostedLogin::passkeyAssertion(config(), id, body), fn(session) =>
                 HostedLogin::issue(config(), session, seal, store))),
         enroll: fn(_token) => withProvider(fn() => HostedLogin::enrollmentStart(config(), knownAccess)),
-        enrolled: fn(_token, id, body) => withProvider(fn() => HostedLogin::enrollment(config(), knownAccess, id, body)),
+        enrolled: fn(_token, id, body) => withProvider(fn() => enrolCall(knownAccess, id, body)),
         listed: fn(_token) => withProvider(fn() => Supabase::passkeyList(config(), knownAccess))
     }
 
     /// A response's status, selected headers and body, separated by pipes.
     export fn responseText(status, headers, body) = "${status}|${foldList(headers, "", fn(text, header) => "${text}${header}|")}${body}"
 
+    fn passkeyReply(r) = responseText(httpResponseStatus(r), [
+            httpResponseHeader(r, "access-control-allow-origin") ?: "", httpResponseHeader(r, "set-cookie") ?: ""
+        ], httpResponseBody(r) ?: "")
+
     /// `status|allowed origin|set-cookie|body` of one POST.
-    fn answer(client, path, headers, body) = Fixture::posted(client, path, headers, body, fn(r) => responseText(httpResponseStatus(r), [
-                httpResponseHeader(r, "access-control-allow-origin") ?: "",
-                httpResponseHeader(r, "set-cookie") ?: ""
-            ], httpResponseBody(r) ?: ""), "-1|||")
+    fn answer(client, path, headers, body) = Fixture::posted(client, path, headers, body, passkeyReply, "-1|||")
 
     /// `status|allowed origin|set-cookie|body` of one GET.
     fn listed(client, path, headers) = match httpGetResponse(client, path, headers) {
         Error => "-1|||"
-        Success { value } => Fixture::released(value, fn(r) => responseText(httpResponseStatus(r), [
-                    httpResponseHeader(r, "access-control-allow-origin") ?: "", httpResponseHeader(r, "set-cookie") ?: ""], httpResponseBody(r) ?: ""))
+        Success { value } => Fixture::released(value, passkeyReply)
     }
 
     let website = "https://packages.example.test"
@@ -260,12 +262,11 @@ module PasskeyTests {
                 enrolled(origin + session, fresh) == "400|${expired}{\"code\":\"${rejected}\",\"status\":400}",
                 startsWith(enrolled(bound, outage), "503|${expired}"),
                 startsWith(enrolled(origin, fresh), "401|${website}||"),
-                startsWith(answer(client, enrolling + "remove", origin + session, "{}"), "404|${website}||"),
+                isEmpty(filterList(["remove", "list"], fn(leaf) => !startsWith(answer(client, enrolling + leaf, origin + session, "{}"), "404|${website}||"))),
                 listed(client, enrolling + "list", origin + session) == "200|${website}||${listedJson}",
                 startsWith(listed(client, enrolling + "list", origin), "401|${website}||"),
                 startsWith(listed(client, enrolling + "list", edge + session), "403||"),
-                startsWith(listed(client, enrolling + "options", origin + session), "404|${website}||"),
-                startsWith(answer(client, enrolling + "list", origin + session, "{}"), "404|${website}||")
+                startsWith(listed(client, enrolling + "options", origin + session), "404|${website}||")
         ])
     }
 
