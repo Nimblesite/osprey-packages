@@ -29,11 +29,11 @@ module WorkflowTests {
     let otherCommit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
     let dbDown = "db.unavailable"
 
-    fn hexFile(name) = Bytes::fromHex(trim(readFile(dir + name) ?: ""))
-
+    fn fixtureFile(name) = readFile(dir + name) ?: ""
+    fn hexFile(name) = Bytes::fromHex(trim(fixtureFile(name)))
     fn leaf(name) = hexFile("leaf-${name}.hex")
-
     fn code(result) = Fixture::code(result)
+    fn trimTail(bytes) = Bytes::slice(bytes, 0, length(bytes) - 1)
 
     let invocation = "https://github.com/acme/net/actions/runs/7654/attempts/3"
     fn grant() = WorkflowClaims::Grant { repositoryId: "4242", fullName: "acme/net", workflowPath: ".github/workflows/release.yml",
@@ -52,18 +52,19 @@ module WorkflowTests {
             code(Der::textExtension(leaf("good"), "2b0601040183bf300163")) == Der::missing
     ])
 
+    fn allMalformed(items, reader) = isEmpty(filterList(items, fn(bytes) => code(reader(bytes)) != Der::malformed))
+
     /// [PACKAGE-HOSTED-PUBLISH-CI-SIGNATURE]: a certificate whose bytes are cut, padded or re-lengthed never yields a claim.
     fn derRefuses() = {
         let good = leaf("good")
         let mangled = [
-            Bytes::slice(good, 0, length(good) - 1), listAppend(good, 0), [], [48], [48, 128], [48, 129, 5, 1, 2, 3, 4, 5],
+            trimTail(good), listAppend(good, 0), [], [48], [48, 128], [48, 129, 5, 1, 2, 3, 4, 5],
             [48, 132, 0, 0, 0, 1, 0], [48, 130, 0, 3, 1, 2, 3], listConcat([48, 2], [5, 0]), listPrepend(good, 0),
             listConcat([4, 2], Bytes::slice(good, 2, length(good) - 2))
         ]
         checkAll("DER: truncated, padded, indefinite, non-minimal, wrong-tag and empty input are malformed", [
-                isEmpty(filterList(mangled, fn(bytes) => code(Der::extensions(bytes)) != Der::malformed)),
-                isEmpty(filterList([[12, 3, 97, 98], [19, 1, 97], [12, 0]],
-                        fn(bytes) => code(Der::utf8Text(bytes)) != Der::malformed)),
+                allMalformed(mangled, Der::extensions),
+                allMalformed([[12, 3, 97, 98], [19, 1, 97], [12, 0]], Der::utf8Text),
                 (Der::utf8Text([12, 2, 104, 105]) ?: "") == "hi"
         ])
     }
@@ -88,14 +89,13 @@ module WorkflowTests {
         let good = leaf("good")
         let base = grant()
         let refused = fn(g, wanted) => code(WorkflowClaims::check(good, g, commit)) == wanted
+        let refusedWith = fn(grants, wanted) => isEmpty(filterList(grants, fn(g) => !refused(g, wanted)))
         checkAll("claims: a grant for another repository, name, workflow, ref or commit refuses the good certificate", [
                 (WorkflowClaims::check(good, base, commit) ?: "") == mainRef,
-                refused(base { repositoryId: "4243" }, repositoryRefused), refused(base { repositoryId: "" }, repositoryRefused),
-                refused(base { fullName: "acme/other" }, "ci.workflow"), refused(base { fullName: "evil/net" }, "ci.workflow"),
-                refused(base { workflowPath: ".github/workflows/other.yml" }, "ci.workflow"),
-                refused(base { workflowPath: "release.yml" }, "ci.workflow"),
-                refused(base { ref: "refs/heads/dev" }, "ci.ref"), refused(base { ref: "refs/heads/*" }, "ci.ref"),
-                refused(base { ref: tagPattern }, "ci.ref"), refused(base { ref: "" }, "ci.ref"),
+                refusedWith([base { repositoryId: "4243" }, base { repositoryId: "" }], repositoryRefused),
+                refusedWith([base { fullName: "acme/other" }, base { fullName: "evil/net" },
+                        base { workflowPath: ".github/workflows/other.yml" }, base { workflowPath: "release.yml" }], "ci.workflow"),
+                refusedWith([base { ref: "refs/heads/dev" }, base { ref: "refs/heads/*" }, base { ref: tagPattern }, base { ref: "" }], "ci.ref"),
                 code(WorkflowClaims::check(good, base, otherCommit)) == "ci.commit",
                 code(WorkflowClaims::check(good, base, "")) == "ci.commit",
                 refused(base { invocation: "" }, runRefused),
@@ -148,14 +148,15 @@ module WorkflowTests {
                 verified("good", loggedAt, sig, tampered) == WorkflowSignature::signatureRefused,
                 verified("good", loggedAt, sig, []) == WorkflowSignature::signatureRefused,
                 verified("issuer", loggedAt, sig, payload) == WorkflowSignature::signatureRefused,
-                verified("good", loggedAt, Bytes::slice(sig, 0, length(sig) - 1), payload) == WorkflowSignature::signatureRefused,
+                verified("good", loggedAt, trimTail(sig), payload) == WorkflowSignature::signatureRefused,
                 verified("good", loggedAt, [], payload) == WorkflowSignature::signatureRefused,
                 verified("good", 0, sig, payload) == WorkflowSignature::signatureRefused,
                 code(WorkflowSignature::verify(trust(), [], loggedAt, sig, payload)) == WorkflowSignature::signatureRefused
         ])
     }
 
-    fn bundleText(name) = readFile(dir + "bundle-${name}.json") ?: ""
+    fn bundleText(name) = fixtureFile("bundle-${name}.json")
+    fn verifyBundle(g, sha, body, raw) = code(WorkflowBundle::verify(trust(), g, sha, body, raw))
 
     /// Complete Sigstore v0.3 bundle: Rekor SET, hashedrekord body, Fulcio chain at logged time, PAE signature and claims.
     fn bundlePermutations() = {
@@ -165,7 +166,7 @@ module WorkflowTests {
         let noTlog = replace(good, "\"tlogEntries\":[", "\"tlogEntries\":[],\"ignored\":[") ?: ""
         let badMedia = replace(good, "v0.3+json", "v9.9+json") ?: ""
         let base = grant()
-        let checkBundle = fn(raw) => code(WorkflowBundle::verify(trust(), base, commit, payload, raw))
+        let checkBundle = fn(raw) => verifyBundle(base, commit, payload, raw)
         let prod = WorkflowSignature::productionTrust("src/manager/api/trust/sigstore")
         checkAll("bundle: only a Rekor-logged, Fulcio-chained, matching-claim bundle over the exact PAE verifies", [
                 checkBundle(good) == "",
@@ -177,9 +178,9 @@ module WorkflowTests {
                 checkBundle(badMedia) == WorkflowBundle::bundleRefused,
                 checkBundle("") == WorkflowBundle::bundleRefused,
                 checkBundle("{}") == WorkflowBundle::bundleRefused,
-                code(WorkflowBundle::verify(trust(), base, commit, tampered, good)) == WorkflowBundle::rekorBodyRefused,
-                code(WorkflowBundle::verify(trust(), base, otherCommit, payload, good)) == "ci.commit",
-                code(WorkflowBundle::verify(trust(), base { workflowPath: ".github/workflows/other.yml" }, commit, payload, good)) == "ci.workflow",
+                verifyBundle(base, commit, tampered, good) == WorkflowBundle::rekorBodyRefused,
+                verifyBundle(base, otherCommit, payload, good) == "ci.commit",
+                verifyBundle(base { workflowPath: ".github/workflows/other.yml" }, commit, payload, good) == "ci.workflow",
                 (readFile(prod.root) ?: "") != "", (readFile(prod.intermediate) ?: "") != "", (readFile(prod.rekorKey) ?: "") != ""
         ])
     }
@@ -197,7 +198,7 @@ module WorkflowTests {
     let version = "{\"epoch\":1,\"ordinal\":2}"
     let jwksOk = "https://jwks.example.test"
 
-    fn token(name) = readFile(dir + "oidc-${name}.jwt") ?: ""
+    fn token(name) = fixtureFile("oidc-${name}.jwt")
 
     /// One grant row as `match_workflow_grants` answers it.
     fn grantRow(id, branch, environment) = "{\"id\":\"${id}\",\"packageId\":\"22222222-2222-4222-8222-222222222222\",\"principalId\":\"p\",\"repositoryId\":\"4242\",\"repositoryFullName\":\"acme/net\",\"workflowPath\":\".github/workflows/release.yml\",\"refPattern\":\"refs/heads/main\",\"environment\":\"${environment}\",\"branch\":\"${branch}\",\"subdirectory\":\"packages/net\",\"package\":\"@acme/net\"}"
@@ -251,19 +252,19 @@ module WorkflowTests {
 
     fn ciAt(origin, headers, path, body) = jwks()(fn() => WorkflowRoutes::routeCi(ops(origin), headers, path, body))
     fn ciReply(origin, headers, path, body) = Fixture::answer(ciAt(origin, headers, path, body))
-    fn create(name) = ciReply(jwksOk, bearer("Bearer " + token(name)), netIntents, version)
+    fn createWith(name, body) = ciReply(jwksOk, bearer("Bearer " + token(name)), netIntents, body)
+    fn create(name) = createWith(name, version)
     fn createFor(pkg, name) = ciReply(jwksOk, bearer("Bearer " + token(name)), "/v1/ci/packages/@acme/${pkg}/intents", version)
     fn refusedWith(code) = "!" + code
 
     /// A token signed for a workflow run becomes one intent whose PAE is the exact bytes the workflow must sign.
     fn ciIntentIssued() = {
-        let intent = readFile(dir + "intent.json") ?: ""
-        let pae = Dsse::base64(Bytes::ofString(readFile(dir + "intent.pae") ?: ""))
+        let intent = fixtureFile("intent.json")
+        let pae = Dsse::base64(Bytes::ofString(fixtureFile("intent.pae")))
         let expected = "{\"grantId\":\"${grantId}\",\"intent\":\"${intentId}\",\"paeBase64\":\"${pae}\",\"payload\":${intent}}"
         checkAll("CI: a verified OIDC token for the one matching grant issues the intent and its exact PAE", [
                 create("good") == expected, create("listed") == expected, create("same-job") == expected,
-                ciReply(jwksOk, bearer("Bearer " + token("good")), netIntents, "{\"breaking\":false}") == expected,
-                ciReply(jwksOk, bearer("Bearer " + token("good")), netIntents, "{\"breaking\":true}") == expected,
+                createWith("good", "{\"breaking\":false}") == expected, createWith("good", "{\"breaking\":true}") == expected,
                 Dsse::base64(WorkflowBundle::intentPae(intent)) == pae,
                 WorkflowRoutes::ownsCi(netIntents), WorkflowRoutes::ownsCi("/v1/ci/intents/${intentId}/authorize"),
                 !WorkflowRoutes::ownsCi("/v1/ci/packages/@acme/net"), !WorkflowRoutes::ownsCi("/v1/packages/@acme/net/intents")
@@ -302,9 +303,10 @@ module WorkflowTests {
         let keyless = refusedWith(WorkflowOidc::keyFailed)
         let bad = refusedWith(WorkflowRoutes::badRequest)
         let posted = fn(path, body) => ciReply(jwksOk, bearer("Bearer " + good), path, body)
+        let prefix = "Bearer " + header + "." + claims
         Fixture::table("CI: forged, keyless, malformed and unauthenticated requests are refused", [
-                [withBearer("Bearer " + header + "." + claims + "." + Dsse::base64Url(Bytes::ofString("forged"))), invalid],
-                [withBearer("Bearer " + header + "." + claims + "."), invalid], [withBearer("Bearer " + header + "." + claims), invalid],
+                [withBearer(prefix + "." + Dsse::base64Url(Bytes::ofString("forged"))), invalid],
+                [withBearer(prefix + "."), invalid], [withBearer(prefix), invalid],
                 [withBearer("Bearer " + header + "." + Dsse::base64Url(Bytes::ofString("{\"iss\":1")) + "." + sig), invalid],
                 [withBearer("Bearer !!." + claims + "." + sig), invalid], [withBearer("Basic " + good), invalid], [withBearer(""), invalid],
                 [ciReply(jwksOk, [], netIntents, version), invalid], [at("https://ec.example.test"), keyless],
@@ -377,9 +379,12 @@ module WorkflowTests {
         jwksCachePermutations()
     }
 
-    fn jwksRotationCheck(goodKeys, emptyKeys) = MemoTests::counter(fn(fetches) => match JwksMemo::create() {
-            Error { message } => check("jwks rotation cell", "", message)
-            Success { value: rotCell } => {
+    fn withJwksCell(label, action) = match JwksMemo::create() {
+        Error { message } => check(label, "", message)
+        Success { value } => action(value)
+    }
+
+    fn jwksRotationCheck(goodKeys, emptyKeys) = MemoTests::counter(fn(fetches) => withJwksCell("jwks rotation cell", fn(rotCell) => {
                 let h = handler WorkflowOidc::Jwks {
                     fetch origin _path fresh => {
                         let pullRot = fn() => {
@@ -394,8 +399,7 @@ module WorkflowTests {
                     Error => false
                 }
                 checkAll("jwks: unknown kid refreshes cache once after cooldown", [ok, MemoTests::seen(fetches) == 2])
-            }
-    })
+        }))
 
     fn jwksStep(cell, count, origin, body, now, force) = {
         let pull = fn() => {
@@ -407,23 +411,21 @@ module WorkflowTests {
     }
 
     /// [PACKAGE-HOSTED-PUBLISH-CI-IDENTITY]: JWKS memo caches valid responses, expires on TTL, refreshes rotated keys after cooldown, and never caches errors.
-    fn jwksCachePermutations() = match JwksMemo::create() {
-        Error { message } => check("jwks memo cell", "", message)
-        Success { value: cell } => MemoTests::counter(fn(count) => {
-                let good = readFile(dir + "oidc-jwks.json") ?: ""
+    fn jwksCachePermutations() = withJwksCell("jwks memo cell", fn(cell) => MemoTests::counter(fn(count) => {
+                let good = fixtureFile("oidc-jwks.json")
                 let empty = "{\"keys\":[]}"
                 let err = refusedWith(WorkflowOidc::keyFailed)
                 let other = "https://other.example.test"
                 let _r = jwksRotationCheck(good, empty)
-                let step = fn(o, b, t, f) => jwksStep(cell, count, o, b, t, f)
-                let actual = join([step(jwksOk, good, 1000, false), step(jwksOk, empty, 1100, false), step(jwksOk, empty, 1010, true),
-                        step(jwksOk, empty, 1030, true), step(jwksOk, good, 1330, false), step(jwksOk, good, 1200, false),
-                        step(other, "not-json", 1200, false), step(other, "{\"k\":\"" + (repeat("a", 65536) ?: "") + "\"}", 1200, false),
-                        step(jwksOk, good, -1, false)], ";")
+                let stepOk = fn(b, t, f) => jwksStep(cell, count, jwksOk, b, t, f)
+                let stepOther = fn(b) => jwksStep(cell, count, other, b, 1200, false)
+                let actual = join([stepOk(good, 1000, false), stepOk(empty, 1100, false), stepOk(empty, 1010, true),
+                        stepOk(empty, 1030, true), stepOk(good, 1330, false), stepOk(good, 1200, false),
+                        stepOther("not-json"), stepOther("{\"k\":\"" + (repeat("a", 65536) ?: "") + "\"}"),
+                        stepOk(good, -1, false)], ";")
                 let expected = join([good + "|1", good + "|1", err + "|1", empty + "|2", good + "|3", good + "|4", err + "|5", err + "|6", good + "|7"], ";")
                 check("jwks: cached within TTL, refreshed on rotation/expiry, errors never cached", expected, actual)
-        })
-    }
+        }))
 
     export fn run() = {
         test("workflow: DER reads Fulcio claims", derReads)
