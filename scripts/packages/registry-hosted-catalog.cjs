@@ -52,11 +52,13 @@ async function checkGuides(page, website) {
     assert.ok(guide.includes(text), `guide names ${text}`);
   await page.goto(website + '/docs/publishing/');
   const publishing = await page.locator('main').innerText();
-  assert.equal(await page.locator('main').getByRole('link', {name:'Release a package', exact:true}).getAttribute('href'), '/packages/mine/');
+  // Each publishing step links to the page it happens on.
+  assert.equal(await page.locator('main').getByRole('link', {name:'Create a publisher and its package', exact:true}).getAttribute('href'), '/publishers/new/?next=package');
+  assert.equal(await page.locator('main').getByRole('link', {name:'Your packages', exact:true}).getAttribute('href'), '/packages/mine/');
   // [PACKAGE-HOSTED-ROUTES-CONSOLE-NAV] The retired four-step form redirects into the console.
   await page.goto(website + '/release/');
   await page.waitForURL(website + '/packages/mine/');
-  for (const text of ['40-character commit hash', 'license = "MIT"', 'summary =', 'keywords =', 'up to twelve tags'])
+  for (const text of ['Request release', 'Another commit, tag or branch', 'license = "MIT"', 'summary =', 'keywords =', 'up to twelve tags'])
     assert.ok(publishing.includes(text), `publishing guide names ${text}`);
   assert.ok(guide.includes('audit status unverified') && guide.includes('nobody has vouched for it'), 'guide explains audit unverified');
   for (const text of [guide, publishing]) for (const stale of ['127.0.0.1', 'make registry-serve', './target/osprey-pkg', 'in development'])
