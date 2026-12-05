@@ -73,14 +73,8 @@ module WorkflowCi {
     fn grantBody(repoId, env) = "{\"repositoryId\":\"${repoId}\",\"workflowPath\":\".github/workflows/release.yml\",\"refPattern\":\"refs/heads/main\",\"environment\":\"${env}\",\"expiresDays\":30}"
 
     /// The GitHub App reads repository 4242 as acme/net, the name its OIDC tokens carry.
-    fn named() = handler HostedRepositories::Gateway {
-        candidates _account => Error { message: "unused" }
-        branches _repo => Error { message: "unused" }
-        resolve _repo _branch _kind _name => Error { message: "unused" }
-        install => ""
-        manifest _repo _branch _dir => Error { message: "unused" }
-        name repo => if repo == "4242" { Success { value: "acme/net" } } else { Error { message: HostedRepositories::unknownRepository } }
-    }
+    fn named() = MountedSessions::stubGateway(fn(_dir) => Error { message: HostedRepositories::unknownSource },
+        fn(repo) => if repo == "4242" { Success { value: "acme/net" } } else { Error { message: HostedRepositories::unknownRepository } })
 
     fn admin(who, method, path, body) = match named()(fn() => WorkflowRoutes::routeAdmin(Passkeys::signer(who, Passkeys::origin), method, path, body)) {
         Success { value } => value
@@ -237,9 +231,9 @@ module WorkflowCi {
         let pkg = setupPkg(ada, "acme", "Acme Corp")
         let enrolled = Passkeys::enrolFresh(ada)
         let grantProd = prodGrant(ada, pkg)
-        let adminOk = Bytes::canonicalUuid(grantProd) && refusedGrant(ada, pkg, "9999") && refusedGrant(eve, pkg, "4242") && tamperedGrant(ada, pkg)
-        && Ownership::textAt(admin(ada, "GET", WorkflowRoutes::packagesPrefix + pkg + WorkflowRoutes::grantsSuffix, ""), "workflows/0/repositoryFullName") == "acme/net"
-        && contains(admin(ada, "GET", WorkflowRoutes::packagesPrefix + pkg + WorkflowRoutes::grantsSuffix, ""), grantProd)
+        let refusedOk = Bytes::canonicalUuid(grantProd) && refusedGrant(ada, pkg, "9999") && refusedGrant(eve, pkg, "4242") && tamperedGrant(ada, pkg)
+        let listed = admin(ada, "GET", WorkflowRoutes::packagesPrefix + pkg + WorkflowRoutes::grantsSuffix, "")
+        let adminOk = refusedOk && Ownership::textAt(listed, "workflows/0/repositoryFullName") == "acme/net" && contains(listed, grantProd)
         let refusals = verifyIdentityRefusals(cell, count)
         let created = autoIntent(cell, count, true, "prod")
         let intentId = Ownership::textAt(created, "intent")
