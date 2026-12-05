@@ -185,6 +185,7 @@ function contextPath(state, named) {
 // One adapter for all console forms and loaders. `data-console-target` names where a returned
 // fragment goes; selects with data-console-load load on change, other loaders load when shown.
 const returnKey = 'registry-return';
+const flashKey = 'registry-flash';
 function bindConsole(parts) {
   const workspace = document.querySelector('[data-console-workspace]');
   const script = document.querySelector('script[data-guest]');
@@ -309,7 +310,8 @@ function bindConsole(parts) {
     else if (message && !(fragment && (target === element || !element.isConnected))) showError(element, message);
     const marker = target.querySelector('[data-console-publisher]');
     if (marker) localStorage.setItem('registry-publisher', marker.dataset.consolePublisher);
-    if (next) { location.assign(next); return true; }
+    // The words outlive the navigation: the next page shows them once at the top of the workspace.
+    if (next) { if (message) sessionStorage.setItem(flashKey, message); location.assign(next); return true; }
     if (fragment) { element.closest('dialog')?.close('resolved'); loadWithin(target); restoreSaved(target); startAuto(target); }
     return false;
   }
@@ -383,6 +385,16 @@ function bindConsole(parts) {
   document.addEventListener('click', event => {
     if (event.target.closest('a[href$="/v1/auth/github/start"]')) sessionStorage.setItem(returnKey, location.pathname + location.search);
   });
+  function showFlash() {
+    const message = sessionStorage.getItem(flashKey);
+    sessionStorage.removeItem(flashKey);
+    if (!message) return;
+    const note = document.createElement('p');
+    note.className = 'console-flash';
+    note.setAttribute('role', 'status');
+    note.textContent = message;
+    workspace.prepend(note);
+  }
   async function resume() {
     const saved = sessionStorage.getItem(returnKey);
     sessionStorage.removeItem(returnKey);
@@ -398,6 +410,7 @@ function bindConsole(parts) {
       state.active = true;
       if (await resume()) return;
       workspace.hidden = false;
+      showFlash();
       loadWithin(workspace);
     },
     close() {
