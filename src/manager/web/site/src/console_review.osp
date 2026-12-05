@@ -13,6 +13,8 @@ module ConsoleReview {
     fn esc(text) = Html::escape(text)
     fn ok(html) = "ok\n\n\n${html}"
     fn words(text) = "<p role=\"status\">${text}</p>"
+    /// Seconds between checks while a release is still moving; the page follows it without a reload.
+    let followSeconds = "10"
 
     /// The release the page follows: its `release` query parameter, when it names one.
     fn releaseOf(path) = {
@@ -22,6 +24,9 @@ module ConsoleReview {
 
     /// The page links here once a release is signed.
     export fn statusPath(key, id) = "/packages/${key}/release/?release=${id}"
+
+    /// A hidden loader that checks the release again after `followSeconds`, replacing this status in place.
+    fn following(path) = "<div data-console-load=\"receipt\" data-console-target=\"${target}\" data-console-delay=\"${followSeconds}\">${ConsolePages::hidden("release", releaseOf(path))}</div>"
 
     /// The status section of `/packages/{key}/release/?release={id}`; nothing without a release to follow.
     export fn section(path) = if releaseOf(path) == "" { "" } else {
@@ -45,9 +50,9 @@ module ConsoleReview {
         ConsolePages::hidden("release", id) + ConsolePages::hidden("digest", digest) + "<p class=\"console-error\" data-console-error role=\"status\"></p>", "Approve ${version}")
 
     fn progress(doc, path, version) = match ConsoleData::text(doc, "status") {
-        "pending-scan" => words("Fetched and frozen. The security scan is running.")
+        "pending-scan" => words("Fetched and frozen. The security scan is running.") + following(path)
         "awaiting-admin" => words("Scan passed. Waiting for a release reviewer to approve it.") +
-        (if ConsoleData::bool(doc, "canApprove") { approveForm(releaseOf(path), ConsoleData::text(doc, "digest"), version) } else { "" })
+        (if ConsoleData::bool(doc, "canApprove") { approveForm(releaseOf(path), ConsoleData::text(doc, "digest"), version) } else { following(path) })
         "approved" => approved(path)
         "resubmit-source" => words("This version was collected before GitHub source verification was recorded. Request a new release and sign it again.")
         "rejected" => words("The security scan rejected this release.") + findings(doc)
@@ -77,7 +82,7 @@ module ConsoleReview {
 
     export fn reply(action, code, body, path) = if code == 401 { ConsoleMessage::sessionEnded }
     else if action == "receipt" && code == 200 { received(body, path) }
-    else if action == "receipt" && code == 404 { ok(words("Signed. The registry is fetching this commit from GitHub. Reload in a minute to follow it.")) }
+    else if action == "receipt" && code == 404 { ok(words("Signed. The registry is fetching this commit from GitHub. This status updates on its own.") + following(path)) }
     else if action == "approve" && code == 204 { ok(approved(path)) }
     else if action == "approve" && code == 403 { ConsoleMessage::error("Only an appointed release reviewer can approve, and only once the scan accepts the release.") }
     else if action == "approve" && code == 400 { ConsoleMessage::error(badDigest) }

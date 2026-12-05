@@ -23,7 +23,7 @@ const packagePath = '/packages/@acme/net';
 
 function fixture() {
   return {
-    organizations: [], packages: [], members: [], grants: [], pending: [], override: null, calls: [],
+    organizations: [], packages: [], members: [], grants: [], pending: [], override: null, calls: [], publication: [],
   };
 }
 
@@ -100,6 +100,9 @@ function packageReply(state, call) {
     return [201, {}];
   }
   if (call.method === 'POST' && call.path === `/v1/packages/${pkg}/releases`) return [201, {id:intent}];
+  // The release moves on while its status page is open: each read answers the next stage, holding the last.
+  if (call.method === 'GET' && call.path === `/v1/publications/${intent}` && state.publication.length)
+    return state.publication.length > 1 ? state.publication.shift() : state.publication[0];
   if (call.method === 'POST' && call.path === `/v1/releases/${intent}/challenges`) return [200, {publicKey:{allowCredentials:[], challenge:'Y2hhbGxlbmdl'}}];
   if (call.method === 'POST' && call.path === `${scope}/permissions`) {
     state.grants.push({id:grant, githubLogin:'octocat', permission:'publish-release', state:'active', expiresAt:'2027-01-02'});
@@ -529,6 +532,24 @@ async function checkControls(page) {
   await page.setViewportSize(size);
 }
 
+// [PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE-STATUS] A signed release's page follows it through fetch, scan and review on its
+// own: no reload and no spinner over the last known state.
+async function followStatus(page, state, website) {
+  const receipt = status => [200, {digest:'sha256:' + 'd'.repeat(64), epoch:1, ordinal:3, status, canApprove:false}];
+  state.publication = [[404, {code:'publication.unknown-submission', status:404}], receipt('pending-scan'), receipt('awaiting-admin')];
+  const reads = () => state.calls.filter(call => call.method === 'GET' && call.path === `/v1/publications/${intent}`).length;
+  const before = reads();
+  await page.goto(`${website}/packages/@acme/net/release/?release=${intent}`);
+  const status = page.locator('#release-status');
+  await status.getByText('Signed. The registry is fetching this commit from GitHub. This status updates on its own.', {exact:true}).waitFor();
+  await status.getByText('Fetched and frozen. The security scan is running.', {exact:true}).waitFor({timeout:15000});
+  assert.equal(await status.locator('[role=status] .prose-spinner, .prose-loading').count(), 0, 'a follow-up check never blanks the status');
+  await status.getByText('Scan passed. Waiting for a release reviewer to approve it.', {exact:true}).waitFor({timeout:15000});
+  assert.match(await status.locator('dl').innerText(), /Version\s+e1\.r3/);
+  assert.equal(reads() - before, 3, 'one read per stage, without reloading the page');
+  state.publication = [];
+}
+
 const checkHostedRelease = browser => withHostedPage(browser, async ({page, website, api, failures}) => {
   const state = fixture();
   const session = {value:401};
@@ -549,6 +570,7 @@ const checkHostedRelease = browser => withHostedPage(browser, async ({page, webs
   await memberControls(page, state);
   await permissionControls(page, state);
   await invitationControls(page, state, website);
+  await followStatus(page, state, website);
   await page.goto(website + '/release/');
   await page.waitForURL(website + '/packages/mine/');
   await page.getByRole('heading', {name:'Your packages', exact:true}).waitFor();

@@ -209,6 +209,8 @@ function bindConsole(parts) {
     return element.matches('form') ? element.querySelector('button:not([type=button])') : null;
   }
   function showLoading(element, action) {
+    // A follow-up check keeps the status it is refreshing on screen instead of flashing a spinner.
+    if (element.dataset.consoleDelay) return () => {};
     const button = submitButtonOf(element);
     if (button) {
       element.setAttribute('aria-busy', 'true');
@@ -337,7 +339,11 @@ function bindConsole(parts) {
     for (const loader of root.querySelectorAll('[data-console-load]:not(select)')) {
       if (!loader.dataset.loading) {
         loader.dataset.loading = 'true';
-        call(loader, loader.dataset.consoleLoad).catch(error => showError(loader, error.message));
+        const load = () => call(loader, loader.dataset.consoleLoad).catch(error => showError(loader, error.message));
+        // A delayed loader re-checks a moving state in place, and stops once its page or fragment is gone.
+        const delay = Number(loader.dataset.consoleDelay ?? 0) * 1000;
+        if (delay > 0) setTimeout(() => { if (loader.isConnected && state.active) load(); }, delay);
+        else load();
       }
     }
   }

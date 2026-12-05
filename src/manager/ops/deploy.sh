@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Implements [PACKAGE-HOSTED-TOPOLOGY] and [PACKAGE-HOSTED-RELEASE]: one idempotent operator command
 # that stands up (or converges) an environment: Cloudflare → Cloud Run → Supabase.
-#   src/manager/ops/deploy.sh production [all|local|supabase|infra|github|database|reviewer|release|ship|smoke]
+#   src/manager/ops/deploy.sh production [all|local|supabase|infra|github|database|reviewer|release|ship|smoke|advance]
 # Reads src/manager/ops/deploy.env (template: deploy.env.example). Secrets go through stdin,
 # environment variables or Secret Manager, never argv. Every step is safe to re-run.
 set -euo pipefail
@@ -474,10 +474,20 @@ require_main() {
   RELEASE_SHA="$(git rev-parse HEAD)"; readonly RELEASE_SHA
 }
 
+# Move signed releases along now instead of on the next schedule: one collector run (fetch, freeze, source
+# rechecks), then one scanner run (scan, publish approved). Always against deploy.env's project, never gcloud's default.
+step_advance() {
+  local job
+  for job in collect scan; do
+    log "running $NAME-$job"
+    gcloud run jobs execute "$NAME-$job" --region="$REGION" --project="$GCP_PROJECT_ID" --wait >/dev/null || die "$NAME-$job failed"
+  done
+}
+
 main() {
-  if [[ "$STEP" == smoke ]]; then
+  if [[ "$STEP" == smoke || "$STEP" == advance ]]; then
     read_environment
-    step_smoke
+    "step_$STEP"
     return
   fi
   require_main
