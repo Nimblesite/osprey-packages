@@ -92,8 +92,8 @@ function packageReply(state, call) {
   if (bind) {
     // GitHub refuses the bind of a package whose repository this person does not administer.
     if (bind[1] === refusedPkg) return [403, {code:'repository.github-admin-required', status:403}];
-    if (state.pendingBinding === bind[1]) {
-      state.pendingBinding = null;
+    if (state.pendingBinding?.id === bind[1] && state.pendingBinding.times > 0) {
+      state.pendingBinding.times -= 1;
       return [409, {code:'repository.verification-pending', status:409}];
     }
     Object.assign(state.packages.find(item => item.id === bind[1]), {bound:true, ...JSON.parse(call.body)});
@@ -222,11 +222,14 @@ async function linkRepository(page, state, website) {
   await checkControls(page);
   await chooseRepository(page);
   await fill(page, 'Subdirectory', 'packages/net');
-  state.pendingBinding = pkg;
+  // The collector's GitHub check can take longer than a cold start: six pending answers (about 21 s) still end bound.
+  state.pendingBinding = {id:pkg, times:6};
+  page.setDefaultTimeout(60000);
   await submitTo(page, state, website, 'repository-link', 'Connect source repository', packagePath + '/release/', 'POST', `/v1/packages/${pkg}/repository`, '{"branch":"main","repositoryId":"4242","subdirectory":"packages/net"}');
   const attempts = state.calls.filter(call => call.method === 'POST' && call.path === `/v1/packages/${pkg}/repository`);
-  assert.equal(attempts.length, 2, 'one click retries the exact binding while independent verification is pending');
-  assert.equal(attempts[0].body, attempts[1].body);
+  page.setDefaultTimeout(10000);
+  assert.equal(attempts.length, 7, 'one click keeps retrying the exact binding while independent verification is pending');
+  assert.equal(new Set(attempts.map(call => call.body)).size, 1, 'every retry sends the same binding');
 }
 
 // [PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE-PANEL]: one panel, the branch head preselected with no input, one tap to the passkey step.

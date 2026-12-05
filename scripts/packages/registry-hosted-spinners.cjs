@@ -207,7 +207,7 @@ async function checkSpinners({ page, website, api, failures }) {
   // On a phone the frame holds too: the header keeps its height and the footer stays below the fold.
   const desktop = page.viewportSize();
   await page.setViewportSize({ width: 390, height: 844 });
-  for (const path of ['/docs/', '/publishers/new/', '/signin/']) {
+  for (const path of ['/docs/', '/docs/publishing/', '/publishers/new/']) {
     await page.goto(website + path);
     await steadyFrame(page, `${path} on a phone`);
   }

@@ -245,7 +245,9 @@ function bindConsole(parts) {
   async function replyTo(request, action, generation) {
     const [method, path, payload = ''] = request;
     let result = ['0', ''];
-    for (const wait of [0, 750, 1500, 3000, 6000]) {
+    // A new binding waits on the collector's independent GitHub check, which can include a cold start: keep asking
+    // for about 90 s before showing the pending message [PACKAGE-HOSTED-PUBLISH-FLOW].
+    for (const wait of [0, 750, 1500, 3000, 6000, 10000, 15000, 20000, 30000]) {
       if (wait) await new Promise(resolve => setTimeout(resolve, wait));
       if (generation !== state.generation) return ['0', ''];
       const response = await send(path, payload, method);
