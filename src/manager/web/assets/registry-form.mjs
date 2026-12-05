@@ -363,12 +363,33 @@ function bindConsole(parts) {
     }
     status.textContent = 'Done. Reload to release the linked packages.';
   }
+  function fieldError(control) {
+    return (control.id && document.getElementById(`${control.id}-error`))
+      || control.closest('form')?.querySelector('[data-console-error]');
+  }
+  function clearInvalid(control) {
+    if (!control?.matches?.('input, select, textarea') || !control.hasAttribute('aria-invalid')) return;
+    if (!control.validity.valid) return;
+    control.setAttribute('aria-invalid', 'false');
+    const slot = fieldError(control);
+    if (slot) slot.textContent = '';
+  }
+  // Native constraint failures block `submit`; mirror validationMessage into #<id>-error and sync aria-invalid.
+  workspace.addEventListener('invalid', event => {
+    const control = event.target;
+    if (!control?.closest?.('form[data-console-action]')) return;
+    control.setAttribute('aria-invalid', 'true');
+    const slot = fieldError(control);
+    if (slot) slot.textContent = control.validationMessage;
+  }, true);
+  workspace.addEventListener('input', event => clearInvalid(event.target));
   workspace.addEventListener('submit', event => {
     const form = event.target.closest('form[data-console-action]');
     if (!form) return;
     event.preventDefault();
     // One answer on screen at a time: a new submission clears every form's earlier status [PACKAGE-HOSTED-ROUTES-CONSOLE-FRAME].
     for (const stale of workspace.querySelectorAll('form [data-console-error]')) stale.textContent = '';
+    for (const field of form.querySelectorAll('[aria-invalid="true"]')) field.setAttribute('aria-invalid', 'false');
     const sent = form.dataset.consoleEach ? callEach(form) : call(form, form.dataset.consoleAction);
     sent.catch(error => showError(form, error.message));
   });
@@ -384,6 +405,7 @@ function bindConsole(parts) {
     event.target.returnValue = '';
   }, true);
   workspace.addEventListener('change', event => {
+    clearInvalid(event.target);
     const opener = event.target.closest('[data-console-dialog]');
     if (opener?.checked) document.getElementById(opener.dataset.consoleDialog)?.showModal();
     const loader = event.target.closest('select[data-console-load]');

@@ -73,8 +73,38 @@ async function grantWith(page, fields, words) {
 const valid = {'Workflow file':'.github/workflows/publish-packages.yml', 'Ref':'refs/heads/main', 'GitHub environment (optional)':'', 'Days valid':'365'};
 const canonical = '{"environment":"","expiresDays":365,"refPattern":"refs/heads/main","repositoryId":"4242","workflowPath":".github/workflows/publish-packages.yml"}';
 
+// Native constraint failures (empty required fields, out-of-range days) must show visible inline errors,
+// sync aria-invalid, send nothing, and clear once the visitor fixes the field.
+async function constraintRefusals(page, state) {
+  const cases = [
+    ['Workflow file', 'workflow-path', ''],
+    ['Ref', 'workflow-ref', ''],
+    ['Days valid', 'workflow-days', ''],
+    ['Days valid', 'workflow-days', '0'],
+    ['Days valid', 'workflow-days', '366'],
+  ];
+  for (const [label, id, value] of cases) {
+    await grantWith(page, {...valid, [label]:value});
+    const error = page.locator(`#${id}-error`);
+    await error.waitFor({state:'visible', timeout:2000});
+    assert.ok((await error.textContent()).trim().length > 0, `${id} should show a validation message for ${JSON.stringify(value)}`);
+    assert.equal(await page.locator(`#${id}`).getAttribute('aria-invalid'), 'true', `${id} should be aria-invalid`);
+    assert.equal(state.posts.length, 0, `${id}=${value} must not POST`);
+    await fill(page, label, valid[label]);
+    assert.equal((await error.textContent()).trim(), '', `${id} error should clear once valid`);
+    assert.equal(await page.locator(`#${id}`).getAttribute('aria-invalid'), 'false', `${id} aria-invalid should clear`);
+  }
+  await grantWith(page, {...valid, 'Workflow file':'', 'Ref':''});
+  for (const id of ['workflow-path', 'workflow-ref']) {
+    await page.locator(`#${id}-error`).waitFor({state:'visible', timeout:2000});
+    assert.equal(await page.locator(`#${id}`).getAttribute('aria-invalid'), 'true', `${id} invalid in multi-field submit`);
+  }
+  assert.equal(state.posts.length, 0, 'multi-field invalid submit must not POST');
+}
+
 // Every malformed field is refused by the guest with the same guidance, and nothing is sent.
 async function refusals(page, state) {
+  await constraintRefusals(page, state);
   for (const wrong of [{'Workflow file':'publish.yml'}, {'Workflow file':'.github/publish.yml'},
     {'Ref':'main'}, {'Ref':'heads/main'}]) {
     await grantWith(page, {...valid, ...wrong}, badGrant);
