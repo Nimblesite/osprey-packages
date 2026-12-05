@@ -300,7 +300,8 @@ _registry-infra-check:
 
 .PHONY: deploy
 ## deploy: Stand up or converge a hosted environment: Cloudflare → Cloud Run → Supabase (src/manager/ops/README.md).
-##         make deploy [STEP=local|supabase|infra|github|database|reviewer|publisher|roster|release|ship|forge|smoke] (production only)
+##         make deploy [STEP=local|supabase|infra|github|database|reviewer|publisher|roster|release|ship|forge|smoke|advance] (production only)
+##         STEP=advance runs the collector, then the scanner, once: signed releases move on now, from any branch.
 ENV ?= production
 STEP ?= all
 deploy:

@@ -85,12 +85,12 @@ async function linkRepository(page, website, seen) {
     'https://github.com/apps/osprey-packages-fixture/installations/new');
   await chooseRepository(page, 'atlas/other');
   await submit(page, 'repository-link', 'Connect source repository');
-  await page.getByText('Only an admin of that GitHub repository can link it.', {exact:true}).waitFor();
+  await page.getByText('GitHub does not list your signed-in account as an admin of that repository. Sign in with an account that administers it, or ask its owner for admin access.', {exact:true}).waitFor();
   assert.equal(page.url(), website + '/packages/@atlas/net/settings/');
   await chooseRepository(page, 'atlas/net');
   assert.equal(await label(page, 'Release branch').inputValue(), 'main');
   await submitAndLand(page, website, 'repository-link', 'Connect source repository', '/packages/@atlas/net/release/');
-  assert.deepEqual(statusOf(seen, /\/repository \d+$/).map(line => line.slice(-3)), ['409', '201']);
+  assert.deepEqual(statusOf(seen, /\/repository \d+$/).map(line => line.slice(-3)), ['403', '201']);
 }
 
 // The bound editor reads the release branch head's osprey.toml through the real route and session grant.
@@ -128,7 +128,7 @@ async function landsOnStatus(page, website, seen) {
   await page.waitForURL(/\/packages\/@atlas\/net\/release\/\?release=[0-9a-f-]{36}$/);
   const id = new URL(page.url()).searchParams.get('release');
   assert.equal(page.url(), statusUrl(website, id));
-  await page.getByText('Signed. The registry is fetching this commit from GitHub. Reload in a minute to follow it.', {exact:true}).waitFor();
+  await page.getByText('Signed. The registry is fetching this commit from GitHub. This status updates on its own.', {exact:true}).waitFor();
   await page.getByRole('heading', {name:'Release status', exact:true}).waitFor();
   assert.equal(await page.getByRole('button', {name:'Request release', exact:true}).count(), 0);
   assert.equal(await page.getByText('Package not found').count(), 0);

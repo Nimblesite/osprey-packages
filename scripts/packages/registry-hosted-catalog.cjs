@@ -68,7 +68,10 @@ async function checkGuides(page, website) {
   assert.equal(await footer.getByRole('link', {name:'Package guide'}).getAttribute('href'), '/docs/packages/');
   assert.equal(await footer.getByRole('link', {name:'Package manager docs'}).getAttribute('href'), '/docs/package-manager/');
   assert.equal(await primary.getByRole('link', {name:'Docs'}).getAttribute('href'), '/docs/');
+  // The Docs sub-navigation belongs to Docs pages: it lists every guide and marks the open one.
+  await page.goto(website + '/docs/publishing/');
   assert.deepEqual(await page.locator('nav.prose-doc-menu a').allTextContents(), ['Docs', 'Package guide', 'Publishing guide', 'Package manager reference']);
+  assert.deepEqual(await page.locator('nav.prose-doc-menu [aria-current=page]').allTextContents(), ['Publishing guide']);
   assert.equal(await footer.getByRole('link', {name:'Publishing guide'}).getAttribute('href'), '/docs/publishing/');
 }
 
@@ -78,10 +81,15 @@ async function checkRetry(page, website, current) {
   await page.goto(website + '/');
   const retry = page.getByRole('button', {name:'Retry', exact:true});
   await retry.waitFor();
+  // Only the catalog's own browse links depend on the catalog; the signed-in "Your work" links stay usable.
+  assert.deepEqual(await page.locator('[data-catalog-browse] a').evaluateAll(nodes => nodes.map(node => [node.getAttribute('href'), node.getAttribute('aria-disabled')])),
+    [[null, 'true'], [null, 'true']]);
+  assert.deepEqual(await page.locator('.prose-your-work a').evaluateAll(nodes => nodes.map(node => node.getAttribute('href'))),
+    ['/packages/mine/', '/publishers/mine/', '/docs/publishing/']);
   current.reply = {status:200, body:'{"packages":[]}'};
   await clickAwaiting(retry, page, 'No packages published yet.');
   assert.equal(await retry.isVisible(), false);
-  assert.deepEqual(await page.locator('.prose-browse a').evaluateAll(nodes => nodes.map(node => node.getAttribute('href'))), ['/publishers/', '/tags/']);
+  assert.deepEqual(await page.locator('[data-catalog-browse] a').evaluateAll(nodes => nodes.map(node => node.getAttribute('href'))), ['/publishers/', '/tags/']);
 }
 
 // Without JavaScript the catalog pages explain why nothing loads instead of promising packages forever.
@@ -199,7 +207,7 @@ async function checkCase({page, website}, current, [visit, read, reply, expected
   const retryable = expected !== 'Page not found.';
   assert.equal(await page.getByRole('button', {name:'Retry', exact:true}).isVisible(), retryable, `${visit} ${JSON.stringify(reply)} retry`);
   if (visit === '/') {
-    const links = page.locator('.prose-browse a');
+    const links = page.locator('[data-catalog-browse] a');
     assert.deepEqual(await links.evaluateAll(nodes => nodes.map(node => [node.getAttribute('aria-disabled'), node.hasAttribute('href')])),
       [['true', false], ['true', false]], 'dead browse links are disabled');
   }

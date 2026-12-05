@@ -101,6 +101,8 @@ const checkHostedWorkflows = browser => withHostedPage(browser, async ({page, we
   // The enrolled passkey signs the exact grant; the page reloads listing it as active, with a Revoke control.
   await grantWith(page, {...valid, 'GitHub environment (optional)':'release'});
   await page.getByText('Nimblesite/osprey/.github/workflows/publish-packages.yml', {exact:true}).waitFor();
+  // The reloaded page says what happened, once: the confirmation is a status line, not a silent reload.
+  await page.locator('.console-flash[role=status]').getByText('Workflow granted. It can release this package from the named ref.', {exact:true}).waitFor();
   const signed = JSON.parse(state.posts.at(-1).body);
   assert.equal(state.posts.at(-1).path, grants);
   assert.deepEqual(signed.grant, {...JSON.parse(canonical), environment:'release'});
@@ -108,6 +110,8 @@ const checkHostedWorkflows = browser => withHostedPage(browser, async ({page, we
   assert.match(await row.innerText(), /refs\/heads\/main · environment release · active until 2027-12-04T09:00:00Z/);
   await row.getByRole('button', {name:'Revoke', exact:true}).click();
   await page.locator('.console-grant').filter({hasText:'revoked'}).waitFor();
+  await page.locator('.console-flash[role=status]').getByText('Workflow grant revoked.', {exact:true}).waitFor();
+  assert.equal(await page.locator('.console-flash').count(), 1, 'each confirmation replaces the last, shown once');
   assert.equal(state.posts.at(-1).path, `${grants}/${grantId}/revoke`);
   assert.equal(await page.locator('.console-grant').getByRole('button', {name:'Revoke'}).count(), 0, 'a revoked grant has no Revoke control');
   assert.deepEqual(failures, []);
