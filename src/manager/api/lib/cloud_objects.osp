@@ -14,20 +14,27 @@ module CloudObjects {
         else if reply.status == 412 { existing() }
         else { Error { message: failure } })
 
-    export fn create(bucket, job, digest, bytes, existing) = if byteLength(bucket) < 3 || byteLength(bucket) > 63
+    export fn createWithSuffix(bucket, job, digest, suffix, bytes, existing) = if byteLength(bucket) < 3 || byteLength(bucket) > 63
     || !Bytes::everyByte(bucket, fn(b) => Bytes::isLowerDigitIn(b, [Bytes::hyphen]))
     || (job != "" && !Bytes::canonicalUuid(job)) { Error { message: failure } }
     else { andThen(Digests::parse(digest), fn(pin) => andThen(LoginKms::credentials(), fn(token) =>
-                created(bucket, (if job == "" { "" } else { job + "%2F" }) + Digests::hexOf(pin) + ".json", bytes, token, existing))) }
+                created(bucket, (if job == "" { "" } else { job + "%2F" }) + Digests::hexOf(pin) + suffix, bytes, token, existing))) }
+
+    export fn create(bucket, job, digest, bytes, existing) = createWithSuffix(bucket, job, digest, ".json", bytes, existing)
 
     fn matches(path, bytes) = andThen(fileSize(path), fn(size) => if size != byteLength(bytes) { Error { message: failure } }
         else { andThen(readFile(path), fn(found) => if found == bytes { Success { value: path } } else { Error { message: failure } }) })
 
-    /// Each workload selects its bucket from deployment configuration. Its mount is used only to verify exact retries.
-    export fn mounted(root, job, digest, bytes) = {
+    fn mountedWithSuffix(root, job, digest, suffix, bytes) = {
         let bucket = perform Host::Process.run("printenv REGISTRY_OBJECT_BUCKET")
-        let path = root + "/" + (if job == "" { "" } else { job + "/" }) + Digests::hexOf(digest) + ".json"
+        let path = root + "/" + (if job == "" { "" } else { job + "/" }) + Digests::hexOf(digest) + suffix
         if bucket.status != 0 { Error { message: failure } }
-        else { create(trim(bucket.stdout), job, digest, bytes, fn() => matches(path, bytes)) }
+        else { createWithSuffix(trim(bucket.stdout), job, digest, suffix, bytes, fn() => matches(path, bytes)) }
     }
+
+    /// Each workload selects its bucket from deployment configuration. Its mount is used only to verify exact retries.
+    export fn mounted(root, job, digest, bytes) = mountedWithSuffix(root, job, digest, ".json", bytes)
+
+    /// Atomic per-digest documentation bundle insert into the published-only bucket (#104).
+    export fn mountedDocs(root, digest, bytes) = mountedWithSuffix(root, "", digest, ".docs.json", bytes)
 }

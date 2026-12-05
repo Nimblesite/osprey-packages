@@ -17,6 +17,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=build /out/osprey-registry-hosted /usr/local/bin/osprey-registry-hosted
 COPY --from=build /workspace/target/osprey-registry-scan /usr/local/bin/osprey-registry-scan
 COPY --from=build /workspace/target/osprey-registry-collect /usr/local/bin/osprey-registry-collect
+COPY --from=build /workspace/target/osprey/osprey /usr/local/bin/osprey
 COPY --from=build /workspace/scripts/packages/registry-pool.sh /usr/local/bin/registry-pool
 COPY --from=build /workspace/scripts/packages/registry-scan-once.sh /usr/local/bin/registry-scan-once
 COPY --from=build /workspace/src/manager/api/trust/sigstore /etc/osprey-registry/trust/sigstore

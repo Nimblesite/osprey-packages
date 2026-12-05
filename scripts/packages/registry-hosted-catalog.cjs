@@ -216,6 +216,27 @@ async function checkCase({page, website}, current, [visit, read, reply, expected
   assert.deepEqual(robots, expected === 'Page not found.' ? ['noindex'] : [], `${visit} ${JSON.stringify(reply)} robots`);
 }
 
+async function checkPackageDocsLink(page, website, current) {
+  const digest = 'sha256:' + 'a'.repeat(64);
+  current.reply = {
+    status: 200,
+    body: JSON.stringify({
+      packages: [{
+        key: '@demo/one',
+        summary: 'Demo package',
+        keywords: [],
+        warnings: [],
+        releases: [{ digest, epoch: 1, ordinal: 1, licenseExpression: 'MIT', notices: [], publisherId: '11111111-1111-4111-8111-111111111111', publisherName: 'Demo' }],
+      }],
+    }),
+  };
+  await page.goto(website + '/packages/@demo/one/');
+  const docsLink = page.locator('.prose-release a.prose-docs-link');
+  await docsLink.waitFor();
+  assert.equal((await docsLink.textContent()).trim(), 'API documentation');
+  assert.equal(await docsLink.getAttribute('href'), `https://content.example.test/v1/releases/${digest}/docs/api/index.html`);
+}
+
 const checkHostedCatalog = browser => withHostedPage(browser, async fixture => {
   const {page, website, api} = fixture;
   const current = {reply:null, requested:[]};
@@ -236,6 +257,7 @@ const checkHostedCatalog = browser => withHostedPage(browser, async fixture => {
   }
   await checkGuides(page, website);
   await checkRetry(page, website, current);
+  await checkPackageDocsLink(page, website, current);
   await checkWithoutScript(page, website);
   await checkMenu(page, website);
   await checkAccessibility(page, website);
