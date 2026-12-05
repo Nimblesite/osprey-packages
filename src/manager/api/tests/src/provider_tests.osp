@@ -58,7 +58,11 @@ module ProviderTests {
             { status: 200, body: account("invalid", link("invalid", "github")), expected: githubIdentity },
             { status: 200, body: githubPlus("email"), expected: githubIdentity },
             { status: 200, body: account(subject, link(subject, "email")), expected: githubIdentity },
-            { status: 401, body: "{}", expected: providerRejected },
+            { status: 401, body: "{}", expected: Supabase::sessionRejected },
+            { status: 403, body: "{\"error_code\":\"bad_jwt\"}", expected: Supabase::sessionRejected },
+            { status: 403, body: "{\"error_code\":\"session_not_found\"}", expected: Supabase::sessionRejected },
+            { status: 403, body: "{}", expected: providerRejected },
+            { status: 429, body: "{}", expected: providerRejected },
             { status: 200, body: account(subject, ""), expected: githubIdentity },
             { status: 200, body: "{\"id\":\"x\",\"user_metadata\":{\"provider_id\":\"123\"}}", expected: githubIdentity },
             { status: 200, body: githubPlus("github"), expected: githubIdentity },
@@ -145,7 +149,9 @@ module ProviderTests {
 
     fn standardJwtDenials(tampered, outsideKey, oldAlgorithm) = [
         { now: fixtureTime, token: tampered, expected: "*" },
-        { now: fixtureTime + 551, token: es256Token, expected: "auth.jwt-expired" },
+        { now: fixtureTime + 515, token: es256Token, expected: Jwt::expired },
+        { now: fixtureTime + 520, token: es256Token, expected: Jwt::expired },
+        { now: fixtureTime + 551, token: es256Token, expected: Jwt::expired },
         { now: fixtureTime + 551, token: tampered, expected: badSignature },
         { now: fixtureTime - 111, token: es256Token, expected: "*" },
         { now: fixtureTime, token: wrongAudience, expected: "*" },
@@ -171,7 +177,7 @@ module ProviderTests {
             request method base path headers body => if base != config.supabaseOrigin { Error { message: unexpected } }
             else if method == "POST" && path == "/auth/v1/token?grant_type=refresh_token" && body == "{\"refresh_token\":\"fixture-old-refresh\"}"
             && contains(headers, "apikey: sb_publishable_fixture") {
-                Success { value: Supabase::Reply { status: status, body: "{\"access_token\":\"fixture-token\",\"refresh_token\":\"fixture-next-refresh\",\"expires_in\":600}" } }
+                refreshedReply(status)
             } else if userLookup(method, path, headers, fixtureToken) {
                 accountReply()
             } else { Error { message: unexpected } }
@@ -205,16 +211,21 @@ module ProviderTests {
     fn storedSession(access, refresh, github) = Supabase::Session { accessToken: access, refreshToken: refresh, expiresIn: 600,
         identity: Supabase::Identity { authSubject: subject, githubId: github, githubLogin: "octocat" } }
 
+    /// Supabase's rotated session answering a refresh with `status`.
+    fn refreshedReply(status) = Success { value: Supabase::Reply { status: status, body: "{\"access_token\":\"fixture-token\",\"refresh_token\":\"fixture-next-refresh\",\"expires_in\":600}" } }
+
     /// Login settings around `oauth` with no keys and no forge app.
     fn settingsOf(oauth) = HostedLogin::Settings { oauth: oauth, key: "", sessionKey: "", forge: ForgeGithub::App { id: "", key: "", slug: "" } }
 
-    fn checkedSession(oauth, access, github, keys) = {
+    fn checkedSession(oauth, access, github, keys, userStatus) = {
         let cfg = settingsOf(oauth)
         let stored = storedSession(access, "fixture-refresh", github)
         handle Supabase::Provider {
             request method base path headers payload => if base != oauth.supabaseOrigin || payload != "" || method != "GET" { Error { message: unexpected } }
             else if path == jwksPath && headers == "" { Success { value: Supabase::Reply { status: 200, body: keys } } }
-            else if userLookup(method, path, headers, es256Token) { accountReply() }
+            else if userLookup(method, path, headers, es256Token) {
+                if userStatus == 200 { accountReply() } else { Success { value: Supabase::Reply { status: userStatus, body: "{\"error_code\":\"bad_jwt\"}" } } }
+            }
             else { Error { message: unexpected } }
         }
         Fixture::clock(fixtureTime, 0)(fn() => HostedLogin::validCredentials(cfg, "digest", "envelope", stored))
@@ -222,13 +233,15 @@ module ProviderTests {
 
     fn revalidation(oauth) = {
         let keys = "{\"keys\":[${es256Key}]}"
-        let ok = checkedSession(oauth, es256Token, "123456", keys)
+        let ok = checkedSession(oauth, es256Token, "123456", keys, 200)
         checkAll("stored browser credentials require the current provider identity and signing key", [
                 match ok { Success { value } => value.githubId == "123456" && value.authSubject == subject
                     Error => false },
-                code(checkedSession(oauth, es256Token, "other", keys)) == HostedLogin::sessionRequired,
-                code(checkedSession(oauth, "malformed", "123456", keys)) == HostedLogin::sessionRequired,
-                code(checkedSession(oauth, es256Token, "123456", "{}")) == HostedLogin::sessionUnavailable
+                code(checkedSession(oauth, es256Token, "other", keys, 200)) == HostedLogin::sessionRequired,
+                code(checkedSession(oauth, "malformed", "123456", keys, 200)) == HostedLogin::sessionRequired,
+                code(checkedSession(oauth, es256Token, "123456", keys, 403)) == HostedLogin::sessionRequired,
+                code(checkedSession(oauth, es256Token, "123456", keys, 503)) == providerRejected,
+                code(checkedSession(oauth, es256Token, "123456", "{}" , 200)) == HostedLogin::sessionUnavailable
         ])
     }
 
@@ -263,7 +276,7 @@ module ProviderTests {
         else if method == "GET" && path == jwksPath && headers == "" { Success { value: Supabase::Reply { status: 200, body: "{\"keys\":[${es256Key}]}" } } }
         else if userLookup(method, path, headers, es256Token) { accountReply() }
         else if method == "POST" && path == "/auth/v1/token?grant_type=refresh_token" && payload == "{\"refresh_token\":\"fixture-old-refresh\"}" {
-            Success { value: Supabase::Reply { status: status, body: "{\"access_token\":\"fixture-token\",\"refresh_token\":\"fixture-next-refresh\",\"expires_in\":600}" } }
+            refreshedReply(status)
         } else { Error { message: unexpected } }
     }
 
@@ -285,7 +298,9 @@ module ProviderTests {
                     Success { value } => value.githubId == "123456"
                     Error => false
                 },
-                code(rotated(oauth, expired, claim, 400)) == HostedLogin::sessionRequired,
+                code(rotated(oauth, fixtureTime + 514, claim, 400)) == "",
+                foldList([fixtureTime + 515, fixtureTime + 520, expired], true, fn(ok, at) =>
+                    ok && code(rotated(oauth, at, claim, 400)) == HostedLogin::sessionRequired),
                 code(rotated(oauth, expired, claim, 503)) == providerRejected,
                 code(rotated(oauth, expired, "", 400)) == HostedLogin::sessionUnavailable,
                 code(rotated(oauth, expired, "not-a-uuid", 400)) == HostedLogin::sessionUnavailable,

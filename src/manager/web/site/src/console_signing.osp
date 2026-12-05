@@ -14,7 +14,6 @@ module ConsoleSigning {
     let releases = "/v1/releases/"
 
     fn esc(text) = Html::escape(text)
-    fn invalid(message) = "invalid\n${message}"
     fn post(path, body) = "POST\n${path}\n${body}"
 
     /// The one-tap control that starts signing `intent`, or enrols a passkey first when `enrol`.
@@ -37,7 +36,27 @@ module ConsoleSigning {
     }
 
     /// The control that adds a passkey for signing in to the registry [PACKAGE-HOSTED-AUTH].
-    export fn signInControl() = ConsolePages::form("passkey", "<p class=\"console-error\" data-console-error role=\"status\"></p>", "Add a passkey for sign-in")
+    fn addControl(button) = ConsolePages::form("passkey", "<p class=\"console-error\" data-console-error role=\"status\"></p>", button)
+    export fn signInControl() = addControl("Add a passkey for sign-in")
+
+    /// `GET` of the person's own sign-in passkeys.
+    export let listRequest = "GET\n${enrollment}list\n"
+
+    fn enrolledPasskey(row) = {
+        let name = ConsoleData::text(row, "name")
+        "<li>${Html::escape(if name == "" { "Unnamed passkey" } else { name })}, added ${Html::escape(take(ConsoleData::text(row, "createdAt"), 10))}</li>"
+    }
+
+    /// No passkey yet: adding one is the call to action. Enrolled: the section names them, and another device is secondary [PACKAGE-HOSTED-AUTH] (#71).
+    export fn signInPasskeys(doc) = {
+        let rows = ConsoleData::items(doc, "passkeys")
+        if isEmpty(rows) { "<p>Sign in next time with a passkey on this device instead of GitHub.</p>" + signInControl() }
+        else { "<p>You sign in with ${if length(rows) == 1 { "this passkey" } else { "these passkeys" }}:</p><ul>${join(mapList(rows, enrolledPasskey), "")}</ul>" +
+            "<details><summary>Add a passkey on another device</summary>${addControl("Add this device")}</details>" }
+    }
+
+    /// Supabase could not be read: say so, and still offer to add one.
+    export fn unreadPasskeys() = "<p>Your sign-in passkeys could not be read just now.</p>" + signInControl()
 
     /// `METHOD\npath\nbody` for one signing action on the intent in field 0, or why it cannot be sent.
     /// Adding a sign-in passkey names no intent: it is the person's own.
@@ -45,15 +64,15 @@ module ConsoleSigning {
         let intent = ConsoleData::field(fields, 0)
         if action == "passkey" { post(enrollment + "options", "{}") }
         else if action == saved && credential(fields) != "" { post(enrollment + "verify", credential(fields)) }
-        else if action != saved && !ConsoleData::uuid(intent) { invalid("Request the release again; its intent is missing.") }
+        else if action != saved && !ConsoleData::uuid(intent) { ConsoleMessage::invalid("Request the release again; its intent is missing.") }
         else if action == "sign" { post(releases + intent + "/challenges", "{}") }
         else if action == "enrol" { post("/v1/auth/webauthn/enrollment-challenges", "{}") }
-        else if credential(fields) == "" { invalid("Your passkey returned no credential. Try again.") }
+        else if credential(fields) == "" { ConsoleMessage::invalid("Your passkey returned no credential. Try again.") }
         else if action == "authorize" { post(releases + intent + "/authorizations", credential(fields)) }
         else { post("/v1/auth/webauthn/enrollments", credential(fields)) }
     }
 
-    fn ceremony(kind, doc, next, intent) = match Canonical::serialize(JsonRead::field(doc, "publicKey")) {
+    export fn ceremony(kind, doc, next, intent) = match Canonical::serialize(JsonRead::field(doc, "publicKey")) {
         Success { value } => "webauthn\n${kind}\n${value}\n${next}\n${intent}\nThe passkey step was cancelled or failed. Try again."
         Error => "error\n${ConsoleData::unavailable}"
     }

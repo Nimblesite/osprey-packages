@@ -17,9 +17,11 @@ theorem repositoryDigit : ∀ b : Fin 256,
     result ReleaseIR.«__osp_8x7265676973747279_5x4279746573_7x69734469676974(i64)» b =
       bit (48 ≤ b.val && b.val ≤ 57) := by decide +kernel
 
+def commitHexPolicy (b : Fin 256) : Bool := (48 ≤ b.val && b.val ≤ 57) || (97 ≤ b.val && b.val ≤ 102)
+
 theorem commitHex : ∀ b : Fin 256,
     result ReleaseIR.«__osp_8x7265676973747279_5x4279746573_13x6c6f7765724865784469676974(i64)» b =
-      bit ((48 ≤ b.val && b.val ≤ 57) || (97 ≤ b.val && b.val ≤ 102)) := by decide +kernel
+      bit (commitHexPolicy b) := by decide +kernel
 
 def lower (b : Fin 256) := 97 ≤ b.val && b.val ≤ 122
 def upper (b : Fin 256) := 65 ≤ b.val && b.val ≤ 90
@@ -65,9 +67,11 @@ theorem headerValue : ∀ b : Fin 256,
     result ReleaseIR.«__osp_12x72656769737472795f617069_13x486f7374656448656164657273_7x76697369626c65(i64)» b =
       bit (32 ≤ b.val && b.val ≤ 126) := by decide +kernel
 
+def uriBytePolicy (b : Fin 256) : Bool := 33 ≤ b.val && b.val ≤ 126 && b.val != 92
+
 theorem uriByte : ∀ b : Fin 256,
     result ReleaseIR.«__osp_12x72656769737472795f617069_13x486f7374656452657175657374_7x75726942797465(i64)» b =
-      bit (33 ≤ b.val && b.val ≤ 126 && b.val != 92) := by decide +kernel
+      bit (uriBytePolicy b) := by decide +kernel
 
 /- One graphic-byte policy: cookie values, sealed KMS tokens and the edge secret. -/
 theorem graphicByte : ∀ b : Fin 256,
@@ -90,5 +94,15 @@ theorem plainJsonAscii : ∀ b : Fin 256,
 theorem packageNameByte : ∀ b : Fin 256,
     result ReleaseIR.«__osp_8x7265676973747279_5x4e616d6573_6x627974654f6b(i64)» b =
       bit (lower b || decimal b || b.val == 45) := by decide +kernel
+
+/- Checked against the mutated IR. The kernel must demonstrate the wrong result on a concrete byte. -/
+
+theorem commitHexMutation :
+    result ReleaseIR.«__osp_8x7265676973747279_5x4279746573_13x6c6f7765724865784469676974(i64)» 103 = bit true ∧
+      commitHexPolicy 103 = false := by decide +kernel
+
+theorem uriByteMutation :
+    result ReleaseIR.«__osp_12x72656769737472795f617069_13x486f7374656452657175657374_7x75726942797465(i64)» 92 = bit true ∧
+      uriBytePolicy 92 = false := by decide +kernel
 
 end ReleaseBytes

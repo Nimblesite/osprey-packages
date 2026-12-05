@@ -5,10 +5,12 @@
 // Run from the repository root:
 //   node --test scripts/ci/ci-registry-contract-tests.mjs
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { test } from 'node:test'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
+import { tmpdir } from 'node:os'
 
 const workflow = '.github/workflows/ci.yml'
 const recipes = 'Makefile'
@@ -32,11 +34,11 @@ function assertRealUv(registry) {
     /version: "0\.11\.3"/, /python-version: "3\.12"/, /uv python install 3\.12/, /run: chmod \+x target\/osprey\/osprey target\/osprey-pkg/]) assert.match(registry, requirement)
   const available = registry.indexOf('uv --version')
   assert.ok(available >= 0, 'real uv must be available')
-  assert.ok(available < registry.indexOf('make _test_${{ matrix.group }}'), 'uv must be installed before package tests')
+  assert.ok(available < registry.indexOf('make -o target/osprey-pkg _test_${{ matrix.group }}'), 'uv must be installed before package tests')
   assert.ok(makeRecipe('ci').includes('$(MAKE) _test_registry REGISTRY_COVERAGE=target/coverage'))
 }
 
-const cliSuites = ['core/fixture-check', 'cli/tests', 'core/tests', 'cli/e2e']
+const cliSuites = ['core/fixture-check', 'cli/tests', 'cli/e2e', 'core/tests']
 const apiSuites = ['api/tests']
 const wasmSuites = ['web', 'web/editor/tests']
 const registrySuites = [...cliSuites, ...apiSuites, ...wasmSuites]
@@ -85,13 +87,14 @@ function registryEnv({ root, receipt }, overrides) {
 }
 
 function runRegistryMake(fixture, overrides) {
-  const result = spawnSync('make', ['-s', '-f', recipes, '_test_registry',
+  // This fixture exercises suite invocation with a stub compiler. The real build stages verified registry inputs.
+  const result = spawnSync('make', ['-s', '-f', recipes, '-o', '_registry-core-inputs', '-o', '_registry-editor-inputs', '_test_registry',
     `BIN=${relative(process.cwd(), fixture.compiler)}`], { encoding: 'utf8', env: registryEnv(fixture, overrides) })
   return { result, invocations: registryCalls(fixture.receipt), native: registryCalls(fixture.receipt + '.native') }
 }
 
 // The three suite groups phase 2 runs in parallel; _test_registry runs them in this order.
-const suiteGroups = ['_test_cli', '_test_api', '_test_web']
+const suiteGroups = ['_test_cli', '_test_core', '_test_api', '_test_web']
 const suiteCommands = () => suiteGroups.flatMap(makeRecipe)
 
 function registryCalls(path) {
@@ -116,14 +119,30 @@ function withRegistryFixture(body) {
 {
   test('hosted registry browser and database tests gate CI on prebuilt inputs', () => {
     const build = job('build')
+    const site = job('build-site')
+    const editor = job('build-editor')
+    const policy = job('test-policy')
     const hosted = job('test-hosted')
-    assert.match(build, /_registry-website-fixture _registry-migration-tool/)
-    assert.match(build, /target\/registry-site-build\/hosted-fixture\//)
-    assert.match(hosted, /needs: \[build\]\n/, "tests start on the build; the final CI gate still requires analysis")
+    assert.match(build, /make target\/osprey-pkg target\/osprey-registry _registry-migration-tool/)
+    assert.doesNotMatch(build, /setup-wasm|_registry-website-fixture|package-workspace\.wasm/)
+    assert.match(site, /make _registry-website-fixture/)
+    assert.match(site, /target\/registry-site-build\/hosted-fixture\//)
+    assert.doesNotMatch(site, /needs:|package-workspace\.wasm/)
+    assert.match(editor, /needs: \[build\]/)
+    assert.match(editor, /make -o target\/osprey-pkg target\/package-workspace\.wasm/)
+    assert.match(policy, /needs: \[build\]/)
+    assert.match(policy, /make _registry-policy-verify/)
+    assert.doesNotMatch(policy, /website-fixture|playwright|setup-wasm/)
+    assert.match(hosted, /needs: \[build, build-site\]\n/)
+    assert.match(hosted, /name: website-fixture\s+path: target\/registry-site-build\/hosted-fixture/)
     const restoreBinaries = hosted.indexOf('chmod u+x target/osprey-pkg target/registry-tools/*/bin/DataProviderMigrate')
     assert.ok(restoreBinaries >= 0 && restoreBinaries < hosted.indexOf('make _registry-integration-verify'))
-    assert.doesNotMatch(hosted, /registry-website-fixture|_registry-migration-tool/)
-    assert.match(job('ci'), /needs: \[analysis, build, test, proofs, test-hosted, coverage\]/)
+    assert.doesNotMatch(hosted, /make _registry-(?:website-fixture|migration-tool|policy-verify)/)
+    assert.match(makeRecipe('_registry-integration-verify').join('\n'), /REGISTRY_BROWSER_CHECK=1 \$\(MAKE\) _registry-live-db-verify/)
+    assert.match(job('ci'), /needs: \[analysis, build, build-site, build-editor, test, test-web, test-policy, proofs, test-hosted, coverage\]/)
+    for (const required of ['build-site', 'build-editor', 'test-web', 'test-policy']) {
+      assert.ok(job('ci').includes(`needs.${required}.result`), `${required} blocks promotion on failure`)
+    }
     assert.match(job('ci'), /if: always\(\)/)
   })
 
@@ -146,6 +165,13 @@ function withRegistryFixture(body) {
     assert.doesNotMatch(proofs, /needs:/)
     assert.ok(proofs.includes('make _release-proofs'))
     assert.match(job('ci'), /needs\.proofs\.result/)
+    const proofRunner = readFileSync('scripts/packages/prove-release-bytes.sh', 'utf8')
+    const proofSource = readFileSync('scripts/packages/proofs/ReleaseBytes.lean', 'utf8')
+    assert.match(proofRunner, /^mutations=\(commitHexMutation uriByteMutation\)$/m)
+    assert.match(proofRunner, /for theorem in "\$\{mutations\[@\]\}"; do echo "mutant \$theorem"; done/)
+    assert.match(proofRunner, /for theorem in "\$\{mutations\[@\]\}"; do\s+checkProof mutant "\$theorem"/)
+    assert.match(proofSource, /theorem commitHexMutation :[^]*?bit true[^]*?commitHexPolicy 103 = false := by decide \+kernel/)
+    assert.match(proofSource, /theorem uriByteMutation :[^]*?bit true[^]*?uriBytePolicy 92 = false := by decide \+kernel/)
     assert.doesNotMatch(readFileSync(workflow, 'utf8'), /make _hunt|klee/i, 'CI runs no hunt')
     assert.match(readFileSync(recipes, 'utf8'), /^HUNT_PROGRAMS = cli:\$\(CLI_MEMORY\) api:\$\(API_MEMORY\) api\/hosted:\$\(API_MEMORY\) api\/scan:\$\(API_MEMORY\) api\/collect:\$\(API_MEMORY\)$/m)
     assert.ok(makeRecipe('_hunt').some((line) => line.includes('$(OSPREY) hunt src/manager/$$p --memory=$$memory')))
@@ -169,11 +195,17 @@ function withRegistryFixture(body) {
     const registry = job('test')
     assert.ok(registry.includes('REGISTRY_COVERAGE=target/coverage'))
     assert.match(registry, /name: coverage-\$\{\{ matrix\.group \}\}/)
-    assert.match(registry, /group: \[cli, api, web\]/)
+    assert.match(registry, /group: \[cli, core, api\]/)
+    assert.match(job('test-web'), /needs: \[build, build-editor\]/)
+    assert.match(job('test-web'), /make -o target\/osprey-pkg _test_web REGISTRY_COVERAGE=target\/coverage/)
+    assert.match(job('test-web'), /name: coverage-web/)
     assert.deepEqual(makeRecipe('_test_registry'), [], '_test_registry only orders the groups')
-    assert.match(readFileSync(recipes, 'utf8'), /^_test_registry: _test_cli _test_api _test_web$/m)
+    const makefile = readFileSync(recipes, 'utf8')
+    assert.match(makefile, /^_test_registry: _test_cli _test_core _test_api _test_web$/m)
+    assert.match(makefile, /^_test_cli:$/m, 'CLI tests can start without approved dependency pins')
+    assert.match(makefile, /^_test_core: _registry-core-inputs$/m, 'Core still requires approved packages')
     const coverage = job('coverage')
-    assert.match(coverage, /needs: \[test, test-hosted\]/)
+    assert.match(coverage, /needs: \[test, test-web, test-hosted\]/)
     assert.match(coverage, /node scripts\/coverage\.mjs \. target\/coverage\/\*\.json/)
     assert.doesNotMatch(coverage, /osprey test|make /, 'phase 3 runs no test')
     for (const group of suiteGroups) {
@@ -204,7 +236,7 @@ function withRegistryFixture(body) {
     const registry = job('test')
     assert.match(registry, /needs: \[build\]\n/, "tests start on the build; the final CI gate still requires analysis")
     assert.ok(registry.includes('name: "Tests: ${{ matrix.group }}"'))
-    assert.ok(registry.includes('make _test_${{ matrix.group }} REGISTRY_COVERAGE=target/coverage'))
+    assert.ok(registry.includes('make -o target/osprey-pkg _test_${{ matrix.group }} REGISTRY_COVERAGE=target/coverage'))
     assertRealUv(registry)
     const commands = suiteCommands()
     assert.ok(makeRecipe('_test_cli').includes('$(MAKE) _package-hashing'), 'allocation-free hashing runs with the client group')
@@ -253,4 +285,156 @@ test('deploy verifies the live catalog after Cloud Run rolls [PACKAGE-HOSTED-REL
     assert.notEqual(check(body), 0, body)
   }
   assert.notEqual(check('{"packages":[]}', 22), 0, 'HTTP failure must fail the step even with a valid body')
+})
+
+test('host archives exclude registry package files before unpacking or packaging [PACKAGE-RELEASED-OSPREY]', () => {
+  const installer = readFileSync('scripts/osprey-toolchain.sh', 'utf8')
+  const verified = installer.indexOf('sha256_check "$sha" "$scratch/$name.tar.gz"')
+  const listed = installer.indexOf('tar -tzf "$scratch/$name.tar.gz" | verify_host_paths')
+  assert.ok(verified >= 0 && verified < listed && listed < installer.indexOf('tar -xzf'), 'verify the digest and inspect member names before unpacking')
+  assert.match(installer, /find \. -print \| verify_host_paths/)
+
+  const release = readFileSync('.github/workflows/release.yml', 'utf8')
+  const archive = release.match(/    - name: Archive\n[\s\S]*?(?=\n      - uses:)/)?.[0] ?? ''
+  const checked = archive.indexOf('find "dist/$name" -print | bash scripts/osprey-toolchain.sh --verify-host-paths')
+  assert.ok(checked > archive.indexOf('cp LICENSE') && checked < archive.indexOf('7z a') && checked < archive.indexOf('tar -czf'),
+    'verify the complete client staging directory before creating ZIP or tar assets')
+})
+
+test('the release action installs only the signed archive from the requested tag [PACKAGE-HOSTED-PUBLISH-CI]', () => {
+  const action = readFileSync('.github/actions/release/action.yml', 'utf8')
+  const install = action.match(/    - name: Download and verify osprey-pkg\n[\s\S]*?      run: \|\n([\s\S]*?)\n    - name: Request and sign release intent/)?.[1]
+  assert.ok(install)
+  const root = mkdtempSync(join(tmpdir(), 'osprey-release-install-'))
+  const tag = 'v0.3.0'
+  const packageDir = `osprey-pkg-${tag}-linux-x64`
+  const asset = `${packageDir}.tar.gz`
+  const releaseUrl = `https://github.com/Nimblesite/osprey-packages/releases/download/${tag}`
+  const names = [asset, 'SHA256SUMS', 'SHA256SUMS.sigstore.json']
+  try {
+    mkdirSync(join(root, packageDir))
+    writeFileSync(join(root, packageDir, 'osprey-pkg'), '#!/bin/bash\nprintf "verified binary\u005cn"\n')
+    assert.equal(spawnSync('tar', ['-czf', asset, packageDir], { cwd: root }).status, 0)
+    const digest = createHash('sha256').update(readFileSync(join(root, asset))).digest('hex')
+    const checksum = `${digest}  ${asset}\n`
+    writeFileSync(join(root, 'SHA256SUMS.sigstore.json'), '{}')
+    const bin = join(root, 'bin')
+    mkdirSync(bin)
+    writeFileSync(join(bin, 'uname'), '#!/bin/bash\ncase "$1" in -s) echo Linux;; -m) echo x86_64;; esac\n', { mode: 0o700 })
+    writeFileSync(join(bin, 'curl'), `#!/bin/bash
+printf '%s\\n' "$*" >> "$FIXTURE_DOWNLOADS"
+for arg in "$@"; do
+  case "$arg" in https://*) file="\${arg##*/}";; esac
+done
+[[ "$file" != "$FIXTURE_UNAVAILABLE" ]] && cp "$FIXTURE_ROOT/$file" "\${!#}"
+`, { mode: 0o700 })
+    writeFileSync(join(bin, 'cosign'), '#!/bin/bash\nprintf "%s\\n" "$@" > "$FIXTURE_VERIFICATION"\nexit "$FIXTURE_SIGNER"\n', { mode: 0o700 })
+
+    function run(name, { sums = checksum, signer = 0, unavailable = '', version = tag } = {}) {
+      const work = join(root, name)
+      mkdirSync(work)
+      for (const file of ['environment', 'downloads', 'verification']) writeFileSync(join(work, file), '')
+      writeFileSync(join(root, 'SHA256SUMS'), sums)
+      const result = spawnSync('bash', ['-c', install], { encoding: 'utf8', env: {
+        ...process.env, PATH: `${bin}:${process.env.PATH}`, RUNNER_TEMP: work, PKG_VERSION: version,
+        GITHUB_ENV: join(work, 'environment'), FIXTURE_ROOT: root, FIXTURE_SIGNER: String(signer),
+        FIXTURE_UNAVAILABLE: unavailable, FIXTURE_DOWNLOADS: join(work, 'downloads'), FIXTURE_VERIFICATION: join(work, 'verification')
+      } })
+      assert.ifError(result.error)
+      const read = file => readFileSync(join(work, file), 'utf8').trim()
+      return { result, environment: read('environment'), downloads: read('downloads'), verification: read('verification'),
+        staged: readdirSync(work).filter(file => file.startsWith('osprey-release.')) }
+    }
+
+    const valid = run('valid')
+    assert.equal(valid.result.status, 0, valid.result.stderr)
+    assert.equal(valid.staged.length, 1)
+    const binary = valid.environment.match(/^OSPREY_PKG_BIN=(.+)$/m)?.[1]
+    assert.equal(spawnSync(binary, { encoding: 'utf8' }).stdout.trim(), 'verified binary')
+    assert.match(valid.verification, /--certificate-oidc-issuer\nhttps:\/\/token\.actions\.githubusercontent\.com/)
+    assert.ok(valid.verification.includes(`https://github.com/Nimblesite/osprey-packages/.github/workflows/release.yml@refs/tags/${tag}\n`))
+    const downloads = valid.downloads.split('\n')
+    assert.equal(downloads.length, names.length)
+    for (const [index, name] of names.entries()) {
+      assert.ok(downloads[index].includes(`${releaseUrl}/${name}`), downloads[index])
+      assert.match(downloads[index], /^-q .*--proto =https --proto-redir =https /)
+      assert.match(downloads[index], /--retry 3 .*--retry-max-time 45 .*--max-time 30 /)
+    }
+    for (const [name, options] of [
+      ['missing-asset', { unavailable: asset }], ['refused-signature', { signer: 1 }],
+      ['different-hash', { sums: `${'0'.repeat(64)}  ${asset}\n` }],
+      ['ambiguous-hash', { sums: checksum + checksum }], ['invalid-tag', { version: 'main' }]
+    ]) {
+      const failed = run(name, options)
+      assert.notEqual(failed.result.status, 0, name)
+      assert.equal(failed.environment, '', name)
+      assert.deepEqual(failed.staged, [], name)
+      if (name === 'invalid-tag') assert.equal(failed.downloads, '', name)
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('the release action emits links only for a successful, unambiguous intent [PACKAGE-HOSTED-PUBLISH-CI]', () => {
+  const action = readFileSync('.github/actions/release/action.yml', 'utf8')
+  const publish = action.match(/    - name: Request and sign release intent\n[\s\S]*?      run: \|\n([\s\S]*)/)?.[1]
+  assert.ok(publish, 'run the checked-in publish step')
+  const root = mkdtempSync(join(tmpdir(), 'osprey-release-action-'))
+  const intent = '55555555-5555-4555-8555-555555555555'
+  const lines = `release authorized @osprey/native e2.r8\nintent: ${intent}\nstatus: 0`
+  const portal = 'https://packages.ospreylang.dev/packages/@osprey/native/release/'
+  const origin = 'https://packages-api.ospreylang.dev'
+  function run({ out = lines, code = 0, breaking = 'false', registry = origin } = {}) {
+    const directory = mkdtempSync(join(root, 'client-'))
+    const client = join(directory, 'osprey-pkg')
+    const output = join(directory, '..', 'output')
+    const summary = join(directory, '..', 'summary')
+    const args = join(directory, '..', 'args')
+    for (const path of [output, summary, args]) writeFileSync(path, '')
+    writeFileSync(client, '#!/bin/bash\nprintf "%s\\n" "$@" > "$FIXTURE_ARGS"\nprintf "%s\\n" "$FIXTURE_STDOUT"\nexit "$FIXTURE_EXIT"\n', { mode: 0o700 })
+    const result = spawnSync('bash', ['-c', publish], {
+      encoding: 'utf8',
+      env: { ...process.env, OSPREY_PKG_DIR: directory, OSPREY_PKG_BIN: client,
+        REGISTRY_ORIGIN: registry, PROJECT_DIR: 'source directory', BREAKING_FLAG: breaking,
+        GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: summary, FIXTURE_ARGS: args,
+        FIXTURE_STDOUT: out, FIXTURE_EXIT: String(code) }
+    })
+    assert.ifError(result.error)
+    assert.ok(!existsSync(directory), 'the staged client is removed')
+    return { status: result.status, outputs: readFileSync(output, 'utf8'),
+      summary: readFileSync(summary, 'utf8'), args: readFileSync(args, 'utf8').trimEnd().split('\n') }
+  }
+  try {
+    const firstParty = run({ breaking: 'true' })
+    assert.equal(firstParty.status, 0)
+    assert.deepEqual(firstParty.args, ['publish', '--ci', '--registry', origin, '--project', 'source directory', '--breaking'])
+    assert.equal(firstParty.outputs, `intent=${intent}\nreceipt=${portal}?release=${intent}\ncosign=${portal}?intent=${intent}\n`)
+    assert.ok(firstParty.summary.includes(`[Sign it with your passkey](${portal}?intent=${intent})`))
+
+    const community = run({ out: lines.replace('@osprey/native', '@demo/one') })
+    assert.equal(community.status, 0)
+    assert.match(community.outputs, /receipt=https:\/\/packages\.ospreylang\.dev\/packages\/@demo\/one\//)
+    assert.doesNotMatch(community.outputs + community.summary, /cosign/i)
+    const custom = run({ registry: 'https://registry.example.test' })
+    assert.equal(custom.status, 0)
+    assert.equal(custom.outputs, `intent=${intent}\n`)
+    assert.equal(custom.summary, '')
+
+    for (const [reason, fixture] of [
+      ['nonzero client exit with a success footer', { code: 1 }],
+      ['failure footer with a zero client exit', { out: lines.replace('status: 0', 'status: 1') }],
+      ['missing footer', { out: lines.split('\n').slice(0, 2).join('\n') }],
+      ['duplicate intent', { out: `intent: ${intent}\n${lines}` }],
+      ['malformed intent', { out: lines.replace(intent, 'bad-uuid') }],
+      ['invalid breaking flag', { breaking: 'yes' }]
+    ]) {
+      const failed = run(fixture)
+      assert.notEqual(failed.status, 0, reason)
+      assert.equal(failed.outputs, '', reason)
+      assert.equal(failed.summary, '', reason)
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
 })

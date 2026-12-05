@@ -37,6 +37,31 @@ DO $$ BEGIN
   END;
 END $$;
 INSERT INTO publisher_credentials VALUES (md5('alice-key')::uuid,md5('alice')::uuid,'YWxpY2Uta2V5LWZpeHR1cmU','MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE'||repeat('A',86),now(),NULL);
+-- [PACKAGE-HOSTED-PUBLISH-CI] Existing workflow grants require a live scope check too.
+SAVEPOINT workflow_scope;
+DO $$
+DECLARE org uuid; pkg uuid; wf uuid; handle text;
+BEGIN
+  FOREACH handle IN ARRAY ARRAY['osprey','other-team'] LOOP
+    org := registry.found_organization(md5('alice')::uuid,handle,handle);
+    pkg := registry.found_package(md5('alice')::uuid,org,'library');
+    wf := gen_random_uuid();
+    INSERT INTO registry.principals VALUES (wf,'workflow','active',1,now());
+    INSERT INTO registry.package_repositories(package_id,repository_id,branch,subdirectory,bound_by,bound_at)
+      VALUES(pkg,42,'main','library',md5('alice')::uuid,now());
+    INSERT INTO registry.workflow_publishers VALUES(gen_random_uuid(),pkg,wf,'workflow',42,'example/library',
+      '.github/workflows/release.yml','refs/heads/main',NULL,md5('alice')::uuid,md5('alice-key')::uuid,
+      repeat('A',50),repeat('A',20),repeat('A',8),now(),now()+interval '1 day',NULL);
+    -- @osprey workflow intents are held for a cosignature instead [PACKAGE-HOSTED-PUBLISH-CI-COSIGN] (cosign.sql).
+    IF NOT registry.can_submit_version(wf,pkg) OR NOT registry.can_submit_version(md5('alice')::uuid,pkg) THEN
+      RAISE EXCEPTION 'incorrect workflow or human publication authority for %',handle;
+    END IF;
+  END LOOP;
+END $$;
+ROLLBACK TO workflow_scope;
+\ir workflow_versions.sql
+INSERT INTO package_repositories(package_id,repository_id,branch,subdirectory,bound_by,bound_at)
+VALUES(md5('pkg')::uuid,42,'main','',md5('alice')::uuid,now()-interval '1 day');
 INSERT INTO release_intents(id,package_id,publisher_id,repository_id,commit_sha,epoch,ordinal,requested_at,authorized_at,credential_id,authenticator_data,client_data_json,signature) SELECT md5(n::text)::uuid,md5('pkg')::uuid,md5('alice')::uuid,42,repeat('a',40),1,n,now(),now(),md5('alice-key')::uuid,repeat('A',50),repeat('A',20),repeat('A',8) FROM generate_series(1,3) n;
 SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
 SELECT pg_temp.require_denied('SELECT registry.submit_frozen_version(md5(''1'')::uuid,md5(''pkg'')::uuid,1,1,''sha256:''||repeat(''1'',64),md5(''alice'')::uuid,''MIT'',''Test package'',''[]'',''[]'')');
@@ -45,6 +70,14 @@ INSERT INTO package_permissions VALUES (md5('grant')::uuid,md5('org')::uuid,md5(
 'publish-release','active',md5('member')::uuid,1,1,now(),NULL);
 SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
 SELECT pg_temp.require_denied('SELECT registry.submit_frozen_version(md5(''1'')::uuid,md5(''pkg'')::uuid,2,1,''sha256:''||repeat(''1'',64),md5(''alice'')::uuid,''MIT'',''Test package'',''[]'',''[]'')');
+SELECT pg_temp.require_denied('SELECT registry.submit_frozen_version(md5(''1'')::uuid,md5(''pkg'')::uuid,1,1,''sha256:''||repeat(''1'',64),md5(''alice'')::uuid,''MIT'',''Test package'',''[]'',''[]'')');
+SELECT registry.remember_publication_source(md5(n::text)::uuid,98,88) FROM generate_series(1,3) n;
+DO $$ BEGIN
+  IF registry.remember_publication_source(md5('1')::uuid,98,88) IS DISTINCT FROM md5('1')::uuid
+     OR registry.remember_publication_source(md5('1')::uuid,99,88) IS NOT NULL
+     OR registry.remember_publication_source(md5('1')::uuid,98,89) IS NOT NULL THEN
+    RAISE EXCEPTION 'the collector changed the original source authority'; END IF;
+END $$;
 SELECT registry.submit_frozen_version(md5(n::text)::uuid,md5('pkg')::uuid,1,n,'sha256:'||repeat(n::text,64),md5('alice')::uuid,'MIT','Test package','[]','[]') FROM generate_series(1,3) n;
 -- Dispatch is a delivery receipt only. A lost response may repeat the same acknowledgement.
 SAVEPOINT dispatch_receipt;
@@ -186,21 +219,21 @@ DO $$ BEGIN
     OR registry.publication_receipt(md5('3')::uuid)::jsonb->>'status' IS DISTINCT FROM 'pending-scan'
     THEN RAISE EXCEPTION 'incorrect publisher receipt'; END IF;
 END $$;
--- A package binds once. Roll back every successful positive control independently.
+-- Requests use the same Git ref grammar as the binding. Roll back each valid sample.
 DO $$
 DECLARE name text;
 BEGIN
   FOREACH name IN ARRAY ARRAY['/main','main/','main//next','HEAD','-option','.hidden','a/.hidden',
       'end.','a.lock','a.lock/b','a..b','a b','a~b',repeat('a',256)] LOOP
     BEGIN
-      PERFORM registry.bind_repository(md5('pkg')::uuid,42,name,'');
+      PERFORM registry.request_binding_check(md5('pkg')::uuid,42,name,'');
       RAISE EXCEPTION 'invalid branch admitted: %',name;
     EXCEPTION WHEN check_violation THEN NULL;
     END;
   END LOOP;
   FOREACH name IN ARRAY ARRAY['main','Release/V1.2','a./b','a.locked/b','release/-2',repeat('a',255)] LOOP
     BEGIN
-      IF registry.bind_repository(md5('pkg')::uuid,42,name,'') IS DISTINCT FROM md5('pkg')::uuid THEN
+      IF registry.request_binding_check(md5('pkg')::uuid,42,name,'') IS DISTINCT FROM 'new' THEN
         RAISE EXCEPTION 'valid branch refused: %',name; END IF;
       RAISE SQLSTATE 'ZX001';
     EXCEPTION WHEN SQLSTATE 'ZX001' THEN NULL;
@@ -208,7 +241,50 @@ BEGIN
   END LOOP;
 END $$;
 SAVEPOINT intent_authority;
+RESET SESSION AUTHORIZATION;
+DELETE FROM registry.package_repositories WHERE package_id=md5('pkg')::uuid;
+INSERT INTO registry.repository_binding_checks(id,package_id,principal_id,github_account,repository_id,branch,subdirectory,authority_epoch,requested_at,verdict,decided_at)
+VALUES(gen_random_uuid(),md5('pkg')::uuid,md5('alice')::uuid,'123',41,'main','',1,now()-interval '10 minutes',true,now()-interval '9 minutes');
+SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
+DO $$ BEGIN
+  IF registry.bind_repository(md5('pkg')::uuid,41,'main','') IS NOT NULL
+    OR registry.bind_repository(md5('pkg')::uuid,42,'main','') IS NOT NULL
+    OR registry.request_binding_check(md5('pkg')::uuid,42,'main','') IS DISTINCT FROM 'new'
+    OR registry.request_binding_check(md5('pkg')::uuid,42,'main','') IS DISTINCT FROM 'pending'
+    OR registry.bind_repository(md5('pkg')::uuid,42,'main','') IS NOT NULL THEN
+    RAISE EXCEPTION 'binding did not require an independent decision';
+  END IF;
+END $$;
+SELECT pg_temp.require_denied($q$INSERT INTO registry.package_repositories(package_id,repository_id,branch,subdirectory,bound_by,bound_at)
+  VALUES(md5('pkg')::uuid,42,'main','',md5('alice')::uuid,statement_timestamp())$q$);
+UPDATE registry.repository_binding_checks SET verdict=true,decided_at=statement_timestamp();
+SELECT pg_temp.require_denied($q$SELECT registry.decide_binding_check(gen_random_uuid(),true)$q$);
+SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
+DO $$
+DECLARE check_record jsonb := registry.pending_binding_check()::jsonb;
+BEGIN
+  IF check_record->>'repositoryId' IS DISTINCT FROM '42' OR check_record->>'account' IS DISTINCT FROM '123'
+    OR registry.decide_binding_check((check_record->>'id')::uuid,true) IS NULL
+    OR registry.decide_binding_check((check_record->>'id')::uuid,false) IS NOT NULL THEN
+    RAISE EXCEPTION 'collector could not attest the exact check once';
+  END IF;
+END $$;
+SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
+DO $$ BEGIN
+  IF registry.bind_repository(md5('pkg')::uuid,43,'main','') IS NOT NULL
+    OR registry.bind_repository(md5('pkg')::uuid,42,'other','') IS NOT NULL
+    OR registry.bind_repository(md5('pkg')::uuid,42,'main','other') IS NOT NULL
+    OR registry.request_binding_check(md5('pkg')::uuid,42,'main','') IS DISTINCT FROM 'verified' THEN
+    RAISE EXCEPTION 'a different binding accepted or consumed the evidence';
+  END IF;
+END $$;
 SELECT registry.bind_repository(md5('pkg')::uuid,42,'main','');
+DO $$ BEGIN
+  IF registry.bind_repository(md5('pkg')::uuid,42,'main','') IS NOT NULL
+    OR (SELECT count(*) FROM registry.repository_binding_checks WHERE consumed_at IS NOT NULL) <> 1 THEN
+    RAISE EXCEPTION 'a binding verification was consumed more than once';
+  END IF;
+END $$;
 RESET SESSION AUTHORIZATION;
 UPDATE package_permissions SET state='revoked' WHERE id=md5('grant')::uuid;
 SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
@@ -225,12 +301,39 @@ DO $$ BEGIN
     RAISE EXCEPTION 'valid publisher could not reserve the version after denied attempts';
   END IF;
 END $$;
+-- A version someone already reserved never dead-ends the publisher: the registry takes the next free ordinal
+-- of the same epoch, under the package lock. A higher free ordinal is kept as asked; asking again for a commit
+-- already reserved hands back that same intent.
+DO $$
+DECLARE taken uuid; ahead uuid; fresh uuid; breaking uuid; again uuid;
+  top bigint := (SELECT max(ordinal) FROM registry.release_intents WHERE package_id=md5('pkg')::uuid AND epoch=1);
+BEGIN
+  taken := registry.request_release(md5('pkg')::uuid,repeat('1',40),1,1);
+  ahead := registry.request_release(md5('pkg')::uuid,repeat('2',40),1,top+5);
+  fresh := registry.request_release(md5('pkg')::uuid,repeat('3',40),1,2);
+  breaking := registry.request_release(md5('pkg')::uuid,repeat('4',40),2,1);
+  again := registry.request_release(md5('pkg')::uuid,repeat('5',40),2,1);
+  IF top IS NULL OR taken IS NULL OR (SELECT ordinal FROM registry.release_intents WHERE id=taken) IS DISTINCT FROM top+1
+    OR NOT EXISTS (SELECT FROM registry.release_intents i JOIN registry.package_repositories r
+      ON r.package_id=i.package_id AND r.binding_check_id=i.binding_check_id WHERE i.id=taken)
+    OR (SELECT ordinal FROM registry.release_intents WHERE id=ahead) IS DISTINCT FROM top+5
+    OR (SELECT ordinal FROM registry.release_intents WHERE id=fresh) IS DISTINCT FROM top+6
+    OR (SELECT epoch||'.'||ordinal FROM registry.release_intents WHERE id=breaking) IS DISTINCT FROM '2.1'
+    OR (SELECT epoch||'.'||ordinal FROM registry.release_intents WHERE id=again) IS DISTINCT FROM '2.2'
+    OR (SELECT commit_sha FROM registry.release_intents WHERE id=taken) IS DISTINCT FROM repeat('1',40)
+    OR registry.request_release(md5('pkg')::uuid,repeat('1',40),1,7) IS DISTINCT FROM taken
+    OR (SELECT count(*) FROM registry.release_intents WHERE commit_sha=repeat('1',40)) <> 1
+    THEN RAISE EXCEPTION 'a taken version dead-ended the release instead of taking the next free ordinal'; END IF;
+END $$;
 -- Existing bindings have no account until their original administrator confirms the exact tuple.
 RESET SESSION AUTHORIZATION;
-UPDATE registry.release_intents SET authorized_at=now(),credential_id=md5('alice-key')::uuid,authenticator_data=repeat('A',50),client_data_json=repeat('A',20),signature=repeat('A',8) WHERE ordinal=4;
+UPDATE registry.package_repositories SET binding_check_id=NULL WHERE package_id=md5('pkg')::uuid;
+INSERT INTO registry.release_intents(id,package_id,publisher_id,repository_id,commit_sha,epoch,ordinal,requested_at,authorized_at,credential_id,authenticator_data,client_data_json,signature)
+VALUES(md5('legacy-bound-intent')::uuid,md5('pkg')::uuid,md5('alice')::uuid,42,repeat('d',40),1,20,statement_timestamp(),statement_timestamp(),md5('alice-key')::uuid,repeat('A',50),repeat('A',20),repeat('A',8));
 -- The passkey ceremony that authorized it: a consumed release challenge over the signed payload.
 INSERT INTO registry.webauthn_challenges (id,principal_id,purpose,intent_id,challenge,expires_at,consumed_at,payload)
-SELECT md5('release-4')::uuid,md5('alice')::uuid,'release',id,repeat('C',43),now()+interval '5 minutes',now(),'{}' FROM registry.release_intents WHERE ordinal=4;
+SELECT md5('release-legacy')::uuid,md5('alice')::uuid,'release',id,repeat('C',43),authorized_at+interval '5 minutes',authorized_at,'{}'
+FROM registry.release_intents WHERE id=md5('legacy-bound-intent')::uuid;
 DELETE FROM registry.repository_binding_accounts WHERE package_id=md5('pkg')::uuid;
 SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
 DO $$ BEGIN
@@ -238,6 +341,10 @@ DO $$ BEGIN
 END $$;
 SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
 SELECT pg_temp.require_denied($q$INSERT INTO registry.repository_binding_accounts VALUES (md5('pkg')::uuid,'999')$q$);
+SELECT registry.request_binding_check(md5('pkg')::uuid,42,'main','');
+SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
+SELECT registry.decide_binding_check((registry.pending_binding_check()::jsonb->>'id')::uuid,true);
+SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
 DO $$ BEGIN
   IF registry.account_listing()::jsonb->'packages'->0->>'bound' IS DISTINCT FROM 'false' THEN
     RAISE EXCEPTION 'original binder cannot see that account confirmation is needed'; END IF;
@@ -257,6 +364,7 @@ DO $$ BEGIN
 END $$;
 ROLLBACK TO intent_authority;
 RELEASE SAVEPOINT intent_authority;
+\ir cosign.sql
 \ir review_isolation.sql
 SET LOCAL registry.session_provider = 'revoked-identity';
 DO $$ BEGIN
@@ -306,11 +414,18 @@ DO $$ BEGIN
     THEN RAISE EXCEPTION 'reviewer enrollment or retry failed'; END IF;
 END $$;
 SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
+DO $$ BEGIN
+  IF registry.account_listing()::jsonb->'readyReviews' IS DISTINCT FROM jsonb_build_array(
+      jsonb_build_object('id',md5('1')::uuid,'key','@team/one','epoch',1,'ordinal',1))
+    THEN RAISE EXCEPTION 'review queue must contain only the accepted pending package'; END IF;
+END $$;
 -- Permission and browser identity are rechecked at the table on every approval.
 CREATE FUNCTION pg_temp.expect_closed_review() RETURNS void LANGUAGE plpgsql AS $$
 BEGIN
   IF registry.approve_submission(md5('1')::uuid,'sha256:'||repeat('1',64)) IS NOT NULL
     THEN RAISE EXCEPTION 'approval succeeded after review authority lapsed'; END IF;
+  IF COALESCE(registry.account_listing()::jsonb->'readyReviews','[]'::jsonb) <> '[]'::jsonb
+    THEN RAISE EXCEPTION 'review queue exposed after authority lapsed'; END IF;
   PERFORM pg_temp.require_denied('SELECT pg_temp.approve(1)');
 END $$;
 SAVEPOINT live_reviewer;
@@ -330,6 +445,8 @@ DO $$ BEGIN
      registry.approve_submission(md5('1')::uuid,'sha256:'||repeat('1',64)) IS DISTINCT FROM md5('1')::uuid OR
      registry.approve_submission(md5('2')::uuid,'sha256:'||repeat('2',64)) IS NOT NULL
   THEN RAISE EXCEPTION 'approval routine accepted the wrong receipt or refused the approved version'; END IF;
+  IF registry.account_listing()::jsonb->'readyReviews' IS DISTINCT FROM '[]'::jsonb
+    THEN RAISE EXCEPTION 'approved release remained in queue'; END IF;
 END $$;
 DO $$ BEGIN
   IF registry.approve_submission(md5('1')::uuid,'sha256:'||repeat('1',64)) IS DISTINCT FROM md5('1')::uuid
@@ -345,6 +462,65 @@ DO $$ BEGIN
   IF (SELECT count(*) FROM release_approvals) <> 1 OR EXISTS (SELECT FROM review_submissions WHERE ordinal=99)
   THEN RAISE EXCEPTION 'immutable decision or submission changed'; END IF;
 END $$;
+-- An approval cannot publish before the collector independently rechecks GitHub.
+SAVEPOINT legacy_source_receipt;
+DELETE FROM publication_source_authorities WHERE intent_id=md5('1')::uuid;
+SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
+DO $$
+DECLARE receipt jsonb := registry.publication_receipt(md5('1')::uuid)::jsonb;
+BEGIN
+  IF receipt->>'status' IS DISTINCT FROM 'resubmit-source' OR receipt->>'canApprove' IS DISTINCT FROM 'false' THEN
+    RAISE EXCEPTION 'a legacy unpublished receipt did not ask for resubmission: %',receipt; END IF;
+END $$;
+ROLLBACK TO legacy_source_receipt;
+RELEASE SAVEPOINT legacy_source_receipt;
+SET LOCAL SESSION AUTHORIZATION registry_scan_worker;
+SELECT pg_temp.require_denied('SELECT registry.publish_approved_release(md5(''1'')::uuid,''MIT'',''Test package'',''[]'',''[]'')');
+SELECT pg_temp.require_denied('SELECT registry.claim_publication_source_check()');
+RESET SESSION AUTHORIZATION;
+INSERT INTO repository_binding_accounts VALUES(md5('pkg')::uuid,'123');
+SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
+DO $$
+DECLARE job jsonb := registry.claim_publication_source_check()::jsonb; ticket uuid := (job->>'ticket')::uuid;
+BEGIN
+  IF job->>'id' IS DISTINCT FROM md5('1')::uuid::text OR job->>'ownerId' IS DISTINCT FROM '98'
+     OR job->>'installationId' IS DISTINCT FROM '88' OR job->>'bindingAccount' IS DISTINCT FROM '123'
+     OR job->>'commit' IS DISTINCT FROM repeat('a',40) OR job->>'branch' IS DISTINCT FROM 'main' THEN
+    RAISE EXCEPTION 'incorrect post-approval recheck identity'; END IF;
+  IF registry.claim_publication_source_check() IS NOT NULL
+     OR registry.verify_publication_source(md5('1')::uuid,gen_random_uuid(),98,88) IS NOT NULL
+     OR registry.verify_publication_source(md5('1')::uuid,ticket,99,88) IS NOT NULL
+     OR registry.verify_publication_source(md5('1')::uuid,ticket,98,89) IS NOT NULL
+     OR registry.verify_publication_source(md5('1')::uuid,ticket,98,88) IS DISTINCT FROM md5('1')::uuid
+     OR registry.verify_publication_source(md5('1')::uuid,ticket,98,88) IS NOT NULL THEN
+    RAISE EXCEPTION 'the source check accepted a changed identity or replay'; END IF;
+END $$;
+RESET SESSION AUTHORIZATION;
+SAVEPOINT expired_source_check;
+UPDATE publication_source_authorities SET check_started_at=statement_timestamp()-interval '4 minutes',verified_at=NULL WHERE intent_id=md5('1')::uuid;
+UPDATE publication_source_authorities SET verified_at=statement_timestamp()-interval '3 minutes' WHERE intent_id=md5('1')::uuid;
+SET LOCAL SESSION AUTHORIZATION registry_scan_worker;
+DO $$ BEGIN
+  IF registry.approved_release_job() IS NOT NULL THEN RAISE EXCEPTION 'an expired check reached the publication queue'; END IF;
+END $$;
+SELECT pg_temp.require_denied('SELECT registry.publish_approved_release(md5(''1'')::uuid,''MIT'',''Test package'',''[]'',''[]'')');
+SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
+DO $$
+DECLARE prior uuid; fresh uuid;
+BEGIN
+  SELECT check_id INTO prior FROM registry.publication_source_authorities WHERE intent_id=md5('1')::uuid;
+  fresh := (registry.claim_publication_source_check()::jsonb->>'ticket')::uuid;
+  IF fresh IS NULL OR fresh=prior OR registry.verify_publication_source(md5('1')::uuid,prior,98,88) IS NOT NULL
+     OR registry.verify_publication_source(md5('1')::uuid,fresh,98,88) IS DISTINCT FROM md5('1')::uuid THEN
+    RAISE EXCEPTION 'expired verification could not be renewed safely'; END IF;
+END $$;
+SET LOCAL SESSION AUTHORIZATION registry_scan_worker;
+DO $$ BEGIN
+  IF registry.approved_release_job()::jsonb->>'id' IS DISTINCT FROM md5('1')::uuid::text THEN
+    RAISE EXCEPTION 'a renewed verification did not restore publication'; END IF;
+END $$;
+ROLLBACK TO expired_source_check;
+RELEASE SAVEPOINT expired_source_check;
 SAVEPOINT final_publish_authority;
 UPDATE package_permissions SET state='revoked' WHERE id=md5('grant')::uuid;
 SET LOCAL SESSION AUTHORIZATION registry_scan_worker;
@@ -356,6 +532,69 @@ DO $$ BEGIN
 END $$;
 ROLLBACK TO final_publish_authority;
 RELEASE SAVEPOINT final_publish_authority;
+-- [PACKAGE-HOSTED-PUBLISH-FLOW] A frozen approval still depends on the exact source binding.
+SAVEPOINT final_binding_authority;
+SET LOCAL SESSION AUTHORIZATION registry_scan_worker;
+DO $$ BEGIN
+  IF registry.approved_release_job()::jsonb->>'id' IS DISTINCT FROM md5('1')::uuid::text THEN
+    RAISE EXCEPTION 'current binding could not use its existing approval'; END IF;
+END $$;
+SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
+SELECT registry.request_binding_check(md5('pkg')::uuid,42,'main','replacement');
+SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
+SELECT registry.decide_binding_check((registry.pending_binding_check()::jsonb->>'id')::uuid,true);
+SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
+DO $$ BEGIN
+  IF registry.bind_repository(md5('pkg')::uuid,42,'main','replacement') IS DISTINCT FROM md5('pkg')::uuid
+     OR registry.request_release(md5('pkg')::uuid,repeat('a',40),1,9) IS NOT NULL THEN
+    RAISE EXCEPTION 'binding did not change or its release quarantine failed'; END IF;
+END $$;
+SET LOCAL SESSION AUTHORIZATION registry_scan_worker;
+DO $$ BEGIN
+  IF registry.approved_release_job() IS NOT NULL THEN
+    RAISE EXCEPTION 'rebound package retained an approval for the old source'; END IF;
+END $$;
+SELECT pg_temp.require_denied('SELECT registry.publish_approved_release(md5(''1'')::uuid,''MIT'',''Test package'',''[]'',''[]'')');
+SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
+SELECT registry.request_binding_check(md5('pkg')::uuid,42,'main','');
+SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
+SELECT registry.decide_binding_check((registry.pending_binding_check()::jsonb->>'id')::uuid,true);
+SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
+DO $$ BEGIN
+  IF registry.bind_repository(md5('pkg')::uuid,42,'main','') IS DISTINCT FROM md5('pkg')::uuid THEN
+    RAISE EXCEPTION 'could not restore the original source tuple'; END IF;
+END $$;
+RESET SESSION AUTHORIZATION;
+-- Move only the quarantine deadline in the disposable fixture to represent elapsed time.
+UPDATE registry.package_repositories SET quarantine_until=statement_timestamp()-interval '1 second' WHERE package_id=md5('pkg')::uuid;
+SET LOCAL SESSION AUTHORIZATION registry_scan_worker;
+DO $$ BEGIN
+  IF registry.approved_release_job() IS NOT NULL THEN
+    RAISE EXCEPTION 'restoring the original tuple revived the old approval'; END IF;
+END $$;
+SELECT pg_temp.require_denied('SELECT registry.publish_approved_release(md5(''1'')::uuid,''MIT'',''Test package'',''[]'',''[]'')');
+SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
+DO $$
+DECLARE fresh uuid := registry.request_release(md5('pkg')::uuid,repeat('a',40),1,1);
+BEGIN
+  IF NOT EXISTS (SELECT FROM registry.release_intents i JOIN registry.package_repositories r
+    ON r.package_id=i.package_id AND r.binding_check_id=i.binding_check_id WHERE i.id=fresh AND i.ordinal=4) THEN
+    RAISE EXCEPTION 'fresh release did not pin the current binding after quarantine'; END IF;
+END $$;
+SELECT pg_temp.require_denied($q$INSERT INTO registry.release_intents(id,package_id,publisher_id,repository_id,commit_sha,epoch,ordinal,requested_at)
+  VALUES(gen_random_uuid(),md5('pkg')::uuid,md5('alice')::uuid,42,repeat('a',40),1,9,statement_timestamp())$q$);
+ROLLBACK TO final_binding_authority;
+RELEASE SAVEPOINT final_binding_authority;
+\if :{?commit_approved_fixture}
+  -- Only the disposable upgrade database exposes the approved fixture to peer connections.
+  SELECT current_database() = 'upgrade' AS race_database \gset
+  \if :race_database
+    COMMIT;
+    \quit
+  \else
+    SELECT 1 / 0;
+  \endif
+\endif
 CREATE FUNCTION pg_temp.listing(license text, about text, tags text, flags text, attributions text) RETURNS void LANGUAGE sql AS $$
   INSERT INTO registry.releases(id,organization_id,package_id,epoch,ordinal,digest,publisher_principal_id,publisher_name,
     license_expression,summary,keywords,warnings,notices,state,published_at)
@@ -424,6 +663,16 @@ DO $$ BEGIN
 END $$;
 SELECT pg_temp.require_denied('UPDATE registry.public_catalog SET body = ''{"packages":[]}''');
 SELECT pg_temp.require_denied('DELETE FROM registry.catalog_dirty WHERE id=1');
+RESET SESSION AUTHORIZATION;
+SAVEPOINT published_legacy_receipt;
+DELETE FROM publication_source_authorities WHERE intent_id=md5('1')::uuid;
+SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
+DO $$ BEGIN
+  IF registry.publication_receipt(md5('1')::uuid)::jsonb->>'status' IS DISTINCT FROM 'approved' THEN
+    RAISE EXCEPTION 'an already published version lost its receipt after the migration'; END IF;
+END $$;
+ROLLBACK TO published_legacy_receipt;
+RELEASE SAVEPOINT published_legacy_receipt;
 SET LOCAL SESSION AUTHORIZATION registry_catalog_reader;
 SELECT pg_temp.require_denied('INSERT INTO registry.catalog_dirty(id) VALUES(1)');
 DO $$ BEGIN

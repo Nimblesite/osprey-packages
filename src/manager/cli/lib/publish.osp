@@ -3,6 +3,7 @@ import registry_host::Host
 import registry::Bytes
 import registry::Canonical
 import registry::Checked
+import registry::Dsse
 import registry::Identity
 import registry::Json
 import registry::JsonRead
@@ -22,7 +23,10 @@ module Publish {
     let usageCode = "publish.usage"
     let noPackageCode = "publish.no-package"
     let loginCode = "publish.login-required"
+    let ciOriginCode = "publish.ci-origin"
     let ciOidcCode = "publish.ci-oidc"
+    let ciAuthorizationCode = "publish.ci-authorization"
+    let ciCommitCode = "publish.ci-commit"
     let ciSignCode = "publish.ci-sign"
     let replyCode = "publish.reply"
     let folderFlag = "--folder"
@@ -196,14 +200,32 @@ module Publish {
 
     // ---- GitHub Actions CI release ([PACKAGE-HOSTED-PUBLISH-CI]) ----
 
-    fn ciAudience(origin) = {
-        let stripped = if startsWith(origin, "https://") { drop(origin, 8) } else if startsWith(origin, "http://") { drop(origin, 7) } else { origin }
-        Bytes::before(stripped, "/")
+    fn ciHostLabel(label) = Bytes::sized(label, 1, 63) && !startsWith(label, "-") && !endsWith(label, "-")
+    && Bytes::everyByte(label, fn(b) => Bytes::isLowerDigit(b) || Bytes::inRange(b, 65, 90) || b == 45)
+
+    fn ciPort(port) = Bytes::sized(port, 1, 5) && Bytes::everyByte(port, Bytes::isDigit) && Bytes::inRange(parseInt(port) ?: 0, 1, 65535)
+
+    /// [PACKAGE-HOSTED-PUBLISH-CI-IDENTITY] Bind the audience to the exact HTTPS authority before asking GitHub for a bearer credential.
+    fn ciOrigin(raw) = {
+        let origin = if endsWith(raw, "/") { take(raw, byteLength(raw) - 1) } else { raw }
+        let authority = drop(origin, 8)
+        let host = Bytes::before(authority, ":")
+        let portOk = authority == host || ciPort(drop(authority, byteLength(host) + 1))
+        let hostOk = Bytes::sized(host, 1, 253) && foldList(split(host, ".") ?: [], true, fn(ok, label) => ok && ciHostLabel(label))
+        if startsWith(origin, "https://") && hostOk && portOk { Success { value: origin } }
+        else { Error { message: ciOriginCode } }
     }
 
-    fn oidcScript(audience) = "test -n \"$ACTIONS_ID_TOKEN_REQUEST_URL\" && test -n \"$ACTIONS_ID_TOKEN_REQUEST_TOKEN\" && curl -fsSL -H \"Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN\" \"$ACTIONS_ID_TOKEN_REQUEST_URL&audience=" + audience + "\""
+    fn oidcScript(audience) = "test -n \"$ACTIONS_ID_TOKEN_REQUEST_URL\" && test -n \"$ACTIONS_ID_TOKEN_REQUEST_TOKEN\" && printf 'Authorization: Bearer %s\\n' \"$ACTIONS_ID_TOKEN_REQUEST_TOKEN\" | curl -q -fsS --proto =https --max-time 10 --get -H @- --data-urlencode "
+    + Host::shellWord("audience=" + audience) + " --url \"$ACTIONS_ID_TOKEN_REQUEST_URL\""
 
-    fn fetchOidcToken(origin) = andThen(shellJson(oidcScript(ciAudience(origin)), ciOidcCode), fn(value) => {
+    fn runnerCommit() = {
+        let run = perform Host::Process.run("printf '%s' \"$GITHUB_SHA\"")
+        if run.status == 0 && Paths::commitOk(run.stdout) { Success { value: run.stdout } }
+        else { Error { message: ciCommitCode } }
+    }
+
+    fn fetchOidcToken(origin) = andThen(shellJson(oidcScript(drop(origin, 8)), ciOidcCode), fn(value) => {
             let jwt = JsonRead::textOf(value, "value")
             if jwt != "" { Success { value: jwt } } else { Error { message: ciOidcCode } }
     })
@@ -218,31 +240,44 @@ module Publish {
     fn ciAuthorize(origin, key, epoch, ordinal, intentId, grantId, paeBase64) =
     Reports::checked(signPae(paeBase64), fn(bundleDoc) =>
         Reports::checked(perform Host::Auth.post(origin, "/v1/ci/intents/${intentId}/authorize", ciAuthorizeBody(grantId, bundleDoc), jsonHeaders("")),
-            fn(reply) => replied(reply, 200, fn(_doc) => Reports::success([
-                        "release authorized ${Names::display(key)} e${epoch}.r${ordinal}",
-                        Reports::field("intent", intentId)
-    ]))))
+            fn(reply) => replied(reply, 200, fn(doc) =>
+                if JsonRead::textOf(doc, "id") == intentId && JsonRead::textOf(doc, "status") == "authorized" { Reports::success([
+                            "release authorized ${Names::display(key)} e${epoch}.r${ordinal}",
+                            Reports::field("intent", intentId)
+                    ]) } else { Reports::failure([ciAuthorizationCode]) })))
 
-    fn ciIntentReply(origin, key, epoch, ordinal, reply) = replied(reply, 201, fn(value) => {
+    fn matchingPae(payload, encoded) = match Canonical::serialize(payload) {
+        Success { value } => Dsse::base64(Dsse::workflowIntentPae(value)) == encoded
+        Error => false
+    }
+
+    fn ciIntentReply(origin, key, commit, reply) = replied(reply, 201, fn(value) => {
+            let payload = JsonRead::field(value, "payload")
             let intentId = JsonRead::textOf(value, "intent")
             let grantId = JsonRead::textOf(value, "grantId")
             let paeBase64 = JsonRead::textOf(value, "paeBase64")
-            if Bytes::canonicalUuid(intentId) && Bytes::canonicalUuid(grantId) && paeBase64 != "" {
+            let epoch = JsonRead::number(JsonRead::field(payload, "epoch"))
+            let ordinal = JsonRead::number(JsonRead::field(payload, "ordinal"))
+            if JsonRead::textOf(payload, "commit") != commit { Reports::failure([ciCommitCode]) }
+            else if Bytes::canonicalUuid(intentId) && Bytes::canonicalUuid(grantId) && paeBase64 != ""
+            && JsonRead::textOf(payload, "intent") == intentId && JsonRead::textOf(payload, "package") == Names::display(key)
+            && epoch > 0 && ordinal > 0 && matchingPae(payload, paeBase64) {
                 ciAuthorize(origin, key, epoch, ordinal, intentId, grantId, paeBase64)
             } else { Reports::failure(["${replyCode} ${reply.status}"]) }
     })
 
-    fn runCiKey(cmd, origin, key) = withVersion(cmd, origin, key, fn(epoch, ordinal) =>
-        Reports::checked(fetchOidcToken(origin), fn(jwt) =>
-            Reports::checked(perform Host::Auth.post(origin, "/v1/ci/packages/${Names::display(key)}/intents", versionBody(epoch, ordinal, []), jsonHeaders(jwt)),
-                fn(reply) => ciIntentReply(origin, key, epoch, ordinal, reply))))
+    fn runCiKey(cmd: CommandLine, origin, key, commit) =
+    Reports::checked(fetchOidcToken(origin), fn(jwt) =>
+        Reports::checked(perform Host::Auth.post(origin, "/v1/ci/packages/${Names::display(key)}/intents",
+                "{\"breaking\":${toString(cmd.breaking)}}", jsonHeaders(jwt)), fn(reply) => ciIntentReply(origin, key, commit, reply)))
 
-    fn ciOrigin(cmd: CommandLine) = if cmd.registry != "" { cmd.registry } else { Fetch::defaultRegistry }
+    fn checkedCi(cmd, key) = Reports::checked(ciOrigin(if cmd.registry != "" { cmd.registry } else { Fetch::defaultRegistry }), fn(origin) =>
+        Reports::checked(runnerCommit(), fn(commit) => runCiKey(cmd, origin, key, commit)))
 
     fn runCi(cmd) = if cmd.folder != "" || cmd.commit != "" || cmd.tag != "" || cmd.branch != "" {
         Reports::usageFor(usageCode, usageText)
     } else {
-        Project::withManifestAt(cmd.project, fn(mf) => Reports::checked(ManifestEdit::publicationKey(mf, noPackageCode), fn(key) => runCiKey(cmd, ciOrigin(cmd), key)))
+        Project::withManifestAt(cmd.project, fn(mf) => Reports::checked(ManifestEdit::publicationKey(mf, noPackageCode), fn(key) => checkedCi(cmd, key)))
     }
 
     fn withCommand(cmd) = if cmd.ci { runCi(cmd) }

@@ -29,6 +29,8 @@ module SigningTests {
     /// A routine answer the routes refuse: not a row id.
     let noRow = "not-a-row"
     let payloadRoutine = "release_intent_payload"
+    let purposeRoutine = "release_signing_purpose"
+    let issueRoutine = "issue_webauthn_challenge"
     let credentialText = "publisher-credential-1"
     let userId = "Z2l0aHViOm9jdG9jYXQ"
     let assertionSig = "c2lnbmF0dXJl"
@@ -69,8 +71,9 @@ module SigningTests {
     /// Every routine the routes need, answered as the session would: the enrolled ids, the intent, the key, the row.
     fn session(routine) = if routine == "publisher_credential_ids" { Success { value: "[\"${credentialId()}\"]" } }
     else if routine == payloadRoutine { Success { value: payload } }
+    else if routine == purposeRoutine { Success { value: "release" } }
     else if routine == "publisher_credential_key" { Success { value: spki() } }
-    else if listContains(["issue_webauthn_challenge", "enroll_publisher_credential", "authorize_release", "create_workflow_publisher",
+    else if listContains([issueRoutine, "enroll_publisher_credential", "authorize_release", "create_workflow_publisher",
             "revoke_workflow_publisher"], routine) { Success { value: row } }
     else if routine == "list_workflow_publishers" { Success { value: "[{\"id\":\"${row}\"}]" } }
     else { Error { message: "fixture.unexpected-routine" } }
@@ -94,7 +97,7 @@ module SigningTests {
     fn creation() = {
         let s = standard()
         let ids = answered("publisher_credential_ids", Success { value: "not-json" })
-        let unissued = answered("issue_webauthn_challenge", Success { value: noRow })
+        let unissued = answered(issueRoutine, Success { value: noRow })
         checkAll("creation options name the site, the person and every enrolled credential to exclude", [
                 reply(s, PublisherSigning::enrollmentChallenges, "{}") == "{\"publicKey\":{\"attestation\":\"none\",\"authenticatorSelection\":{\"residentKey\":\"preferred\",\"userVerification\":\"required\"},\"challenge\":\"${nonce}\",\"excludeCredentials\":[{\"id\":\"${credentialId()}\",\"type\":\"public-key\"}],\"pubKeyCredParams\":[{\"alg\":-7,\"type\":\"public-key\"}],\"rp\":{\"id\":\"${rpId}\",\"name\":\"Osprey packages\"},\"timeout\":300000,\"user\":{\"displayName\":\"octocat\",\"id\":\"${userId}\",\"name\":\"octocat\"}}}",
                 route(s, PublisherSigning::enrollmentChallenges, "[]") == bad,
@@ -133,6 +136,24 @@ module SigningTests {
                 route(standard(), PublisherSigning::releases + noRow + PublisherSigning::challengesSuffix, "{}") == bad
         ])
     }
+
+    /// A signer whose session answers `purpose` for the intent and records the purpose each challenge is issued for.
+    fn purposed(purpose, issued) = PublisherSigning::Signer { origin: origin, rpId: rpId, person: person, nonce: fn() => nonce,
+        verify: fn(_key, _data, _sig) => true,
+        call: fn(name, _casts, values) => if name == purposeRoutine { Success { value: purpose } }
+        else if name == issueRoutine { if (listGet(values, 0) ?: "") == issued { Success { value: row } } else { Error { message: "fixture.wrong-purpose" } } }
+        else { session(name) } }
+
+    /// [PACKAGE-HOSTED-PUBLISH-CI-COSIGN] The database names the step: the publisher's own release, or the cosignature
+    /// an @osprey workflow intent awaits; the challenge is issued for exactly that purpose, and any other answer is refused.
+    fn cosignOptions() = checkAll("release options issue the challenge for the step the database names", [
+            route(purposed("release", "release"), challenges, "{}") == "",
+            route(purposed("cosign", "cosign"), challenges, "{}") == "",
+            reply(purposed("cosign", "cosign"), challenges, "{}") == reply(standard(), challenges, "{}"),
+            route(purposed("cosign", "release"), challenges, "{}") == "fixture.wrong-purpose",
+            isEmpty(filterList(["", "enroll", "workflow-grant", "COSIGN"], fn(purpose) => route(purposed(purpose, purpose), challenges, "{}") != refused)),
+            route(signer(answered(purposeRoutine, Error { message: "db.down" }), true), challenges, "{}") == "db.down"
+    ])
 
     fn assertion() = {
         let body = credential(get, challenge(), assertionSig)
@@ -248,6 +269,7 @@ module SigningTests {
         test("publisher passkey: creation options", creation)
         test("publisher passkey: enrolment", enrolment)
         test("publisher passkey: release options", releaseOptions)
+        test("publisher passkey: cosign options", cosignOptions)
         test("publisher passkey: assertion", assertion)
         test("publisher passkey: the collector's recorded signature check", collectorCheck)
         test("publisher passkey: host OpenSSL verification", verifier)

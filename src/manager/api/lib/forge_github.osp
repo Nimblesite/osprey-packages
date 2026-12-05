@@ -119,8 +119,8 @@ module ForgeGithub {
     }
 
     /// An installation token that can read `repository` and nothing else, from whichever installation holds it.
-    fn access(jwt, repository) = andThen(andThen(get(jwt, "/repositories/${repository}/installation"), installationIdOf), fn(installation) =>
-        tokenRequest(jwt, installation, "{\"permissions\":${readOnly},\"repository_ids\":[${repository}]}"))
+    fn installationAccess(jwt, repository, work) = andThen(andThen(get(jwt, "/repositories/${repository}/installation"), installationIdOf), fn(installation) =>
+        andThen(tokenRequest(jwt, installation, "{\"permissions\":${readOnly},\"repository_ids\":[${repository}]}"), fn(granted) => work(granted, installation)))
 
     fn loginOf(doc, github) = {
         let login = AuthText::field(doc, "login")
@@ -188,22 +188,46 @@ module ForgeGithub {
         else { Checked::collectAll(leaves, fn(entry) => blob(token, repository, entry)) }
     }
 
-    fn filesWith(token, repository, branch, commit, subdirectory) = andThen(reachable(token, repository, branch, commit), fn(sha) =>
-        andThen(subtree(token, repository, sha, JsonRead::tokens(subdirectory), 0), fn(tree) =>
-            andThen(entries(token, repository, tree, "?recursive=1"), fn(listed) => fetched(token, repository, listed))))
+    fn filesWith(token, repository, sha, subdirectory) = andThen(subtree(token, repository, sha, JsonRead::tokens(subdirectory), 0), fn(tree) =>
+        andThen(entries(token, repository, tree, "?recursive=1"), fn(listed) => fetched(token, repository, listed)))
 
     /// The App's own ten-minute JWT; an unconfigured App never reaches GitHub.
     fn jwtFor(app, clock: fn() -> Result<int, string>) = if !configured(app) { Error { message: Forge::unconfigured } }
     else { match clock() { Error => unusable("clock") Success { value } => appToken(app, value) } }
 
     fn token(app, repository, clock) = if !Forge::repositoryOk(repository) { Error { message: Forge::unconfigured } }
-    else { andThen(jwtFor(app, clock), fn(jwt) => access(jwt, repository)) }
+    else { andThen(jwtFor(app, clock), fn(jwt) => installationAccess(jwt, repository, fn(granted, _installation) => Success { value: granted })) }
+
+    fn repositoryOwner(granted, repository) = andThen(get(granted, "/repositories/${repository}"), fn(doc) => {
+            let owner = AuthText::number(JsonRead::field(doc, "owner"), "id")
+            if AuthText::number(doc, "id") == repository && Forge::repositoryOk(owner) { Success { value: owner } }
+            else { Error { message: refused } }
+    })
+
+    fn withCommitOwner(token, repository, branch, commit, work) = {
+        use sha <- andThen(reachable(token, repository, branch, commit))
+        use owner <- andThen(repositoryOwner(token, repository))
+        work(sha, owner)
+    }
+
+    fn withAuthorizedCommit(token, repository, account, branch, commit, work) =
+    andThen(adminWith(token, repository, account), fn(admin) =>
+        if admin { withCommitOwner(token, repository, branch, commit, work) } else { Error { message: Forge::repositoryAuthority } })
+
+    fn sourceAccess(app, clock, repository, account, branch, commit, work) =
+    if !Forge::repositoryOk(repository) || !Forge::repositoryOk(account) || !HostedOwnership::branchOk(branch) || !Forge::commitOk(commit) { Error { message: refused } }
+    else { andThen(jwtFor(app, clock), fn(jwt) => installationAccess(jwt, repository, fn(token, installation) =>
+                withAuthorizedCommit(token, repository, account, branch, commit, fn(sha, owner) => work(token, sha, owner, installation)))) }
 
     /// The production forge. Install inside a `Supabase::Provider` transport.
     export fn github(app: App, clock) = handler Forge::Repository {
         admin repository account => andThen(token(app, repository, clock), fn(granted) => adminWith(granted, repository, account))
-        files repository branch commit subdirectory => andThen(token(app, repository, clock), fn(granted) =>
-            if Forge::commitOk(commit) { filesWith(granted, repository, branch, commit, subdirectory) } else { Error { message: refused } })
+        files repository account branch commit subdirectory => if !HostedOwnership::subdirectoryOk(subdirectory) { Error { message: refused } }
+        else { sourceAccess(app, clock, repository, account, branch, commit, fn(granted, sha, owner, installation) =>
+                andThen(filesWith(granted, repository, sha, subdirectory), fn(files) => Success { value: Forge::SourceRead { files: files, ownerId: owner, installationId: installation } })) }
+        recheck repository account branch commit owner installation =>
+        sourceAccess(app, clock, repository, account, branch, commit, fn(_granted, _sha, currentOwner, currentInstallation) =>
+            Success { value: owner == currentOwner && installation == currentInstallation })
     }
 
     // ---- package-editor repository picking and release-source resolution ----

@@ -45,10 +45,91 @@ Do this before the site is announced: a handle goes to the first account that as
 - [ ] ✅ Make the user a release reviewer. Owning a package grants no review authority; only the database owner appoints one, from a clean `main`, after the user's first sign-in:
   - `REVIEWER_GITHUB_ID=$(gh api users/<login> --jq .id) make deploy STEP=reviewer`
 
+- [ ] ✅ Seat @osprey's publication principals for GitHub Actions releases [PACKAGE-HOSTED-PUBLISH-CI-COSIGN]. An @osprey workflow release waits for a passkey cosignature from a seated publisher; there are three seats, and only the database owner fills them, from a clean `main`:
+  - `ROSTER_GITHUB_ID=$(gh api users/<login> --jq .id) ROSTER_SLOT=1 make deploy STEP=roster`
+
 ## 5. Release
 
 - [ ] ✅ On `/packages/@osprey/<name>/release/`, name a commit, tag or branch, check the exact commit shown, and sign with the passkey. The registry fetches, freezes and scans that commit.
 - [ ] ✅ Approve the scanned version on its receipt. The catalog then lists it.
+
+### GitHub Actions publishing
+
+The [production acceptance run](https://github.com/Nimblesite/osprey-packages/issues/95) starts in the package's bound repository after the signed publishing client is available and the registry supports workflow intents. Merge a dedicated release workflow through the repository's protected branch. In the package editor, a package admin then signs a grant for the exact workflow path, ref and environment. For `@osprey`, that admin must also be on the publication roster.
+
+For `Nimblesite/osprey-native`, save the following as `.github/workflows/registry-release.yml`. Replace `PUBLISHED_ACTION_COMMIT_SHA` with the full commit of the published package-manager release. The production grant names `refs/heads/main` and `registry-release`. Set `breaking: 'true'` only when starting a new compatibility epoch.
+
+```yaml
+name: Publish Native to Osprey Packages
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: registry-release-native
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main' && github.repository_id == '1476193690'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: registry-release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: Nimblesite/osprey-packages/.github/actions/release@PUBLISHED_ACTION_COMMIT_SHA
+        with:
+          project: src/osprey/packages/native
+```
+
+The action records the version and receipt in the run summary. For `@osprey`, a second seated publisher follows the cosign link and signs with their passkey. Once the registry has collected the source and completed the configured review checks, an appointed reviewer approves the exact version from the receipt. Confirm publication with a fresh client fetch.
+
+`Nimblesite/perception` can use the same workflow path and the `registry-release` environment, which admits only `main`. Use a separate signed registry grant for `@osprey/osc` and `@osprey/synth`, both with repository ID `1474208454` and ref `refs/heads/main`. The following caller publishes one package per dispatch. Use the full commit of the published package-manager release for the action pin.
+
+```yaml
+name: Publish Perception package to Osprey Packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      package:
+        description: Package to publish
+        type: choice
+        required: true
+        options: [osc, synth]
+
+permissions: {}
+
+concurrency:
+  group: registry-release-perception-${{ inputs.package }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main' && github.repository_id == '1474208454' && (inputs.package == 'osc' || inputs.package == 'synth')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: registry-release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: Nimblesite/osprey-packages/.github/actions/release@PUBLISHED_ACTION_COMMIT_SHA
+        with:
+          project: src/${{ inputs.package }}
+```
+
+For the 30 packages bound to `Nimblesite/osprey`, use the same caller with repository ID `1000493053`, concurrency group `registry-release-core-${{ inputs.package }}`, and the `registry-release` environment restricted to `main`. Set the choice options to the folder basenames in the core inventory in the [package-manager plan](plans/package-manager.md). Replace the two Perception input comparisons with the core folder allowlist before invoking the action, and set `project` to `src/osprey/packages/${{ inputs.package }}`. Each package needs its own grant signed for `.github/workflows/registry-release.yml`, `refs/heads/main`, and `registry-release`.
 
 ## 6. Check
 

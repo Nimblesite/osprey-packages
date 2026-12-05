@@ -112,4 +112,50 @@ assert.deepEqual(await probe.json(), { authenticated: false });
 assert.equal(originHits, before + 1);
 assert.equal(store.size, 2, 'a signed-out session probe must never enter cache');
 
-console.log('edge.js cache and security tests passed');
+// Public detail navigations use the catalog status and the existing Pages shell.
+const websiteRequests = [];
+let pagesReply = () => new Response('package shell', { headers: { 'Content-Type': 'text/html' } });
+globalThis.fetch = async (input, init) => {
+  const url = new URL(input.url ?? input);
+  websiteRequests.push({ url, headers: new Headers(init?.headers ?? input.headers), method: init?.method ?? input.method });
+  if (url.hostname === env.RUN_HOST) {
+    return new Response(null, { status: url.pathname.endsWith('/one') ? 200 : url.pathname.endsWith('/busy') ? 503 : 404 });
+  }
+  return pagesReply();
+};
+env.API_HOST = 'packages-api.ospreylang.dev';
+for (const [path, method, expected] of [
+  ['/packages/@demo/one/', 'GET', 200], ['/packages/@demo/one/', 'HEAD', 200],
+  ['/packages/@demo/absent/', 'GET', 404], ['/packages/@demo/busy/', 'GET', 503],
+]) {
+  const request = Object.assign(new Request(env.WEBSITE_ORIGIN + path, { method, headers: { Cookie: 'website-only' } }), {
+    cf: { tlsVersion: 'TLSv1.3' },
+  });
+  const response = await worker.fetch(request, env, ctx);
+  assert.equal(response.status, expected);
+  const [lookup, shell] = websiteRequests.splice(0);
+  assert.equal(lookup.url.pathname, '/v1' + path.slice(0, -1));
+  assert.equal(lookup.headers.get('X-Edge-Host'), env.API_HOST);
+  assert.equal(lookup.headers.get('Cookie'), null);
+  assert.equal(shell.url.pathname, '/404.html');
+  assert.equal(shell.method, method);
+  assert.equal(shell.headers.get('X-Edge-Secret'), null);
+  assert.equal(response.headers.get('Cache-Control'), 'no-store');
+}
+await worker.fetch(req(env.WEBSITE_ORIGIN + '/packages/@demo/one/settings/'), env, ctx);
+assert.equal(websiteRequests.length, 1);
+assert.equal(websiteRequests[0].url.pathname, '/packages/@demo/one/settings/');
+
+for (const failure of [
+  () => { throw new Error('Pages unreachable'); },
+  () => new Response('not found', { status: 404, headers: { 'Content-Type': 'text/html' } }),
+  () => new Response('unexpected data', { headers: { 'Content-Type': 'application/json' } }),
+]) {
+  pagesReply = failure;
+  const response = await worker.fetch(req(env.WEBSITE_ORIGIN + '/packages/@demo/one/'), env, ctx);
+  assert.equal(response.status, 503, 'a valid catalog record alone cannot serve a package page');
+  assert.equal(response.headers.get('Cache-Control'), 'no-store');
+  assert.equal(await response.text(), '');
+}
+
+console.log('edge.js cache, security and package navigation checks passed');

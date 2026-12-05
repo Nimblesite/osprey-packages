@@ -84,12 +84,12 @@ async function linkRepository(page, website, seen) {
   assert.equal(await page.getByRole('link', {name:'Give the registry GitHub App access to it', exact:true}).getAttribute('href'),
     'https://github.com/apps/osprey-packages-fixture/installations/new');
   await chooseRepository(page, 'atlas/other');
-  await submit(page, 'repository-link', 'Link repository');
+  await submit(page, 'repository-link', 'Connect source repository');
   await page.getByText('Only an admin of that GitHub repository can link it.', {exact:true}).waitFor();
   assert.equal(page.url(), website + '/packages/@atlas/net/settings/');
   await chooseRepository(page, 'atlas/net');
   assert.equal(await label(page, 'Release branch').inputValue(), 'main');
-  await submitAndLand(page, website, 'repository-link', 'Link repository', '/packages/@atlas/net/release/');
+  await submitAndLand(page, website, 'repository-link', 'Connect source repository', '/packages/@atlas/net/release/');
   assert.deepEqual(statusOf(seen, /\/repository \d+$/).map(line => line.slice(-3)), ['409', '201']);
 }
 
@@ -129,7 +129,8 @@ async function landsOnStatus(page, website, seen) {
   const id = new URL(page.url()).searchParams.get('release');
   assert.equal(page.url(), statusUrl(website, id));
   await page.getByText('Signed. The registry is fetching this commit from GitHub. Reload in a minute to follow it.', {exact:true}).waitFor();
-  for (const [role, name] of [['heading', 'Release status'], ['button', 'Request release']]) await page.getByRole(role, {name, exact:true}).waitFor();
+  await page.getByRole('heading', {name:'Release status', exact:true}).waitFor();
+  assert.equal(await page.getByRole('button', {name:'Request release', exact:true}).count(), 0);
   assert.equal(await page.getByText('Package not found').count(), 0);
   assert.ok(seen.includes(`GET /v1/publications/${id} 404`), seen.join(', '));
 }
@@ -263,32 +264,54 @@ async function twoPersonPublishers(browser, port, adaPage, adaWebsite, adaSeen) 
 async function rebindPackage(page, website, seen) {
   await createPackage(page, website, 'rebind');
   await chooseRepository(page, 'atlas/net');
-  await submitAndLand(page, website, 'repository-link', 'Link repository', '/packages/@atlas/rebind/release/');
+  await submitAndLand(page, website, 'repository-link', 'Connect source repository', '/packages/@atlas/rebind/release/');
   await page.goto(website + '/packages/@atlas/rebind/settings/');
   await label(page, 'Repository').waitFor();
   await chooseRepository(page, 'atlas/net');
   await label(page, 'Release branch').selectOption('release');
-  await submitAndLand(page, website, 'repository-link', 'Rebind repository', '/packages/@atlas/rebind/release/');
+  await submitAndLand(page, website, 'repository-link', 'Change source repository', '/packages/@atlas/rebind/release/');
   await page.goto(website + '/packages/@atlas/rebind/settings/');
-  await page.getByText(/Rebinding quarantine active until .*; releases are paused for 24 hours\./).waitFor();
-  await page.goto(website + '/packages/@atlas/rebind/release/');
-  await latestChecked(page, 'release');
+  const paused = /^The source repository changed, so releases are paused until \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ UTC\. Request this release after then\.$/;
+  await page.getByText(paused).waitFor();
+  // The release page says why and when, and offers no Request release the registry would refuse.
   const before = seen.length;
-  await submitSeeing(page, 'release', 'Request release', 'That version already exists, or the resolved commit is no longer eligible.');
-  assert.ok(seen.slice(before).some(line => /^POST \/v1\/packages\/[^/]+\/releases 409$/.test(line)), seen.slice(before).join(', '));
+  await page.goto(website + '/packages/@atlas/rebind/release/');
+  await page.getByText(paused).waitFor();
+  assert.equal(await page.getByRole('button', {name:'Request release'}).count(), 0);
+  assert.equal(await page.locator('form[data-console-action="release"]').count(), 0);
+  assert.ok(!seen.slice(before).some(line => /^POST \/v1\/packages\/[^/]+\/releases /.test(line)), seen.slice(before).join(', '));
 }
 
-// A later one-tap release [PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE]: Version defaults to e1.r2 and signs
-// directly with the already-enrolled passkey (no second enrolment).
+// A session refusal during signing returns to the same unsigned intent and obtains a fresh challenge.
 async function laterOneTapRelease(page, website, seen) {
   await page.goto(website + '/packages/@atlas/net/release/');
   await latestChecked(page, 'main');
   await page.getByText('Version e1.r2', {exact:true}).waitFor();
   const before = seen.length;
+  let refusedIntent;
+  await page.route('**/v1/releases/*/authorizations', async route => {
+    if (route.request().method() !== 'POST' || refusedIntent) return route.fallback();
+    const path = new URL(route.request().url()).pathname;
+    refusedIntent = path.split('/')[3];
+    seen.push('POST ' + path + ' 401');
+    await route.fulfill({
+      status: 401,
+      headers: {'Access-Control-Allow-Origin': website, 'Access-Control-Allow-Credentials': 'true'},
+      json: {code: 'auth.session-required', status: 401},
+    });
+  });
   await submit(page, 'release', 'Request release');
+  // The fixture session is valid at sign-in, so the real console resumes immediately.
+  await page.getByRole('button', {name:'Sign with your passkey', exact:true}).waitFor();
+  await page.waitForFunction(() => new URLSearchParams(location.search).has('intent'));
+  assert.equal(new URL(page.url()).searchParams.get('intent'), refusedIntent);
+  assert.equal(await page.getByRole('button', {name:'Request release', exact:true}).count(), 0);
+  await submit(page, 'sign', 'Sign with your passkey');
   await landsOnStatus(page, website, seen);
+  assert.equal(new URL(page.url()).searchParams.get('release'), refusedIntent);
   assert.equal(statusOf(seen.slice(before), /^POST \/v1\/packages\/[^/]+\/releases 201$/).length, 1, seen.slice(before).join(', '));
-  assert.deepEqual(statusOf(seen.slice(before), /\/(enrollment-challenges|enrollments|challenges|authorizations) \d+$/).map(line => line.replace(/[0-9a-f-]{36}/, 'I')), [
+  assert.deepEqual(statusOf(seen.slice(before), /\/(enrollment-challenges|enrollments|challenges|authorizations) \d+$/).map(line => line.replace(refusedIntent, 'I')), [
+    'POST /v1/releases/I/challenges 200', 'POST /v1/releases/I/authorizations 401',
     'POST /v1/releases/I/challenges 200', 'POST /v1/releases/I/authorizations 200']);
 }
 

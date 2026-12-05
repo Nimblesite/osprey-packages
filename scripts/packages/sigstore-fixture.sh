@@ -58,12 +58,15 @@ openssl ca -batch -notext -config "$ca/root.cnf" -extensions intermediate_ext \
   -cert "$out/root.pem" -keyfile "$out/root.key" -in "$ca/intermediate.csr" \
   -out "$out/intermediate.pem" -startdate 20200101000000Z -enddate 20400101000000Z
 
+leaf_names=(good issuer signer repoid ref digest trigger expired foreign wrong-run wrong-attempt wrong-environment no-invocation no-environment)
+fixture_run=https://github.com/acme/net/actions/runs/7654/attempts/3
 make_leaf() {
   local name=$1 start=20261201000000Z end=20261201001000Z
   local issuer=https://token.actions.githubusercontent.com
   local signer=https://github.com/acme/net/.github/workflows/release.yml@refs/heads/main
   local digest=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
   local ref=refs/heads/main repoid=4242 trigger=push
+  local invocation=$fixture_run environment=prod
   local ca_cert="$out/intermediate.pem" ca_key="$out/intermediate.key"
   case "$name" in
     good) ;;
@@ -73,6 +76,11 @@ make_leaf() {
     ref) ref=refs/heads/dev ;;
     digest) digest=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb ;;
     trigger) trigger=pull_request_target ;;
+    wrong-run) invocation=${fixture_run/7654/7655} ;;
+    wrong-attempt) invocation=${fixture_run%/*}/4 ;;
+    wrong-environment) environment=dev ;;
+    no-invocation) invocation='' ;;
+    no-environment) environment='' ;;
     expired) start=20251201000000Z; end=20251201001000Z ;;
     foreign) ca_cert="$out/foreign-root.pem"; ca_key="$out/foreign-root.key" ;;
     *) echo "unknown leaf: $name" >&2; return 2 ;;
@@ -104,11 +112,17 @@ subjectAltName = URI:https://github.com/acme/net/.github/workflows/release.yml@r
 1.3.6.1.4.1.57264.1.15 = ASN1:UTF8String:$repoid
 1.3.6.1.4.1.57264.1.20 = ASN1:UTF8String:$trigger
 EOF
+  if [[ -n "$invocation" ]]; then
+    printf '1.3.6.1.4.1.57264.1.21 = ASN1:UTF8String:%s\n' "$invocation" >> "$ca/leaf.cnf"
+  fi
+  if [[ -n "$environment" ]]; then
+    printf '1.3.6.1.4.1.57264.1.23 = ASN1:UTF8String:%s\n' "$environment" >> "$ca/leaf.cnf"
+  fi
   openssl ca -batch -notext -config "$ca/leaf.cnf" -extensions leaf_ext \
     -cert "$ca_cert" -keyfile "$ca_key" -in "$ca/$name.csr" \
     -out "$out/leaf-$name.pem" -startdate "$start" -enddate "$end"
 }
-for name in good issuer signer repoid ref digest trigger expired foreign; do
+for name in "${leaf_names[@]}"; do
   make_leaf "$name"
 done
 
@@ -130,7 +144,7 @@ if openssl dgst -sha256 -verify "$ca/leaf-good.pub" -signature "$out/payload.goo
   "$out/payload.tampered.bin" >/dev/null 2>&1; then
   echo "tampered payload unexpectedly verified" >&2; exit 1
 fi
-for name in good issuer signer repoid ref digest trigger expired foreign; do
+for name in "${leaf_names[@]}"; do
   case "$name" in
     issuer) expected=https://evil.example ;;
     signer) expected=https://github.com/acme/net/.github/workflows/other.yml@refs/heads/main ;;
@@ -144,7 +158,7 @@ for name in good issuer signer repoid ref digest trigger expired foreign; do
   [[ "$text" == *"$expected"* ]] || { echo "missing extension value for $name" >&2; exit 1; }
 done
 hex() { od -An -tx1 -v "$1" | tr -d ' \n'; }
-for name in good issuer signer repoid ref digest trigger expired foreign; do
+for name in "${leaf_names[@]}"; do
   openssl x509 -in "$out/leaf-$name.pem" -outform DER -out "$ca/leaf.der"
   hex "$ca/leaf.der" > "$out/leaf-$name.hex"
 done
@@ -192,6 +206,10 @@ printf '%s' "$intent" > "$out/intent.json"
 printf 'DSSEv1 %s %s %s %s' "${#intent_type}" "$intent_type" "${#intent}" "$intent" > "$out/intent.pae"
 openssl dgst -sha256 -sign "$out/leaf-good.key" -out "$ca/intent.sig" "$out/intent.pae"
 make_bundle intent good "$out/rekor.key" "$rekor_id" 1796083260 "$out/intent.pae" "$ca/intent.sig"
+for name in wrong-run wrong-attempt wrong-environment no-invocation no-environment; do
+  openssl dgst -sha256 -sign "$out/leaf-$name.key" -out "$ca/intent.sig" "$out/intent.pae"
+  make_bundle "intent-$name" "$name" "$out/rekor.key" "$rekor_id" 1796083260 "$out/intent.pae" "$ca/intent.sig"
+done
 
 # GitHub Actions OIDC fixture [PACKAGE-HOSTED-PUBLISH-CI-IDENTITY]: an RS256 key, its JWKS and one token per claim permutation.
 b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
@@ -203,15 +221,23 @@ oidc() {
   local header='{"alg":"RS256","kid":"oidc-fixture","typ":"JWT"}' iss=https://token.actions.githubusercontent.com
   local aud='"https://packages.example.test"' repoid='"4242"' repo=acme/net workflow=.github/workflows/release.yml
   local ref=refs/heads/main sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa event=push environment='' jti=$name
-  local iat=1796083260 nbf=1796083260 exp=1796083560 extra=''
+  local iat=1796083260 nbf=1796083260 exp=1796083560 workflow_claim=workflow_ref extra='' run=7654 attempt=3
   local "$@"
   local claims input
-  claims=$(printf '{"iss":"%s","aud":%s,"repository_id":%s,"repository":"%s","job_workflow_ref":"%s/%s@%s","ref":"%s","sha":"%s","event_name":"%s","environment":"%s","jti":"%s","iat":%s,"nbf":%s,"exp":%s%s}' \
-    "$iss" "$aud" "$repoid" "$repo" "$repo" "$workflow" "$ref" "$ref" "$sha" "$event" "$environment" "$jti" "$iat" "$nbf" "$exp" "$extra")
+  claims=$(printf '{"iss":"%s","aud":%s,"repository_id":%s,"repository":"%s","%s":"%s/%s@%s","ref":"%s","sha":"%s","event_name":"%s","environment":"%s","run_id":"%s","run_attempt":"%s","jti":"%s","iat":%s,"nbf":%s,"exp":%s%s}' \
+    "$iss" "$aud" "$repoid" "$repo" "$workflow_claim" "$repo" "$workflow" "$ref" "$ref" "$sha" "$event" "$environment" "$run" "$attempt" "$jti" "$iat" "$nbf" "$exp" "$extra")
   input="$(printf '%s' "$header" | b64url).$(printf '%s' "$claims" | b64url)"
   printf '%s.%s' "$input" "$(printf '%s' "$input" | openssl dgst -sha256 -sign "$ca/oidc.key" | b64url)" > "$out/oidc-$name.jwt"
 }
 oidc good
+oidc same-job extra=',"job_workflow_ref":"acme/net/.github/workflows/release.yml@refs/heads/main"'
+oidc job-only workflow_claim=job_workflow_ref
+oidc other-job extra=',"job_workflow_ref":"acme/net/.github/workflows/build.yml@refs/heads/main"'
+oidc empty-job extra=',"job_workflow_ref":""'
+oidc malformed-job extra=',"job_workflow_ref":null'
+oidc no-run run=''
+oidc bad-run run=07654
+oidc bad-attempt attempt=0
 oidc replayed
 oidc listed aud='["https://packages.example.test"]'
 oidc audience aud='"https://other.example.test"'

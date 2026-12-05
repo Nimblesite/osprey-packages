@@ -4,8 +4,11 @@ import registry::Bytes
 import registry::Json
 import registry::JsonRead
 import registry::Manifest
+import registry::Maybe
+import registry::Names
 import registry::Release
 import registry::ReleaseFiles
+import registry::ReleasePath
 import registry::Surface
 import registry::FrozenListing
 import registry_api::Forge
@@ -31,9 +34,10 @@ module CollectJob {
     }
 
     fn query(statement, values) = perform Inputs.query(Database::collectorScript(statement, values))
+    fn routine(name, casts, values) = query(Database::routine(name, casts), values)
     fn refused() = Error { message: "publication.collect-intent" }
 
-    fn submitted(id, doc, digest, listing: FrozenListing::Listing) = andThen(query(Database::routine("submit_frozen_version", ["uuid", "uuid", "bigint", "bigint", "", "uuid", "", "", "", ""]),
+    fn submitted(id, doc, digest, listing: FrozenListing::Listing) = andThen(routine("submit_frozen_version", ["uuid", "uuid", "bigint", "bigint", "", "uuid", "", "", "", ""],
             [id, JsonRead::textOf(doc, "packageId"), JsonRead::textOf(doc, "epoch"), JsonRead::textOf(doc, "ordinal"), digest, JsonRead::textOf(doc, "publisherId"),
                 listing.license, listing.summary, listing.keywords, listing.notices]), fn(_) => Success { value: id })
 
@@ -43,13 +47,13 @@ module CollectJob {
                 andThen(perform Inputs.quarantine(id, digest, bytes), fn(_) => submitted(id, doc, digest, listing))))
     }
 
-    fn authorizedFiles(repository, doc, commit) = {
-        let account = JsonRead::textOf(doc, "bindingAccount")
-        if !Forge::repositoryOk(account) { refused() }
-        else { andThen(perform Forge::Repository.admin(repository, account), fn(admin) =>
-                if admin { perform Forge::Repository.files(repository, JsonRead::textOf(doc, "branch"), commit, JsonRead::textOf(doc, subdirectoryKey)) }
-                else { Error { message: "publication.repository-authority" } }) }
-    }
+    fn authorizedFiles(repository, doc, commit) =
+    andThen(perform Forge::Repository.files(repository, JsonRead::textOf(doc, "bindingAccount"), JsonRead::textOf(doc, "branch"), commit, JsonRead::textOf(doc, subdirectoryKey)), fn(source) =>
+        andThen(recordAuthority("remember_publication_source", ["uuid", "bigint", "bigint"],
+                [JsonRead::textOf(doc, "id"), source.ownerId, source.installationId]), fn(_) => Success { value: source.files }))
+
+    fn recordAuthority(name, casts, values) = andThen(routine(name, casts, values),
+        Database::confirmedRow(listGet(values, 0) ?: "", Forge::repositoryAuthority))
 
     fn workflowIntentJson(doc) = {
         let number = fn(key) => Json::num(parseInt(JsonRead::textOf(doc, key)) ?: 0)
@@ -59,12 +63,7 @@ module CollectJob {
 
     fn workflowSigned(doc) = {
         let trust = WorkflowSignature::productionTrust(sigstoreTrust)
-        let grant = WorkflowClaims::Grant {
-            repositoryId: JsonRead::textOf(doc, repositoryIdKey),
-            fullName: JsonRead::textOf(doc, "workflowFullName"),
-            workflowPath: JsonRead::textOf(doc, "workflowPath"),
-            ref: JsonRead::textOf(doc, "workflowRef")
-        }
+        let grant = WorkflowClaims::fromIntent(doc)
         let pae = WorkflowBundle::intentPae(workflowIntentJson(doc))
         match WorkflowBundle::verify(trust, grant, JsonRead::textOf(doc, "commit"), pae, JsonRead::textOf(doc, "sigstoreBundle")) {
             Success => Success { value: doc }
@@ -72,12 +71,22 @@ module CollectJob {
         }
     }
 
+    fn passkeySigned(doc, evidence) = match PublisherSigning::signedIntent(perform Inputs.origin(), PublisherSigning::openssl, evidence) {
+        Success => Success { value: doc }
+        Error => Error { message: "publication.intent-signature" }
+    }
+
+    /// An @osprey workflow intent's second principal: the recorded passkey cosignature over the same intent
+    /// [PACKAGE-HOSTED-PUBLISH-CI-COSIGN].
+    /// Fails closed: only an explicit `false` waives it.
+    fn cosigned(doc) = match JsonRead::field(doc, "cosignRequired") {
+        Json::Bool { flag } => if flag { passkeySigned(doc, JsonRead::field(doc, "cosign")) } else { Success { value: doc } }
+        _ => passkeySigned(doc, JsonRead::field(doc, "cosign"))
+    }
+
     /// Nothing is fetched until the publisher's recorded passkey or workflow Sigstore signature over this exact intent verifies here.
-    fn signed(doc) = if JsonRead::textOf(doc, "signatureKind") == "workflow" { workflowSigned(doc) }
-    else { match PublisherSigning::signedIntent(perform Inputs.origin(), PublisherSigning::openssl, doc) {
-            Success => Success { value: doc }
-            Error => Error { message: "publication.intent-signature" }
-        } }
+    fn signed(doc) = if JsonRead::textOf(doc, "signatureKind") == "workflow" { andThen(workflowSigned(doc), cosigned) }
+    else { passkeySigned(doc, doc) }
 
     /// The log line for a refused tree: the bound subdirectory, its file count and the first files the scan cannot classify.
     export fn refusalLine(code, subdirectory, files) = "collect: ${code} subdirectory '${Bytes::printable(take(subdirectory, 255))}' files ${toString(length(files))}"
@@ -85,53 +94,104 @@ module CollectJob {
 
     fn firstThree(paths) = foldList(paths, [], fn(kept, path) => if length(kept) < 3 { listAppend(kept, path) } else { kept })
 
-    fn rejectUnclassified(id, code) =
-    if code == "source.unclassified-builtin" {
-        andThen(query(Database::routine("reject_collection", ["uuid"]), [id]), fn(_) => Error { message: code })
+    fn rejectSource(id, code) =
+    if listContains(["source.unclassified-builtin", "release.manifest-missing", "release.manifest-invalid"], code) {
+        andThen(routine("reject_collection", ["uuid", ""], [id, code]), fn(_) => Error { message: code })
     } else { Error { message: code } }
 
     /// The commit's files the package ships under its own `osprey.toml`, as `osprey-pkg publish` selects them;
     /// repository-only files outside `source_roots` are never frozen, served or trusted [PACKAGE-HOSTED-PUBLISH-FLOW].
-    export fn shippedFiles(files) = {
+    fn shippedFiles(key, files) = {
         let manifests = filterList(files, fn(file) => file.relPath == "osprey.toml")
         match listGet(manifests, 0) {
             Error => Error { message: "release.manifest-missing" }
-            Success { value: file } => andThen(Manifest::accepted(Manifest::parse(file.content)), fn(mf) =>
-                Success { value: filterList(files, fn(f) => ReleaseFiles::shipped(mf, f.relPath)) })
+            Success { value: file } => {
+                let invalid = Error { message: "release.manifest-invalid" }
+                match Manifest::parse(file.content) {
+                    Manifest::Accepted { manifest } => Maybe::fold(manifest.publication, invalid, fn(publication) =>
+                        if Names::same(publication.package, key) { Success { value: filterList(files, fn(f) => ReleaseFiles::shipped(manifest, f.relPath)) } }
+                        else { invalid })
+                    _ => invalid
+                }
+            }
         }
     }
 
-    fn assembled(doc, tree) = match andThen(shippedFiles(tree), fn(files) => ReleaseFiles::assemble(JsonRead::textOf(doc, "dir"), files)) {
+    fn assembleTree(dir, tree) = {
+        use id <- andThen(ReleasePath::parse(dir))
+        use files <- andThen(shippedFiles(id.key, tree))
+        ReleaseFiles::assemble(dir, files)
+    }
+
+    fn assembled(doc, tree) = match assembleTree(JsonRead::textOf(doc, "dir"), tree) {
         Success { value } => Success { value: value }
         Error { message } => {
             print(refusalLine(message, JsonRead::textOf(doc, subdirectoryKey), tree))
-            rejectUnclassified(JsonRead::textOf(doc, "id"), message)
+            rejectSource(JsonRead::textOf(doc, "id"), message)
         }
     }
 
-    fn collect(doc) = {
+    fn withRepository(doc, work) = {
         let id = JsonRead::textOf(doc, "id")
-        let commit = JsonRead::textOf(doc, "commit")
         let repository = JsonRead::textOf(doc, repositoryIdKey)
-        if !Bytes::canonicalUuid(id) || !Forge::commitOk(commit) || !Forge::repositoryOk(repository) { refused() }
-        else { andThen(signed(doc), fn(_) => andThen(authorizedFiles(repository, doc, commit), fn(files) =>
-                    andThen(assembled(doc, files), fn(release) => frozen(id, doc, release)))) }
+        if Bytes::canonicalUuid(id) && Forge::repositoryOk(repository) { work(id, repository) } else { refused() }
     }
 
-    fn document(raw) = JsonRead::parsed(raw, "publication.collect-intent")
+    fn collect(doc) = withRepository(doc, fn(id, repository) => {
+            let commit = JsonRead::textOf(doc, "commit")
+            if !Forge::commitOk(commit) { refused() }
+            else { andThen(signed(doc), fn(_) => andThen(authorizedFiles(repository, doc, commit), fn(files) =>
+                        andThen(assembled(doc, files), fn(release) => frozen(id, doc, release)))) }
+    })
 
-    fn takeIntent() = andThen(query("SELECT registry.pending_release_intent()", []),
-        fn(raw) => if raw == "" { Success { value: "idle" } } else { andThen(document(raw), collect) })
+    fn nextDocument(statement, empty, work) = andThen(query(statement, []), fn(raw) =>
+        if raw == "" { empty() } else { andThen(JsonRead::parsed(raw, "publication.collect-intent"), work) })
+
+    fn takeIntent() = nextDocument("SELECT registry.pending_release_intent()", fn() => Success { value: "idle" }, collect)
 
     fn notify(id) = if !Bytes::canonicalUuid(id) { refused() }
     else { andThen(perform Inputs.dispatch(id), fn(_) =>
-            andThen(query(Database::routine("acknowledge_scan_dispatch", ["uuid"]), [id]), fn(_) => Success { value: id })) }
+            andThen(routine("acknowledge_scan_dispatch", ["uuid"], [id]), fn(_) => Success { value: id })) }
 
     /// Nothing new to freeze: still wake the scanner, which publishes any approved version [PACKAGE-HOSTED-PUBLISH-FLOW].
     fn idle() = andThen(perform Inputs.dispatch(""), fn(_) => Success { value: "idle" })
 
-    /// Redeliver an unacknowledged wakeup first, or freeze and dispatch one new version.
-    export fn run() = andThen(query("SELECT registry.pending_scan_dispatch()", []), fn(pending) =>
+    fn publications() = andThen(query("SELECT registry.pending_scan_dispatch()", []), fn(pending) =>
         if pending != "" { notify(pending) }
         else { andThen(takeIntent(), fn(id) => if id == "idle" { idle() } else { notify(id) }) })
+
+    fn verifiedPublication(doc) = withRepository(doc, fn(id, repository) => {
+            let ticket = JsonRead::textOf(doc, "ticket")
+            let owner = JsonRead::textOf(doc, "ownerId")
+            let installation = JsonRead::textOf(doc, "installationId")
+            if !Bytes::canonicalUuid(ticket) { refused() }
+            else { andThen(perform Forge::Repository.recheck(repository, JsonRead::textOf(doc, "bindingAccount"), JsonRead::textOf(doc, "branch"), JsonRead::textOf(doc, "commit"), owner, installation), fn(current) =>
+                    if current { recordAuthority("verify_publication_source", ["uuid", "uuid", "bigint", "bigint"], [id, ticket, owner, installation]) }
+                    else { Error { message: Forge::repositoryAuthority } }) }
+    })
+
+    fn checkedOrContinue(result, label, done, next) = match result {
+        Success { value } => done(value)
+        Error { message } => {
+            print(label + registry_api::AuthText::logCode(message))
+            next()
+        }
+    }
+
+    fn verifyOrPublish(doc) = checkedOrContinue(verifiedPublication(doc), "publication source: ",
+        fn(id) => andThen(idle(), fn(_) => Success { value: id }), publications)
+    fn recheckPublications() = nextDocument("SELECT registry.claim_publication_source_check()", publications, verifyOrPublish)
+
+    fn verifiedBinding(doc) = withRepository(doc, fn(id, repository) => {
+            let account = JsonRead::textOf(doc, "account")
+            if !Forge::repositoryOk(account) { refused() }
+            else { andThen(perform Forge::Repository.admin(repository, account), fn(admin) =>
+                    andThen(routine("decide_binding_check", ["uuid", "boolean"], [id, toString(admin)]),
+                        fn(_) => Success { value: id })) }
+    })
+
+    fn verifyOrCollect(doc) = checkedOrContinue(verifiedBinding(doc), "binding check: ", fn(id) => Success { value: id }, recheckPublications)
+
+    /// Attest repository administration under the collector's independent GitHub and database identity.
+    export fn run() = nextDocument("SELECT registry.pending_binding_check()", recheckPublications, verifyOrCollect)
 }

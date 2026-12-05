@@ -23,6 +23,8 @@ module WorkflowTests {
     let tagPattern = "refs/tags/v*"
     /// 2026-12-01 00:01:00 UTC: one minute into every fixture leaf's ten-minute validity.
     let loggedAt = 1796083260
+    let runRefused = "ci.run"
+    let environmentRefused = "ci.environment"
     let otherCommit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
     let dbDown = "db.unavailable"
 
@@ -32,7 +34,9 @@ module WorkflowTests {
 
     fn code(result) = Fixture::code(result)
 
-    fn grant() = WorkflowClaims::Grant { repositoryId: "4242", fullName: "acme/net", workflowPath: ".github/workflows/release.yml", ref: mainRef }
+    let invocation = "https://github.com/acme/net/actions/runs/7654/attempts/3"
+    fn grant() = WorkflowClaims::Grant { repositoryId: "4242", fullName: "acme/net", workflowPath: ".github/workflows/release.yml",
+        ref: mainRef, invocation: invocation, environment: "prod" }
 
     fn claim(name, id) = Der::textExtension(leaf(name), "2b0601040183bf3001" + id) ?: ""
 
@@ -42,6 +46,7 @@ module WorkflowTests {
             claim("good", WorkflowClaims::signerClaim) == "https://github.com/acme/net/.github/workflows/release.yml@refs/heads/main",
             claim("good", WorkflowClaims::digestClaim) == commit, claim("good", WorkflowClaims::refClaim) == mainRef,
             claim("good", WorkflowClaims::repositoryClaim) == "4242", claim("good", WorkflowClaims::triggerClaim) == "push",
+            claim("good", "15") == invocation, claim("good", "17") == "prod",
             claim("good", "0c") == "https://github.com/acme/net",
             code(Der::textExtension(leaf("good"), "2b0601040183bf300163")) == Der::missing
     ])
@@ -65,7 +70,9 @@ module WorkflowTests {
     /// Each fixture leaf changes exactly one claim from `good`; the grant refuses it with that claim's code.
     fn claimPermutations() = {
         let cases = [["good", ""], ["issuer", "ci.issuer"], ["signer", "ci.workflow"], ["repoid", repositoryRefused], ["ref", "ci.ref"],
-            ["digest", "ci.commit"], ["trigger", "ci.trigger"], ["expired", ""], ["foreign", ""]]
+            ["digest", "ci.commit"], ["trigger", "ci.trigger"], ["expired", ""], ["foreign", ""],
+            ["wrong-run", runRefused], ["wrong-attempt", runRefused], ["no-invocation", runRefused],
+            ["wrong-environment", environmentRefused], ["no-environment", environmentRefused]]
         let named = fn(answer) => join(mapList(cases, fn(c) => {
                     let name = listGet(c, 0) ?: ""
                     name + "=" + answer(name, listGet(c, 1) ?: "")
@@ -89,7 +96,9 @@ module WorkflowTests {
                 refused(base { ref: "refs/heads/dev" }, "ci.ref"), refused(base { ref: "refs/heads/*" }, "ci.ref"),
                 refused(base { ref: tagPattern }, "ci.ref"), refused(base { ref: "" }, "ci.ref"),
                 code(WorkflowClaims::check(good, base, otherCommit)) == "ci.commit",
-                code(WorkflowClaims::check(good, base, "")) == "ci.commit"
+                code(WorkflowClaims::check(good, base, "")) == "ci.commit",
+                refused(base { invocation: "" }, runRefused),
+                (WorkflowClaims::check(leaf("no-environment"), base { environment: "" }, commit) ?: "") == mainRef
         ])
     }
 
@@ -206,7 +215,7 @@ module WorkflowTests {
     }
 
     /// The stored intent details `workflow_intent_details` answers: the signed intent plus its grant's pins.
-    fn details() = replace(readFile(dir + "intent.json") ?: "", "}", ",\"refPattern\":\"refs/heads/main\",\"repositoryFullName\":\"acme/net\",\"workflowPath\":\".github/workflows/release.yml\"}") ?: ""
+    fn details() = replace(readFile(dir + "intent.json") ?: "", "}", ",\"refPattern\":\"refs/heads/main\",\"repositoryFullName\":\"acme/net\",\"workflowPath\":\".github/workflows/release.yml\",\"workflowInvocation\":\"${invocation}\",\"environment\":\"prod\"}") ?: ""
 
     fn detailsFor(intent) = if intent == intentId || intent == unrecorded { Success { value: details() } }
     else if intent == foreignCommit { Success { value: replace(details(), commit, otherCommit) ?: "" } }
@@ -220,7 +229,8 @@ module WorkflowTests {
         claimJti: fn(digest, exp) => Success { value: digest != Sha256::ofString("replayed") && exp == 1796083560 },
         matchGrants: fn(repositoryId, scope, name) => if repositoryId == "4242" && scope == "acme" { grantsFor(name) } else { Success { value: "[]" } },
         commitReachable: fn(repositoryId, branch, sha) => Success { value: repositoryId == "4242" && branch == "main" && sha == commit },
-        requestIntent: fn(grant, sha, epoch, ordinal) => if grant == grantId && sha == commit && epoch == 1 && ordinal == 2 {
+        requestIntent: fn(grant, sha, epoch, ordinal, run) => if grant == grantId && sha == commit && run == invocation
+        && ((epoch == 1 && ordinal == 2) || (epoch == 0 && ordinal < 2)) {
             Success { value: readFile(dir + "intent.json") ?: "" }
         } else { Success { value: "not-json" } },
         intentDetails: fn(intent, grant) => if grant == grantId { detailsFor(intent) } else { Error { message: dbDown } },
@@ -250,7 +260,9 @@ module WorkflowTests {
         let pae = Dsse::base64(Bytes::ofString(readFile(dir + "intent.pae") ?: ""))
         let expected = "{\"grantId\":\"${grantId}\",\"intent\":\"${intentId}\",\"paeBase64\":\"${pae}\",\"payload\":${intent}}"
         checkAll("CI: a verified OIDC token for the one matching grant issues the intent and its exact PAE", [
-                create("good") == expected, create("listed") == expected,
+                create("good") == expected, create("listed") == expected, create("same-job") == expected,
+                ciReply(jwksOk, bearer("Bearer " + token("good")), netIntents, "{\"breaking\":false}") == expected,
+                ciReply(jwksOk, bearer("Bearer " + token("good")), netIntents, "{\"breaking\":true}") == expected,
                 Dsse::base64(WorkflowBundle::intentPae(intent)) == pae,
                 WorkflowRoutes::ownsCi(netIntents), WorkflowRoutes::ownsCi("/v1/ci/intents/${intentId}/authorize"),
                 !WorkflowRoutes::ownsCi("/v1/ci/packages/@acme/net"), !WorkflowRoutes::ownsCi("/v1/packages/@acme/net/intents")
@@ -259,7 +271,7 @@ module WorkflowTests {
 
     /// Every token a workflow run must not use is refused with its own code.
     fn ciTokenPermutations() = {
-        let cases = grouped([[WorkflowOidc::invalid, "audience issuer repoid numeric sha jti lifetime early notyet unbounded hs256 jku"],
+        let cases = grouped([[WorkflowOidc::invalid, "audience issuer repoid numeric sha jti lifetime early notyet unbounded hs256 jku job-only other-job empty-job malformed-job no-run bad-run bad-attempt"],
                 [WorkflowRoutes::jtiReplayed, "replayed"], [WorkflowOidc::expired, "expired"], [WorkflowOidc::triggerRefused, "trigger"],
                 [WorkflowOidc::forkRefused, "fork pull"], [WorkflowOidc::grantRefused, "workflow dev stranger"], ["", "prod"], [WorkflowOidc::keyFailed, "kid"]])
         let named = fn(answer) => join(mapList(cases, fn(c) => (listGet(c, 0) ?: "") + "=" + answer(c)), "|")
@@ -300,6 +312,7 @@ module WorkflowTests {
                 [verify(audience, 0, good), WorkflowOidc::invalid], [verify(audience, loggedAt, good + (repeat("A", 16384) ?: "")), WorkflowOidc::invalid],
                 [verify(audience, loggedAt, header + "." + claims + "." + prodSig), WorkflowOidc::invalid],
                 [posted(netIntents, "{\"epoch\":0,\"ordinal\":2}"), bad], [posted(netIntents, "{\"epoch\":1}"), bad], [posted(netIntents, "not-json"), bad],
+                [posted(netIntents, "{\"breaking\":\"true\"}"), bad], [posted(netIntents, "{\"breaking\":false,\"epoch\":1,\"ordinal\":2}"), bad],
                 [posted("/v1/ci/packages/acme/net/intents", version), bad], [posted("/v1/ci/packages/@Acme/net/intents", version), bad],
                 [posted("/v1/ci/other", version), bad]
         ])
@@ -326,14 +339,20 @@ module WorkflowTests {
         let good = authorizeBody(grantId, bundle)
         let refused = refusedWith(WorkflowRoutes::intentRefused)
         let bad = refusedWith(WorkflowRoutes::badRequest)
-        Fixture::table("CI: only the granted workflow's logged signature over the stored intent authorizes it", [
-                [authorize(intentId, good), "{\"id\":\"${intentId}\",\"status\":\"authorized\"}"], [authorize(unrecorded, good), refused],
-                [authorize(foreignCommit, good), refusedWith(WorkflowBundle::rekorBodyRefused)], [authorize(unstated, good), refused],
-                [authorize(intentId, authorizeBody(otherGrant, bundle)), refusedWith(dbDown)],
-                [authorize(intentId, authorizeBody(grantId, trim(bundleText("good")))), refusedWith(WorkflowBundle::rekorBodyRefused)],
-                [authorize(intentId, authorizeBody(grantId, "{}")), refusedWith(WorkflowBundle::bundleRefused)],
-                [authorize(intentId, authorizeBody("not-a-uuid", bundle)), bad], [authorize("not-a-uuid", good), bad], [authorize(intentId, "not-json"), bad]
-        ])
+        let claims = grouped([[runRefused, "wrong-run wrong-attempt no-invocation"], [environmentRefused, "wrong-environment no-environment"]])
+        let matchingInvocation = mapList(claims, fn(pair) => {
+                let name = listGet(pair, 0) ?: ""
+                let bundle = trim(bundleText("intent-${name}"))
+                [authorize(intentId, authorizeBody(grantId, bundle)), refusedWith(listGet(pair, 1) ?: "")]
+        })
+        Fixture::table("CI: only the granted workflow's logged signature over the stored intent authorizes it", listConcat(matchingInvocation, [
+                    [authorize(intentId, good), "{\"id\":\"${intentId}\",\"status\":\"authorized\"}"], [authorize(unrecorded, good), refused],
+                    [authorize(foreignCommit, good), refusedWith(WorkflowBundle::rekorBodyRefused)], [authorize(unstated, good), refused],
+                    [authorize(intentId, authorizeBody(otherGrant, bundle)), refusedWith(dbDown)],
+                    [authorize(intentId, authorizeBody(grantId, trim(bundleText("good")))), refusedWith(WorkflowBundle::rekorBodyRefused)],
+                    [authorize(intentId, authorizeBody(grantId, "{}")), refusedWith(WorkflowBundle::bundleRefused)],
+                    [authorize(intentId, authorizeBody("not-a-uuid", bundle)), bad], [authorize("not-a-uuid", good), bad], [authorize(intentId, "not-json"), bad]
+        ]))
     }
 
     /// Each refusal maps to the status a workflow can act on.

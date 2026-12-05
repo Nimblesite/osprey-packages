@@ -1,8 +1,8 @@
-# The Osprey package manager [REPO-SPLIT]. It builds with the released Osprey toolchain pinned in
-# scripts/osprey-toolchain.sh, laid into target/osprey: the compiler, its runtime archives and the
-# published @osprey packages. No ospreylang checkout. `make help` lists the public targets; `_` ones are internal.
+# The Osprey package manager [REPO-SPLIT] builds with the compiler and runtimes from a pinned release.
+# `make help` lists the public targets; `_` targets are internal.
 BIN ?= target/osprey/osprey
 OSPREY = $(abspath $(BIN))
+OSPREY_RELEASE_PINS = scripts/packages/osprey-release-pins.tsv
 TOOLCHAIN = target/osprey/.release
 MKDIR = mkdir -p
 
@@ -26,11 +26,26 @@ target/osprey-pkg: $(TOOLCHAIN) $(REGISTRY_CLIENT_SOURCES)
 	$(OSPREY) build src/manager/cli --memory=$(CLI_MEMORY) --quiet --warnings-as-errors -o $@
 target/osprey-registry: $(TOOLCHAIN) $(REGISTRY_CLIENT_SOURCES)
 	$(OSPREY) build src/manager/api --memory=$(API_MEMORY) --quiet --warnings-as-errors -o $@
-target/package-workspace.wasm: $(TOOLCHAIN) $(REGISTRY_CLIENT_SOURCES)
+target/package-workspace.wasm: $(TOOLCHAIN) $(REGISTRY_CLIENT_SOURCES) $(OSPREY_RELEASE_PINS) | _registry-editor-inputs
 	$(OSPREY) build src/manager/web/editor --target=wasm32 --memory=$(WASM_MEMORY) --quiet --warnings-as-errors -o $@
 
 ## build: The package client, the folder-registry server and the editor WASM.
 build: target/osprey-pkg target/osprey-registry target/package-workspace.wasm
+
+.PHONY: _registry-package-sources _registry-editor-inputs _registry-core-inputs
+_registry-package-sources: target/osprey-pkg
+	scripts/packages/stage-local-registry.sh target/osprey-pkg target/osprey-packages sources
+
+_registry-editor-inputs: _registry-package-sources
+	@for package in native graphics json vscode uitest; do \
+	  test -d "target/osprey-packages/$$package/src" || { echo "Missing approved registry pin for @osprey/$$package" >&2; exit 1; }; \
+	done
+	@test -f target/osprey-packages/native/host/entry.ospml || { echo 'The pinned @osprey/native release does not include host/entry.ospml (Nimblesite/osprey#481).' >&2; exit 1; }
+
+_registry-core-inputs: _registry-package-sources
+	@for package in native; do \
+	  test -f "target/osprey-packages/$$package/osprey.toml" || { echo "Missing approved registry pin for @osprey/$$package" >&2; exit 1; }; \
+	done
 
 ## canary: What ospreylang's CI runs from this repository's main with its own compiler
 ##         (make canary BIN=<compiler>) [REPO-SPLIT-CANARY]: fixtures and schema, the package
@@ -79,7 +94,7 @@ LINT_PROJECT = out=$$(nice "$$0" "$$1" --check --warnings-as-errors --quiet 2>&1
 LINT_JOBS ?= $(shell getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)
 LINT_PROJECTS = $(sort $(dir $(shell find src/manager -name osprey.toml -not -path '*/fixtures/*' -not -path '*/sample-registry/*' -not -path '*/e2e/consumer*')))
 .PHONY: _lint
-_lint: $(TOOLCHAIN)
+_lint: $(TOOLCHAIN) _registry-editor-inputs
 	printf '%s\n' $(LINT_PROJECTS) | xargs -P $(LINT_JOBS) -n 1 sh -c '$(LINT_PROJECT)' $(OSPREY)
 	$(OSPREY) fmt --check src/manager
 	nice scripts/deslop.sh
@@ -121,10 +136,10 @@ WASM_MEMORY = arc
 # scripts/coverage.mjs gates against scripts/coverage-thresholds.json.
 REGISTRY_COVERAGE ?=
 registry_coverage = $(if $(REGISTRY_COVERAGE),--coverage-json $(REGISTRY_COVERAGE)/$(1).json)
-.PHONY: _test_registry _test_cli _test_api _test_web
-_test_registry: _test_cli _test_api _test_web
-_test_cli _test_api _test_web: export OSPREY_E2E_COMPILER = $(OSPREY)
-_test_cli _test_api _test_web: export OSPREY_E2E_MEMORY = $(CLI_MEMORY)
+.PHONY: _test_registry _test_cli _test_core _test_api _test_web
+_test_registry: _test_cli _test_core _test_api _test_web
+_test_cli _test_core _test_api _test_web: export OSPREY_E2E_COMPILER = $(OSPREY)
+_test_cli _test_core _test_api _test_web: export OSPREY_E2E_MEMORY = $(CLI_MEMORY)
 _test_cli:
 	$(if $(REGISTRY_COVERAGE),mkdir -p $(REGISTRY_COVERAGE))
 	@echo "==> One-shot job wrapper (log lines pass through, final status decides)..."
@@ -133,19 +148,20 @@ _test_cli:
 	$(OSPREY) test src/manager/core/fixture-check --memory=$(CLI_MEMORY) $(call registry_coverage,core-fixture-check)
 	@echo "==> Registry CLI (package frontend) tests..."
 	$(OSPREY) test src/manager/cli/tests --memory=$(CLI_MEMORY) $(call registry_coverage,cli-tests)
-	@echo "==> Registry (Osprey package system) tests..."
-	$(OSPREY) test src/manager/core/tests --memory=$(CLI_MEMORY) $(call registry_coverage,core-tests)
 	@echo "==> Registry end-to-end: server, fetch and consumer build..."
 	$(OSPREY) test src/manager/cli/e2e --memory=$(CLI_MEMORY) $(call registry_coverage,cli-e2e)
 	@echo "==> Native publication and installed-source integrity regressions..."
 	OSPREY_PACKAGE_CLIENT="$${OSPREY_PACKAGE_CLIENT:-$(CURDIR)/target/osprey-pkg}" python3 scripts/packages/test-package-publication.py
 	OSPREY_PACKAGE_CLIENT="$${OSPREY_PACKAGE_CLIENT:-$(CURDIR)/target/osprey-pkg}" python3 scripts/packages/test-package-interruption.py
 	$(MAKE) _package-hashing
+_test_core: _registry-core-inputs
+	$(if $(REGISTRY_COVERAGE),mkdir -p $(REGISTRY_COVERAGE))
+	$(OSPREY) test src/manager/core/tests --memory=$(CLI_MEMORY) $(call registry_coverage,core-tests)
 _test_api:
 	$(if $(REGISTRY_COVERAGE),mkdir -p $(REGISTRY_COVERAGE))
 	scripts/packages/sigstore-fixture.sh target/sigstore-fixture >/dev/null
 	$(OSPREY) test src/manager/api/tests --memory=$(API_MEMORY) $(call registry_coverage,api-tests)
-_test_web:
+_test_web: _registry-editor-inputs
 	$(if $(REGISTRY_COVERAGE),mkdir -p $(REGISTRY_COVERAGE))
 	$(OSPREY) test src/manager/web --memory=$(WASM_MEMORY) $(call registry_coverage,web)
 	$(OSPREY) test src/manager/web/editor/tests --memory=$(WASM_MEMORY) $(call registry_coverage,web-editor-tests)
@@ -158,7 +174,7 @@ _registry-test: build
 ## registry-serve: Serve the released @osprey packages, published by this client into
 ##                 target/local-registry, over HTTP on 127.0.0.1:8787. Ctrl-C stops it.
 ##                 Name it with --registry http://127.0.0.1:8787; the default is the hosted registry.
-target/local-registry.stamp: target/osprey-pkg scripts/packages/stage-local-registry.sh
+target/local-registry.stamp: target/osprey-pkg scripts/packages/stage-local-registry.sh $(OSPREY_RELEASE_PINS)
 	scripts/packages/stage-local-registry.sh target/osprey-pkg target/local-registry
 	@touch $@
 registry-serve: target/osprey-registry target/local-registry.stamp
@@ -213,9 +229,14 @@ _registry-migration-check: $(REGISTRY_MIGRATOR) target/osprey-pkg
 # migration creates [PACKAGE-OWNERSHIP-RLS].
 REGISTRY_MIGRATION_BASE ?= origin/main
 
-.PHONY: _registry-migration-verify
-_registry-migration-verify:
-	@test -x "$(OSPREY)" && test -x target/osprey-pkg && test -x "$(REGISTRY_MIGRATOR)"
+.PHONY: _registry-migration-context
+_registry-migration-context:
+	@echo src/manager/ops/supabase/migrations/schema.yaml src/manager/ops/supabase/supabase-root-2021.crt \
+	  src/manager/ops/cloudbuild-migrate.yaml scripts/packages/registry-table-inventory.sql scripts/packages/check-registry-tables.rb
+
+.PHONY: _registry-migration-verify _registry-policy-verify _registry-live-db-verify
+_registry-migration-verify _registry-policy-verify _registry-live-db-verify:
+	@test -x "$(REGISTRY_MIGRATOR)" && { [ "$@" = _registry-policy-verify ] || { test -x "$(OSPREY)" && test -x target/osprey-pkg; }; }
 	@set -eu; pg=$$(pg_config --bindir); \
 	  if [ ! -x "$$pg/postgres" ]; then pg=$$(dirname "$$(realpath "$$(command -v postgres)")"); fi; \
 	  db=$$(mktemp -d /tmp/osprey-registry.XXXXXX); \
@@ -225,28 +246,43 @@ _registry-migration-verify:
 	  "$$pg/pg_ctl" -D "$$db/data" -l "$$db/server.log" -o "-k $$db -p $$PGPORT -c listen_addresses=''" -w start; \
 	  "$$pg/psql" -X -v ON_ERROR_STOP=1 -c 'CREATE SCHEMA registry'; \
 	  migrate() { "$(abspath $(REGISTRY_MIGRATOR))" migrate --allow-destructive --provider postgres --schema "$${2:-src/manager/ops/supabase/migrations/schema.yaml}" --output "Host=$$PGHOST;Port=$$PGPORT;Username=$$PGUSER;Database=$${1:-$$PGDATABASE}"; }; \
-	  migrate; migrate >"$$db/replay.log" || { cat "$$db/replay.log"; exit 1; }; cat "$$db/replay.log"; \
-	  grep -Fq 'No operations to apply' "$$db/replay.log"; \
-	  git show "$(REGISTRY_MIGRATION_BASE):src/manager/ops/supabase/migrations/schema.yaml" > "$$db/base.yaml"; \
-	  "$$pg/psql" -Xq -v ON_ERROR_STOP=1 -c 'CREATE DATABASE upgrade'; "$$pg/psql" -Xq -v ON_ERROR_STOP=1 -d upgrade -c 'CREATE SCHEMA registry'; \
-	  migrate upgrade "$$db/base.yaml" >/dev/null; migrate upgrade >/dev/null; \
-	  definitions() { "$$pg/psql" -XAt -v ON_ERROR_STOP=1 -d "$$1" -f scripts/packages/registry-catalog-definitions.sql; }; \
-	  definitions "$$PGDATABASE" > "$$db/fresh.txt"; definitions upgrade > "$$db/upgraded.txt"; \
-	  diff -u --label fresh --label "upgraded from $(REGISTRY_MIGRATION_BASE)" "$$db/fresh.txt" "$$db/upgraded.txt"; \
-	  "$$pg/psql" -XAt -v ON_ERROR_STOP=1 -f scripts/packages/registry-table-inventory.sql > "$$db/tables.jsonl"; \
-	  ruby scripts/packages/check-registry-tables.rb < "$$db/tables.jsonl"; \
-	  "$$pg/psql" -Xq -f src/manager/api/tests/live/review.sql; \
-	  $(if $(REGISTRY_COVERAGE),mkdir -p $(REGISTRY_COVERAGE);) $(OSPREY) test src/manager/api/tests/live --memory=$(API_MEMORY) $(call registry_coverage,api-tests-live)
+	  migrate; \
+	  if [ "$@" != _registry-live-db-verify ]; then \
+	    migrate >"$$db/replay.log" || { cat "$$db/replay.log"; exit 1; }; cat "$$db/replay.log"; \
+	    grep -Fq 'No operations to apply' "$$db/replay.log"; \
+	    git show "$(REGISTRY_MIGRATION_BASE):src/manager/ops/supabase/migrations/schema.yaml" > "$$db/base.yaml"; \
+	    "$$pg/psql" -Xq -v ON_ERROR_STOP=1 -c 'CREATE DATABASE upgrade'; "$$pg/psql" -Xq -v ON_ERROR_STOP=1 -d upgrade -c 'CREATE SCHEMA registry'; \
+	    identities() { "$$pg/psql" -Xq -f src/manager/api/tests/live/session-identity.sql "$$@"; }; \
+	    migrate upgrade "$$db/base.yaml" >/dev/null; \
+	    identities -d upgrade -v seed_identity_fixture=1; \
+	    migrate upgrade >/dev/null; \
+	    identities -d upgrade; \
+	    identities -v seed_identity_fixture=1; identities; \
+	    definitions() { "$$pg/psql" -XAt -v ON_ERROR_STOP=1 -d "$$1" -f scripts/packages/registry-catalog-definitions.sql; }; \
+	    definitions "$$PGDATABASE" > "$$db/fresh.txt"; definitions upgrade > "$$db/upgraded.txt"; \
+	    diff -u --label fresh --label "upgraded from $(REGISTRY_MIGRATION_BASE)" "$$db/fresh.txt" "$$db/upgraded.txt"; \
+	    "$$pg/psql" -XAt -v ON_ERROR_STOP=1 -f scripts/packages/registry-table-inventory.sql > "$$db/tables.jsonl"; \
+	    ruby scripts/packages/check-registry-tables.rb < "$$db/tables.jsonl"; \
+	    "$$pg/psql" -Xq -f src/manager/api/tests/live/review.sql; \
+	    "$$pg/psql" -Xq -d upgrade -v commit_approved_fixture=1 -f src/manager/api/tests/live/review.sql > "$$db/race-fixture.log"; \
+	    PATH="$$pg:$$PATH" PGDATABASE=upgrade bash scripts/packages/test-publication-authority-race.sh; \
+	  fi; \
+	  if [ "$@" != _registry-policy-verify ]; then \
+	    $(if $(REGISTRY_COVERAGE),mkdir -p $(REGISTRY_COVERAGE);) $(OSPREY) test src/manager/api/tests/live --memory=$(API_MEMORY) $(call registry_coverage,api-tests-live); \
+	  fi
 
-.PHONY: _registry-integration-check _registry-integration-verify
+.PHONY: _registry-integration-check _registry-integration-verify _registry-browser-verify
 # _registry-integration-check: Browse a real PostgreSQL-backed hosted API with the packaged website in Chromium.
 _registry-integration-check: _registry-website-fixture $(REGISTRY_MIGRATOR) target/osprey-pkg
-	$(MAKE) _registry-integration-verify
+	$(MAKE) _registry-browser-verify
+	REGISTRY_BROWSER_CHECK=1 $(MAKE) _registry-migration-verify
 
 # _registry-integration-verify: Exercise prebuilt Pages and migration artifacts without rebuilding them.
-_registry-integration-verify:
+_registry-integration-verify: _registry-browser-verify
+	REGISTRY_BROWSER_CHECK=1 $(MAKE) _registry-live-db-verify
+
+_registry-browser-verify:
 	node scripts/packages/test-registry-preview.cjs --built-hosted-account
-	REGISTRY_BROWSER_CHECK=1 $(MAKE) _registry-migration-verify
 
 .PHONY: _registry-infra-check
 # _registry-infra-check: Validate pinned registry infrastructure without contacting a state backend.
@@ -264,7 +300,7 @@ _registry-infra-check:
 
 .PHONY: deploy
 ## deploy: Stand up or converge a hosted environment: Cloudflare → Cloud Run → Supabase (src/manager/ops/README.md).
-##         make deploy [STEP=local|supabase|infra|github|database|reviewer|publisher|release|ship|forge|smoke] (production only)
+##         make deploy [STEP=local|supabase|infra|github|database|reviewer|publisher|roster|release|ship|forge|smoke] (production only)
 ENV ?= production
 STEP ?= all
 deploy:
@@ -327,13 +363,15 @@ _registry-website-fixture: export REGISTRY_CONTENT_ORIGIN = https://content.exam
 #                   each page carries its Content-Security-Policy and referrer policy as <meta>.
 WEBSITE_CSP = default-src 'none'; style-src 'self'; img-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' $$origin; base-uri 'none'; form-action 'self'
 _registry-website _registry-website-fixture _registry-website-release: $(TOOLCHAIN)
+	@test -f target/osprey/wasi-shim.mjs || { echo 'The pinned Osprey release is missing the WASI shim (Nimblesite/osprey#481).' >&2; exit 1; }
 	@mkdir -p target/registry-site-build
 	$(OSPREY) build $(REGISTRY_WEB)/site --target=wasm32 --memory=$(WASM_MEMORY) --quiet --warnings-as-errors -o target/registry-site-build/site.wasm
 	@set -eu; out=$$(mktemp -d target/registry-site-build/pages.XXXXXX); \
 	  trap 'rm -rf "$$out"' EXIT; \
 	  render() { printf '%s\n' "$$1" | wasmtime target/registry-site-build/site.wasm; }; \
-	  for page in guide publishing; do \
-	    mkdir "$$out/$$page"; render "$$page" > "$$out/$$page/index.html"; \
+	  mkdir "$$out/docs"; render docs > "$$out/docs/index.html"; \
+	  for page in packages publishing package-manager; do \
+	    mkdir "$$out/docs/$$page"; render "docs-$$page" > "$$out/docs/$$page/index.html"; \
 	  done; \
 	  mkdir "$$out/release"; origin="$${REGISTRY_API_ORIGIN:-}"; content="$${REGISTRY_CONTENT_ORIGIN:-}"; \
 	  if [ "$@" = _registry-website-release ] && { [ -z "$$origin" ] || [ -z "$$content" ]; }; then echo "Set REGISTRY_API_ORIGIN and REGISTRY_CONTENT_ORIGIN." >&2; exit 1; fi; \

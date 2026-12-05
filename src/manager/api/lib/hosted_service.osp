@@ -150,7 +150,7 @@ module HostedService {
         else if method == "POST" && path == logoutPath { logoutRequest(headers, session, cors) }
         else if method == "POST" && path == passkeyOptionsPath { passkeyOptions(passkeys.options, cors) }
         else if method == "POST" && path == passkeyVerifyPath { passkeyVerify(passkeys.verify, HostedLogin::passkeyChallenge(headers), body, cors) }
-        else if method == "POST" && startsWith(path, enrollmentPrefix) { enrollmentRequest(headers, drop(path, byteLength(enrollmentPrefix)), body, cors, passkeys) }
+        else if (method == "GET" || method == "POST") && startsWith(path, enrollmentPrefix) { enrollmentRequest(headers, method + " " + drop(path, byteLength(enrollmentPrefix)), body, cors, passkeys) }
         else if method == "POST" && HostedOwnership::owns(path) { ownershipRequest(headers, path, body, cors, reviews) }
         else if method == "POST" && PublisherSigning::owns(path) { publisherRequest(headers, path, body, cors, reviews.publisher) }
         else if (method == "GET" || method == "POST") && WorkflowRoutes::ownsAdmin(path) { workflowAdminRequest(headers, method, path, body, cors, reviews.workflowAdmin) }
@@ -277,11 +277,14 @@ module HostedService {
     }
 
     fn passkeyOptions(start, cors) = if cors == "" { problem(403, originRequired) } else { match start() {
-            Success { value } => replyWith(200, jsonType, value.body, cors + "Set-Cookie: ${value.cookie}\r\n")
+            Success { value } => challengeSet(value, cors)
             Error => problemWith(503, Supabase::passkeyUnavailable, cors)
         } }
 
     let expiredPasskey = "Set-Cookie: ${HostedLogin::expiredPasskeyCookie}\r\n"
+
+    /// A passkey challenge reply that sets its one-use challenge cookie.
+    fn challengeSet(value, cors) = replyWith(200, jsonType, value.body, cors + "Set-Cookie: ${value.cookie}\r\n")
 
     /// A challenge answers once: every outcome expires its cookie, and only a verified one sets a session.
     fn passkeyVerify(verify, challenge, body, cors) = if cors == "" { problem(403, originRequired) } else { match verify(challenge, body) {
@@ -292,13 +295,14 @@ module HostedService {
         } }
 
     /// A passkey the signed-in person adds for sign-in [PACKAGE-HOSTED-AUTH]: `options` starts Supabase's
-    /// registration challenge, `verify` keeps the credential answering it; the challenge cookie answers once.
+    /// registration challenge, `verify` keeps the credential answering it; the challenge cookie answers once; `list` names those kept.
     fn enrollmentRequest(headers, step, body, cors, passkeys: HostedLogin::Passkeys) = signedIn(headers, cors, fn(token) =>
-        if step == "options" { match passkeys.enroll(token) {
-                Success { value } => replyWith(200, jsonType, value.body, cors + "Set-Cookie: ${value.cookie}\r\n")
+        if step == "GET list" { actionReply(passkeys.listed(token), cors, "", HostedLogin::sessionRequired, 401, jsonOk(cors)) }
+        else if step == "POST options" { match passkeys.enroll(token) {
+                Success { value } => challengeSet(value, cors)
                 Error { message } => enrollmentRefusal(message, cors)
             } }
-        else if step == "verify" { match passkeys.enrolled(token, HostedLogin::passkeyChallenge(headers), body) {
+        else if step == "POST verify" { match passkeys.enrolled(token, HostedLogin::passkeyChallenge(headers), body) {
                 Success => replyWith(204, "text/plain", "", cors + expiredPasskey)
                 Error { message } => enrollmentRefusal(message, cors + expiredPasskey)
             } }
@@ -358,8 +362,12 @@ module HostedService {
         releaseResponse(headers, HostedSource::request(doc, path, source), endsWith(path, HostedSource::licenseSuffix), cors)
     } else if startsWith(path, publisherPrefix) {
         publisherDocument(headers, JsonRead::items(JsonRead::field(doc, "packages")), path, cors)
-    } else {
-        match listGet(filterList(JsonRead::items(JsonRead::field(doc, "packages")), fn(item) => "/v1/packages/" + AuthText::field(item, "key") == path), 0) {
+    } else { packageDocument(headers, doc, path, cors) }
+
+    fn packageDocument(headers, doc, path, cors) = {
+        let requested = drop(path, byteLength("/v1/packages/"))
+        let key = if startsWith(requested, "@") { requested } else { "@" + requested }
+        match listGet(filterList(JsonRead::items(JsonRead::field(doc, "packages")), fn(item) => AuthText::field(item, "key") == key), 0) {
             Success { value } => cachedJsonReply(headers, value, cors)
             Error => problemWith(404, "catalog.unknown-package", cors)
         }

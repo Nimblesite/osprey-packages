@@ -45,20 +45,29 @@ module ScanWorkerTests {
 
     let agentSettings = "{\"configId\":\"${session}\",\"apiKey\":\"test\",\"agentRevision\":\"sha256:b292314792fa398e9f72b73d3ade6903f806c5c708f00a50ff4807167b2d088f\"}"
     let manualSettings = "{\"mode\":\"manual-review\"}"
-    fn mounted(id, digest, bytes, config) = handler ScanJob::Inputs {
-        query script => FixtureJobs::answered("registry_scan_worker", script)
+    let claimOutage = "fixture.scan-claim-unavailable"
+
+    fn mounted(id, digest, bytes, config, failingClaim) = handler ScanJob::Inputs {
+        query script => if failingClaim && contains(script, "registry.claim_pending_scan") { Error { message: claimOutage } }
+        else { FixtureJobs::answered("registry_scan_worker", script) }
         bundle requested pinned => if requested == id && pinned == digest { Success { value: bytes } } else { Error { message: "fixture.missing-bundle" } }
         settings => Success { value: config }
         store pinned frozen => FixtureObjects::store("target/live-published", pinned, frozen)
     }
-    export fn mounts(id, digest, bytes) = mounted(id, digest, bytes, agentSettings)
+    export fn mounts(id, digest, bytes) = mounted(id, digest, bytes, agentSettings, false)
 
-    fn scannedWith(config, id, digest, bytes, verdict) = mounted(id, digest, bytes, config)(fn() => agent(verdict)(fn() => ScanJob::run(id)))
+    /// An unavailable claim operation fails scanning while the real restricted worker can still publish.
+    export fn claimOutageReported(id, digest, bytes) = match mounted(id, digest, bytes, agentSettings, true)(fn() => agent("unavailable")(fn() => ScanJob::cycle(""))) {
+        Error { message } => message == claimOutage
+        Success => false
+    }
+
+    fn scannedWith(config, id, digest, bytes, verdict) = mounted(id, digest, bytes, config, false)(fn() => agent(verdict)(fn() => ScanJob::run(id)))
     export fn scanned(id, digest, bytes, verdict) = scannedWith(agentSettings, id, digest, bytes, verdict)
 
-    fn submit(n, digest) = CatalogWriter::sql("INSERT INTO registry.release_intents VALUES ('${job(n)}',md5('package1')::uuid,md5('person1')::uuid,42,repeat('a',40),1,${n},now())").status == 0
+    fn submit(n, digest) = CatalogWriter::sql("INSERT INTO registry.release_intents(id,package_id,publisher_id,repository_id,commit_sha,epoch,ordinal,requested_at,authorized_at) VALUES ('${job(n)}',md5('package1')::uuid,md5('person1')::uuid,42,repeat('a',40),1,${n},now(),now())").status == 0
     && CatalogWriter::piped("registry_publication_collector",
-        "SELECT registry.submit_frozen_version('${job(n)}',md5('package1')::uuid,1,${n},'${digest}',md5('person1')::uuid,'MIT','Test package','[]','[]');").status == 0
+        "SELECT registry.remember_publication_source('${job(n)}',98,88); SELECT registry.submit_frozen_version('${job(n)}',md5('package1')::uuid,1,${n},'${digest}',md5('person1')::uuid,'MIT','Test package','[]','[]');").status == 0
 
     fn scenarioWith(config, n, verdict, expected) = match release(n) {
         Error => false
@@ -99,7 +108,8 @@ module ScanWorkerTests {
     }
 
     export fn run(seed) = {
-        let setup = CatalogWriter::sql("SET search_path=registry,pg_catalog;" + seed).status == 0
+        let binding = "INSERT INTO package_repositories(package_id,repository_id,branch,subdirectory,bound_by,bound_at) VALUES(md5('package1')::uuid,42,'main','',md5('person1')::uuid,now());"
+        let setup = CatalogWriter::sql("SET search_path=registry,pg_catalog;" + seed + binding).status == 0
         checkAll("collector fixture is installed", [setup])
         checkAll("accepted source records a scan receipt", [scenario(1, "accepted", job(1))])
         checkAll("rejected source records its reasons", [scenario(2, "[\"blocked capability\"]", job(2))])
@@ -117,6 +127,6 @@ module ScanWorkerTests {
                 CatalogWriter::answers("SELECT count(*)=3 AND count(*) FILTER(WHERE verdict='accepted')=2 AND count(*) FILTER(WHERE verdict='[\"blocked capability\"]')=1 FROM registry.review_scans", "t"),
                 CatalogWriter::answers("SELECT (SELECT count(*) FROM registry.releases)=0 AND (SELECT count(*) FROM registry.release_approvals)=0 AND (SELECT count(*) FROM registry.package_permissions WHERE state='active')=2 AND (SELECT count(*) FROM registry.principals WHERE state='active')=3", "t")
         ])
-        checkAll("scan scenario cleanup", [CatalogWriter::sql("SET search_path=registry; DELETE FROM review_scans; DELETE FROM scan_claims; DELETE FROM review_submissions; DELETE FROM release_intents; DELETE FROM package_permissions; DELETE FROM packages; DELETE FROM memberships; DELETE FROM organizations; DELETE FROM principals;").status == 0])
+        checkAll("scan scenario cleanup", [CatalogWriter::sql("SET search_path=registry; DELETE FROM review_scans; DELETE FROM scan_claims; DELETE FROM review_submissions; DELETE FROM publication_source_authorities; DELETE FROM release_intents; DELETE FROM package_repositories; DELETE FROM package_permissions; DELETE FROM packages; DELETE FROM memberships; DELETE FROM organizations; DELETE FROM principals;").status == 0])
     }
 }

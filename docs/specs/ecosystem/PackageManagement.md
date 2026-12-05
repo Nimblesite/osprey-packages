@@ -401,6 +401,8 @@ This repository consumes Osprey **only as released artifacts**: the compiler and
 
 **Packages ship only through the package manager.** Every `@osprey/*` package (`native`, `graphics`, `json`, `signal-flow`, `uitest` and all others) is Osprey source and is deployed **only** by publishing to the registry and installing through `osprey.toml`. Bundling any Osprey package or Osprey source file into a compiler or runtime release archive, a Homebrew formula, a Scoop manifest or any other installer is **banned** (owner ruling 2026-12-04), and this repository never reads a package from such an archive. GitHub Releases with Homebrew and Scoop carry **host files only**: per-platform executables and other non-Osprey binaries (compiler, runtimes, native host executables, the browser WASI shim, proof translators). The registry never carries those binaries `[PACKAGE-SCOPE]`; a package that needs one names the released host it runs on.
 
+The compiler installer checks archive member names before unpacking and checks the installed paths again before reusing its cache. A matching SHA-256 pin still requires a host-only file set. Apply the same check before creating the package client's release archives for GitHub, Homebrew and Scoop.
+
 Conformance MUST verify this language requirement over the complete package-system source and build graph. An implementation that moves any package component, test, oracle, host handler, or operational tool into another language is non-conforming.
 
 ## Folder registry `[PACKAGE-FOLDER-REGISTRY]`

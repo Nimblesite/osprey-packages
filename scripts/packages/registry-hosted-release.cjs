@@ -92,6 +92,10 @@ function packageReply(state, call) {
   if (bind) {
     // GitHub refuses the bind of a package whose repository this person does not administer.
     if (bind[1] === refusedPkg) return [409, {code:'repository.admin-required', status:409}];
+    if (state.pendingBinding === bind[1]) {
+      state.pendingBinding = null;
+      return [409, {code:'repository.verification-pending', status:409}];
+    }
     Object.assign(state.packages.find(item => item.id === bind[1]), {bound:true, ...JSON.parse(call.body)});
     return [201, {}];
   }
@@ -106,6 +110,13 @@ function packageReply(state, call) {
     return [204, {}];
   }
   return null;
+}
+
+// Choose acme/net: its default branch, main, is preselected.
+async function chooseRepository(page) {
+  await page.getByLabel('Repository', {exact:true}).selectOption({label:'acme/net'});
+  await page.getByLabel('Release branch', {exact:true}).waitFor();
+  assert.equal(await page.getByLabel('Release branch', {exact:true}).inputValue(), 'main', 'default branch preselected');
 }
 
 async function routeApi(page, api, website, state, session) {
@@ -206,11 +217,13 @@ async function linkRepository(page, state, website) {
   await page.getByLabel('Repository', {exact:true}).waitFor();
   assert.equal(await page.getByRole('link', {name:'Give the registry GitHub App access to it', exact:true}).getAttribute('href'), installUrl);
   await checkControls(page);
-  await page.getByLabel('Repository', {exact:true}).selectOption({label:'acme/net'});
-  await page.getByLabel('Release branch', {exact:true}).waitFor();
-  assert.equal(await page.getByLabel('Release branch', {exact:true}).inputValue(), 'main');
+  await chooseRepository(page);
   await fill(page, 'Subdirectory', 'packages/net');
-  await submitTo(page, state, website, 'repository-link', 'Link repository', packagePath + '/release/', 'POST', `/v1/packages/${pkg}/repository`, '{"branch":"main","repositoryId":"4242","subdirectory":"packages/net"}');
+  state.pendingBinding = pkg;
+  await submitTo(page, state, website, 'repository-link', 'Connect source repository', packagePath + '/release/', 'POST', `/v1/packages/${pkg}/repository`, '{"branch":"main","repositoryId":"4242","subdirectory":"packages/net"}');
+  const attempts = state.calls.filter(call => call.method === 'POST' && call.path === `/v1/packages/${pkg}/repository`);
+  assert.equal(attempts.length, 2, 'one click retries the exact binding while independent verification is pending');
+  assert.equal(attempts[0].body, attempts[1].body);
 }
 
 // [PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE-PANEL]: one panel, the branch head preselected with no input, one tap to the passkey step.
@@ -279,7 +292,7 @@ async function manifestPreview(page, state, website) {
   assert.equal(await page.getByLabel('Release branch', {exact:true}).inputValue(), 'main', 'saved branch preselected');
   assert.equal(await page.getByLabel('Subdirectory', {exact:true}).inputValue(), 'packages/net', 'saved subdirectory kept');
   assert.equal(await page.getByText('Choose a repository from the list.').count(), 0);
-  await page.getByRole('button', {name:'Rebind repository', exact:true}).waitFor();
+  await page.getByRole('button', {name:'Change source repository', exact:true}).waitFor();
   await checkControls(page);
 }
 
@@ -329,32 +342,45 @@ async function otherSource(page, state, website) {
   lastCall(state, 'POST', `/v1/packages/${pkg}/releases`, `{"commit":"${tagged}","epoch":1,"ordinal":1}`);
 }
 
-// Link every unlinked package: one repository, branch and folder pattern, one ordinary bind per package.
+// Connect packages to their GitHub source: one repository, branch and folder pattern, one ordinary bind per package.
 async function linkEvery(page, state, website) {
   const unlinked = (id, name) => ({id, key:`@acme/${name}`, organizationId:org, epoch:1, nextOrdinal:1, bound:false, repositoryId:null, branch:null, subdirectory:null});
   state.packages.push(unlinked(flashPkg, 'flash-attn'), unlinked(fsPkg, 'fs'), unlinked(refusedPkg, 'web'));
   await open(page, website, '/packages/mine/', 'Your packages');
-  await followTo(page, 'link', 'Link 3 packages with no repository yet', website + '/packages/mine/?link=all');
-  await page.getByRole('heading', {name:'Link every unlinked package', exact:true}).waitFor();
-  await page.getByLabel('Repository', {exact:true}).selectOption({label:'acme/net'});
-  await page.getByLabel('Release branch', {exact:true}).waitFor();
-  assert.equal(await page.getByLabel('Release branch', {exact:true}).inputValue(), 'main', 'default branch preselected');
+  await followTo(page, 'link', 'Connect 3 packages to their GitHub source', website + '/packages/mine/?link=all');
+  await page.getByRole('heading', {name:'Connect packages to their GitHub source', exact:true}).waitFor();
+  await chooseRepository(page);
   await checkControls(page);
   await fill(page, 'Folder pattern', 'src/osprey/packages/{name_}');
   const before = state.calls.length;
-  await page.getByRole('button', {name:'Link 3 packages', exact:true}).click();
+  await page.getByRole('button', {name:'Connect 3 packages to this repository', exact:true}).click();
   await page.getByText('Done. Reload to release the linked packages.').waitFor();
-  assert.deepEqual(await page.locator('#link-results li').allTextContents(), ['@acme/flash-attn: Linked.', '@acme/fs: Linked.',
+  assert.deepEqual(await page.locator('#link-results li').allTextContents(), ['@acme/flash-attn: Connected.', '@acme/fs: Connected.',
     '@acme/web: Only an admin of that GitHub repository can link it.']);
   const binds = state.calls.slice(before).filter(call => call.method === 'POST');
   assert.deepEqual(binds.map(call => call.path), [flashPkg, fsPkg, refusedPkg].map(id => `/v1/packages/${id}/repository`), 'one bind per unlinked package, never the linked one');
   assert.deepEqual(binds.map(call => JSON.parse(call.body).subdirectory), ['src/osprey/packages/flash_attn', 'src/osprey/packages/fs', 'src/osprey/packages/web']);
   assert.ok(binds.every(call => call.csrf === csrfToken && JSON.parse(call.body).branch === 'main' && JSON.parse(call.body).repositoryId === '4242'));
   await open(page, website, '/packages/mine/', 'Your packages');
-  await page.getByRole('link', {name:'Link 1 package with no repository yet', exact:true}).waitFor();
+  await page.getByRole('link', {name:'Connect 1 package to its GitHub source', exact:true}).waitFor();
   assert.equal(await page.locator('nav[aria-label="@acme/fs actions"]').getByRole('link', {name:'Release'}).count(), 1, 'a linked package can release');
   assert.equal(await page.locator('nav[aria-label="@acme/web actions"]').getByRole('link', {name:'Release'}).count(), 0, 'the refused one stays unlinked');
+  await compactRows(page);
   state.packages.splice(1);
+}
+
+// #68: one compact row per package with its key, next version and source in words; a dozen fit a laptop screen.
+async function compactRows(page) {
+  await page.setViewportSize({width:1440, height:900});
+  const rows = page.locator('.console-row');
+  assert.deepEqual(await rows.evaluateAll(items => items.map(item => [...item.querySelectorAll('h2, span')].map(node => node.textContent))), [
+    ['@acme/net', 'Next e1.r1', 'Branch main · packages/net'], ['@acme/flash-attn', 'Next e1.r1', 'Branch main · src/osprey/packages/flash_attn'],
+    ['@acme/fs', 'Next e1.r1', 'Branch main · src/osprey/packages/fs'], ['@acme/web', 'Next e1.r1', 'No source repository yet']]);
+  assert.equal(await page.locator('[data-console-workspace] .console-card').count(), 0, 'no package is a card');
+  const heights = await rows.evaluateAll(items => items.map(item => item.getBoundingClientRect().height));
+  assert.ok(heights.every(height => height <= 64), `row heights ${heights}`);
+  assert.ok(12 * Math.max(...heights) < 900 - 200, 'a dozen rows fit one laptop screen');
+  await checkControls(page);
 }
 
 async function publisherSwitcher(page, state, website) {
@@ -457,7 +483,7 @@ function controlFaults() {
   const shown = node => node.getClientRects().length > 0;
   const body = getComputedStyle(document.body).fontFamily;
   const workspace = document.querySelector('[data-console-workspace]');
-  for (const node of workspace.querySelectorAll('input:not([type=hidden]), select, textarea, button, .console-card nav a')) {
+  for (const node of workspace.querySelectorAll('input:not([type=hidden]), select, textarea, button, .console-card nav a, .console-row nav a')) {
     if (!shown(node)) continue;
     const name = node.id || node.textContent.trim() || node.name;
     const face = node.type === 'radio' ? node.closest('label') : node;
@@ -480,7 +506,7 @@ function controlFaults() {
 // The keyboard focus ring on the first visible field and the first visible button or switcher link the page has
 // (a closed modal's fields cannot take focus).
 async function focusRing(page) {
-  const kinds = ['.console-field :is(input, select):visible', ':is(.console-button, .console-card nav a):visible'];
+  const kinds = ['.console-field :is(input, select):visible', ':is(.console-button, .console-card nav a, .console-row nav a):visible'];
   const present = (await Promise.all(kinds.map(async selector => await page.locator(selector).count() ? selector : ''))).filter(Boolean);
   assert.ok(present.length > 0, 'a focusable console control');
   for (const selector of present) {

@@ -328,6 +328,25 @@ PSQL
   log "GitHub account $REVIEWER_GITHUB_ID is a release reviewer"
 )
 
+# [PACKAGE-HOSTED-PUBLISH-CI-COSIGN] The owner seats a signed-in GitHub account in ROSTER_SLOT (1-3) of
+# ROSTER_ORG's publication roster (default osprey), replacing whoever held it. Only a seated publisher can give
+# a workflow release of that organization its second, passkey principal.
+step_roster() (
+  [[ "${ROSTER_GITHUB_ID:-}" =~ ^[1-9][0-9]*$ && "${ROSTER_SLOT:-}" =~ ^[1-3]$ ]] || die "set ROSTER_GITHUB_ID (numeric GitHub account ID) and ROSTER_SLOT (1, 2 or 3)"
+  local org="${ROSTER_ORG:-osprey}" ref pooler password seated
+  [[ "$org" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]] || die "invalid ROSTER_ORG"
+  ref="$(supabase_ref)" && pooler="$(supabase_pooler "$ref")" || die "cannot resolve registry database"
+  owner_connection "$pooler" "$ref"
+  password="$(owner_password "$(owner_version)")"
+  seated="$(PGPASSWORD="$password" psql -XAtq -v ON_ERROR_STOP=1 -v issuer="https://$ref.supabase.co/auth/v1" -v github="$ROSTER_GITHUB_ID" \
+    -v org="$org" -v slot="$ROSTER_SLOT" <<'PSQL'
+SELECT registry.appoint_publication_principal(:'org', :'slot'::integer, :'issuer', :'github');
+PSQL
+)"
+  [[ "$seated" =~ ^[0-9a-f-]{36}$ ]] || die "GitHub account $ROSTER_GITHUB_ID not seated: it has no active sign-in, or @$org does not exist"
+  log "GitHub account $ROSTER_GITHUB_ID holds @$org publication roster slot $ROSTER_SLOT"
+)
+
 # [PACKAGE-OWNERSHIP-RLS] The owner founds PUBLISHER_HANDLE for a signed-in GitHub account as custodian and
 # creates PUBLISHER_PACKAGES under it, each with that person as sole admin and publisher. Binding and
 # releases stay with the person: every release still needs their passkey and a reviewer's approval.
@@ -363,8 +382,10 @@ step_database() (
   sha="${RELEASE_SHA:?deploys pin their commit in require_main}"
   migrator="$(build_image migrator "$sha")" || die "migration executable build failed"
   version="$(owner_version)"
-  git -C "$ROOT" archive --format=tar.gz --output="$context" "$sha" src/manager/ops/supabase/migrations/schema.yaml \
-    src/manager/ops/supabase/supabase-root-2021.crt src/manager/ops/cloudbuild-migrate.yaml
+  local migration_context paths
+  migration_context="$(make -s -C "$ROOT" _registry-migration-context)"
+  read -ra paths <<< "$migration_context"
+  git -C "$ROOT" archive --format=tar.gz --output="$context" "$sha" "${paths[@]}"
   tar -xOf "$context" src/manager/ops/cloudbuild-migrate.yaml > "$scratch/cloudbuild-migrate.yaml"
   migrate_build "$context" "$pooler" "$ref" "$version" "$migrator"
   # The migration owns every role and grant; a password is the one thing schema.yaml cannot declare.
@@ -373,8 +394,6 @@ step_database() (
   logins="$(tf output -json database_logins | jq -er 'select(type == "object" and length > 0) | to_entries[] | "\(.key) \(.value)"')"
   password="$(owner_password "$version")"
   owner_connection "$pooler" "$ref"
-  PGPASSWORD="$password" psql -XAt -v ON_ERROR_STOP=1 -f "$ROOT/scripts/packages/registry-table-inventory.sql" | \
-    ruby "$ROOT/scripts/packages/check-registry-tables.rb"
   local revision
   revision="$(scan_revision)"
   PGPASSWORD="$password" psql -Xq -v ON_ERROR_STOP=1 -v revision="$revision" <<'PSQL'
@@ -470,7 +489,7 @@ main() {
     all|release) step_supabase; step_infra; step_github; step_database; dispatch; step_smoke ;;
     # Straight from this checkout's HEAD, without the GitHub workflow.
     local) step_supabase; step_infra; step_database; step_smoke ;;
-    supabase|infra|github|database|reviewer|publisher|ship|forge) "step_$STEP" ;;
+    supabase|infra|github|database|reviewer|publisher|roster|ship|forge) "step_$STEP" ;;
     *) die "unknown step $STEP" ;;
   esac
   log "$STEP done"

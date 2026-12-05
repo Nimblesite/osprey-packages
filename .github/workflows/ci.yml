@@ -3,7 +3,7 @@ name: CI
 # The package manager builds with the released Osprey toolchain at the tag pinned in scripts/osprey-toolchain.sh
 # (make _toolchain lays it into target/osprey) [REPO-SPLIT]. Three phases, each once:
 #   1. checks + build, in parallel: analysis (format, lint, deslop, infra), proofs, and the
-#      build that caches the package client and hosted fixtures as an artifact;
+#      builds that cache the package client, editor and hosted website separately;
 #   2. tests with coverage, in parallel groups on those artifacts, as soon as the build lands;
 #   3. the coverage gate, which reads reports only.
 # PRs use the required CI check. Deploy calls these jobs on the exact revision it ships.
@@ -45,10 +45,13 @@ jobs:
           key: osprey-${{ runner.os }}-${{ hashFiles('scripts/osprey-toolchain.sh') }}
       - &toolchain
         name: The pinned Osprey toolchain
-        run: make _toolchain
+        run: |
+          scripts/packages/check-released-osprey.sh
+          make _toolchain
       - name: Check cached compiler and runtime integrity
         run: scripts/packages/test-toolchain-cache.sh
-      - uses: ./.github/actions/setup-wasm
+      - &wasm
+        uses: ./.github/actions/setup-wasm
       - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4
         with:
           terraform_version: 1.5.7
@@ -66,8 +69,8 @@ jobs:
       - *checkout
       - *toolchain-cache
       - *toolchain
-      - uses: ./.github/actions/setup-wasm
-      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
+      - &dotnet
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
         with:
           dotnet-version: '10.0.x'
       - name: Cache the compiled migration tool (keyed on its pinned revision in Makefile)
@@ -75,15 +78,55 @@ jobs:
         with:
           path: target/registry-tools
           key: registry-tools-${{ runner.os }}-${{ hashFiles('Makefile') }}
-      - name: Build the package client, the hosted fixture site and the pinned migration tool
-        run: make build _registry-website-fixture _registry-migration-tool
+      - name: Build the client, folder registry and pinned migration tool
+        run: make target/osprey-pkg target/osprey-registry _registry-migration-tool
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: build
           path: |
             target/osprey-pkg
-            target/registry-site-build/hosted-fixture/
             target/registry-tools/*/bin/
+          retention-days: 1
+          if-no-files-found: error
+
+  build-site:
+    name: Build hosted fixture
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - *toolchain-cache
+      - *toolchain
+      - *wasm
+      - run: make _registry-website-fixture
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: website-fixture
+          path: target/registry-site-build/hosted-fixture/
+          retention-days: 1
+          if-no-files-found: error
+
+  build-editor:
+    name: Build package workspace editor
+    needs: [build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - *toolchain-cache
+      - *toolchain
+      - *wasm
+      - &download-build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: build
+          path: target
+      - run: chmod u+x target/osprey-pkg
+      - run: make -o target/osprey-pkg target/package-workspace.wasm
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: editor
+          path: target/package-workspace.wasm
           retention-days: 1
           if-no-files-found: error
 
@@ -96,7 +139,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [cli, api, web]
+        group: [cli, core, api]
     steps:
       - *checkout
       - *toolchain-cache
@@ -116,10 +159,35 @@ jobs:
           uv --version
           uv python install 3.12
       - name: Package manager security and integration suites
-        run: make _test_${{ matrix.group }} REGISTRY_COVERAGE=target/coverage
+        run: make -o target/osprey-pkg _test_${{ matrix.group }} REGISTRY_COVERAGE=target/coverage
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: coverage-${{ matrix.group }}
+          path: target/coverage/
+          retention-days: 1
+          if-no-files-found: error
+
+  test-web:
+    name: "Tests: website and workspace editor"
+    needs: [build, build-editor]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - *toolchain-cache
+      - *toolchain
+      - *download-build
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: editor
+          path: target
+      - run: |
+          test -s target/package-workspace.wasm
+          chmod u+x target/osprey-pkg
+          make -o target/osprey-pkg _test_web REGISTRY_COVERAGE=target/coverage
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: coverage-web
           path: target/coverage/
           retention-days: 1
           if-no-files-found: error
@@ -144,9 +212,26 @@ jobs:
           sudo apt-get install -y --no-install-recommends elan llvm-18-tools llvm-18 mlir-18-tools
           LLVM_BIN=/usr/lib/llvm-18/bin make _release-proofs
 
+  test-policy:
+    name: "Tests: migrations and table policies"
+    needs: [build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - *download-build
+      - *dotnet
+      - name: Replay migrations and exercise the restricted PostgreSQL roles
+        run: |
+          export PATH="/usr/lib/postgresql/16/bin:/usr/sbin:$PATH"
+          test -x /usr/lib/postgresql/16/bin/postgres
+          chmod u+x target/registry-tools/*/bin/DataProviderMigrate
+          git fetch --no-tags --depth=1 origin main:refs/remotes/origin/main
+          make _registry-policy-verify
+
   test-hosted:
     name: "Tests: hosted registry (PostgreSQL and Chromium)"
-    needs: [build]
+    needs: [build, build-site]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -157,6 +242,10 @@ jobs:
         with:
           name: build
           path: target
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: website-fixture
+          path: target/registry-site-build/hosted-fixture
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: ${{ env.NODE_VERSION }}
@@ -180,13 +269,12 @@ jobs:
             echo "playwright install attempt $attempt stalled or failed"
           done
           exit 1
-      - name: Replay migrations and exercise the packaged catalog and account flows
+      - name: Exercise the packaged catalog and account flows with PostgreSQL
         run: |
           sudo apt-get install -y -qq --no-install-recommends pgbouncer
           export PATH="/usr/lib/postgresql/16/bin:/usr/sbin:$PATH"
           test -x /usr/lib/postgresql/16/bin/postgres
           chmod u+x target/osprey-pkg target/registry-tools/*/bin/DataProviderMigrate
-          git fetch --no-tags --depth=1 origin main:refs/remotes/origin/main
           make _registry-integration-verify REGISTRY_COVERAGE=target/coverage
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -198,7 +286,7 @@ jobs:
   # Phase 3: the reports the suites wrote, gated against scripts/coverage-thresholds.json. Runs no test.
   coverage:
     name: Coverage threshold
-    needs: [test, test-hosted]
+    needs: [test, test-web, test-hosted]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -215,14 +303,18 @@ jobs:
   ci:
     name: CI
     if: always()
-    needs: [analysis, build, test, proofs, test-hosted, coverage]
+    needs: [analysis, build, build-site, build-editor, test, test-web, test-policy, proofs, test-hosted, coverage]
     runs-on: ubuntu-latest
     steps:
       - name: Require every job
         run: |
           test "${{ needs.analysis.result }}" = success
           test "${{ needs.build.result }}" = success
+          test "${{ needs.build-site.result }}" = success
+          test "${{ needs.build-editor.result }}" = success
           test "${{ needs.test.result }}" = success
+          test "${{ needs.test-web.result }}" = success
+          test "${{ needs.test-policy.result }}" = success
           test "${{ needs.proofs.result }}" = success
           test "${{ needs.test-hosted.result }}" = success
           test "${{ needs.coverage.result }}" = success

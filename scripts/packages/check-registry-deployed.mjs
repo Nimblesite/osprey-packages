@@ -164,6 +164,19 @@ await check('website: Chromium renders the catalog from this environment\'s API 
     await page.locator('.prose-package, :text("No packages published yet."), :text("No matching packages."), :text("unavailable")').first().waitFor({ timeout: 20000 });
     assert.equal(await page.getByText('unavailable').count(), 0, 'catalog rendered unavailable');
     assert.ok(apiCalls.some(url => url.startsWith(`${api}/v1/packages`)), `catalog never read from ${api}`);
+    const packageLink = page.locator('.prose-package h3 a').first();
+    if (await packageLink.count()) {
+      const key = (await packageLink.textContent()).trim();
+      const detailURL = new URL(await packageLink.getAttribute('href'), website).href;
+      assert.equal(detailURL, `${website}/packages/${key}/`);
+      const [navigation] = await Promise.all([
+        page.waitForResponse(response => response.url() === detailURL && response.request().isNavigationRequest()),
+        packageLink.click(),
+      ]);
+      assert.equal(navigation.status(), 200, `published package ${key} navigation status`);
+      await page.getByRole('heading', { name: key, exact: true }).waitFor();
+      await page.getByRole('heading', { name: 'Releases', exact: true }).waitFor();
+    }
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();

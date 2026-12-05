@@ -24,13 +24,13 @@ function offer(parts, shown) {
   if (parts.login) parts.login.hidden = !shown;
 }
 
-function signedOut(parts) {
+function signedOut(parts, destination = location.pathname + location.search) {
   report(parts, false);
   parts.csrfToken = '';
   parts.console?.close();
   if (parts.signOut) parts.signOut.hidden = true;
   if (!parts.login) {
-    sessionStorage.setItem(returnKey, location.pathname + location.search);
+    sessionStorage.setItem(returnKey, destination);
     location.replace('/signin/');
     return;
   }
@@ -234,6 +234,24 @@ function bindConsole(parts) {
     if (body) headers['Content-Type'] = 'application/json';
     return accountRequest(script.dataset.api + path, {method, headers, body: body || undefined});
   }
+  function waitingForBinding(action, code, body) {
+    if (code !== 409 || !['repository-link', 'link-each'].includes(action)) return false;
+    try { return JSON.parse(body).code === 'repository.verification-pending'; }
+    catch { return false; }
+  }
+  async function replyTo(request, action, generation) {
+    const [method, path, payload = ''] = request;
+    let result = ['0', ''];
+    for (const wait of [0, 750, 1500, 3000, 6000]) {
+      if (wait) await new Promise(resolve => setTimeout(resolve, wait));
+      if (generation !== state.generation) return ['0', ''];
+      const response = await send(path, payload, method);
+      const body = oneLine(await response.text());
+      result = [String(response.status), body];
+      if (!waitingForBinding(action, response.status, body)) break;
+    }
+    return result;
+  }
   async function call(element, action, given) {
     const generation = state.generation;
     const {values: read, named} = readFields(element);
@@ -245,10 +263,15 @@ function bindConsole(parts) {
       if (request[0] === 'invalid') { showError(element, request[1]); return; }
       let code = '0', body = '';
       try {
-        const response = await send(request[1], request[2] ?? '', request[0]);
-        [code, body] = [String(response.status), oneLine(await response.text())];
+        [code, body] = await replyTo(request, action, generation);
       } catch { /* the guest words an uncompleted request */ }
       if (generation !== state.generation) return;
+      if (code === '401') {
+        const intent = named.find(control => control.name === 'intent')?.value;
+        const destination = intent ? location.pathname + '?' + new URLSearchParams({intent}) : location.pathname + location.search;
+        signedOut(parts, destination);
+        return;
+      }
       if (action === 'account' && code === '200') rememberAccount(body);
       const reply = await guest(['console-reply', action, code, body, contextPath(state, named)]);
       if (generation === state.generation) keepBusy = applyReply(element, action, reply, done);

@@ -21,6 +21,7 @@ module Supabase {
     export type Challenge = { id: string, body: string }
     export let passkeyUnavailable = "auth.passkey-unavailable"
     export let passkeyRejected = "auth.passkey-rejected"
+    export let sessionRejected = "auth.provider-session-rejected"
     let providerUnavailable = "auth.provider-unavailable"
     let passkeys = "/auth/v1/passkeys/authentication/"
     let registrations = "/auth/v1/passkeys/registration/"
@@ -50,10 +51,12 @@ module Supabase {
     else if byteLength(reply.body) > 131072 { Error { message: "auth.provider-size" } }
     else { Checked::mapError(Json::parse(reply.body), fn(_reason) => "auth.provider-json") }
 
-    fn verifiedReply(reply) = match parseReply(reply) {
-        Error { message } => Error { message: message }
-        Success { value } => identity(value)
-    }
+    fn rejectedSession(reply: Reply) = reply.status == 401 || (reply.status == 403 && byteLength(reply.body) <= 131072
+        && listContains(["bad_jwt", "session_not_found", "user_not_found"],
+            AuthText::field(Json::parse(reply.body) ?: Json::Null, "error_code")))
+
+    fn verifiedReply(reply) = if rejectedSession(reply) { Error { message: sessionRejected } }
+    else { andThen(parseReply(reply), identity) }
 
     /// The API must still resolve the exact issuer/subject/GitHub-ID binding
     /// to its registry principal. A changed binding requires explicit linking.
@@ -145,7 +148,9 @@ module Supabase {
     export fn passkeyEnrollment(config, access) = if bearerCode(access) != "" { Error { message: passkeyUnavailable } }
     else { challengeAt(config, registrations + "options", bearer(access)) }
 
-    fn assertionReply(config, reply) = if reply.status >= 400 && reply.status < 500 { Error { message: passkeyRejected } }
+    fn refusedByProvider(reply: Reply) = reply.status >= 400 && reply.status < 500
+
+    fn assertionReply(config, reply) = if refusedByProvider(reply) { Error { message: passkeyRejected } }
     else { exchangeReply(config, reply) }
 
     /// Relay one browser `credential` answering `challenge` to `path`; `reply` reads Supabase's answer.
@@ -163,13 +168,28 @@ module Supabase {
     /// GitHub-bound account returns, exactly as after the OAuth exchange.
     export fn passkeySession(config, challenge, credential) = answered(config, passkeys + "verify", "", challenge, credential, fn(reply) => assertionReply(config, reply))
 
-    fn registrationReply(reply: Reply) = if reply.status == 200 || reply.status == 201 { Success { value: "enrolled" } }
-    else if reply.status >= 400 && reply.status < 500 { Error { message: passkeyRejected } }
+    fn registrationReply(reply) = if reply.status == 200 || reply.status == 201 { Success { value: "enrolled" } }
+    else if refusedByProvider(reply) { Error { message: passkeyRejected } }
     else { Error { message: providerUnavailable } }
 
     /// Supabase verifies the new credential against the person's registration challenge and keeps it for sign-in.
     export fn passkeyRegistered(config, access, challenge, credential) = if bearerCode(access) != "" { Error { message: passkeyRejected } }
     else { answered(config, registrations + "verify", bearer(access), challenge, credential, registrationReply) }
+
+    fn passkeyOf(row) = Json::obj([Json::strMember("name", JsonRead::textOf(row, "friendly_name")), Json::strMember("createdAt", JsonRead::textOf(row, "created_at"))])
+
+    fn listReply(reply: Reply) = if reply.status != 200 { Error { message: passkeyUnavailable } }
+    else { match Json::parse(reply.body) {
+            Success { value } => Canonical::serialize(Json::obj([Json::member("passkeys", Json::arr(mapList(JsonRead::items(value), passkeyOf)))]))
+            Error => Error { message: passkeyUnavailable }
+        } }
+
+    /// The sign-in passkeys Supabase keeps for the person holding `access`: only each one's name and when it was added [PACKAGE-HOSTED-AUTH].
+    export fn passkeyList(config, access) = if OAuth::configCode(config) != "" || bearerCode(access) != "" { Error { message: passkeyUnavailable } }
+    else { match perform Provider.request("GET", config.supabaseOrigin, "/auth/v1/passkeys", "apikey: ${config.publishableKey}\r\nAuthorization: Bearer ${access}", "") {
+            Success { value } => listReply(value)
+            Error => Error { message: passkeyUnavailable }
+        } }
 
     /// The caller must hold the database refresh claim for the stored credential pair.
     export fn refresh(config, token) = if OAuth::configCode(config) != "" || bearerCode(token) != "" {

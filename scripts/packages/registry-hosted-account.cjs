@@ -5,6 +5,7 @@ const { checkHostedPasskey } = require('./registry-hosted-passkey.cjs');
 const { checkHostedCatalog } = require('./registry-hosted-catalog.cjs');
 const { checkHostedRelease } = require('./registry-hosted-release.cjs');
 const { checkHostedSpinners } = require('./registry-hosted-spinners.cjs');
+const { checkHostedWorkflows } = require('./registry-hosted-workflows.cjs');
 const checkHostedAccount = async (browser, livePort) => {
   await withHostedPage(browser, fixture => checkPackagedAccount(fixture, livePort));
   if (!livePort) await checkHostedPasskey(browser);
@@ -12,6 +13,7 @@ const checkHostedAccount = async (browser, livePort) => {
     await checkHostedCatalog(browser);
     await checkHostedRelease(browser);
     await checkHostedSpinners(browser);
+    await checkHostedWorkflows(browser);
   }
 };
 async function checkPackagedAccount({page, website, api, failures}, livePort) {
@@ -45,7 +47,7 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
     await open(page, website, '/tags/graphics/', 'Tag not found');
     assert.equal(await page.title(), 'Tag not found · Osprey Packages');
     assert.equal(await page.locator('meta[name=robots]').getAttribute('content'), 'noindex');
-    for (const [label, href] of [['Search packages', '/'], ['package guide', '/guide/']])
+    for (const [label, href] of [['Search packages', '/'], ['package guide', '/docs/packages/']])
       assert.equal(await page.getByRole('link', {name:label, exact:true}).getAttribute('href'), href);
     await browseFrom(page, website, 'By publisher');
     await page.getByRole('heading', {name:'Publishers'}).waitFor();
@@ -149,11 +151,8 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
       await login.waitFor();
       assert.equal(await login.getAttribute('href'), api + '/v1/auth/github/start');
       assert.equal(await page.evaluate(() => sessionStorage.getItem('registry-return')), '/packages/mine/');
-    } else if (code === 503) {
-      await panel.getByText(/could not verify/).waitFor();
-      assert.equal(new URL(page.url()).pathname, '/packages/mine/');
-      assert.equal(await login.count(), 0, 'the console never offers sign-in buttons of its own');
     } else {
+      if (code === 503) await panel.getByText(/could not verify/).waitFor();
       assert.equal(new URL(page.url()).pathname, '/packages/mine/');
       assert.equal(await login.count(), 0, 'the console never offers sign-in buttons of its own');
     }
@@ -251,7 +250,7 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
     await page.goto(website + '/' + query);
     await page.getByText('No packages published yet.', {exact:true}).waitFor();
     assert.equal(await page.getByText('No packages match').count(), 0);
-    for (const [name, href] of [['release your first package', '/packages/mine/'], ['publishing guide', '/publishing/']])
+    for (const [name, href] of [['release your first package', '/packages/mine/'], ['publishing guide', '/docs/publishing/']])
       assert.equal(await page.locator('#results').getByRole('link', {name, exact:true}).getAttribute('href'), href);
     assert.equal(await page.getByText('The public catalog is unavailable.').count(), 0);
   }
@@ -279,7 +278,7 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
 
 const footerColumns = {
   Packages: [['Browse packages', '/'], ['By publisher', '/publishers/'], ['By tag', '/tags/'], ['Release a package', '/packages/mine/']],
-  Publish: [['Publishing guide', '/publishing/'], ['Package guide', '/guide/'], ['Package manager docs', 'https://www.ospreylang.dev/docs/package-manager/']],
+  Docs: [['All docs', '/docs/'], ['Package guide', '/docs/packages/'], ['Publishing guide', '/docs/publishing/'], ['Package manager docs', '/docs/package-manager/']],
   Osprey: [['Website', 'https://www.ospreylang.dev/'], ['Install', 'https://www.ospreylang.dev/docs/installation/'], ['Documentation', 'https://www.ospreylang.dev/docs/'], ['Specification', 'https://www.ospreylang.dev/spec/']],
   Community: [['Discord', 'https://discord.gg/EGk3XhcGyy'], ['GitHub', 'https://github.com/Nimblesite/osprey-packages'], ['Issues', 'https://github.com/Nimblesite/osprey-packages/issues']],
 };

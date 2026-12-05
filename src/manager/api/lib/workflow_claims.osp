@@ -1,5 +1,6 @@
 namespace registry_api;
 import registry::Der
+import registry::JsonRead
 
 /// The Fulcio certificate of a workflow signature must name exactly the granted workflow, ref, repository
 /// and commit [PACKAGE-HOSTED-PUBLISH-CI-SIGNATURE] [PACKAGE-HOSTED-PUBLISH-CI-GRANT]. The certificate
@@ -14,12 +15,25 @@ module WorkflowClaims {
     export let refClaim = "0e"
     export let repositoryClaim = "0f"
     export let triggerClaim = "14"
+    let invocationClaim = "15"
+    let environmentClaim = "17"
     /// Only these events may release; pull requests and anything unlisted are refused.
     export let triggers = ["push", "workflow_dispatch", "release"]
 
     /// What one workflow grant allows: the repository's stable ID and current `owner/name`, the workflow
     /// file path, and one exact ref or a `refs/tags/<prefix>*` pattern.
-    export type Grant = { repositoryId: string, fullName: string, workflowPath: string, ref: string }
+    export type Grant = { repositoryId: string, fullName: string, workflowPath: string, ref: string,
+        invocation: string, environment: string }
+
+    /// Both verification steps read the same immutable identity from the stored intent and grant.
+    export fn fromIntent(doc) = Grant {
+        repositoryId: JsonRead::textOf(doc, "repositoryId"),
+        fullName: JsonRead::textOf(doc, "repositoryFullName"),
+        workflowPath: JsonRead::textOf(doc, "workflowPath"),
+        ref: JsonRead::textOf(doc, "refPattern"),
+        invocation: JsonRead::textOf(doc, "workflowInvocation"),
+        environment: JsonRead::textOf(doc, "environment")
+    }
 
     fn claim(der, id) = Der::textExtension(der, arc + id)
 
@@ -32,6 +46,14 @@ module WorkflowClaims {
 
     fn signer(grant: Grant, ref) = "https://github.com/${grant.fullName}/${grant.workflowPath}@${ref}"
 
+    fn workflowRun(der, grant: Grant) = {
+        let invocation = claim(der, invocationClaim) ?: ""
+        if invocation == "" || invocation != grant.invocation { Error { message: "ci.run" } }
+        else if grant.environment != "" && (claim(der, environmentClaim) ?: "") != grant.environment {
+            Error { message: "ci.environment" }
+        } else { Success { value: invocation } }
+    }
+
     fn identity(der, grant, ref) = andThen(expect(der, issuerClaim, fn(v) => v == githubIssuer, "ci.issuer"), fn(_i) =>
         andThen(expect(der, repositoryClaim, fn(v) => v == grant.repositoryId, "ci.repository"), fn(_r) =>
             andThen(expect(der, signerClaim, fn(v) => v == signer(grant, ref), "ci.workflow"), fn(_w) =>
@@ -40,5 +62,6 @@ module WorkflowClaims {
     /// The certificate's ref when every claim matches `grant` and its source digest is `commit`.
     export fn check(der, grant: Grant, commit) = andThen(expect(der, refClaim, fn(v) => refAllowed(grant.ref, v), "ci.ref"), fn(ref) =>
         andThen(expect(der, digestClaim, fn(v) => v == commit, "ci.commit"), fn(_d) =>
-            andThen(identity(der, grant, ref), fn(_ok) => Success { value: ref })))
+            andThen(identity(der, grant, ref), fn(_ok) =>
+                andThen(workflowRun(der, grant), fn(_invocation) => Success { value: ref }))))
 }

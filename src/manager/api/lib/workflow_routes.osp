@@ -33,7 +33,7 @@ module WorkflowRoutes {
         claimJti: fn(string, int) -> Result<bool, string>,
         matchGrants: fn(string, string, string) -> Result<string, string>,
         commitReachable: fn(string, string, string) -> Result<bool, string>,
-        requestIntent: fn(string, string, int, int) -> Result<string, string>,
+        requestIntent: fn(string, string, int, int, string) -> Result<string, string>,
         intentDetails: fn(string, string) -> Result<string, string>,
         authorizeIntent: fn(string, string, string) -> Result<string, string>
     }
@@ -112,7 +112,11 @@ module WorkflowRoutes {
     }
 
     /// `{"id": id}` for a grant routine that answered a UUID; the denial otherwise.
-    fn idReply(id) = if Bytes::canonicalUuid(id) { Canonical::serialize(Json::obj([Json::strMember("id", id)])) } else { Error { message: grantDenied } }
+    fn identifiedReply(id, fields, denial) = if Bytes::canonicalUuid(id) {
+        Canonical::serialize(Json::obj(listPrepend(fields, Json::strMember("id", id))))
+    } else { Error { message: denial } }
+
+    fn idReply(id) = identifiedReply(id, [], grantDenied)
 
     fn revokeGrant(s: PublisherSigning::Signer, pkg, grantId) =
     if !Bytes::canonicalUuid(grantId) { Error { message: badRequest } }
@@ -137,12 +141,22 @@ module WorkflowRoutes {
 
     fn parseCiPackagePath(path) = Checked::mapError(Names::parse(between(path, ciPackagesPrefix, byteLength("/intents"))), fn(_r) => badRequest)
 
-    fn parseVersion(body) = {
-        use doc <- andThen(requestDoc(body))
+    fn automaticVersion(body) = andThen(Json::objectOfSize(body, 1, badRequest), fn(doc) =>
+        match JsonRead::field(doc, "breaking") {
+            Json::Bool { flag } => Success { value: [0, if flag { 1 } else { 0 }] }
+            _ => Error { message: badRequest }
+    })
+
+    fn explicitVersion(doc) = {
         let epoch = JsonRead::number(JsonRead::field(doc, "epoch"))
         let ordinal = JsonRead::number(JsonRead::field(doc, "ordinal"))
         if epoch < 1 || ordinal < 1 { Error { message: badRequest } } else { Success { value: [epoch, ordinal] } }
     }
+
+    fn parseVersion(body) = andThen(requestDoc(body), fn(doc) => match Json::get(doc, "breaking") {
+            Success => automaticVersion(body)
+            Error => explicitVersion(doc)
+    })
 
     fn createCiWithGrant(ops, pkgKey, claims, ver) =
     andThen(ops.matchGrants(claims.repositoryId, pkgKey.scope, pkgKey.name), fn(rawGrants) =>
@@ -150,7 +164,7 @@ module WorkflowRoutes {
             andThen(WorkflowOidc::matchGrant(claims, grants), fn(grant) =>
                 andThen(ops.commitReachable(grant.repositoryId, grant.branch, claims.sha), fn(reachable) =>
                     if !reachable { Error { message: HostedRepositories::outsideBranch } }
-                    else { issueCiIntent(ops, grant, claims.sha, listGet(ver, 0) ?: 1, listGet(ver, 1) ?: 1) }))))
+                    else { issueCiIntent(ops, grant, claims, listGet(ver, 0) ?: 1, listGet(ver, 1) ?: 1) }))))
 
     fn createCiWithToken(ops, token, path, body) =
     andThen(parseCiPackagePath(path), fn(pkgKey) =>
@@ -167,8 +181,8 @@ module WorkflowRoutes {
         else { createCiWithToken(ops, token, path, body) }
     }
 
-    fn issueCiIntent(ops: CiOperations, grant: WorkflowOidc::GrantRow, sha, epoch, ordinal) = {
-        use rawIntent <- andThen(ops.requestIntent(grant.grantId, sha, epoch, ordinal))
+    fn issueCiIntent(ops: CiOperations, grant: WorkflowOidc::GrantRow, claims, epoch, ordinal) = {
+        use rawIntent <- andThen(ops.requestIntent(grant.grantId, claims.sha, epoch, ordinal, claims.invocation))
         use doc <- andThen(JsonRead::parsed(rawIntent, intentRefused))
         use canonical <- andThen(Canonical::serialize(doc))
         let paeB64 = Dsse::base64(WorkflowBundle::intentPae(canonical))
@@ -185,16 +199,10 @@ module WorkflowRoutes {
 
     fn verifyAndAuthorize(ops: CiOperations, intentId, grantId, bundleJson, details) =
     andThen(canonicalIntentOf(details), fn(intentJson) => {
-            let grant = WorkflowClaims::Grant {
-                repositoryId: JsonRead::textOf(details, repositoryIdKey),
-                fullName: JsonRead::textOf(details, fullNameKey),
-                workflowPath: JsonRead::textOf(details, workflowPathKey),
-                ref: JsonRead::textOf(details, "refPattern")
-            }
+            let grant = WorkflowClaims::fromIntent(details)
             andThen(WorkflowBundle::verify(ops.trust, grant, JsonRead::textOf(details, "commit"), WorkflowBundle::intentPae(intentJson), bundleJson), fn(_v) =>
                 andThen(ops.authorizeIntent(intentId, grantId, bundleJson), fn(done) =>
-                    if Bytes::canonicalUuid(done) { Canonical::serialize(Json::obj([Json::strMember("id", done), Json::strMember("status", "authorized")])) }
-                    else { Error { message: intentRefused } }))
+                    identifiedReply(done, [Json::strMember("status", "authorized")], intentRefused)))
     })
 
     fn authorizeCiParsed(ops, intentId, doc) = {

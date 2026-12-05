@@ -23,6 +23,7 @@ module PasskeyTests {
 
     let known = "{\"id\":\"known\"}"
     let knownAccess = "access-known"
+    let strangerAccess = "access-stranger"
     let userPath = "/auth/v1/user"
 
     let outage = "{\"id\":\"outage\"}"
@@ -44,6 +45,12 @@ module PasskeyTests {
     else if payload == assertion("new") { Fixture::reply(200, "{\"id\":\"factor\"}") }
     else if payload == assertion("outage") { Fixture::reply(500, "{}") }
     else { Fixture::reply(422, "{\"error_code\":\"webauthn_credential_exists\"}") }
+
+    let listedJson = "{\"passkeys\":[{\"createdAt\":\"2026-12-01T09:00:00Z\",\"name\":\"MacBook <Touch ID>\"},{\"createdAt\":\"2026-12-03T10:30:00Z\",\"name\":\"\"}]}"
+    fn listing(headers) = if endsWith(headers, "Authorization: Bearer ${knownAccess}") {
+        Fixture::reply(200, "[{\"id\":\"a\",\"friendly_name\":\"MacBook <Touch ID>\",\"created_at\":\"2026-12-01T09:00:00Z\",\"last_used_at\":null},{\"id\":\"b\",\"created_at\":\"2026-12-03T10:30:00Z\"}]")
+    } else { Fixture::reply(401, "{}") }
+    fn listCode(access) = code(withProvider(fn() => Supabase::passkeyList(config(), access)))
 
     fn registering(headers, payload) = if contains(headers, "Authorization: Bearer ${knownAccess}\r\n") && payload == "{}" {
         Fixture::reply(200, "{\"challenge_id\":\"${challenge}\",\"options\":${creationOptions}}")
@@ -71,6 +78,7 @@ module PasskeyTests {
         else if posted && path == registrationOptions { registering(headers, payload) }
         else if posted && path == registrationVerify { registered(headers, payload) }
         else if keyed && method == "GET" && path == userPath { user(headers) }
+        else if keyed && method == "GET" && path == "/auth/v1/passkeys" && payload == "" { listing(headers) }
         else { Error { message: "unexpected-provider-request" } }
     }
 
@@ -140,7 +148,7 @@ module PasskeyTests {
                 Success { value } => value.body == creation && value.cookie == "__Host-registry-passkey=${challenge}${cookieSuffix}"
                 Error => false
             },
-            code(withProvider(fn() => Supabase::passkeyEnrollment(config(), "access-stranger"))) == unavailable,
+            code(withProvider(fn() => Supabase::passkeyEnrollment(config(), strangerAccess))) == unavailable,
             code(withProvider(fn() => Supabase::passkeyEnrollment(config(), ""))) == unavailable,
             code(withProvider(fn() => Supabase::passkeyEnrollment(config(), "two words"))) == unavailable,
             code(offline(fn() => Supabase::passkeyEnrollment(config(), knownAccess))) == unavailable,
@@ -150,11 +158,17 @@ module PasskeyTests {
             },
             mapList([
                     { access: knownAccess, id: challenge, body: "{\"id\":\"taken\"}" }, { access: knownAccess, id: challenge, body: outage },
-                    { access: "access-stranger", id: challenge, body: fresh }, { access: "", id: challenge, body: fresh },
+                    { access: strangerAccess, id: challenge, body: fresh }, { access: "", id: challenge, body: fresh },
                     { access: knownAccess, id: "latest", body: fresh }, { access: knownAccess, id: "", body: fresh },
                     { access: knownAccess, id: challenge, body: "{}" }, { access: knownAccess, id: challenge, body: "[]" }, { access: knownAccess, id: challenge, body: "" }
                 ], fn(e) => enrol(e.access, e.id, e.body)) |> structuralEquals([rejected, providerDown, rejected, rejected, rejected, rejected, rejected, rejected, rejected]),
-            code(offline(fn() => HostedLogin::enrollment(config(), knownAccess, challenge, fresh))) == providerDown
+            code(offline(fn() => HostedLogin::enrollment(config(), knownAccess, challenge, fresh))) == providerDown,
+            (withProvider(fn() => Supabase::passkeyList(config(), knownAccess)) ?: "") == listedJson,
+            (answering(200, "[]", fn() => Supabase::passkeyList(config(), knownAccess)) ?: "") == "{\"passkeys\":[]}",
+            mapList([strangerAccess, "", "two words"], listCode) |> structuralEquals([unavailable, unavailable, unavailable]),
+            code(offline(fn() => Supabase::passkeyList(config(), knownAccess))) == unavailable,
+            code(answering(200, "not json", fn() => Supabase::passkeyList(config(), knownAccess))) == unavailable,
+            code(answering(503, "[]", fn() => Supabase::passkeyList(config(), knownAccess))) == unavailable
     ])
 
     fn started() = match withProvider(fn() => HostedLogin::passkeyStart(config())) {
@@ -175,7 +189,8 @@ module PasskeyTests {
         verify: fn(id, body) => withProvider(fn() => andThen(HostedLogin::passkeyAssertion(config(), id, body), fn(session) =>
                 HostedLogin::issue(config(), session, seal, store))),
         enroll: fn(_token) => withProvider(fn() => HostedLogin::enrollmentStart(config(), knownAccess)),
-        enrolled: fn(_token, id, body) => withProvider(fn() => HostedLogin::enrollment(config(), knownAccess, id, body))
+        enrolled: fn(_token, id, body) => withProvider(fn() => HostedLogin::enrollment(config(), knownAccess, id, body)),
+        listed: fn(_token) => withProvider(fn() => Supabase::passkeyList(config(), knownAccess))
     }
 
     /// A response's status, selected headers and body, separated by pipes.
@@ -187,15 +202,26 @@ module PasskeyTests {
                 httpResponseHeader(r, "set-cookie") ?: ""
             ], httpResponseBody(r) ?: ""), "-1|||")
 
+    /// `status|allowed origin|set-cookie|body` of one GET.
+    fn listed(client, path, headers) = match httpGetResponse(client, path, headers) {
+        Error => "-1|||"
+        Success { value } => Fixture::released(value, fn(r) => responseText(httpResponseStatus(r), [
+                    httpResponseHeader(r, "access-control-allow-origin") ?: "", httpResponseHeader(r, "set-cookie") ?: ""], httpResponseBody(r) ?: ""))
+    }
+
+    let website = "https://packages.example.test"
+    /// A JSON request from the website origin through `edge`.
+    fn originOf(edge) = edge + "\r\nOrigin: ${website}\r\nContent-Type: application/json"
+
     fn requests(client, edge) = {
-        let website = "https://packages.example.test"
-        let origin = edge + "\r\nOrigin: ${website}\r\nContent-Type: application/json"
+        let origin = originOf(edge)
         let stale = origin + "\r\nCookie: __Host-registry=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
         let bound = origin + "\r\nCookie: __Host-registry-passkey=${challenge}"
         let options = "/v1/auth/passkey/options"
         let verify = "/v1/auth/passkey/verify"
         let challenged = "200|${website}|__Host-registry-passkey=${challenge}${cookieSuffix}|${publicKey}"
-        let signedIn = answer(client, verify, bound, known)
+        let verified = fn(headers, body) => answer(client, verify, headers, body)
+        let signedIn = verified(bound, known)
         let refusal = "401|${website}|${HostedLogin::expiredPasskeyCookie}|{\"code\":\"${rejected}\",\"status\":401}"
         checkAll("passkey routes answer the website origin only, and a challenge opens one session", [
                 answer(client, options, origin, "{}") == challenged,
@@ -204,36 +230,42 @@ module PasskeyTests {
                 startsWith(answer(client, options, edge + "\r\nOrigin: https://evil.example.test\r\nContent-Type: application/json", "{}"), "403||"),
                 startsWith(signedIn, "204|${website}|__Host-registry=") && contains(signedIn, "; Path=/; Max-Age=43200; Secure; HttpOnly; SameSite=Lax|"),
                 !contains(signedIn, receipt) && !contains(signedIn, knownAccess),
-                answer(client, verify, bound, "{\"id\":\"forged\"}") == refusal,
-                answer(client, verify, bound, "{\"id\":\"email\"}") == refusal,
-                answer(client, verify, bound, "[]") == refusal,
-                answer(client, verify, origin, known) == refusal,
-                answer(client, verify, origin + "\r\nCookie: __Host-registry-passkey=latest", known) == refusal,
-                startsWith(answer(client, verify, bound, "{\"id\":\"stranger\"}"), "403|${website}|${HostedLogin::expiredPasskeyCookie}|{\"code\":\"auth.session-unapproved\""),
-                startsWith(answer(client, verify, bound, outage), "503|${website}|${HostedLogin::expiredPasskeyCookie}|"),
-                startsWith(answer(client, verify, edge + "\r\nContent-Type: application/json\r\nCookie: __Host-registry-passkey=${challenge}", known), "403||")
+                verified(bound, "{\"id\":\"forged\"}") == refusal,
+                verified(bound, "{\"id\":\"email\"}") == refusal,
+                verified(bound, "[]") == refusal,
+                verified(origin, known) == refusal,
+                verified(origin + "\r\nCookie: __Host-registry-passkey=latest", known) == refusal,
+                startsWith(verified(bound, "{\"id\":\"stranger\"}"), "403|${website}|${HostedLogin::expiredPasskeyCookie}|{\"code\":\"auth.session-unapproved\""),
+                startsWith(verified(bound, outage), "503|${website}|${HostedLogin::expiredPasskeyCookie}|"),
+                startsWith(verified(edge + "\r\nContent-Type: application/json\r\nCookie: __Host-registry-passkey=${challenge}", known), "403||")
         ])
     }
 
     fn enrollments(client, edge) = {
-        let website = "https://packages.example.test"
-        let origin = edge + "\r\nOrigin: ${website}\r\nContent-Type: application/json"
+        let origin = originOf(edge)
         let token = ReviewHttpTests::token
         let session = "\r\nX-Csrf-Token: ${HostedLogin::csrfToken(token)}\r\nCookie: __Host-registry=${token}"
         let bound = origin + session + "; __Host-registry-passkey=${challenge}"
         let enrolling = "/v1/auth/passkey/enrollment/"
         let expired = "${website}|${HostedLogin::expiredPasskeyCookie}|"
+        let enrolled = fn(headers, body) => answer(client, enrolling + "verify", headers, body)
+        let opened = fn(headers) => answer(client, enrolling + "options", headers, "{}")
         checkAll("a signed-in person adds a passkey for sign-in from the website origin only", [
-                answer(client, enrolling + "options", origin + session, "{}") == "200|${website}|__Host-registry-passkey=${challenge}${cookieSuffix}|${creation}",
-                startsWith(answer(client, enrolling + "options", origin, "{}"), "401|${website}||"),
-                startsWith(answer(client, enrolling + "options", edge + session, "{}"), "403||"),
-                startsWith(answer(client, enrolling + "options", origin + "\r\nCookie: __Host-registry=${token}", "{}"), "403|"),
-                answer(client, enrolling + "verify", bound, fresh) == "204|${expired}",
-                answer(client, enrolling + "verify", bound, "{\"id\":\"taken\"}") == "400|${expired}{\"code\":\"${rejected}\",\"status\":400}",
-                answer(client, enrolling + "verify", origin + session, fresh) == "400|${expired}{\"code\":\"${rejected}\",\"status\":400}",
-                startsWith(answer(client, enrolling + "verify", bound, outage), "503|${expired}"),
-                startsWith(answer(client, enrolling + "verify", origin, fresh), "401|${website}||"),
-                startsWith(answer(client, enrolling + "remove", origin + session, "{}"), "404|${website}||")
+                opened(origin + session) == "200|${website}|__Host-registry-passkey=${challenge}${cookieSuffix}|${creation}",
+                startsWith(opened(origin), "401|${website}||"),
+                startsWith(opened(edge + session), "403||"),
+                startsWith(opened(origin + "\r\nCookie: __Host-registry=${token}"), "403|"),
+                enrolled(bound, fresh) == "204|${expired}",
+                enrolled(bound, "{\"id\":\"taken\"}") == "400|${expired}{\"code\":\"${rejected}\",\"status\":400}",
+                enrolled(origin + session, fresh) == "400|${expired}{\"code\":\"${rejected}\",\"status\":400}",
+                startsWith(enrolled(bound, outage), "503|${expired}"),
+                startsWith(enrolled(origin, fresh), "401|${website}||"),
+                startsWith(answer(client, enrolling + "remove", origin + session, "{}"), "404|${website}||"),
+                listed(client, enrolling + "list", origin + session) == "200|${website}||${listedJson}",
+                startsWith(listed(client, enrolling + "list", origin), "401|${website}||"),
+                startsWith(listed(client, enrolling + "list", edge + session), "403||"),
+                startsWith(listed(client, enrolling + "options", origin + session), "404|${website}||"),
+                startsWith(answer(client, enrolling + "list", origin + session, "{}"), "404|${website}||")
         ])
     }
 

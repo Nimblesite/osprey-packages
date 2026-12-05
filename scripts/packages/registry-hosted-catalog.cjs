@@ -32,19 +32,25 @@ const cases = [
 // GitHub Pages answers a path it has no file for with 404.html and status 404; the index pages are 200.
 const pagesStatuses = [['/', 200, 'Osprey Packages'], ['/publishers/', 200, 'Publishers · Osprey Packages'], ['/tags/', 200, 'Tags · Osprey Packages'],
   ['/packages/@demo/one/', 404, 'Package · Osprey Packages'], ['/no-such-page/', 404, 'Package · Osprey Packages'],
-  ['/guide/', 200, 'Package guide · Osprey Packages'], ['/publishing/', 200, 'Publishing guide · Osprey Packages'],
+  ['/docs/', 200, 'Docs · Osprey Packages'], ['/docs/packages/', 200, 'Package guide · Osprey Packages'], ['/docs/publishing/', 200, 'Publishing guide · Osprey Packages'],
+  ['/docs/package-manager/', 200, 'Package manager reference · Osprey Packages'], ['/guide/', 404, 'Package · Osprey Packages'],
   ['/packages/mine/', 200, 'Your packages · Osprey Packages'], ['/publishers/mine/', 200, 'Your publishers · Osprey Packages'], ['/publishers/new/', 200, 'Create a publisher · Osprey Packages'],
   ['/signin/', 200, 'Sign in · Osprey Packages'], ['/register/', 200, 'Create your account · Osprey Packages'], ['/recover/', 200, 'Lost your passkey? · Osprey Packages']];
 const site = 'https://packages.ospreylang.dev';
-const canonical = Object.fromEntries(['/', '/publishers/', '/tags/', '/guide/', '/publishing/', '/packages/mine/', '/publishers/mine/', '/publishers/new/', '/signin/', '/register/', '/recover/'].map(path => [path, site + path]));
+const canonical = Object.fromEntries(['/', '/publishers/', '/tags/', '/docs/', '/docs/packages/', '/docs/publishing/', '/docs/package-manager/', '/packages/mine/', '/publishers/mine/', '/publishers/new/', '/signin/', '/register/', '/recover/'].map(path => [path, site + path]));
 
 // The guides are for hosted-registry visitors: the installed client against this registry, releases through the console.
+// Guides live in the footer only: `nav` links to neither.
+async function noGuideLinks(nav, where) {
+  for (const name of ['Package guide', 'Publishing guide']) assert.equal(await nav.getByRole('link', {name}).count(), 0, `${where} has no ${name} link`);
+}
+
 async function checkGuides(page, website) {
-  await page.goto(website + '/guide/');
+  await page.goto(website + '/docs/packages/');
   const guide = await page.locator('main').innerText();
   for (const text of ['Install Osprey', 'osprey-pkg', 'add @osprey/json --registry https://packages-api.ospreylang.dev', 'fetch --registry https://packages-api.ospreylang.dev', 'verify --offline'])
     assert.ok(guide.includes(text), `guide names ${text}`);
-  await page.goto(website + '/publishing/');
+  await page.goto(website + '/docs/publishing/');
   const publishing = await page.locator('main').innerText();
   assert.equal(await page.locator('main').getByRole('link', {name:'Release a package', exact:true}).getAttribute('href'), '/packages/mine/');
   // [PACKAGE-HOSTED-ROUTES-CONSOLE-NAV] The retired four-step form redirects into the console.
@@ -56,12 +62,14 @@ async function checkGuides(page, website) {
   for (const text of [guide, publishing]) for (const stale of ['127.0.0.1', 'make registry-serve', './target/osprey-pkg', 'in development'])
     assert.ok(!text.includes(stale), `guides drop ${stale}`);
   const primary = page.locator('.prose-desktop-nav');
-  assert.equal(await primary.getByRole('link', {name:'Package guide'}).count(), 0, 'header has no Package guide link');
-  assert.equal(await primary.getByRole('link', {name:'Publishing guide'}).count(), 0, 'header has no Publishing guide link');
+  await noGuideLinks(primary, 'header');
   assert.equal(await primary.getByRole('link', {name:'Sign in'}).getAttribute('href'), '/signin/');
   const footer = page.locator('footer.prose-footer');
-  assert.equal(await footer.getByRole('link', {name:'Package guide'}).getAttribute('href'), '/guide/');
-  assert.equal(await footer.getByRole('link', {name:'Publishing guide'}).getAttribute('href'), '/publishing/');
+  assert.equal(await footer.getByRole('link', {name:'Package guide'}).getAttribute('href'), '/docs/packages/');
+  assert.equal(await footer.getByRole('link', {name:'Package manager docs'}).getAttribute('href'), '/docs/package-manager/');
+  assert.equal(await primary.getByRole('link', {name:'Docs'}).getAttribute('href'), '/docs/');
+  assert.deepEqual(await page.locator('nav.prose-doc-menu a').allTextContents(), ['Docs', 'Package guide', 'Publishing guide', 'Package manager reference']);
+  assert.equal(await footer.getByRole('link', {name:'Publishing guide'}).getAttribute('href'), '/docs/publishing/');
 }
 
 // Retry reloads the page: once the catalog answers, the packages and the browse links come back.
@@ -102,8 +110,7 @@ async function checkMenu(page, website) {
   assert.equal(await isOpen(), true);
   assert.equal(await menu.getByRole('link', {name:'By tag'}).getAttribute('aria-current'), 'page');
   assert.equal(await menu.getByRole('link', {name:'By publisher'}).getAttribute('aria-current'), null);
-  assert.equal(await menu.getByRole('link', {name:'Package guide'}).count(), 0, 'menu has no Package guide link');
-  assert.equal(await menu.getByRole('link', {name:'Publishing guide'}).count(), 0, 'menu has no Publishing guide link');
+  await noGuideLinks(menu, 'menu');
   for (const [how, close] of [['Escape', () => page.keyboard.press('Escape')], ['an outside click', () => page.mouse.click(8, 800)]]) {
     await menu.getByRole('link', {name:'By tag'}).focus();
     await close();
@@ -165,7 +172,7 @@ async function checkAccessibility(page, website) {
   await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], {origin:website});
   for (const size of [{width:390, height:844}, {width:640, height:360}]) {
     await page.setViewportSize(size);
-    for (const path of ['/', '/guide/', '/publishing/', '/packages/mine/']) {
+    for (const path of ['/', '/docs/packages/', '/docs/publishing/', '/packages/mine/']) {
       await page.goto(website + path);
       assert.ok(await fitsViewport(page), `${path} has no horizontal scroll`);
       await checkCopies(page);

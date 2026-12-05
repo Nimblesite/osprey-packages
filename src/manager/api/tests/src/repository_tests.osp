@@ -156,13 +156,7 @@ module RepositoryTests {
         check("last bounded branch", "release/10-99", listGet(branchNames, 999) ?: "")
         check("missing installation mapping", ForgeGithub::refused, Fixture::code(candidates(candidateMissing)))
         check("failed installation mapping", ForgeGithub::unavailable, Fixture::code(candidates(candidateServer)))
-        checkAll("installation and branch pagination stop at ten pages without an eleventh request", [
-                length(repositories) == 1000, (listGet(repositories, 999) ?: absent()).id == "1000",
-                length(branchNames) == 1000, (listGet(branchNames, 999) ?: "") == "release/10-99",
-                Fixture::code(candidates(candidateMissing)) == ForgeGithub::refused,
-                Fixture::code(candidates(candidateServer)) == ForgeGithub::unavailable,
-                HostedRepositories::errorStatus(ForgeGithub::refused) == 409
-        ])
+        check("refused installation status", 409, HostedRepositories::errorStatus(ForgeGithub::refused))
     }
 
     /// The fixture installation's public `atlas/{name}` repository: 4242 for net, defaulting to `release/v1` (not its first branch), 5252 on `main` otherwise.
@@ -253,14 +247,12 @@ module RepositoryTests {
         check("scoped candidate response", candidatesJson, listed)
         check("scoped source response", sourceJson, resolved)
         checkAll("routes expose only scoped installation data and exact source fields", [
-                listed == candidatesJson,
                 body(route("no-app", candidatesPath)) == "{" + repositoriesJson,
                 body(route("", branchesPath)) == "{\"branches\":[\"main\",\"release/v1\"],\"defaultBranch\":\"release/v1\"}",
                 routedCodes([
                         { variant: "", path: root + "/repository-candidates/9999/branches" }, { variant: "empty", path: branchesPath },
                         { variant: "", path: root + "/source-resolutions?ref=tag:v2" }, { variant: "", path: root + "/source-resolutions?ref=tag:missing" }
                 ]) |> structuralEquals([HostedRepositories::unknownRepository, HostedRepositories::unknownRepository, HostedRepositories::outsideBranch, HostedRepositories::unknownSource]),
-                resolved == sourceJson,
                 body(route("", root + "/source-resolutions?ref=branch:main")) == (replace(resolved, ForgeTests::commit, ForgeTests::head) ?: ""),
                 !contains(listed + resolved, "ghs_fixture") && !contains(listed + resolved, ForgeTests::key)
         ])
@@ -295,7 +287,6 @@ module RepositoryTests {
         let malformed = ["", "commit:abc", "commit:${repeat("A", 40) ?: ""}", "tag:", "tag:HEAD", "tag:-bad", "branch:a..b", "branch:.hidden", "branch:end.", "branch:a.lock", "branch:a b", "other:main"]
         check("non-admin refusal", HostedRepositories::adminRequired, Fixture::code(route("non-admin", candidatesPath)))
         checkAll("authorization and ref grammar fail before a source can escape", [
-                Fixture::code(route("non-admin", candidatesPath)) == HostedRepositories::adminRequired,
                 Fixture::code(route("no-grant", root + "/source-resolutions?ref=commit:${ForgeTests::commit}")) == HostedRepositories::publishRequired,
                 isEmpty(filterList(malformed, fn(ref) => Fixture::code(route("", root + "/source-resolutions?ref=${ref}")) != HostedRepositories::badRequest)),
                 HostedRepositories::errorStatus(HostedRepositories::badRequest) == 400,
@@ -315,7 +306,7 @@ module RepositoryTests {
         let head = headOf(manifestRead("", "main", ""))
         check("branch head manifest", netManifest, head.content)
         checkAll("the release branch manifest comes from the head commit alone", [
-                head.commit == ForgeTests::head && head.content == netManifest,
+                head.commit == ForgeTests::head,
                 headOf(manifestRead("", "main", "web")).content == webManifest,
                 mapList([["", "main", "absent"], ["", "missing", ""], ["server", "main", "absent"], [sourceOutage, "main", ""],
                         ["", "main", "big"], ["", "release/v1", ""], ["", "HEAD", ""], ["", "main", "../up"], ["", "main", "/abs"]],
@@ -333,7 +324,6 @@ module RepositoryTests {
         let other = body(route("other-key", path))
         check("accepted preview", accepted, body(route("", path)))
         checkAll("previews show branch fields and the refusal a release would meet", [
-                body(route("", path)) == accepted,
                 other == "{\"commit\":\"${ForgeTests::head}\",${fields},\"name\":\"@atlas/web\",\"problem\":\"osprey.toml names @atlas/web, not @atlas/net, so a release would be refused.\",\"summary\":\"HTTP tools\"}",
                 body(route("no-package", path)) == "{\"commit\":\"${ForgeTests::head}\",\"problem\":\"osprey.toml has no [package] table, so a release would be refused.\"}",
                 startsWith(body(route("broken", path)), "{\"commit\":\"${ForgeTests::head}\",\"problem\":\"osprey.toml does not parse, so a release would be refused: "),
@@ -347,7 +337,15 @@ module RepositoryTests {
         ])
     }
 
+    fn folderResult(variant, dir) = fakeGateway(variant)(fn() =>
+        Fixture::code(HostedRepositories::verifyFolder("4242", "main", dir, "@atlas/net")))
+
     fn manifests() = {
+        checkAll("binding accepts only the declared package at the proposed branch and folder", [
+                foldList(["other-key", "broken", "no-package", "missing"], true, fn(ok, variant) => ok && folderResult(variant, "") != ""),
+                folderResult("", "") == "",
+                folderResult("other-key", "web") == "source.package-mismatch @atlas/net @atlas/web"
+        ])
         manifestReads()
         previews()
     }

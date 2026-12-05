@@ -15,6 +15,7 @@ resource "cloudflare_workers_script" "edge" {
     { type = "plain_text", name = "RUN_HOST", text = local.run_host },
     { type = "plain_text", name = "WEBSITE_ALIAS", text = local.website_alias },
     { type = "plain_text", name = "WEBSITE_ORIGIN", text = "https://${var.website_hostname}" },
+    { type = "plain_text", name = "API_HOST", text = var.api_hostname },
     { type = "secret_text", name = "EDGE_SECRET", text = random_password.edge_secret.result },
     # Per-IP, per-location: 50 requests per 10 s. Namespace IDs are account-unique integers.
     { type = "ratelimit", name = "LIMITER", namespace_id = var.environment == "production" ? "7701" : "7702", simple = { limit = 50, period = 10 } },
@@ -50,6 +51,14 @@ resource "cloudflare_dns_record" "website" {
   content = "${lower(split("/", var.github_repository)[0])}.github.io"
   proxied = true
   ttl     = 1
+}
+
+# Public catalog package paths use the Pages shell with the status of their public API lookup.
+resource "cloudflare_workers_route" "website_packages" {
+  zone_id    = var.cloudflare_zone_id
+  pattern    = "${var.website_hostname}/packages/@*"
+  script     = cloudflare_workers_script.edge.script_name
+  depends_on = [cloudflare_dns_record.website]
 }
 
 # Cloudflare injects its Insights beacon into proxied HTML; the website's CSP refuses third-party

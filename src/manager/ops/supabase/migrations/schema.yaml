@@ -15,6 +15,12 @@ tables:
     primaryKey: { columns: [id] }
     uniqueConstraints:
       - { name: uq_principals_id_kind, columns: [id, kind] }
+    triggers:
+      - &serialize_publication_authority
+        name: serialize_publication_authority
+        events: [Update, Delete]
+        raiseWhen: registry.lock_publication_authority_change()
+        errorMessage: publication authority lock unavailable
     rowLevelSecurity:
       enabled: true
       forced: true
@@ -26,8 +32,7 @@ tables:
           operations: [Select]
           roles: [registry_session_issuer, registry_session_runtime]
           using: >-
-            (current_setting('session_authorization') = 'registry_session_issuer'
-            OR current_setting('session_authorization') = 'registry_session_runtime')
+            current_setting('session_authorization') IN ('registry_session_issuer','registry_session_runtime')
             AND kind = 'human' AND state = 'active'
             AND EXISTS (SELECT 1 FROM registry.auth_bindings b WHERE b.principal_id = principals.id)
         - name: publisher_org_principals
@@ -82,10 +87,9 @@ tables:
         - name: session_identity_binding
           permissive: true
           operations: [Select]
-          roles: []
+          roles: [registry_session_issuer, registry_session_runtime]
           using: >-
-            (current_setting('session_authorization') = 'registry_session_issuer'
-            OR current_setting('session_authorization') = 'registry_session_runtime')
+            current_setting('session_authorization') IN ('registry_session_issuer','registry_session_runtime')
             AND provider = 'github' AND state = 'active'
             AND issuer = current_setting('registry.session_issuer')
             AND format('%s', auth_subject) = current_setting('registry.session_subject')
@@ -135,6 +139,7 @@ tables:
         events: [Update]
         raiseWhen: "old.id <> new.id or old.handle <> new.handle"
         errorMessage: organization identity is immutable
+      - *serialize_publication_authority
     rowLevelSecurity:
       enabled: true
       forced: true
@@ -190,6 +195,8 @@ tables:
     foreignKeys:
       - { columns: [organization_id], referencedSchema: registry, referencedTable: organizations, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
       - { columns: [principal_id, principal_kind], referencedSchema: registry, referencedTable: principals, referencedColumns: [id, kind], onDelete: Restrict, onUpdate: Restrict }
+    triggers:
+      - *serialize_publication_authority
     rowLevelSecurity:
       enabled: true
       forced: true
@@ -254,6 +261,7 @@ tables:
         events: [Update]
         raiseWhen: "old.id <> new.id or old.name <> new.name or old.organization_id <> new.organization_id"
         errorMessage: package identity is immutable
+      - *serialize_publication_authority
     rowLevelSecurity:
       enabled: true
       forced: true
@@ -265,6 +273,76 @@ tables:
         - { name: scan_package, permissive: true, operations: [Select], roles: [registry_scan_worker], using: "current_setting('session_authorization') = 'registry_scan_worker' AND EXISTS (SELECT 1 FROM registry.review_submissions j WHERE j.package_id = packages.id)" }
         - { name: catalog_writer_packages, permissive: true, operations: [Select], roles: [], using: "pg_catalog.\"current_user\"() = 'registry_catalog_writer' AND state = 'active'" }
 
+  # [PACKAGE-HOSTED-PUBLISH-FLOW] A browser submits an exact scope; only the independent collector may attest it.
+  - name: repository_binding_checks
+    schema: registry
+    columns:
+      - { name: id, type: Uuid, isNullable: false }
+      - { name: package_id, type: Uuid, isNullable: false }
+      - { name: principal_id, type: Uuid, isNullable: false }
+      - { name: github_account, type: Text, isNullable: false, checkConstraint: "github_account ~ '^[1-9][0-9]{0,18}$'" }
+      - { name: repository_id, type: BigInt, isNullable: false, checkConstraint: "repository_id > 0" }
+      - { name: branch, type: Text, isNullable: false, checkConstraint: &binding_branch_grammar "length(branch) BETWEEN 1 AND 255 AND branch <> 'HEAD' AND branch ~ '^[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$' AND branch !~ '(^-|[.]$|[.][.]|[.]lock(/|$))'" }
+      - { name: subdirectory, type: Text, isNullable: false, checkConstraint: &binding_subdirectory_grammar "length(subdirectory) <= 255 AND subdirectory ~ '^([a-z0-9._-]+(/[a-z0-9._-]+)*)?$' AND subdirectory !~ '(^|/)[.][.]?(/|$)'" }
+      - { name: authority_epoch, type: BigInt, isNullable: false }
+      - { name: requested_at, type: DateTimeOffset, isNullable: false }
+      - { name: verdict, type: Boolean, isNullable: true }
+      - { name: decided_at, type: DateTimeOffset, isNullable: true }
+      - { name: consumed_at, type: DateTimeOffset, isNullable: true }
+    primaryKey: { columns: [id] }
+    foreignKeys:
+      - { columns: [package_id], referencedSchema: registry, referencedTable: packages, referencedColumns: [id], onDelete: Restrict }
+      - { columns: [principal_id], referencedSchema: registry, referencedTable: principals, referencedColumns: [id], onDelete: Restrict }
+    triggers:
+      - name: preserve_repository_check_scope
+        events: [Update]
+        raiseWhen: >-
+          old.id <> new.id OR old.package_id <> new.package_id OR old.principal_id <> new.principal_id
+          OR old.github_account <> new.github_account OR old.repository_id <> new.repository_id
+          OR old.branch <> new.branch OR old.subdirectory <> new.subdirectory OR old.authority_epoch <> new.authority_epoch
+          OR old.requested_at <> new.requested_at OR (old.decided_at IS NOT NULL
+          AND (new.decided_at IS NULL OR new.verdict IS NULL OR old.decided_at <> new.decided_at OR old.verdict <> new.verdict))
+        errorMessage: repository check evidence is immutable
+    rowLevelSecurity:
+      enabled: true
+      forced: true
+      policies:
+        - name: requester_sees_binding_checks
+          permissive: true
+          operations: [Select]
+          roles: [registry_session_runtime]
+          using: "current_setting('session_authorization')='registry_session_runtime' AND principal_id=registry.review_session_principal() AND github_account=registry.context_text('registry.session_provider')"
+        - name: requester_creates_binding_check
+          permissive: true
+          operations: [Insert]
+          roles: [registry_session_runtime]
+          withCheck: >-
+            current_setting('session_authorization')='registry_session_runtime' AND principal_id=registry.review_session_principal()
+            AND github_account=registry.context_text('registry.session_provider') AND requested_at=statement_timestamp()
+            AND verdict IS NULL AND decided_at IS NULL AND consumed_at IS NULL
+            AND registry.binding_check_authority(package_id,principal_id,authority_epoch)
+        - name: requester_consumes_binding_check
+          permissive: true
+          operations: [Update]
+          roles: [registry_session_runtime]
+          using: >-
+            current_setting('session_authorization')='registry_session_runtime' AND principal_id=registry.review_session_principal()
+            AND github_account=registry.context_text('registry.session_provider') AND verdict AND decided_at IS NOT NULL
+            AND requested_at>statement_timestamp()-interval '5 minutes' AND consumed_at IS NULL
+            AND registry.binding_check_authority(package_id,principal_id,authority_epoch)
+          withCheck: "current_setting('session_authorization')='registry_session_runtime' AND consumed_at=statement_timestamp()"
+        - name: collector_reads_binding_checks
+          permissive: true
+          operations: [Select]
+          roles: [registry_publication_collector]
+          using: "current_setting('session_authorization')='registry_publication_collector' AND requested_at>statement_timestamp()-interval '5 minutes'"
+        - name: collector_decides_binding_checks
+          permissive: true
+          operations: [Update]
+          roles: [registry_publication_collector]
+          using: "current_setting('session_authorization')='registry_publication_collector' AND verdict IS NULL AND decided_at IS NULL AND consumed_at IS NULL"
+          withCheck: "current_setting('session_authorization')='registry_publication_collector' AND verdict IS NOT NULL AND decided_at=statement_timestamp() AND consumed_at IS NULL"
+
   # [PACKAGE-HOSTED-PUBLISH-FLOW] step 1: the one GitHub repository a package releases from, by its stable
   # numeric ID, bound once by the package admin after the forge proves their admin authority over it.
   - name: package_repositories
@@ -272,15 +350,19 @@ tables:
     columns:
       - { name: package_id, type: Uuid, isNullable: false }
       - { name: repository_id, type: BigInt, isNullable: false, checkConstraint: "repository_id > 0" }
-      - { name: branch, type: Text, isNullable: false, checkConstraint: "length(branch) BETWEEN 1 AND 255 AND branch <> 'HEAD' AND branch ~ '^[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$' AND branch !~ '(^-|[.]$|[.][.]|[.]lock(/|$))'" }
-      - { name: subdirectory, type: Text, isNullable: false, checkConstraint: "length(subdirectory) <= 255 AND subdirectory ~ '^([a-z0-9._-]+(/[a-z0-9._-]+)*)?$' AND subdirectory !~ '(^|/)[.][.]?(/|$)'" }
+      - { name: branch, type: Text, isNullable: false, checkConstraint: *binding_branch_grammar }
+      - { name: subdirectory, type: Text, isNullable: false, checkConstraint: *binding_subdirectory_grammar }
       - { name: bound_by, type: Uuid, isNullable: false }
       - { name: bound_at, type: DateTimeOffset, isNullable: false }
       - { name: quarantine_until, type: DateTimeOffset, isNullable: true }
+      - { name: binding_check_id, type: Uuid, isNullable: true }
     primaryKey: { columns: [package_id] }
     foreignKeys:
       - { columns: [package_id], referencedSchema: registry, referencedTable: packages, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
       - { columns: [bound_by], referencedSchema: registry, referencedTable: principals, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
+      - { columns: [binding_check_id], referencedSchema: registry, referencedTable: repository_binding_checks, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
+    triggers:
+      - *serialize_publication_authority
     rowLevelSecurity:
       enabled: true
       forced: true
@@ -292,6 +374,7 @@ tables:
           withCheck: >-
             current_setting('session_authorization') = 'registry_session_runtime' AND bound_at = statement_timestamp()
             AND quarantine_until IS NULL AND bound_by = registry.review_session_principal()
+            AND binding_check_id IS NOT NULL AND registry.binding_check_consumed(package_id,bound_by,repository_id,branch,subdirectory,binding_check_id)
             AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = package_repositories.package_id AND p.state = 'active'
             AND EXISTS (SELECT 1 FROM registry.memberships m WHERE m.id = p.admin_membership_id AND m.state = 'active' AND m.principal_id = package_repositories.bound_by))
         - name: admin_rebinds_repository
@@ -305,6 +388,7 @@ tables:
           withCheck: >-
             current_setting('session_authorization') = 'registry_session_runtime' AND bound_at = statement_timestamp()
             AND quarantine_until = statement_timestamp() + interval '24 hours' AND bound_by = registry.review_session_principal()
+            AND binding_check_id IS NOT NULL AND registry.binding_check_consumed(package_id,bound_by,repository_id,branch,subdirectory,binding_check_id)
             AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = package_repositories.package_id AND p.state = 'active'
             AND EXISTS (SELECT 1 FROM registry.memberships m WHERE m.id = p.admin_membership_id AND m.state = 'active' AND m.principal_id = package_repositories.bound_by))
         - { name: member_sees_repository, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = package_repositories.package_id)" }
@@ -336,6 +420,7 @@ tables:
             AND github_account=current_setting('registry.session_provider')
             AND EXISTS (SELECT 1 FROM registry.package_repositories r WHERE r.package_id = repository_binding_accounts.package_id
             AND r.bound_by = registry.review_session_principal()
+            AND registry.binding_check_consumed(r.package_id,r.bound_by,r.repository_id,r.branch,r.subdirectory,r.binding_check_id)
             AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = r.package_id AND p.state = 'active'
             AND EXISTS (SELECT 1 FROM registry.memberships m WHERE m.id = p.admin_membership_id AND m.state = 'active' AND m.principal_id = r.bound_by)))
         - name: binder_updates_account
@@ -368,8 +453,8 @@ tables:
       - { name: id, type: Uuid, isNullable: false }
       - { name: package_id, type: Uuid, isNullable: false }
       - { name: repository_id, type: BigInt, isNullable: false, checkConstraint: "repository_id > 0" }
-      - { name: branch, type: Text, isNullable: false, checkConstraint: "length(branch) BETWEEN 1 AND 255 AND branch <> 'HEAD' AND branch ~ '^[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$' AND branch !~ '(^-|[.]$|[.][.]|[.]lock(/|$))'" }
-      - { name: subdirectory, type: Text, isNullable: false, checkConstraint: "length(subdirectory) <= 255 AND subdirectory ~ '^([a-z0-9._-]+(/[a-z0-9._-]+)*)?$' AND subdirectory !~ '(^|/)[.][.]?(/|$)'" }
+      - { name: branch, type: Text, isNullable: false, checkConstraint: *binding_branch_grammar }
+      - { name: subdirectory, type: Text, isNullable: false, checkConstraint: *binding_subdirectory_grammar }
       - { name: bound_by, type: Uuid, isNullable: false }
       - { name: github_account, type: Text, isNullable: false, checkConstraint: "github_account ~ '^[1-9][0-9]{0,18}$'" }
       - { name: kind, type: Text, isNullable: false, checkConstraint: "kind IN ('bind', 'rebind')" }
@@ -462,6 +547,7 @@ tables:
         events: [Update]
         raiseWhen: "old.id <> new.id or old.package_id <> new.package_id or old.principal_id <> new.principal_id or old.principal_kind <> new.principal_kind or old.repository_id <> new.repository_id or old.repository_full_name <> new.repository_full_name or old.workflow_path <> new.workflow_path or old.ref_pattern <> new.ref_pattern or old.environment <> new.environment or (old.environment is null) <> (new.environment is null) or old.granted_by <> new.granted_by or old.credential_id <> new.credential_id or old.authenticator_data <> new.authenticator_data or old.client_data_json <> new.client_data_json or old.signature <> new.signature or old.created_at <> new.created_at or old.expires_at <> new.expires_at"
         errorMessage: workflow publisher grant identity is immutable
+      - *serialize_publication_authority
     rowLevelSecurity:
       enabled: true
       forced: true
@@ -534,7 +620,9 @@ tables:
       - { name: invalidated_at, type: DateTimeOffset, isNullable: true }
       # [PACKAGE-HOSTED-PUBLISH-CI] Workflow grant and Sigstore bundle evidence when signed by GitHub Actions.
       - { name: workflow_grant_id, type: Uuid, isNullable: true }
+      - { name: workflow_invocation, type: Text, isNullable: true, checkConstraint: "workflow_invocation ~ '^https://github[.]com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/actions/runs/[1-9][0-9]{0,18}/attempts/[1-9][0-9]{0,18}$'" }
       - { name: sigstore_bundle, type: Text, isNullable: true, checkConstraint: "sigstore_bundle IS NULL OR length(sigstore_bundle) BETWEEN 100 AND 65536" }
+      - { name: binding_check_id, type: Uuid, isNullable: true }
     primaryKey: { columns: [id] }
     uniqueConstraints:
       - { name: uq_release_intent_version, columns: [package_id, epoch, ordinal] }
@@ -543,11 +631,20 @@ tables:
       - { columns: [publisher_id], referencedSchema: registry, referencedTable: principals, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
       - { columns: [credential_id], referencedSchema: registry, referencedTable: publisher_credentials, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
       - { columns: [workflow_grant_id], referencedSchema: registry, referencedTable: workflow_publishers, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
+      - { columns: [binding_check_id], referencedSchema: registry, referencedTable: repository_binding_checks, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
     triggers:
       - name: preserve_release_intent_identity
         events: [Update]
         raiseWhen: "old.id <> new.id or old.package_id <> new.package_id or old.publisher_id <> new.publisher_id or old.repository_id <> new.repository_id or old.commit_sha <> new.commit_sha or old.epoch <> new.epoch or old.ordinal <> new.ordinal or old.requested_at <> new.requested_at"
         errorMessage: release intent identity is immutable
+      - name: preserve_release_workflow_identity
+        events: [Update]
+        raiseWhen: "old.workflow_grant_id <> new.workflow_grant_id or (old.workflow_grant_id is null) <> (new.workflow_grant_id is null) or old.workflow_invocation <> new.workflow_invocation or (old.workflow_invocation is null) <> (new.workflow_invocation is null)"
+        errorMessage: release workflow identity is immutable
+      - name: preserve_release_binding_identity
+        events: [Update]
+        raiseWhen: "old.binding_check_id <> new.binding_check_id or (old.binding_check_id is null) <> (new.binding_check_id is null)"
+        errorMessage: release binding identity is immutable
     rowLevelSecurity:
       enabled: true
       forced: true
@@ -582,9 +679,10 @@ tables:
           roles: [registry_session_runtime]
           withCheck: >-
             current_setting('session_authorization') = 'registry_session_runtime' AND requested_at = statement_timestamp()
-            AND publisher_id = registry.review_session_principal()
+            AND publisher_id = registry.review_session_principal() AND workflow_grant_id IS NULL AND workflow_invocation IS NULL
             AND registry.can_submit_version(publisher_id,package_id) AND authorized_at IS NULL AND credential_id IS NULL AND invalidated_at IS NULL
             AND EXISTS (SELECT 1 FROM registry.package_repositories r WHERE r.package_id = release_intents.package_id AND r.repository_id = release_intents.repository_id
+            AND (r.binding_check_id = release_intents.binding_check_id OR (r.binding_check_id IS NULL AND release_intents.binding_check_id IS NULL))
             AND (r.quarantine_until IS NULL OR r.quarantine_until <= statement_timestamp()))
         - { name: member_sees_intent, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = release_intents.package_id)" }
         - { name: workflow_sees_intent, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND workflow_grant_id IS NOT NULL AND workflow_grant_id = registry.context_uuid('registry.workflow_grant')" }
@@ -594,21 +692,81 @@ tables:
           roles: [registry_session_runtime]
           withCheck: >-
             current_setting('session_authorization') = 'registry_session_runtime' AND requested_at = statement_timestamp()
-            AND workflow_grant_id IS NOT NULL AND workflow_grant_id = registry.context_uuid('registry.workflow_grant')
+            AND workflow_invocation IS NOT NULL AND workflow_grant_id = registry.context_uuid('registry.workflow_grant')
             AND authorized_at IS NULL AND credential_id IS NULL AND sigstore_bundle IS NULL AND invalidated_at IS NULL
             AND registry.can_submit_version(publisher_id, package_id)
             AND EXISTS (SELECT 1 FROM registry.workflow_publishers wp WHERE wp.id = release_intents.workflow_grant_id
             AND wp.principal_id = release_intents.publisher_id AND wp.package_id = release_intents.package_id
-            AND wp.repository_id = release_intents.repository_id AND wp.revoked_at IS NULL AND wp.expires_at > statement_timestamp())
+            AND wp.repository_id = release_intents.repository_id AND wp.revoked_at IS NULL AND wp.expires_at > statement_timestamp()
+            AND starts_with(release_intents.workflow_invocation,'https://github.com/'||wp.repository_full_name||'/actions/runs/'))
             AND EXISTS (SELECT 1 FROM registry.package_repositories r WHERE r.package_id = release_intents.package_id AND r.repository_id = release_intents.repository_id
+            AND (r.binding_check_id = release_intents.binding_check_id OR (r.binding_check_id IS NULL AND release_intents.binding_check_id IS NULL))
             AND (r.quarantine_until IS NULL OR r.quarantine_until <= statement_timestamp()))
         - name: workflow_authorizes_release
           permissive: true
           operations: [Update]
           roles: [registry_session_runtime]
           using: "current_setting('session_authorization') = 'registry_session_runtime' AND workflow_grant_id IS NOT NULL AND workflow_grant_id = registry.context_uuid('registry.workflow_grant') AND authorized_at IS NULL AND invalidated_at IS NULL"
-          withCheck: "current_setting('session_authorization') = 'registry_session_runtime' AND workflow_grant_id = registry.context_uuid('registry.workflow_grant') AND authorized_at = statement_timestamp() AND invalidated_at IS NULL AND sigstore_bundle IS NOT NULL AND credential_id IS NULL AND registry.can_submit_version(publisher_id, package_id)"
+          withCheck: "current_setting('session_authorization') = 'registry_session_runtime' AND workflow_grant_id = registry.context_uuid('registry.workflow_grant') AND authorized_at = statement_timestamp() AND invalidated_at IS NULL AND sigstore_bundle IS NOT NULL AND workflow_invocation IS NOT NULL AND credential_id IS NULL AND registry.can_submit_version(publisher_id, package_id)"
         - { name: collector_intents, permissive: true, operations: [Select], roles: [registry_publication_collector], using: "current_setting('session_authorization') = 'registry_publication_collector'" }
+        - { name: scanner_approved_intent, permissive: true, operations: [Select], roles: [registry_scan_worker], using: "current_setting('session_authorization') = 'registry_scan_worker' AND EXISTS (SELECT 1 FROM registry.release_approvals a WHERE a.submission_id = release_intents.id)" }
+
+  # [PACKAGE-HOSTED-PUBLISH-CI-COSIGN] The reserved organization's publication principals: at most three slots,
+  # appointed only by the database owner. Only a roster member may give an @osprey workflow intent its second principal.
+  - name: publication_roster
+    schema: registry
+    columns:
+      - { name: organization_id, type: Uuid, isNullable: false }
+      - { name: slot, type: SmallInt, isNullable: false, checkConstraint: "slot BETWEEN 1 AND 3" }
+      - { name: principal_id, type: Uuid, isNullable: false }
+      - { name: appointed_at, type: DateTimeOffset, isNullable: false }
+    primaryKey: { columns: [organization_id, slot] }
+    uniqueConstraints:
+      - { name: uq_publication_roster_principal, columns: [organization_id, principal_id] }
+    foreignKeys:
+      - { columns: [organization_id], referencedSchema: registry, referencedTable: organizations, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
+      - { columns: [principal_id], referencedSchema: registry, referencedTable: principals, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
+    rowLevelSecurity:
+      enabled: true
+      forced: true
+      policies:
+        - { name: member_sees_roster, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND EXISTS (SELECT 1 FROM registry.organizations o WHERE o.id = publication_roster.organization_id)" }
+        - { name: collector_reads_roster, permissive: true, operations: [Select], roles: [registry_publication_collector], using: "current_setting('session_authorization') = 'registry_publication_collector'" }
+
+  # [PACKAGE-HOSTED-PUBLISH-CI-COSIGN] The second principal of an @osprey workflow intent: a different, enrolled
+  # human publisher's passkey assertion over the same intent, kept as evidence the collector re-verifies.
+  - name: intent_cosignatures
+    schema: registry
+    columns:
+      - { name: intent_id, type: Uuid, isNullable: false }
+      - { name: principal_id, type: Uuid, isNullable: false }
+      - { name: credential_id, type: Uuid, isNullable: false }
+      - { name: authenticator_data, type: Text, isNullable: false, checkConstraint: "length(authenticator_data) BETWEEN 50 AND 1400 AND authenticator_data ~ '^[A-Za-z0-9_-]+$'" }
+      - { name: client_data_json, type: Text, isNullable: false, checkConstraint: "length(client_data_json) BETWEEN 20 AND 2800 AND client_data_json ~ '^[A-Za-z0-9_-]+$'" }
+      - { name: signature, type: Text, isNullable: false, checkConstraint: "signature ~ '^[A-Za-z0-9_-]{8,200}$'" }
+      - { name: signed_at, type: DateTimeOffset, isNullable: false }
+    primaryKey: { columns: [intent_id] }
+    foreignKeys:
+      - { columns: [intent_id], referencedSchema: registry, referencedTable: release_intents, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
+      - { columns: [principal_id], referencedSchema: registry, referencedTable: principals, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
+      - { columns: [credential_id], referencedSchema: registry, referencedTable: publisher_credentials, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
+    rowLevelSecurity:
+      enabled: true
+      forced: true
+      policies:
+        - name: publisher_cosigns_workflow_release
+          permissive: true
+          operations: [Insert]
+          roles: [registry_session_runtime]
+          withCheck: >-
+            current_setting('session_authorization') = 'registry_session_runtime' AND principal_id = registry.review_session_principal()
+            AND signed_at = statement_timestamp() AND registry.cosign_eligible(principal_id, intent_id)
+            AND EXISTS (SELECT 1 FROM registry.publisher_credentials c WHERE c.id = intent_cosignatures.credential_id
+            AND c.principal_id = intent_cosignatures.principal_id AND c.revoked_at IS NULL)
+            AND EXISTS (SELECT 1 FROM registry.webauthn_challenges w WHERE w.intent_id = intent_cosignatures.intent_id
+            AND w.principal_id = intent_cosignatures.principal_id AND w.purpose = 'cosign' AND w.consumed_at = statement_timestamp())
+        - { name: member_sees_cosignature, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND EXISTS (SELECT 1 FROM registry.release_intents i WHERE i.id = intent_cosignatures.intent_id)" }
+        - { name: collector_reads_cosignatures, permissive: true, operations: [Select], roles: [registry_publication_collector], using: "current_setting('session_authorization') = 'registry_publication_collector'" }
 
   - name: package_permissions
     schema: registry
@@ -633,6 +791,8 @@ tables:
       - { columns: [organization_id, package_id], referencedSchema: registry, referencedTable: packages, referencedColumns: [organization_id, id], onDelete: Restrict, onUpdate: Restrict }
       - { columns: [organization_id, membership_id], referencedSchema: registry, referencedTable: memberships, referencedColumns: [organization_id, id], onDelete: Restrict, onUpdate: Restrict }
       - { columns: [organization_id, granted_by_membership_id], referencedSchema: registry, referencedTable: memberships, referencedColumns: [organization_id, id], onDelete: Restrict, onUpdate: Restrict }
+    triggers:
+      - *serialize_publication_authority
     rowLevelSecurity:
       enabled: true
       forced: true
@@ -990,19 +1150,67 @@ tables:
           withCheck: >-
             current_setting('session_authorization') = 'registry_publication_collector'
             AND NOT EXISTS (SELECT 1 FROM registry.collection_rejections rejected WHERE rejected.intent_id = review_submissions.id)
-            AND listing_hash ~ '^[0-9a-f]{64}$' AND registry.can_submit_version(publisher_id,package_id)
+            AND listing_hash ~ '^[0-9a-f]{64}$' AND registry.can_submit_intent(id,publisher_id,package_id)
+            AND EXISTS (SELECT 1 FROM registry.publication_source_authorities s WHERE s.intent_id=review_submissions.id)
             AND EXISTS (SELECT 1 FROM registry.release_intents i WHERE
             (i.id,i.package_id,i.publisher_id,i.epoch,i.ordinal) =
             (review_submissions.id,review_submissions.package_id,review_submissions.publisher_id,review_submissions.epoch,review_submissions.ordinal))
         - { name: reviewer_candidate, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND EXISTS (SELECT 1 FROM registry.release_reviewers)" }
         - { name: scanner_queue, permissive: true, operations: [Select], roles: [registry_scan_worker], using: "current_setting('session_authorization') = 'registry_scan_worker'" }
 
+  # [PACKAGE-HOSTED-PUBLISH-FLOW] The collector pins GitHub provenance at collection and attests it again after review.
+  - name: publication_source_authorities
+    schema: registry
+    columns:
+      - { name: intent_id, type: Uuid, isNullable: false }
+      - { name: owner_id, type: BigInt, isNullable: false, checkConstraint: "owner_id > 0" }
+      - { name: installation_id, type: BigInt, isNullable: false, checkConstraint: "installation_id > 0" }
+      - { name: check_id, type: Uuid, isNullable: true }
+      - { name: check_started_at, type: DateTimeOffset, isNullable: true }
+      - { name: verified_at, type: DateTimeOffset, isNullable: true }
+    primaryKey: { columns: [intent_id] }
+    foreignKeys:
+      - { columns: [intent_id], referencedSchema: registry, referencedTable: release_intents, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
+    triggers:
+      - name: preserve_forge_identity
+        events: [Update]
+        raiseWhen: >-
+          old.intent_id <> new.intent_id OR old.owner_id <> new.owner_id OR old.installation_id <> new.installation_id
+          OR (new.verified_at IS NOT NULL AND (old.verified_at IS NOT NULL OR old.check_id IS NULL OR new.check_id IS NULL OR old.check_id <> new.check_id
+          OR old.check_started_at IS NULL OR new.check_started_at IS NULL OR old.check_started_at <> new.check_started_at))
+        errorMessage: publication source authority is immutable
+    rowLevelSecurity:
+      enabled: true
+      forced: true
+      policies:
+        - { name: collector_reads_source_authority, permissive: true, operations: [Select], roles: [registry_publication_collector], using: "current_setting('session_authorization') = 'registry_publication_collector'" }
+        - { name: scanner_reads_verified_source, permissive: true, operations: [Select], roles: [registry_scan_worker], using: "current_setting('session_authorization') = 'registry_scan_worker' AND verified_at IS NOT NULL" }
+        - { name: receipt_reads_source_authority, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND EXISTS (SELECT 1 FROM registry.review_submissions j WHERE j.id = publication_source_authorities.intent_id)" }
+        - name: collector_records_source_authority
+          permissive: true
+          operations: [Insert]
+          roles: [registry_publication_collector]
+          withCheck: >-
+            current_setting('session_authorization') = 'registry_publication_collector' AND check_id IS NULL AND check_started_at IS NULL AND verified_at IS NULL
+            AND EXISTS (SELECT 1 FROM registry.release_intents i WHERE i.id=publication_source_authorities.intent_id AND registry.can_submit_intent(i.id,i.publisher_id,i.package_id))
+        - name: collector_rechecks_approved_source
+          permissive: true
+          operations: [Update]
+          roles: [registry_publication_collector]
+          using: >-
+            current_setting('session_authorization') = 'registry_publication_collector'
+            AND EXISTS (SELECT 1 FROM registry.release_approvals a WHERE a.submission_id=publication_source_authorities.intent_id)
+          withCheck: >-
+            current_setting('session_authorization') = 'registry_publication_collector' AND check_id IS NOT NULL
+            AND ((verified_at IS NULL AND check_started_at = statement_timestamp())
+            OR (verified_at = statement_timestamp() AND check_started_at >= clock_timestamp()-interval '1 minute'))
+
   # [PACKAGE-HOSTED-PUBLISH-FLOW] An immutable source refusal retires only that intent.
   - name: collection_rejections
     schema: registry
     columns:
       - { name: intent_id, type: Uuid, isNullable: false }
-      - { name: reason, type: Text, isNullable: false, checkConstraint: "reason = 'source.unclassified-builtin'" }
+      - { name: reason, type: Text, isNullable: false, checkConstraint: "reason IN ('source.unclassified-builtin', 'release.manifest-missing', 'release.manifest-invalid')" }
     primaryKey: { columns: [intent_id] }
     foreignKeys:
       - { columns: [intent_id], referencedSchema: registry, referencedTable: release_intents, referencedColumns: [id], onDelete: Cascade }
@@ -1011,6 +1219,13 @@ tables:
       forced: true
       policies:
         - { name: collector_reads_rejection, permissive: true, operations: [Select], roles: [registry_publication_collector], using: "current_setting('session_authorization') = 'registry_publication_collector'" }
+        - name: member_reads_collection_rejection
+          permissive: true
+          operations: [Select]
+          roles: [registry_session_runtime]
+          using: >-
+            current_setting('session_authorization') = 'registry_session_runtime' AND registry.review_session_principal() IS NOT NULL
+            AND EXISTS (SELECT 1 FROM registry.release_intents i WHERE i.id = collection_rejections.intent_id)
         - name: collector_rejects_source
           permissive: true
           operations: [Insert]
@@ -1151,6 +1366,7 @@ tables:
       forced: true
       policies:
         - { name: member_review_decision, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND EXISTS (SELECT 1 FROM registry.review_submissions j WHERE j.id = release_approvals.submission_id)" }
+        - { name: collector_sees_approvals, permissive: true, operations: [Select], roles: [registry_publication_collector], using: "current_setting('session_authorization') = 'registry_publication_collector'" }
         - { name: reviewer_own_approval, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND EXISTS (SELECT 1 FROM registry.release_reviewers r WHERE r.principal_id = release_approvals.reviewer_id)" }
         - name: approve_scanned_version
           permissive: true
@@ -1160,6 +1376,7 @@ tables:
             current_setting('session_authorization') = 'registry_session_runtime' AND approved_at = statement_timestamp()
             AND EXISTS (SELECT 1 FROM registry.release_reviewers r WHERE r.principal_id = reviewer_id)
             AND EXISTS (SELECT 1 FROM registry.review_scans s WHERE s.submission_id = release_approvals.submission_id AND s.verdict = 'accepted')
+            AND EXISTS (SELECT 1 FROM registry.publication_source_authorities s WHERE s.intent_id = release_approvals.submission_id)
         - { name: scanner_approved, permissive: true, operations: [Select], roles: [registry_scan_worker], using: "current_setting('session_authorization') = 'registry_scan_worker'" }
 
   # Published releases, the public catalog's only source [PACKAGE-HOSTED-ROUTES-CATALOG]
@@ -1199,6 +1416,8 @@ tables:
       policies:
         - { name: catalog_writer_releases, permissive: true, operations: [Select], roles: [], using: "pg_catalog.\"current_user\"() = 'registry_catalog_writer' AND state = 'eligible'" }
         - { name: scanner_released, permissive: true, operations: [Select], roles: [registry_scan_worker], using: "current_setting('session_authorization') = 'registry_scan_worker'" }
+        - { name: collector_sees_released, permissive: true, operations: [Select], roles: [registry_publication_collector], using: "current_setting('session_authorization') = 'registry_publication_collector'" }
+        - { name: receipt_reads_released, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND EXISTS (SELECT 1 FROM registry.review_submissions j WHERE j.id = releases.id)" }
         # [PACKAGE-HOSTED-PUBLISH-FLOW] The scanner publishes exactly the approved version, digest and publisher
         # of an active package, credited to its organization, at the moment of publication.
         - name: scanner_publishes_approved
@@ -1209,11 +1428,9 @@ tables:
             current_setting('session_authorization') = 'registry_scan_worker' AND state = 'eligible' AND published_at = statement_timestamp()
             AND warnings = '[]' AND EXISTS (SELECT 1 FROM registry.review_submissions j WHERE j.id = releases.id
             AND j.listing_hash = registry.listing_hash(releases.license_expression,releases.summary,releases.keywords,releases.notices))
-            AND registry.can_submit_version(publisher_principal_id,package_id)
+            AND registry.final_publication_authority(id,publisher_principal_id,package_id,publisher_name)
             AND EXISTS (SELECT 1 FROM registry.release_approvals a WHERE a.submission_id = releases.id AND a.package_id = releases.package_id
             AND a.epoch = releases.epoch AND a.ordinal = releases.ordinal AND a.digest = releases.digest)
-            AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = releases.package_id AND p.organization_id = releases.organization_id AND p.state = 'active')
-            AND EXISTS (SELECT 1 FROM registry.organizations o WHERE o.id = releases.organization_id AND o.display_name = releases.publisher_name AND o.state = 'active')
 
 # Implements [PACKAGE-OWNERSHIP-RLS]: one restricted login per workload, none with BYPASSRLS or a role
 # membership. Deploy sets each password; the migration owns existence and every privilege, and revokes
@@ -1224,7 +1441,7 @@ tables:
     columns:
       - { name: id, type: Uuid, isNullable: false }
       - { name: principal_id, type: Uuid, isNullable: false }
-      - { name: purpose, type: Text, isNullable: false, checkConstraint: "purpose IN ('enroll','release','workflow-grant')" }
+      - { name: purpose, type: Text, isNullable: false, checkConstraint: "purpose IN ('enroll','release','workflow-grant','cosign')" }
       - { name: intent_id, type: Uuid, isNullable: true }
       - { name: challenge, type: Text, isNullable: false, checkConstraint: "challenge ~ '^[A-Za-z0-9_-]{43}$'" }
       - { name: expires_at, type: DateTimeOffset, isNullable: false }
@@ -1252,14 +1469,15 @@ tables:
               OR (purpose = 'workflow-grant' AND intent_id IS NULL AND payload IS NOT NULL)
               OR (purpose = 'release' AND intent_id IS NOT NULL AND payload IS NOT NULL
                 AND EXISTS (SELECT 1 FROM registry.release_intents i WHERE i.id = webauthn_challenges.intent_id
-                AND i.publisher_id = webauthn_challenges.principal_id AND i.authorized_at IS NULL)))
+                AND i.publisher_id = webauthn_challenges.principal_id AND i.authorized_at IS NULL))
+              OR (purpose = 'cosign' AND intent_id IS NOT NULL AND payload IS NOT NULL AND registry.cosign_eligible(principal_id, intent_id)))
         - name: owner_consumes_challenge
           permissive: true
           operations: [Update]
           roles: [registry_session_runtime]
           using: "current_setting('session_authorization') = 'registry_session_runtime' AND principal_id = registry.review_session_principal() AND consumed_at IS NULL AND expires_at > statement_timestamp()"
           withCheck: "current_setting('session_authorization') = 'registry_session_runtime' AND principal_id = registry.review_session_principal() AND consumed_at = statement_timestamp()"
-        - { name: collector_reads_release_challenges, permissive: true, operations: [Select], roles: [registry_publication_collector], using: "current_setting('session_authorization') = 'registry_publication_collector' AND purpose = 'release' AND consumed_at IS NOT NULL" }
+        - { name: collector_reads_release_challenges, permissive: true, operations: [Select], roles: [registry_publication_collector], using: "current_setting('session_authorization') = 'registry_publication_collector' AND purpose IN ('release', 'cosign') AND consumed_at IS NOT NULL" }
 
 roles:
   - { name: registry_catalog_reader, login: true }
@@ -1295,6 +1513,8 @@ grants:
   - { schema: registry, target: Table, objectName: package_permissions, privileges: [SELECT, INSERT, UPDATE], roles: [registry_session_runtime] }
   - { schema: registry, target: Table, objectName: repository_binding_accounts, privileges: [SELECT, INSERT, UPDATE], roles: [registry_session_runtime] }
   - { schema: registry, target: Table, objectName: repository_binding_accounts, privileges: [SELECT], roles: [registry_publication_collector] }
+  - { schema: registry, target: Table, objectName: repository_binding_checks, privileges: [SELECT, INSERT, UPDATE], roles: [registry_session_runtime] }
+  - { schema: registry, target: Table, objectName: repository_binding_checks, privileges: [SELECT, UPDATE], roles: [registry_publication_collector] }
   - { schema: registry, target: Table, objectName: package_repositories, privileges: [SELECT, INSERT, UPDATE], roles: [registry_session_runtime] }
   - { schema: registry, target: Table, objectName: repository_binding_events, privileges: [SELECT, INSERT], roles: [registry_session_runtime] }
   - { schema: registry, target: Table, objectName: release_intents, privileges: [SELECT, INSERT, UPDATE], roles: [registry_session_runtime] }
@@ -1304,6 +1524,10 @@ grants:
   - { schema: registry, target: Table, objectName: webauthn_challenges, privileges: [SELECT], roles: [registry_publication_collector] }
   - { schema: registry, target: Table, objectName: package_repositories, privileges: [SELECT], roles: [registry_publication_collector, registry_scan_worker] }
   - { schema: registry, target: Table, objectName: release_intents, privileges: [SELECT], roles: [registry_publication_collector] }
+  - { schema: registry, target: Table, objectName: release_intents, privileges: [SELECT], roles: [registry_scan_worker] }
+  - { schema: registry, target: Table, objectName: intent_cosignatures, privileges: [SELECT, INSERT], roles: [registry_session_runtime] }
+  - { schema: registry, target: Table, objectName: intent_cosignatures, privileges: [SELECT], roles: [registry_publication_collector] }
+  - { schema: registry, target: Table, objectName: publication_roster, privileges: [SELECT], roles: [registry_session_runtime, registry_publication_collector] }
   - { schema: registry, target: Table, objectName: browser_sessions, privileges: [INSERT], roles: [registry_session_issuer] }
   - { schema: registry, target: Table, objectName: browser_sessions, privileges: [UPDATE], roles: [registry_session_revoker] }
   - { schema: registry, target: Table, objectName: browser_sessions, privileges: [SELECT, UPDATE], roles: [registry_session_runtime] }
@@ -1313,6 +1537,7 @@ grants:
   - { schema: registry, target: Table, objectName: review_submissions, privileges: [SELECT], roles: [registry_scan_worker, registry_session_runtime] }
   - { schema: registry, target: Table, objectName: scan_configuration, privileges: [SELECT], roles: [registry_scan_worker] }
   - { schema: registry, target: Table, objectName: collection_rejections, privileges: [SELECT, INSERT], roles: [registry_publication_collector] }
+  - { schema: registry, target: Table, objectName: collection_rejections, privileges: [SELECT], roles: [registry_session_runtime] }
   - { schema: registry, target: Table, objectName: scan_dispatches, privileges: [SELECT, INSERT], roles: [registry_publication_collector] }
   - { schema: registry, target: Table, objectName: scan_claims, privileges: [SELECT, INSERT, UPDATE], roles: [registry_scan_worker] }
   - { schema: registry, target: Table, objectName: review_scans, privileges: [INSERT, SELECT], roles: [registry_scan_worker] }
@@ -1324,6 +1549,12 @@ grants:
   - { schema: registry, target: Table, objectName: releases, privileges: [SELECT], roles: [registry_catalog_writer] }
   - { schema: registry, target: Table, objectName: releases, privileges: [SELECT, INSERT], roles: [registry_scan_worker] }
   - { schema: registry, target: Table, objectName: release_approvals, privileges: [SELECT], roles: [registry_scan_worker] }
+  - { schema: registry, target: Table, objectName: release_approvals, privileges: [SELECT], roles: [registry_publication_collector] }
+  - { schema: registry, target: Table, objectName: releases, privileges: [SELECT], roles: [registry_publication_collector] }
+  - { schema: registry, target: Table, objectName: publication_source_authorities, privileges: [SELECT, INSERT, UPDATE], roles: [registry_publication_collector] }
+  - { schema: registry, target: Table, objectName: publication_source_authorities, privileges: [SELECT], roles: [registry_scan_worker] }
+  - { schema: registry, target: Table, objectName: publication_source_authorities, privileges: [SELECT], roles: [registry_session_runtime] }
+  - { schema: registry, target: Table, objectName: releases, privileges: [SELECT], roles: [registry_session_runtime] }
   - { schema: registry, target: Table, objectName: packages, privileges: [SELECT], roles: [registry_catalog_writer] }
   - { schema: registry, target: Table, objectName: organizations, privileges: [SELECT], roles: [registry_catalog_writer] }
 # Stored functions are the only data access [PACKAGE-OWNERSHIP-RLS]: SECURITY INVOKER, so RLS decides
@@ -1546,6 +1777,30 @@ functions:
       ON CONFLICT(principal_id) DO NOTHING)
       SELECT id FROM candidate
 
+  # [PACKAGE-HOSTED-PUBLISH-CI-COSIGN] The owner seats a signed-in GitHub account in one of an organization's three
+  # publication roster slots, replacing its previous holder; NULL when the account or organization is unknown.
+  - schema: registry
+    name: appoint_publication_principal
+    arguments: [{ name: org_handle, type: text }, { name: seat, type: integer }, { name: verified_issuer, type: text }, { name: github_account, type: text }]
+    returns: uuid
+    volatility: volatile
+    executeRoles: []
+    body: >-
+      INSERT INTO registry.publication_roster(organization_id,slot,principal_id,appointed_at)
+      SELECT o.id,seat,registry.release_reviewer_candidate(verified_issuer,github_account),statement_timestamp()
+      FROM registry.organizations o WHERE o.handle=org_handle AND o.state='active'
+      AND registry.release_reviewer_candidate(verified_issuer,github_account) IS NOT NULL
+      ON CONFLICT (organization_id,slot) DO UPDATE SET principal_id=EXCLUDED.principal_id, appointed_at=EXCLUDED.appointed_at
+      RETURNING principal_id
+
+  - schema: registry
+    name: remove_publication_principal
+    arguments: [{ name: org_handle, type: text }, { name: seat, type: integer }]
+    returns: void
+    volatility: volatile
+    executeRoles: []
+    body: DELETE FROM registry.publication_roster r USING registry.organizations o WHERE o.id=r.organization_id AND o.handle=org_handle AND r.slot=seat
+
   - schema: registry
     name: remove_release_reviewer
     arguments: [{ name: person, type: uuid }]
@@ -1624,16 +1879,55 @@ functions:
     executeRoles: [registry_session_runtime]
     body: >-
       SELECT json_build_object('submissionId',j.id,'packageId',j.package_id,'digest',j.digest,'epoch',j.epoch,'ordinal',j.ordinal,
-      'status',CASE WHEN a.submission_id IS NOT NULL THEN 'approved' WHEN s.verdict='accepted' THEN 'awaiting-admin'
-      WHEN s.submission_id IS NOT NULL THEN 'rejected' ELSE 'pending-scan' END,
-      'canApprove',COALESCE(s.verdict='accepted' AND a.submission_id IS NULL AND EXISTS (SELECT FROM registry.release_reviewers),false),
+      'status',CASE WHEN EXISTS (SELECT FROM registry.releases r WHERE r.id=j.id) THEN 'approved'
+      WHEN s.verdict <> 'accepted' THEN 'rejected' WHEN source.intent_id IS NULL THEN 'resubmit-source'
+      WHEN a.submission_id IS NOT NULL THEN 'approved' WHEN s.verdict='accepted' THEN 'awaiting-admin' ELSE 'pending-scan' END,
+      'canApprove',COALESCE(s.verdict='accepted' AND a.submission_id IS NULL AND source.intent_id IS NOT NULL AND EXISTS (SELECT FROM registry.release_reviewers),false),
       'messages',CASE WHEN s.verdict IS NOT NULL AND s.verdict<>'accepted' THEN s.verdict::jsonb ELSE '[]'::jsonb END)::text
       FROM registry.review_submissions j LEFT JOIN registry.review_scans s ON s.submission_id=j.id
-      LEFT JOIN registry.release_approvals a ON a.submission_id=j.id WHERE j.id=job_id
+      LEFT JOIN registry.release_approvals a ON a.submission_id=j.id
+      LEFT JOIN registry.publication_source_authorities source ON source.intent_id=j.id WHERE j.id=job_id
+      UNION ALL
+      SELECT json_build_object('submissionId',i.id,'packageId',i.package_id,'epoch',i.epoch,'ordinal',i.ordinal,
+      'status','source-refused','reason',rejection.reason,'canApprove',false)::text
+      FROM registry.collection_rejections rejection JOIN registry.release_intents i ON i.id=rejection.intent_id
+      WHERE rejection.intent_id=job_id AND NOT EXISTS (SELECT FROM registry.review_submissions j WHERE j.id=job_id)
+
+  # [PACKAGE-HOSTED-PUBLISH-FLOW] Authority mutations hold an exclusive transaction lock.
+  # Final insertion takes its shared counterpart and refreshes the authority read under RLS.
+  - schema: registry
+    name: lock_publication_authority_change
+    returns: boolean
+    language: plpgsql
+    volatility: volatile
+    executeRoles: [registry_session_runtime]
+    body: >-
+      BEGIN
+        PERFORM pg_advisory_xact_lock(1095798864,1);
+        RETURN false;
+      END
 
   - schema: registry
-    name: can_submit_version
-    arguments: [{ name: publisher, type: uuid }, { name: pkg, type: uuid }]
+    name: final_publication_authority
+    arguments: [{ name: job, type: uuid }, { name: publisher, type: uuid }, { name: pkg, type: uuid }, { name: credited_to, type: text }]
+    returns: boolean
+    language: plpgsql
+    volatility: volatile
+    executeRoles: [registry_scan_worker]
+    body: >-
+      BEGIN
+        IF current_setting('transaction_isolation') <> 'read committed' THEN RETURN false; END IF;
+        PERFORM pg_advisory_xact_lock_shared(1095798864,1);
+        RETURN registry.can_submit_intent(job,publisher,pkg) AND EXISTS (
+          SELECT FROM registry.release_approvals a WHERE a.submission_id=job
+          AND registry.publication_source_current(job,a.approved_at)) AND EXISTS (
+          SELECT FROM registry.packages p JOIN registry.organizations o ON o.id=p.organization_id
+          WHERE p.id=pkg AND p.state='active' AND o.display_name=credited_to);
+      END
+
+  - schema: registry
+    name: can_submit_version_at
+    arguments: [{ name: publisher, type: uuid }, { name: pkg, type: uuid }, { name: signed_at, type: timestamp with time zone }, { name: workflow_grant, type: uuid }]
     returns: boolean
     executeRoles: [registry_session_runtime, registry_publication_collector, registry_scan_worker]
     body: >-
@@ -1641,7 +1935,7 @@ functions:
       JOIN registry.package_permissions g ON g.organization_id=o.id AND g.package_id=p.id AND g.authority_epoch=p.authority_epoch
       JOIN registry.memberships m ON m.id=g.membership_id AND m.organization_id=o.id AND m.authority_epoch=g.membership_authority_epoch
       JOIN registry.principals a ON a.id=m.principal_id AND a.kind=m.principal_kind
-      WHERE p.id=pkg AND a.id=publisher AND g.permission='publish-release' AND g.state='active'
+      WHERE workflow_grant IS NULL AND p.id=pkg AND a.id=publisher AND g.permission='publish-release' AND g.state='active' AND g.granted_at<=signed_at
       AND (g.expires_at IS NULL OR g.expires_at>statement_timestamp()) AND a.state='active' AND m.state='active'
       AND p.state IN ('active','draft') AND o.state='active')
       OR EXISTS (SELECT FROM registry.workflow_publishers wp JOIN registry.packages p ON p.id=wp.package_id
@@ -1649,7 +1943,29 @@ functions:
       JOIN registry.package_repositories r ON r.package_id=p.id AND r.repository_id=wp.repository_id
       JOIN registry.principals a ON a.id=wp.principal_id AND a.kind=wp.principal_kind
       WHERE wp.package_id=pkg AND wp.principal_id=publisher AND wp.revoked_at IS NULL AND wp.expires_at>statement_timestamp()
+      AND wp.created_at<=signed_at AND (workflow_grant IS NULL OR wp.id=workflow_grant)
       AND a.kind='workflow' AND a.state='active' AND p.state IN ('active','draft') AND o.state='active')
+
+  - schema: registry
+    name: can_submit_version
+    arguments: [{ name: publisher, type: uuid }, { name: pkg, type: uuid }]
+    returns: boolean
+    executeRoles: [registry_session_runtime, registry_publication_collector, registry_scan_worker]
+    body: SELECT registry.can_submit_version_at(publisher,pkg,'infinity',NULL)
+
+  - schema: registry
+    name: can_submit_intent
+    arguments: [{ name: job, type: uuid }, { name: publisher, type: uuid }, { name: pkg, type: uuid }]
+    returns: boolean
+    executeRoles: [registry_publication_collector, registry_scan_worker]
+    body: >-
+      SELECT EXISTS (SELECT FROM registry.release_intents i JOIN registry.package_repositories r
+      ON r.package_id=i.package_id AND r.repository_id=i.repository_id AND r.binding_check_id IS NOT DISTINCT FROM i.binding_check_id
+      WHERE i.id=job AND i.publisher_id=publisher AND i.package_id=pkg
+      AND i.authorized_at IS NOT NULL AND i.invalidated_at IS NULL
+      AND (i.binding_check_id IS NOT NULL OR r.bound_at<=i.requested_at)
+      AND (r.quarantine_until IS NULL OR r.quarantine_until<=statement_timestamp())
+      AND registry.can_submit_version_at(publisher,pkg,i.authorized_at,i.workflow_grant_id))
 
   - schema: registry
     name: listing_hash
@@ -1657,6 +1973,68 @@ functions:
     returns: text
     executeRoles: [registry_publication_collector, registry_scan_worker]
     body: SELECT encode(sha256(convert_to(jsonb_build_array(license,about,tags,attributions)::text,'UTF8')),'hex')
+
+  - schema: registry
+    name: remember_publication_source
+    arguments: [{ name: job, type: uuid }, { name: owner, type: bigint }, { name: installation, type: bigint }]
+    returns: uuid
+    volatility: volatile
+    executeRoles: [registry_publication_collector]
+    body: >-
+      WITH recorded AS (
+        INSERT INTO registry.publication_source_authorities(intent_id,owner_id,installation_id)
+        VALUES (job,owner,installation) ON CONFLICT DO NOTHING RETURNING intent_id)
+      SELECT intent_id FROM recorded UNION ALL
+      SELECT s.intent_id FROM registry.publication_source_authorities s
+      WHERE s.intent_id=job AND s.owner_id=owner AND s.installation_id=installation LIMIT 1
+
+  - schema: registry
+    name: claim_publication_source_check
+    returns: text
+    volatility: volatile
+    executeRoles: [registry_publication_collector]
+    body: >-
+      WITH candidate AS MATERIALIZED (
+        SELECT s.intent_id,i.repository_id,i.commit_sha,r.branch,b.github_account
+        FROM registry.publication_source_authorities s JOIN registry.release_approvals a ON a.submission_id=s.intent_id
+        JOIN registry.release_intents i ON i.id=s.intent_id
+        JOIN registry.package_repositories r ON r.package_id=i.package_id
+        JOIN registry.repository_binding_accounts b ON b.package_id=i.package_id
+        WHERE (s.check_started_at IS NULL OR s.check_started_at<clock_timestamp()-interval '1 minute')
+        AND (s.verified_at IS NULL OR s.verified_at<clock_timestamp()-interval '2 minutes')
+        AND registry.can_submit_intent(i.id,i.publisher_id,i.package_id)
+        AND NOT EXISTS (SELECT FROM registry.releases p WHERE p.id=s.intent_id)
+        ORDER BY s.check_started_at NULLS FIRST,a.approved_at,s.intent_id LIMIT 1 FOR UPDATE OF s SKIP LOCKED),
+      claimed AS (
+        UPDATE registry.publication_source_authorities s SET check_id=gen_random_uuid(),check_started_at=statement_timestamp(),verified_at=NULL
+        FROM candidate c WHERE s.intent_id=c.intent_id RETURNING s.intent_id,s.check_id,s.owner_id,s.installation_id)
+      SELECT json_build_object('id',s.intent_id,'ticket',s.check_id,'repositoryId',c.repository_id::text,'commit',c.commit_sha,
+        'branch',c.branch,'bindingAccount',c.github_account,'ownerId',s.owner_id::text,'installationId',s.installation_id::text)::text
+      FROM claimed s JOIN candidate c ON c.intent_id=s.intent_id
+
+  - schema: registry
+    name: verify_publication_source
+    arguments: [{ name: job, type: uuid }, { name: ticket, type: uuid }, { name: owner, type: bigint }, { name: installation, type: bigint }]
+    returns: uuid
+    volatility: volatile
+    executeRoles: [registry_publication_collector]
+    body: >-
+      UPDATE registry.publication_source_authorities s SET verified_at=statement_timestamp()
+      FROM registry.release_intents i WHERE i.id=s.intent_id AND i.id=job AND s.check_id=ticket
+      AND s.verified_at IS NULL AND s.check_started_at>=clock_timestamp()-interval '1 minute'
+      AND s.owner_id=owner AND s.installation_id=installation AND registry.can_submit_intent(i.id,i.publisher_id,i.package_id)
+      RETURNING s.intent_id
+
+  - schema: registry
+    name: publication_source_current
+    arguments: [{ name: job, type: uuid }, { name: approved, type: timestamp with time zone }]
+    returns: boolean
+    volatility: volatile
+    executeRoles: [registry_scan_worker]
+    body: >-
+      SELECT EXISTS (SELECT FROM registry.publication_source_authorities s WHERE s.intent_id=job
+      AND s.check_started_at>=approved AND s.verified_at>=s.check_started_at
+      AND s.verified_at>=clock_timestamp()-interval '2 minutes')
 
   - schema: registry
     name: submit_frozen_version
@@ -1749,6 +2127,7 @@ functions:
       FROM registry.review_submissions j CROSS JOIN registry.release_reviewers r
       WHERE j.id=job_id AND j.digest=reviewed_digest
       AND EXISTS (SELECT 1 FROM registry.review_scans s WHERE s.submission_id=j.id AND s.verdict='accepted')
+      AND EXISTS (SELECT 1 FROM registry.publication_source_authorities s WHERE s.intent_id=j.id)
       ON CONFLICT DO NOTHING RETURNING 1)
       SELECT job_id FROM approved UNION ALL SELECT a.submission_id FROM registry.release_approvals a
       WHERE a.submission_id=job_id AND a.digest=reviewed_digest AND EXISTS (SELECT FROM registry.release_reviewers r WHERE r.principal_id=a.reviewer_id)
@@ -1763,7 +2142,9 @@ functions:
       SELECT json_build_object('id',a.submission_id,'dir','@'||o.handle||'/'||p.name||'/'||a.epoch||'.'||a.ordinal,'digest',a.digest)::text
       FROM registry.release_approvals a JOIN registry.review_submissions j ON j.id=a.submission_id
       JOIN registry.packages p ON p.id=a.package_id JOIN registry.organizations o ON o.id=p.organization_id
-      WHERE j.listing_hash IS NOT NULL AND registry.can_submit_version(j.publisher_id,a.package_id) AND p.state='active' AND o.state='active' AND NOT EXISTS (SELECT FROM registry.releases r WHERE r.id=a.submission_id)
+      WHERE j.listing_hash IS NOT NULL AND registry.can_submit_intent(j.id,j.publisher_id,a.package_id)
+      AND registry.publication_source_current(j.id,a.approved_at) AND p.state='active' AND o.state='active'
+      AND NOT EXISTS (SELECT FROM registry.releases r WHERE r.id=a.submission_id)
       ORDER BY a.approved_at,a.submission_id LIMIT 1
 
   # Publish the approved version with the discovery text its frozen manifest declares; a replay answers the same id.
@@ -1788,6 +2169,72 @@ functions:
       SELECT id FROM published UNION ALL SELECT r.id FROM registry.releases r WHERE r.id=job_id
       AND r.state='eligible' AND (r.license_expression,r.summary,r.keywords,r.notices)=(license,about,tags,attributions) LIMIT 1
 
+  - schema: registry
+    name: binding_check_authority
+    arguments: [{name: pkg, type: uuid}, {name: person, type: uuid}, {name: epoch, type: bigint}]
+    returns: boolean
+    executeRoles: [registry_session_runtime, registry_publication_collector]
+    body: >-
+      SELECT EXISTS (SELECT FROM registry.packages p JOIN registry.memberships m ON m.id=p.admin_membership_id
+      JOIN registry.principals a ON a.id=m.principal_id WHERE p.id=pkg AND p.authority_epoch=epoch
+      AND p.state='active' AND m.state='active' AND a.state='active' AND m.principal_id=person)
+
+  - schema: registry
+    name: request_binding_check
+    arguments: [{name: pkg, type: uuid}, {name: repo, type: bigint}, {name: repo_branch, type: text}, {name: repo_subdirectory, type: text}]
+    returns: text
+    language: plpgsql
+    volatility: volatile
+    executeRoles: [registry_session_runtime]
+    body: >-
+      DECLARE me uuid := registry.review_session_principal(); current_epoch bigint; check_record registry.repository_binding_checks%ROWTYPE;
+      BEGIN
+        SELECT p.authority_epoch INTO current_epoch FROM registry.packages p WHERE p.id=pkg;
+        IF me IS NULL OR NOT registry.binding_check_authority(pkg,me,current_epoch) THEN RETURN NULL; END IF;
+        PERFORM pg_advisory_xact_lock(hashtextextended(pkg::text,1));
+        SELECT * INTO check_record FROM registry.repository_binding_checks c WHERE c.package_id=pkg AND c.principal_id=me
+        AND c.repository_id=repo AND c.branch=repo_branch AND c.subdirectory=repo_subdirectory AND c.authority_epoch=current_epoch
+        AND c.consumed_at IS NULL AND c.requested_at>statement_timestamp()-interval '5 minutes'
+        ORDER BY c.requested_at DESC,c.id LIMIT 1;
+        IF FOUND THEN RETURN CASE check_record.verdict WHEN true THEN 'verified' WHEN false THEN 'refused' ELSE 'pending' END; END IF;
+        INSERT INTO registry.repository_binding_checks(id,package_id,principal_id,github_account,repository_id,branch,subdirectory,authority_epoch,requested_at)
+        VALUES (gen_random_uuid(),pkg,me,registry.context_text('registry.session_provider'),repo,repo_branch,repo_subdirectory,current_epoch,statement_timestamp());
+        RETURN 'new';
+      END
+
+  - schema: registry
+    name: pending_binding_check
+    returns: text
+    executeRoles: [registry_publication_collector]
+    body: >-
+      SELECT json_build_object('id',c.id,'repositoryId',c.repository_id::text,'account',c.github_account)::text
+      FROM registry.repository_binding_checks c WHERE c.verdict IS NULL AND c.consumed_at IS NULL
+      AND registry.binding_check_authority(c.package_id,c.principal_id,c.authority_epoch)
+      ORDER BY c.requested_at,c.id LIMIT 1
+
+  - schema: registry
+    name: decide_binding_check
+    arguments: [{name: check_id, type: uuid}, {name: allowed, type: boolean}]
+    returns: uuid
+    volatility: volatile
+    executeRoles: [registry_publication_collector]
+    body: >-
+      UPDATE registry.repository_binding_checks c SET verdict=allowed,decided_at=statement_timestamp()
+      WHERE c.id=check_id AND registry.binding_check_authority(c.package_id,c.principal_id,c.authority_epoch)
+      RETURNING c.id
+
+  - schema: registry
+    name: binding_check_consumed
+    arguments: [{name: pkg, type: uuid}, {name: person, type: uuid}, {name: repo, type: bigint}, {name: repo_branch, type: text}, {name: repo_subdirectory, type: text}, {name: proof, type: uuid}]
+    returns: boolean
+    executeRoles: [registry_session_runtime]
+    body: >-
+      SELECT EXISTS (SELECT FROM registry.repository_binding_checks c WHERE c.package_id=pkg AND c.principal_id=person
+      AND c.repository_id=repo AND c.branch=repo_branch AND c.subdirectory=repo_subdirectory
+      AND (proof IS NULL OR c.id=proof)
+      AND c.verdict AND c.consumed_at=statement_timestamp() AND c.requested_at>clock_timestamp()-interval '5 minutes'
+      AND registry.binding_check_authority(pkg,person,c.authority_epoch))
+
   # [PACKAGE-HOSTED-PUBLISH-FLOW] The package admin binds or rebinds its one repository; rebinding
   # logs an append-only event, replaces the binding account, invalidates pending intents and starts a
   # 24-hour release quarantine [PACKAGE-PUBLISH]. NULL for anyone else or a no-op rebind.
@@ -1799,14 +2246,23 @@ functions:
     volatility: volatile
     executeRoles: [registry_session_runtime]
     body: >-
-      DECLARE me uuid := registry.review_session_principal(); existing registry.package_repositories%ROWTYPE; has_account boolean;
+      DECLARE me uuid := registry.review_session_principal(); existing registry.package_repositories%ROWTYPE; has_account boolean; proof uuid;
       BEGIN
+        PERFORM registry.lock_publication_authority_change();
         IF me IS NULL OR NOT EXISTS (SELECT FROM registry.packages p JOIN registry.memberships m ON m.id=p.admin_membership_id
         WHERE p.id=pkg AND p.state='active' AND m.state='active' AND m.principal_id=me) THEN RETURN NULL; END IF;
+        UPDATE registry.repository_binding_checks c SET consumed_at=statement_timestamp()
+        WHERE c.id=(SELECT verified.id FROM registry.repository_binding_checks verified WHERE verified.package_id=pkg
+          AND verified.principal_id=me AND verified.repository_id=repo AND verified.branch=repo_branch
+          AND verified.subdirectory=repo_subdirectory AND verified.verdict AND verified.consumed_at IS NULL
+          AND verified.requested_at>statement_timestamp()-interval '5 minutes'
+          AND registry.binding_check_authority(pkg,me,verified.authority_epoch)
+          ORDER BY verified.requested_at DESC,verified.id LIMIT 1) RETURNING c.id INTO proof;
+        IF NOT FOUND THEN RETURN NULL; END IF;
         SELECT * INTO existing FROM registry.package_repositories r WHERE r.package_id=pkg FOR UPDATE;
         IF NOT FOUND THEN
-          INSERT INTO registry.package_repositories(package_id,repository_id,branch,subdirectory,bound_by,bound_at)
-          VALUES (pkg,repo,repo_branch,repo_subdirectory,me,statement_timestamp());
+          INSERT INTO registry.package_repositories(package_id,repository_id,branch,subdirectory,bound_by,bound_at,binding_check_id)
+          VALUES (pkg,repo,repo_branch,repo_subdirectory,me,statement_timestamp(),proof);
           INSERT INTO registry.repository_binding_accounts(package_id,github_account) VALUES (pkg,current_setting('registry.session_provider'));
           INSERT INTO registry.repository_binding_events(id,package_id,repository_id,branch,subdirectory,bound_by,github_account,kind,quarantine_until,recorded_at)
           VALUES (gen_random_uuid(),pkg,repo,repo_branch,repo_subdirectory,me,current_setting('registry.session_provider'),'bind',NULL,statement_timestamp());
@@ -1823,7 +2279,7 @@ functions:
           RETURN NULL;
         END IF;
         IF existing.repository_id=repo AND existing.branch=repo_branch AND existing.subdirectory=repo_subdirectory THEN RETURN NULL; END IF;
-        UPDATE registry.package_repositories SET repository_id=repo,branch=repo_branch,subdirectory=repo_subdirectory,bound_by=me,bound_at=statement_timestamp(),quarantine_until=statement_timestamp()+interval '24 hours'
+        UPDATE registry.package_repositories SET repository_id=repo,branch=repo_branch,subdirectory=repo_subdirectory,bound_by=me,bound_at=statement_timestamp(),binding_check_id=proof,quarantine_until=statement_timestamp()+interval '24 hours'
         WHERE package_id=pkg;
         UPDATE registry.repository_binding_accounts SET github_account=current_setting('registry.session_provider') WHERE package_id=pkg;
         INSERT INTO registry.repository_binding_events(id,package_id,repository_id,branch,subdirectory,bound_by,github_account,kind,quarantine_until,recorded_at)
@@ -1836,7 +2292,9 @@ functions:
       EXCEPTION WHEN unique_violation THEN RETURN NULL;
       END
 
-  # A signed-in publisher names a commit of the package's bound repository for one version; NULL when unbound, quarantined or taken.
+  # A signed-in publisher names a commit of the package's bound repository for one version, taking the next free
+  # ordinal of that epoch when the one asked for is already reserved, or resuming their unsigned intent for
+  # the same commit and epoch; NULL when unbound, quarantined or not allowed to release.
   - schema: registry
     name: request_release
     arguments: [{name: pkg, type: uuid}, {name: sha, type: text}, {name: release_epoch, type: bigint}, {name: release_ordinal, type: bigint}]
@@ -1845,15 +2303,36 @@ functions:
     volatility: volatile
     executeRoles: [registry_session_runtime]
     body: >-
-      DECLARE me uuid := registry.review_session_principal(); made uuid;
+      DECLARE me uuid := registry.review_session_principal(); made uuid; free bigint;
       BEGIN
         IF me IS NULL THEN RETURN NULL; END IF;
-        INSERT INTO registry.release_intents(id,package_id,publisher_id,repository_id,commit_sha,epoch,ordinal,requested_at)
-        SELECT gen_random_uuid(),r.package_id,me,r.repository_id,sha,release_epoch,release_ordinal,statement_timestamp()
+        PERFORM pg_advisory_xact_lock(hashtextextended(pkg::text,0)) WHERE registry.can_submit_version(me,pkg);
+        SELECT i.id INTO made FROM registry.release_intents i JOIN registry.package_repositories r ON r.package_id=i.package_id AND r.repository_id=i.repository_id
+        WHERE i.package_id=pkg AND i.publisher_id=me AND i.commit_sha=sha AND i.epoch=release_epoch
+        AND i.binding_check_id IS NOT DISTINCT FROM r.binding_check_id
+        AND i.authorized_at IS NULL AND i.invalidated_at IS NULL AND registry.can_submit_version(me,pkg)
+        AND (r.quarantine_until IS NULL OR r.quarantine_until<=statement_timestamp()) ORDER BY i.ordinal DESC LIMIT 1;
+        IF made IS NOT NULL THEN RETURN made; END IF;
+        SELECT COALESCE(max(i.ordinal),0)+1 INTO free FROM registry.release_intents i WHERE i.package_id=pkg AND i.epoch=release_epoch;
+        release_ordinal := GREATEST(release_ordinal,free);
+        INSERT INTO registry.release_intents(id,package_id,publisher_id,repository_id,commit_sha,epoch,ordinal,requested_at,binding_check_id)
+        SELECT gen_random_uuid(),r.package_id,me,r.repository_id,sha,release_epoch,release_ordinal,statement_timestamp(),r.binding_check_id
         FROM registry.package_repositories r WHERE r.package_id=pkg AND (r.quarantine_until IS NULL OR r.quarantine_until<=statement_timestamp()) RETURNING id INTO made;
         RETURN made;
       EXCEPTION WHEN unique_violation THEN RETURN NULL;
       END
+
+  # The immutable package key for validating the proposed repository folder before a bind.
+  - schema: registry
+    name: binding_package_key
+    arguments: [{name: pkg, type: uuid}]
+    returns: text
+    executeRoles: [registry_session_runtime]
+    body: >-
+      SELECT '@'||o.handle||'/'||p.name FROM registry.packages p
+      JOIN registry.organizations o ON o.id=p.organization_id
+      JOIN registry.memberships m ON m.id=p.admin_membership_id
+      WHERE p.id=pkg AND p.state='active' AND m.state='active' AND m.principal_id=registry.review_session_principal()
 
   # Current package administration for repository picking in the exact scoped organization/package.
   - schema: registry
@@ -1917,12 +2396,12 @@ functions:
   # The oldest release intent not yet frozen whose publisher still holds the grant, with its bound repository and release directory, or NULL.
   - schema: registry
     name: reject_collection
-    arguments: [{name: rejected_intent, type: uuid}]
+    arguments: [{name: rejected_intent, type: uuid}, {name: refusal_reason, type: text}]
     returns: uuid
     volatility: volatile
     executeRoles: [registry_publication_collector]
     body: >-
-      INSERT INTO registry.collection_rejections(intent_id,reason) VALUES(rejected_intent,'source.unclassified-builtin')
+      INSERT INTO registry.collection_rejections(intent_id,reason) VALUES(rejected_intent,refusal_reason)
       ON CONFLICT DO NOTHING RETURNING intent_id
 
   - schema: registry
@@ -1937,17 +2416,29 @@ functions:
       'signatureKind',CASE WHEN i.workflow_grant_id IS NOT NULL THEN 'workflow' ELSE 'passkey' END,
       'signed',COALESCE(w.payload,''),'challenge',COALESCE(w.challenge,''),'publicKey',COALESCE(k.public_key,''),
       'authenticatorData',COALESCE(i.authenticator_data,''),'clientDataJSON',COALESCE(i.client_data_json,''),'signature',COALESCE(i.signature,''),
-      'sigstoreBundle',COALESCE(i.sigstore_bundle,''),'workflowFullName',COALESCE(wp.repository_full_name,''),
-      'workflowPath',COALESCE(wp.workflow_path,''),'workflowRef',COALESCE(wp.ref_pattern,''))::text
+      'sigstoreBundle',COALESCE(i.sigstore_bundle,''),'repositoryFullName',COALESCE(wp.repository_full_name,''),
+      'workflowPath',COALESCE(wp.workflow_path,''),'refPattern',COALESCE(wp.ref_pattern,''),'environment',COALESCE(wp.environment,''),
+      'workflowInvocation',i.workflow_invocation,'cosignRequired',(i.workflow_grant_id IS NOT NULL AND o.handle='osprey'),
+      'cosign',json_build_object('id',i.id,'packageId',i.package_id,'repositoryId',i.repository_id::text,'branch',r.branch,'subdirectory',r.subdirectory,
+      'commit',i.commit_sha,'epoch',i.epoch::text,'ordinal',i.ordinal::text,'signed',COALESCE(cw.payload,''),'challenge',COALESCE(cw.challenge,''),
+      'publicKey',COALESCE(ck.public_key,''),'authenticatorData',COALESCE(cs.authenticator_data,''),'clientDataJSON',COALESCE(cs.client_data_json,''),
+      'signature',COALESCE(cs.signature,'')))::text
       FROM registry.release_intents i JOIN registry.package_repositories r ON r.package_id=i.package_id AND r.repository_id=i.repository_id
       JOIN registry.repository_binding_accounts b ON b.package_id=r.package_id
-      LEFT JOIN registry.webauthn_challenges w ON w.intent_id=i.id AND w.principal_id=i.publisher_id AND w.purpose='release' AND w.consumed_at IS NOT NULL
+      LEFT JOIN registry.webauthn_challenges w ON w.intent_id=i.id AND w.principal_id=i.publisher_id AND w.purpose='release' AND w.consumed_at=i.authorized_at
       LEFT JOIN registry.publisher_credentials k ON k.id=i.credential_id AND k.principal_id=i.publisher_id AND k.revoked_at IS NULL
       LEFT JOIN registry.workflow_publishers wp ON wp.id=i.workflow_grant_id AND wp.principal_id=i.publisher_id AND wp.revoked_at IS NULL AND wp.expires_at>statement_timestamp()
+      LEFT JOIN registry.intent_cosignatures cs ON cs.intent_id=i.id AND cs.principal_id<>i.publisher_id
+      LEFT JOIN registry.webauthn_challenges cw ON cw.intent_id=i.id AND cw.principal_id=cs.principal_id AND cw.purpose='cosign' AND cw.consumed_at=cs.signed_at
+      LEFT JOIN registry.publisher_credentials ck ON ck.id=cs.credential_id AND ck.principal_id=cs.principal_id AND ck.revoked_at IS NULL
       JOIN registry.packages p ON p.id=i.package_id JOIN registry.organizations o ON o.id=p.organization_id
       WHERE i.authorized_at IS NOT NULL AND i.invalidated_at IS NULL
-      AND ((i.workflow_grant_id IS NULL AND w.id IS NOT NULL AND k.id IS NOT NULL) OR (i.workflow_grant_id IS NOT NULL AND wp.id IS NOT NULL AND i.sigstore_bundle IS NOT NULL))
-      AND (r.quarantine_until IS NULL OR r.quarantine_until<=statement_timestamp()) AND registry.can_submit_version(i.publisher_id,i.package_id) AND NOT registry.intent_is_frozen(i.id,i.publisher_id)
+      AND (i.workflow_grant_id IS NULL OR o.handle<>'osprey' OR (cw.id IS NOT NULL AND ck.id IS NOT NULL AND registry.can_submit_version(cs.principal_id,i.package_id)
+      AND EXISTS (SELECT FROM registry.publication_roster seat WHERE seat.organization_id=o.id AND seat.principal_id=cs.principal_id)
+      AND EXISTS (SELECT FROM registry.publication_roster seat WHERE seat.organization_id=o.id AND seat.principal_id=wp.granted_by)))
+      AND ((i.workflow_grant_id IS NULL AND w.id IS NOT NULL AND k.id IS NOT NULL)
+      OR (i.workflow_grant_id IS NOT NULL AND wp.id IS NOT NULL AND i.sigstore_bundle IS NOT NULL AND i.workflow_invocation IS NOT NULL))
+      AND registry.can_submit_intent(i.id,i.publisher_id,i.package_id) AND NOT registry.intent_is_frozen(i.id,i.publisher_id)
       AND NOT EXISTS (SELECT 1 FROM registry.collection_rejections rejected WHERE rejected.intent_id = i.id)
       ORDER BY i.requested_at,i.id LIMIT 1
 
@@ -2223,7 +2714,8 @@ functions:
       END
 
   # [PACKAGE-OWNERSHIP-RLS] The live session's organizations and their packages, each with its bound repository
-  # and the next version to request, as `{"organizations":[...],"packages":[...]}`; RLS limits every row.
+  # the next version to request and the newest signed release still fetching, scanning or awaiting review
+  # (`inFlight`), as `{"organizations":[...],"packages":[...]}`; RLS limits every row.
   - schema: registry
     name: account_listing
     returns: text
@@ -2231,11 +2723,24 @@ functions:
     body: >-
       SELECT json_build_object(
       'pendingInvitations',(SELECT count(*) FROM registry.invitations i WHERE i.target_principal_id=registry.review_session_principal() AND i.state='pending' AND i.expires_at>statement_timestamp()),
+      'readyReviews',COALESCE((SELECT json_agg(json_build_object('id',j.id,'key','@'||o.handle||'/'||p.name,
+      'epoch',j.epoch,'ordinal',j.ordinal) ORDER BY o.handle,p.name,j.epoch,j.ordinal)
+      FROM registry.review_submissions j JOIN registry.review_scans s ON s.submission_id=j.id
+      JOIN registry.packages p ON p.id=j.package_id JOIN registry.organizations o ON o.id=p.organization_id
+      WHERE EXISTS (SELECT FROM registry.release_reviewers) AND s.verdict='accepted'
+      AND EXISTS (SELECT FROM registry.publication_source_authorities source WHERE source.intent_id=j.id)
+      AND NOT EXISTS (SELECT FROM registry.release_approvals a WHERE a.submission_id=j.id)),'[]'::json),
       'organizations',COALESCE((SELECT json_agg(json_build_object('id',o.id,'handle',o.handle,'name',o.display_name) ORDER BY o.handle)
       FROM registry.organizations o WHERE o.state='active'),'[]'::json),
       'packages',COALESCE((SELECT json_agg(json_build_object('id',p.id,'key','@'||o.handle||'/'||p.name,'organizationId',o.id,
       'epoch',v.epoch,'nextOrdinal',COALESCE((SELECT max(i.ordinal) FROM registry.release_intents i WHERE i.package_id=p.id AND i.epoch=v.epoch),0)+1,
-      'bound',r.package_id IS NOT NULL AND (r.bound_by<>registry.review_session_principal() OR EXISTS (SELECT FROM registry.repository_binding_accounts b WHERE b.package_id=r.package_id)),'repositoryId',r.repository_id::text,'branch',r.branch,'subdirectory',r.subdirectory,'quarantineUntil',CASE WHEN r.quarantine_until>statement_timestamp() THEN to_char(r.quarantine_until AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"') ELSE NULL END) ORDER BY o.handle,p.name)
+      'bound',r.package_id IS NOT NULL AND (r.bound_by<>registry.review_session_principal() OR EXISTS (SELECT FROM registry.repository_binding_accounts b WHERE b.package_id=r.package_id)),'repositoryId',r.repository_id::text,'branch',r.branch,'subdirectory',r.subdirectory,'quarantineUntil',CASE WHEN r.quarantine_until>statement_timestamp() THEN to_char(r.quarantine_until AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"') ELSE NULL END,
+      'inFlight',(SELECT json_build_object('id',i.id,'version','e'||i.epoch||'.r'||i.ordinal) FROM registry.release_intents i
+      WHERE i.package_id=p.id AND i.authorized_at IS NOT NULL AND i.invalidated_at IS NULL
+      AND NOT EXISTS (SELECT FROM registry.collection_rejections rejected WHERE rejected.intent_id=i.id)
+      AND NOT EXISTS (SELECT FROM registry.release_approvals a WHERE a.submission_id=i.id)
+      AND NOT EXISTS (SELECT FROM registry.review_scans s WHERE s.submission_id=i.id AND s.verdict<>'accepted')
+      ORDER BY i.authorized_at DESC LIMIT 1)) ORDER BY o.handle,p.name)
       FROM registry.packages p JOIN registry.organizations o ON o.id=p.organization_id
       LEFT JOIN registry.package_repositories r ON r.package_id=p.id
       CROSS JOIN LATERAL (SELECT COALESCE(max(i.epoch),1) AS epoch FROM registry.release_intents i WHERE i.package_id=p.id) v
@@ -2300,7 +2805,41 @@ functions:
     body: >-
       SELECT c.public_key FROM registry.publisher_credentials c WHERE c.credential_id=credential AND c.revoked_at IS NULL
 
-  # The exact fields the publisher signs for one of their unauthorized intents, or NULL.
+  # [PACKAGE-HOSTED-PUBLISH-CI-COSIGN] True when `person` may cosign `intent`: a Sigstore-authorized, live @osprey
+  # workflow intent whose grant a seated roster member signed, with no cosignature yet, and `person` a human on
+  # its organization's publication roster, other than its publisher, who may publish the package.
+  - schema: registry
+    name: cosign_eligible
+    arguments: [{name: person, type: uuid}, {name: intent, type: uuid}]
+    returns: boolean
+    volatility: stable
+    executeRoles: [registry_session_runtime]
+    body: >-
+      SELECT COALESCE(EXISTS (SELECT FROM registry.release_intents i JOIN registry.packages p ON p.id=i.package_id
+      JOIN registry.organizations o ON o.id=p.organization_id JOIN registry.principals a ON a.id=person
+      WHERE i.id=intent AND i.workflow_grant_id IS NOT NULL AND i.authorized_at IS NOT NULL AND i.sigstore_bundle IS NOT NULL
+      AND i.invalidated_at IS NULL AND o.handle='osprey' AND a.kind='human' AND a.state='active' AND i.publisher_id<>person
+      AND registry.can_submit_version(person,i.package_id)
+      AND EXISTS (SELECT FROM registry.publication_roster s WHERE s.organization_id=o.id AND s.principal_id=person)
+      AND EXISTS (SELECT FROM registry.workflow_publishers wp JOIN registry.publication_roster g ON g.organization_id=o.id AND g.principal_id=wp.granted_by
+      WHERE wp.id=i.workflow_grant_id)
+      AND NOT EXISTS (SELECT FROM registry.intent_cosignatures c WHERE c.intent_id=i.id)),false)
+
+  # Which passkey step the live session's person takes on `intent`: 'release' for their own unsigned intent,
+  # 'cosign' for an @osprey workflow intent awaiting its second principal, else ''.
+  - schema: registry
+    name: release_signing_purpose
+    arguments: [{name: intent, type: uuid}]
+    returns: text
+    volatility: stable
+    executeRoles: [registry_session_runtime]
+    body: >-
+      SELECT CASE WHEN EXISTS (SELECT FROM registry.release_intents i WHERE i.id=intent AND i.publisher_id=registry.review_session_principal()
+      AND i.authorized_at IS NULL AND i.invalidated_at IS NULL) THEN 'release'
+      WHEN registry.cosign_eligible(registry.review_session_principal(),intent) THEN 'cosign' ELSE '' END
+
+  # The exact fields the publisher signs for one of their unauthorized intents, or a cosigner for an @osprey
+  # workflow intent [PACKAGE-HOSTED-PUBLISH-CI-COSIGN], or NULL.
   - schema: registry
     name: release_intent_payload
     arguments: [{name: intent, type: uuid}]
@@ -2312,7 +2851,9 @@ functions:
       'epoch',i.epoch,'ordinal',i.ordinal)::text
       FROM registry.release_intents i JOIN registry.package_repositories r ON r.package_id=i.package_id AND r.repository_id=i.repository_id
       JOIN registry.packages p ON p.id=i.package_id JOIN registry.organizations o ON o.id=p.organization_id
-      WHERE i.id=intent AND i.publisher_id=registry.review_session_principal() AND i.authorized_at IS NULL AND i.invalidated_at IS NULL
+      WHERE i.id=intent AND i.binding_check_id IS NOT DISTINCT FROM r.binding_check_id
+      AND ((i.publisher_id=registry.review_session_principal() AND i.authorized_at IS NULL AND i.invalidated_at IS NULL)
+      OR registry.cosign_eligible(registry.review_session_principal(), i.id))
 
   # Consume the intent's challenge and record the verified assertion as evidence; NULL when refused.
   - schema: registry
@@ -2323,16 +2864,24 @@ functions:
     volatility: volatile
     executeRoles: [registry_session_runtime]
     body: >-
-      DECLARE me uuid := registry.review_session_principal(); used uuid; done uuid;
+      DECLARE me uuid := registry.review_session_principal(); used uuid; kind text; done uuid;
       BEGIN
         IF me IS NULL THEN RETURN NULL; END IF;
         UPDATE registry.webauthn_challenges SET consumed_at=statement_timestamp()
-        WHERE challenge=value AND purpose='release' AND intent_id=intent AND principal_id=me AND consumed_at IS NULL AND expires_at>statement_timestamp() RETURNING id INTO used;
+        WHERE challenge=value AND purpose IN ('release','cosign') AND intent_id=intent AND principal_id=me AND consumed_at IS NULL AND expires_at>statement_timestamp()
+        RETURNING id, purpose INTO used, kind;
         IF used IS NULL THEN RETURN NULL; END IF;
+        IF kind='cosign' THEN
+          INSERT INTO registry.intent_cosignatures(intent_id,principal_id,credential_id,authenticator_data,client_data_json,signature,signed_at)
+          SELECT intent,me,c.id,auth_data,client_data,sig,statement_timestamp() FROM registry.publisher_credentials c
+          WHERE c.credential_id=credential AND c.principal_id=me AND c.revoked_at IS NULL RETURNING intent_id INTO done;
+          RETURN done;
+        END IF;
         UPDATE registry.release_intents SET authorized_at=statement_timestamp(), authenticator_data=auth_data, client_data_json=client_data, signature=sig,
         credential_id=(SELECT c.id FROM registry.publisher_credentials c WHERE c.credential_id=credential AND c.revoked_at IS NULL)
         WHERE id=intent AND publisher_id=me AND authorized_at IS NULL AND invalidated_at IS NULL RETURNING id INTO done;
         RETURN done;
+      EXCEPTION WHEN unique_violation OR check_violation OR insufficient_privilege THEN RETURN NULL;
       END
 
   # [PACKAGE-HOSTED-PUBLISH-CI-GRANT] Passkey-signed workflow grant creation by the package administrator.
@@ -2430,18 +2979,30 @@ functions:
   # [PACKAGE-HOSTED-PUBLISH-CI-IDENTITY] Create a workflow release intent for the OIDC token's exact `sha`.
   - schema: registry
     name: request_workflow_release
-    arguments: [{name: grant_id, type: uuid}, {name: sha, type: text}, {name: release_epoch, type: bigint}, {name: release_ordinal, type: bigint}]
+    arguments: [{name: grant_id, type: uuid}, {name: sha, type: text}, {name: release_epoch, type: bigint}, {name: release_ordinal, type: bigint}, {name: invocation, type: text}]
     returns: text
     language: plpgsql
     volatility: volatile
     executeRoles: [registry_session_runtime]
     body: >-
-      DECLARE made uuid; payload text;
+      DECLARE made uuid; payload text; pkg uuid; current_epoch bigint; current_ordinal bigint;
       BEGIN
         PERFORM set_config('registry.workflow_grant',grant_id::text,true);
-        INSERT INTO registry.release_intents(id,package_id,publisher_id,repository_id,commit_sha,epoch,ordinal,requested_at,workflow_grant_id)
-        SELECT gen_random_uuid(),wp.package_id,wp.principal_id,wp.repository_id,sha,release_epoch,release_ordinal,statement_timestamp(),wp.id
-        FROM registry.workflow_publishers wp WHERE wp.id=grant_id AND wp.revoked_at IS NULL AND wp.expires_at>statement_timestamp() RETURNING id INTO made;
+        SELECT wp.package_id INTO pkg FROM registry.workflow_publishers wp
+        WHERE wp.id=grant_id AND wp.revoked_at IS NULL AND wp.expires_at>statement_timestamp();
+        IF NOT FOUND THEN RETURN NULL; END IF;
+        PERFORM pg_advisory_xact_lock(hashtextextended(pkg::text,0));
+        IF release_epoch=0 AND release_ordinal IN (0,1) THEN
+          SELECT i.epoch,i.ordinal INTO current_epoch,current_ordinal FROM registry.release_intents i
+          WHERE i.package_id=pkg ORDER BY i.epoch DESC,i.ordinal DESC LIMIT 1;
+          IF NOT FOUND THEN release_epoch := 1; release_ordinal := 1;
+          ELSIF release_ordinal=1 THEN release_epoch := current_epoch+1; release_ordinal := 1;
+          ELSE release_epoch := current_epoch; release_ordinal := current_ordinal+1; END IF;
+        END IF;
+        INSERT INTO registry.release_intents(id,package_id,publisher_id,repository_id,commit_sha,epoch,ordinal,requested_at,workflow_grant_id,workflow_invocation,binding_check_id)
+        SELECT gen_random_uuid(),wp.package_id,wp.principal_id,wp.repository_id,sha,release_epoch,release_ordinal,statement_timestamp(),wp.id,invocation,r.binding_check_id
+        FROM registry.workflow_publishers wp JOIN registry.package_repositories r ON r.package_id=wp.package_id AND r.repository_id=wp.repository_id
+        WHERE wp.id=grant_id AND wp.revoked_at IS NULL AND wp.expires_at>statement_timestamp() RETURNING id INTO made;
         IF made IS NULL THEN RETURN NULL; END IF;
         SELECT json_build_object('intent',i.id,'package','@'||o.handle||'/'||p.name,'packageId',i.package_id,'repositoryId',i.repository_id::text,
         'branch',r.branch,'subdirectory',r.subdirectory,'commit',i.commit_sha,'epoch',i.epoch,'ordinal',i.ordinal)::text INTO payload
@@ -2465,11 +3026,12 @@ functions:
         PERFORM set_config('registry.workflow_grant',grant_id::text,true);
         SELECT json_build_object('intent',i.id,'package','@'||o.handle||'/'||p.name,'packageId',i.package_id,'repositoryId',i.repository_id::text,
         'branch',r.branch,'subdirectory',r.subdirectory,'commit',i.commit_sha,'epoch',i.epoch,'ordinal',i.ordinal,
-        'repositoryFullName',wp.repository_full_name,'workflowPath',wp.workflow_path,'refPattern',wp.ref_pattern,'environment',COALESCE(wp.environment,''))::text INTO result
+        'repositoryFullName',wp.repository_full_name,'workflowPath',wp.workflow_path,'refPattern',wp.ref_pattern,
+        'workflowInvocation',i.workflow_invocation,'environment',COALESCE(wp.environment,''))::text INTO result
         FROM registry.release_intents i JOIN registry.workflow_publishers wp ON wp.id=i.workflow_grant_id
         JOIN registry.package_repositories r ON r.package_id=i.package_id AND r.repository_id=i.repository_id
         JOIN registry.packages p ON p.id=i.package_id JOIN registry.organizations o ON o.id=p.organization_id
-        WHERE i.id=intent AND i.workflow_grant_id=grant_id AND i.authorized_at IS NULL AND i.invalidated_at IS NULL
+        WHERE i.id=intent AND i.workflow_grant_id=grant_id AND i.authorized_at IS NULL AND i.invalidated_at IS NULL AND i.workflow_invocation IS NOT NULL
         AND wp.revoked_at IS NULL AND wp.expires_at>statement_timestamp();
         RETURN result;
       END

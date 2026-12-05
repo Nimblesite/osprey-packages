@@ -169,6 +169,7 @@ type ReleaseChallenge {
 type SignedReleaseChallenge { payload: ReleaseChallenge proofs: List<AuthorizationProof> }
 # [PACKAGE-SECURITY-SCAN-APPROVAL] Organization-private review progress for one frozen version.
 type PublicationReceipt { submissionId: Uuid packageId: Uuid digest: Digest epoch: CompatibilityEpoch ordinal: ReleaseOrdinal status: String canApprove: Bool messages: List<String> }
+type PublicationSourceAuthority { intentId: Uuid ownerId: Int installationId: Int checkId: Option<Uuid> checkStartedAt: Option<DateTime> verifiedAt: Option<DateTime> }
 type PublicationAuthorization { challengeEnvelopeDigest: Digest }
 type SignedPublicationAuthorization { payload: PublicationAuthorization proofs: List<AuthorizationProof> }
 union ReleaseState { Submitted { submittedAt: DateTime } Quarantined { reason: String } Published { publishedAt: DateTime } }

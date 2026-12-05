@@ -32,6 +32,36 @@ function rateLimited(request, env) {
   return new Response("rate limited\n", { status: 429, headers });
 }
 
+function allowed(request, env) {
+  return env.LIMITER.limit({ key: request.headers.get("CF-Connecting-IP") ?? "unknown" });
+}
+
+// [PACKAGE-HOSTED-ROUTES-CATALOG] Keep the Pages shell and take the navigation status
+// from the public package lookup. The lookup carries only the Worker-issued origin headers.
+async function websitePackage(request, url, env) {
+  const match = /^\/packages\/(@[a-z0-9-]{1,39}\/[a-z0-9-]{1,63})\/?$/.exec(url.pathname);
+  if (!match || !["GET", "HEAD"].includes(request.method)) return fetch(request);
+
+  if (!(await allowed(request, env)).success) return rateLimited(request, env);
+  const lookup = await fetch(`https://${env.RUN_HOST}/v1/packages/${match[1]}`, {
+    method: "GET",
+    headers: { "X-Edge-Secret": env.EDGE_SECRET, "X-Edge-Host": env.API_HOST },
+    redirect: "manual",
+  }).catch(() => null);
+  await lookup?.body?.cancel().catch(() => {});
+
+  const status = lookup?.status === 200 ? 200 : lookup?.status === 404 ? 404 : 503;
+  const shell = await fetch(new URL("/404.html", env.WEBSITE_ORIGIN), { method: request.method, redirect: "manual" }).catch(() => null);
+  const mediaType = shell?.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase();
+  if (shell?.status !== 200 || mediaType !== "text/html") {
+    await shell?.body?.cancel().catch(() => {});
+    return new Response(null, { status: 503, headers: { "Cache-Control": "no-store" } });
+  }
+  const headers = new Headers(shell.headers);
+  headers.set("Cache-Control", "no-store");
+  return new Response(request.method === "HEAD" ? null : shell.body, { status, headers });
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -44,6 +74,7 @@ export default {
       if (!["GET", "HEAD"].includes(request.method)) return new Response(null, { status: 405, headers: { Allow: "GET, HEAD" } });
       return Response.redirect(env.WEBSITE_ORIGIN + url.pathname + url.search, 308);
     }
+    if (url.origin === env.WEBSITE_ORIGIN) return websitePackage(request, url, env);
     const hasCreds = request.headers.has("Cookie") || request.headers.has("Authorization");
     const foreignOrigin = request.headers.has("Origin") && request.headers.get("Origin") !== env.WEBSITE_ORIGIN;
     const cacheableReq = request.method === "GET" && !hasCreds && !foreignOrigin;
@@ -53,8 +84,7 @@ export default {
       const hit = await cache.match(cacheKey);
       if (hit) return hit;
     }
-    const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
-    if (!(await env.LIMITER.limit({ key: ip })).success) return rateLimited(request, env);
+    if (!(await allowed(request, env)).success) return rateLimited(request, env);
     const headers = new Headers(request.headers);
     headers.set("X-Edge-Secret", env.EDGE_SECRET);
     headers.set("X-Edge-Host", url.hostname);
