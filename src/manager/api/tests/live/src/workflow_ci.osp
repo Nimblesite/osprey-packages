@@ -29,7 +29,7 @@ module WorkflowCi {
     let intentsPath = "/v1/ci/packages/@acme/net/intents"
     let autoBody = "{\"breaking\":false}"
 
-    fn ensureFixture() = if (readFile(dir + "oidc-revoked.jwt") ?: "") != "" { true }
+    fn ensureFixture() = if (readFile(dir + "oidc-osprey.jwt") ?: "") != "" { true }
     else { perform Host::Process.run("scripts/packages/sigstore-fixture.sh target/sigstore-fixture >/dev/null 2>&1").status == 0 }
 
     fn workflowCall(routine, casts, values) = {
@@ -125,14 +125,15 @@ module WorkflowCi {
         wrongRun && wrongEnv && ok && handedOff
     }
 
-    fn ciFiles() = Publication::packageFiles("@acme/net", "net", "CI tools", "ci", "Acme attribution.\n", "// scan fixture ci\nfn main() = 1\n")
+    fn sampleFiles(key) = Publication::packageFiles(key, "net", "CI tools", "ci", "Acme attribution.\n", "// scan fixture ci\nfn main() = 1\n")
 
-    fn collectCi(digest, bytes) = {
+    fn collectCi(key, digest, bytes) = {
         let onMain = fn(r, a, b, s) => r == "4242" && a == "7401" && b == "main" && s == commit
+        let files = sampleFiles(key)
         let f = handler Forge::Repository {
             admin repo account => Success { value: repo == "4242" && account == "7401" }
             files repo account branch sha sub => if onMain(repo, account, branch, sha) && sub == "packages/net" {
-                Success { value: Forge::SourceRead { files: ciFiles(), ownerId: "7401", installationId: "8801" } }
+                Success { value: Forge::SourceRead { files: files, ownerId: "7401", installationId: "8801" } }
             } else { Error { message: Forge::repositoryAuthority } }
             recheck repo account branch sha owner inst => Success { value: onMain(repo, account, branch, sha) && owner == "7401" && inst == "8801" }
         }
@@ -146,23 +147,51 @@ module WorkflowCi {
         let rex = Ownership::person("c", "6a1f0e8e-1c1d-4f3a-9b5e-1e2d3c4b7403", "7403")
         let appointed = Ownership::owner("INSERT INTO registry.release_reviewers VALUES (${Ownership::principalOf("7403")})").status == 0
         let withBundle = fn(work) => ScanWorkerTests::mounts(intentId, digest, bytes)(work) ?: ""
-        appointed && collectCi(digest, bytes) == intentId
+        appointed && collectCi("@acme/net", digest, bytes) == intentId
         && withBundle(fn() => ScanWorkerTests::agent("accepted")(fn() => ScanJob::run(intentId))) == intentId
         && Ownership::asSession(rex, "registry.approve_submission('${intentId}','${digest}')") == intentId
-        && collectCi(digest, bytes) == intentId
+        && collectCi("@acme/net", digest, bytes) == intentId
         && withBundle(ScanJob::publish) == intentId
         && CatalogWriter::refreshed()
         && Consume::fromPublished(fn() => Success { value: CatalogWriter::readerBody() }, "@acme/net", "e1.r1", digest, FixtureJobs::digestOf("0"))
     }
 
-    fn verifyPipeline(intentId) = match ReleaseFiles::assemble("@acme/net/1.1", ciFiles()) {
+    fn setupPkg(ada, slug, title) = {
+        let org = Ownership::asSession(ada, "registry.create_organization('${slug}', '${title}')")
+        let pkg = Ownership::asSession(ada, "registry.create_package('${org}', 'net')")
+        if bindPackage(ada, pkg) { pkg } else { "" }
+    }
+
+    fn prodGrant(ada, pkg) = Ownership::textAt(createGrant(ada, pkg, "4242", "prod"), "id")
+
+    fn withAssembled(key, work) = match ReleaseFiles::assemble("${key}/1.1", sampleFiles(key)) {
         Error => false
-        Success { value: rel } => deliverRelease(intentId, Release::digestOf(rel), Bundle::encode(rel) ?: "")
+        Success { value: rel } => work(Release::digestOf(rel), Bundle::encode(rel) ?: "")
+    }
+
+    fn verifyPipeline(intentId) = withAssembled("@acme/net", fn(digest, bytes) => deliverRelease(intentId, digest, bytes))
+
+    /// [PACKAGE-HOSTED-PUBLISH-CI-COSIGN]: an @osprey workflow intent waits for a seated roster member's
+    /// real P-256 passkey cosignature, and CollectJob re-verifies BOTH the Sigstore bundle and the cosignature.
+    fn verifyOspreyCosign(cell, count, ada) = {
+        let pkg = setupPkg(ada, "osprey", "Osprey")
+        let seated = Ownership::owner("SELECT registry.appoint_publication_principal('osprey',1,'https://supabase.example.test/auth/v1','7401')").status == 0
+        let grantId = prodGrant(ada, pkg)
+        let created = ciPost(cell, count, true, "osprey", "/v1/ci/packages/@osprey/net/intents", autoBody)
+        let intentId = Ownership::textAt(created, "intent")
+        let authReply = ciPost(cell, count, true, "", "/v1/ci/intents/${intentId}/authorize",
+            "{\"grantId\":\"${grantId}\",\"bundle\":${signBundle("good", Ownership::textAt(created, "paeBase64"))}}")
+        let heldBeforeCosign = Ownership::collector("registry.pending_release_intent()") == ""
+        let cosigned = Passkeys::signAgain(ada, intentId, "@osprey/net")
+        let collected = withAssembled("@osprey/net", fn(digest, bytes) => collectCi("@osprey/net", digest, bytes) == intentId)
+        pkg != "" && seated && Bytes::canonicalUuid(grantId) && authReply == "{\"id\":\"${intentId}\",\"status\":\"authorized\"}"
+        && heldBeforeCosign && cosigned && collected
     }
 
     fn cleanup() = join([
             "DELETE FROM registry.public_catalog; DELETE FROM registry.releases; DELETE FROM registry.release_approvals; DELETE FROM registry.release_reviewers;",
             "DELETE FROM registry.review_scans; DELETE FROM registry.scan_claims; DELETE FROM registry.review_submissions; DELETE FROM registry.publication_source_authorities;",
+            "DELETE FROM registry.intent_cosignatures; DELETE FROM registry.publication_roster; DELETE FROM registry.webauthn_challenges;",
             "DELETE FROM registry.workflow_oidc_jtis; DELETE FROM registry.release_intents; DELETE FROM registry.workflow_publishers;",
             "DELETE FROM registry.repository_binding_events; DELETE FROM registry.package_repositories; DELETE FROM registry.repository_binding_checks;",
             Passkeys::cleanup,
@@ -191,11 +220,9 @@ module WorkflowCi {
     }
 
     fn runScenario(cell, count, ada, eve) = {
-        let org = Ownership::asSession(ada, "registry.create_organization('acme', 'Acme Corp')")
-        let pkg = Ownership::asSession(ada, "registry.create_package('${org}', 'net')")
-        let bound = bindPackage(ada, pkg)
+        let pkg = setupPkg(ada, "acme", "Acme Corp")
         let enrolled = Passkeys::enrolFresh(ada)
-        let grantProd = Ownership::textAt(createGrant(ada, pkg, "4242", "prod"), "id")
+        let grantProd = prodGrant(ada, pkg)
         let adminOk = Bytes::canonicalUuid(grantProd) && refusedGrant(ada, pkg, "9999") && refusedGrant(eve, pkg, "4242")
         && contains(admin(ada, "GET", WorkflowRoutes::packagesPrefix + pkg + WorkflowRoutes::grantsSuffix, ""), grantProd)
         let refusals = verifyIdentityRefusals(cell, count)
@@ -207,14 +234,15 @@ module WorkflowCi {
         let authorized = verifyAuthorization(cell, count, grantProd, intentId, Ownership::textAt(created, "paeBase64"))
         let delivered = verifyPipeline(intentId)
         let followUp = verifyRevokeAndBump(cell, count, ada, pkg, grantProd)
+        let ospreyCosign = verifyOspreyCosign(cell, count, ada)
         let cachedJwks = {
             let n = recv(count)
             send(count, n)
             n == 1
         }
         checkAll("GitHub Actions workflow release E2E on real PostgreSQL [PACKAGE-HOSTED-PUBLISH-CI-IDENTITY]", [
-                bound, enrolled, Bytes::canonicalUuid(grantProd), adminOk, refusals,
-                Bytes::canonicalUuid(intentId), version1, replayed, authorized, delivered, followUp, cachedJwks
+                pkg != "", enrolled, Bytes::canonicalUuid(grantProd), adminOk, refusals,
+                Bytes::canonicalUuid(intentId), version1, replayed, authorized, delivered, followUp, ospreyCosign, cachedJwks
         ])
     }
 
