@@ -1,0 +1,76 @@
+-- [PACKAGE-HOSTED-PUBLISH-FLOW] Audited passkey-signed early quarantine clear + trigger refusing unsigned owner writes (#109, #124).
+SAVEPOINT quarantine_clear_regression;
+DO $$
+DECLARE
+  org uuid;
+  pkg uuid;
+  q_until timestamp with time zone;
+  q_iso text;
+  chal_bad text := repeat('Q', 43);
+  chal_ok text := repeat('R', 43);
+  cleared_id uuid;
+  expected_err text := 'quarantine cannot be cleared early without a passkey-signed quarantine_clear_events record';
+BEGIN
+  org := registry.found_organization(md5('alice')::uuid, 'qclear', 'QClear');
+  pkg := registry.found_package(md5('alice')::uuid, org, 'widget');
+  q_until := statement_timestamp() + interval '24 hours';
+  q_iso := to_char(q_until AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"');
+  INSERT INTO registry.package_repositories(package_id, repository_id, branch, subdirectory, bound_by, bound_at, quarantine_until)
+    VALUES (pkg, 777, 'main', '', md5('alice')::uuid, statement_timestamp(), q_until);
+
+  -- 1. Direct owner-role clear to NULL MUST be refused by trigger.
+  BEGIN
+    UPDATE registry.package_repositories SET quarantine_until = NULL WHERE package_id = pkg;
+    RAISE EXCEPTION 'owner-role quarantine clear to NULL succeeded without signed record';
+  EXCEPTION WHEN raise_exception THEN
+    IF SQLERRM <> expected_err THEN RAISE; END IF;
+  END;
+
+  -- 2. Direct owner-role shortening MUST be refused by trigger.
+  BEGIN
+    UPDATE registry.package_repositories SET quarantine_until = q_until - interval '1 hour' WHERE package_id = pkg;
+    RAISE EXCEPTION 'owner-role quarantine shortening succeeded without signed record';
+  EXCEPTION WHEN raise_exception THEN
+    IF SQLERRM <> expected_err THEN RAISE; END IF;
+  END;
+
+  -- 3. Valid passkey-signed clear via registry_session_runtime.
+  PERFORM set_config('registry.session_issuer', 'issuer', true);
+  PERFORM set_config('registry.session_subject', md5('subject')::uuid::text, true);
+  PERFORM set_config('registry.session_provider', '123', true);
+  PERFORM set_config('registry.session_digest', 'sha256:' || repeat('c', 64), true);
+  SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
+
+  -- Wrong signed reason is refused and leaves quarantine intact.
+  PERFORM registry.issue_webauthn_challenge('quarantine-clear', '', chal_bad,
+    json_build_object('action', 'clear-quarantine', 'bindingCheckId', '', 'packageId', pkg::text, 'quarantineUntil', q_iso, 'reason', 'different reason', 'nonce', 'n1')::text);
+  cleared_id := registry.clear_repository_quarantine(pkg, 'verified migration', chal_bad, 'YWxpY2Uta2V5LWZpeHR1cmU', repeat('A', 50), repeat('A', 20), repeat('A', 8));
+  IF cleared_id IS NOT NULL THEN
+    RAISE EXCEPTION 'clear_repository_quarantine accepted mismatched signed reason';
+  END IF;
+
+  -- Exact signed payload succeeds, records audit row, and clears quarantine_until.
+  PERFORM registry.issue_webauthn_challenge('quarantine-clear', '', chal_ok,
+    json_build_object('action', 'clear-quarantine', 'bindingCheckId', '', 'packageId', pkg::text, 'quarantineUntil', q_iso, 'reason', 'verified migration', 'nonce', 'n2')::text);
+  cleared_id := registry.clear_repository_quarantine(pkg, 'verified migration', chal_ok, 'YWxpY2Uta2V5LWZpeHR1cmU', repeat('A', 50), repeat('A', 20), repeat('A', 8));
+  IF cleared_id IS NULL THEN
+    RAISE EXCEPTION 'valid passkey-signed clear_repository_quarantine returned NULL';
+  END IF;
+
+  -- Replay of spent challenge is refused.
+  IF registry.clear_repository_quarantine(pkg, 'verified migration', chal_ok, 'YWxpY2Uta2V5LWZpeHR1cmU', repeat('A', 50), repeat('A', 20), repeat('A', 8)) IS NOT NULL THEN
+    RAISE EXCEPTION 'replayed quarantine-clear challenge succeeded';
+  END IF;
+
+  -- Audit row exists and quarantine_until is NULL.
+  IF NOT EXISTS (SELECT 1 FROM registry.quarantine_clear_events e WHERE e.id = cleared_id AND e.package_id = pkg AND e.cleared_by = md5('alice')::uuid AND e.reason = 'verified migration' AND e.previous_quarantine_until = q_until) THEN
+    RAISE EXCEPTION 'quarantine_clear_events audit row missing or malformed';
+  END IF;
+  IF EXISTS (SELECT 1 FROM registry.package_repositories r WHERE r.package_id = pkg AND r.quarantine_until IS NOT NULL) THEN
+    RAISE EXCEPTION 'quarantine_until was not cleared';
+  END IF;
+
+  RESET SESSION AUTHORIZATION;
+END $$;
+ROLLBACK TO quarantine_clear_regression;
+RELEASE SAVEPOINT quarantine_clear_regression;
