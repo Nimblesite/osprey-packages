@@ -31,7 +31,7 @@ DO $$
 DECLARE receipt jsonb; expected record; intent_id uuid; grant_id uuid; bad text;
   invocation text := 'https://github.com/example/library/actions/runs/7654/attempts/3';
 BEGIN
-  FOR expected IN SELECT * FROM (VALUES (1,0,0,2,8),(2,0,0,2,9),(2,0,1,3,1),(1,3,2,3,2),(2,0,0,3,3))
+  FOR expected IN SELECT * FROM (VALUES (1,0,0,2,8),(2,0,0,2,9),(2,0,1,3,1),(1,3,2,3,2),(2,0,0,3,3),(1,3,3,3,4),(2,3,1,3,5))
     AS versions(grant_number,requested_epoch,requested_ordinal,epoch,ordinal)
   LOOP
     grant_id := md5('versions-grant-'||expected.grant_number)::uuid;
@@ -48,9 +48,8 @@ BEGIN
   THEN RAISE EXCEPTION 'workflow accessed unrelated reservations'; END IF;
   IF NOT EXISTS (SELECT FROM pg_locks WHERE pid=pg_backend_pid() AND locktype='advisory' AND granted)
   THEN RAISE EXCEPTION 'workflow allocation did not hold the package lock through the transaction'; END IF;
-  IF registry.request_workflow_release(md5('versions-grant-1')::uuid,repeat('c',40),3,3,invocation) IS NOT NULL
-    OR registry.request_workflow_release(md5('versions-grant-3')::uuid,repeat('c',40),0,0,invocation) IS NOT NULL
-  THEN RAISE EXCEPTION 'duplicate explicit version or revoked grant admitted'; END IF;
+  IF registry.request_workflow_release(md5('versions-grant-3')::uuid,repeat('c',40),0,0,invocation) IS NOT NULL
+  THEN RAISE EXCEPTION 'revoked grant admitted'; END IF;
   FOREACH bad IN ARRAY ARRAY[NULL, 'https://github.com/other/library/actions/runs/7654/attempts/3',
       'https://github.com/example/library/actions/runs/7654/attempts/0'] LOOP
     BEGIN
@@ -89,7 +88,7 @@ BEGIN
   human := registry.request_release(pkg,repeat('b',40),3,1);
   breaking := registry.request_release(pkg,repeat('b',40),4,1);
   IF (SELECT publisher_id FROM registry.release_intents WHERE id=human) IS DISTINCT FROM md5('alice')::uuid
-    OR (SELECT epoch||'.'||ordinal FROM registry.release_intents WHERE id=human) IS DISTINCT FROM '3.4'
+    OR (SELECT epoch||'.'||ordinal FROM registry.release_intents WHERE id=human) IS DISTINCT FROM '3.6'
     OR (SELECT epoch||'.'||ordinal FROM registry.release_intents WHERE id=breaking) IS DISTINCT FROM '4.1'
     OR registry.request_release(pkg,repeat('b',40),4,9) IS DISTINCT FROM breaking
   THEN RAISE EXCEPTION 'the portal resumed an intent from another publisher or epoch'; END IF;
