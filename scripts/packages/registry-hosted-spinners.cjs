@@ -204,6 +204,14 @@ async function checkSpinners({ page, website, api, failures }) {
     await page.goto(website + path);
     await steadyFrame(page, path);
   }
+  // On a phone the frame holds too: the header keeps its height and the footer stays below the fold.
+  const desktop = page.viewportSize();
+  await page.setViewportSize({ width: 390, height: 844 });
+  for (const path of ['/docs/', '/publishers/new/', '/signin/']) {
+    await page.goto(website + path);
+    await steadyFrame(page, `${path} on a phone`);
+  }
+  await page.setViewportSize(desktop);
   // 5. Console form submit spinner (/publishers/new/)
   const createOrgGate = await routeGated(api + '/v1/organizations', problemReply('organization.exists', 409));
   await page.goto(website + '/publishers/new/');
