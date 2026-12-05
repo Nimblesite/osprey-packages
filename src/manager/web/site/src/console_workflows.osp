@@ -11,13 +11,17 @@ module ConsoleWorkflows {
     let grantAction = "workflow-grant"
     let grantedAction = "workflow-granted"
     let revokeAction = "workflow-revoke"
-    export let actions = [listAction, grantAction, grantedAction, revokeAction]
+    let clearAction = "quarantine-clear"
+    let clearedAction = "quarantine-cleared"
+    export let actions = [listAction, grantAction, grantedAction, revokeAction, clearAction, clearedAction]
     let pathKey = "workflowPath"
     let repositoryIdKey = "repositoryId"
     let textRules = "maxlength=\"255\" autocomplete=\"off\""
     let target = "workflow-grants"
     let suffix = "/workflow-publishers"
+    let clearSuffix = "/quarantine-clear"
     let badGrant = "Check the workflow path (.github/workflows/<file>.yml), ref (refs/heads/<branch> or refs/tags/<prefix>*) and days (1 to 365)."
+    let badReason = "Give a short reason for clearing the quarantine (1 to 500 characters)."
 
     fn esc(text) = Html::escape(text)
 
@@ -60,18 +64,32 @@ module ConsoleWorkflows {
     fn signed(grant, credential) = andThen(Json::parse(grant), fn(g) => andThen(Json::parse(credential), fn(c) =>
             Canonical::serialize(Json::obj([Json::member("credential", c), Json::member("grant", g)]))))
 
-    fn post(pkg, rest, body) = "POST\n/v1/packages/${ConsoleData::text(pkg, "id")}${suffix}${rest}\n${body}"
+    fn clearRequest(fields) = {
+        let reason = trim(ConsoleData::field(fields, 0))
+        if byteLength(reason) >= 1 && byteLength(reason) <= 500 { Canonical::serialize(Json::obj([Json::strMember("reason", reason)])) }
+        else { Error { message: badReason } }
+    }
 
-    fn sent(result, pkg, rest, refusal) = match result {
-        Success { value } => post(pkg, rest, value)
+    fn signedClear(reason, credential) = andThen(Json::parse(credential), fn(c) =>
+        Canonical::serialize(Json::obj([Json::member("credential", c), Json::strMember("reason", reason)])))
+
+    fn postAt(pkg, base, rest, body) = "POST\n/v1/packages/${ConsoleData::text(pkg, "id")}${base}${rest}\n${body}"
+    fn post(pkg, rest, body) = postAt(pkg, suffix, rest, body)
+
+    fn sentAt(result, pkg, base, rest, refusal) = match result {
+        Success { value } => postAt(pkg, base, rest, value)
         Error => ConsoleMessage::invalid(refusal)
     }
+
+    fn sent(result, pkg, rest, refusal) = sentAt(result, pkg, suffix, rest, refusal)
 
     fn revoke(pkg, id) = if ConsoleData::uuid(id) { post(pkg, "/${id}/revoke", "") } else { ConsoleMessage::invalid("Choose a grant to revoke.") }
 
     fn forPackage(pkg, action, fields) = if action == listAction { "GET\n/v1/packages/${ConsoleData::text(pkg, "id")}${suffix}\n" }
     else if action == grantAction { sent(grantOf(pkg, fields), pkg, "/challenges", badGrant) }
     else if action == grantedAction { sent(signed(ConsoleData::field(fields, 0), ConsoleData::field(fields, 1)), pkg, "", "Your passkey returned no credential. Try again.") }
+    else if action == clearAction { sentAt(clearRequest(fields), pkg, clearSuffix, "/challenges", badReason) }
+    else if action == clearedAction { sentAt(signedClear(ConsoleData::field(fields, 0), ConsoleData::field(fields, 1)), pkg, clearSuffix, "", "Your passkey returned no credential. Try again.") }
     else { revoke(pkg, ConsoleData::field(fields, 0)) }
 
     /// `METHOD\npath\nbody` for one workflow grant action on the page's package.
@@ -92,21 +110,24 @@ module ConsoleWorkflows {
 
     fn listed(body) = ConsoleMessage::fromJson(body, fn(value) => ConsoleMessage::ok("", "", ConsolePages::listed(ConsoleData::items(value, "workflows"), "<p>No workflow can release this package yet.</p>", row)))
 
-    fn challenged(body) = ConsoleMessage::fromJson(body, fn(value) => if isEmpty(JsonRead::items(JsonRead::at(value, "publicKey/allowCredentials"))) {
+    fn runCeremony(value, next, fieldName, asText) = {
+        let carried = if asText { JsonRead::textOf(JsonRead::field(value, fieldName), "reason") }
+        else { Canonical::serialize(JsonRead::field(value, fieldName)) ?: "" }
+        if carried == "" { ConsoleMessage::unavailable } else { ConsoleSigning::ceremony("get", value, next, carried) }
+    }
+
+    fn challenged(body, next, fieldName, asText) = ConsoleMessage::fromJson(body, fn(value) => if isEmpty(JsonRead::items(JsonRead::at(value, "publicKey/allowCredentials"))) {
             ConsoleMessage::error("Enrol a passkey first: release this package once from its release page, which enrols one.")
-        } else {
-            match Canonical::serialize(JsonRead::field(value, "grant")) {
-                Success { value: grant } => ConsoleSigning::ceremony("get", value, grantedAction, grant)
-                Error => ConsoleMessage::unavailable
-            }
-    })
+        } else { runCeremony(value, next, fieldName, asText) })
 
     export fn reply(action, code, body, path) = if code == 401 { ConsoleMessage::sessionEnded }
     else if action == listAction && code == 200 { listed(body) }
-    else if action == grantAction && code == 200 { challenged(body) }
+    else if action == grantAction && code == 200 { challenged(body, grantedAction, "grant", false) }
+    else if action == clearAction && code == 200 { challenged(body, clearedAction, "quarantineClear", true) }
     else if action == grantedAction && code == 201 { ConsoleMessage::ok("Workflow granted. It can release this package from the named ref.", settingsPath(path), "") }
+    else if action == clearedAction && code == 200 { ConsoleMessage::ok("Quarantine cleared and recorded in the audit log.", "/packages/${ConsoleData::packageKey(path)}/release/", "") }
     else if action == revokeAction && code == 200 { ConsoleMessage::ok("Workflow grant revoked.", settingsPath(path), "") }
-    else if code == 400 { ConsoleMessage::error(badGrant) }
+    else if code == 400 { ConsoleMessage::error(if action == clearAction || action == clearedAction { badReason } else { badGrant }) }
     else if code == 404 { ConsoleMessage::error("The registry's GitHub App cannot read the bound repository, so it cannot name it in the grant. Give the App access to that repository, then grant again.") }
     else if code == 403 { ConsoleMessage::error("Only the package administrator can grant a workflow, only for the bound repository, and only with their enrolled passkey.") }
     else { ConsoleMessage::unavailable }
