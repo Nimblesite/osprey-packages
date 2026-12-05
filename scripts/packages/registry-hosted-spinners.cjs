@@ -102,19 +102,25 @@ async function checkSpinners({ page, website, api, failures }) {
     await catalogGate.wait;
     await route.fulfill({ headers, ...catalogReply });
   });
-  for (const [path, reply, settledText] of [
+  for (const [path, reply, settledText, hero] of [
     ['/', { status: 200, json: { packages: [] } }, 'No packages published yet.'],
     ['/', { status: 503, body: '{}' }, 'The package catalog is temporarily busy. Please retry in a moment.'],
     ['/packages/@acme/missing/', { status: 404, body: '{}' }, 'Page not found.'],
+    ['/publishers/', { status: 200, json: { packages: [] } }, 'No publisher has released a package yet.', 'Publishers'],
+    ['/tags/', { status: 200, json: { packages: [] } }, 'No tags have five packages yet.', 'Tags'],
   ]) {
     catalogGate = gate();
     catalogReply = reply;
     const nav = page.goto(website + path, { waitUntil: 'domcontentloaded' });
     await assertVisibleSpinner(page.locator('#catalog-status'), `catalog ${path} ${reply.status}`);
     assert.equal(await page.locator('#catalog-status').getAttribute('aria-busy'), 'true');
+    // #70: an index page's hero is in the static HTML, so it shows before the catalog answers.
+    if (hero) assert.equal(await page.getByRole('heading', { level: 1, name: hero, exact: true }).isVisible(), true, `${path}: hero on first paint`);
+    await steadyFrame(page, `catalog ${path} while loading`);
     catalogGate.release();
     await nav;
     await page.getByText(settledText, { exact: true }).waitFor();
+    await steadyFrame(page, `catalog ${path} loaded`);
     await spinnerCleared(page, '#catalog-status');
     assert.equal(await page.locator('#catalog-status').getAttribute('aria-busy'), null);
     await assertCompiledOnce(page, 3, `catalog ${path} ${reply.status}`);
