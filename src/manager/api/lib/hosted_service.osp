@@ -29,10 +29,7 @@ module HostedService {
     let publicCache = "public, max-age=60, s-maxage=300, stale-while-revalidate=600"
     let immutableCache = "public, max-age=31536000, immutable"
 
-    export fn config(source) = match Json::parse(source) {
-        Error => Error { message: "hosted.config-invalid" }
-        Success { value } => policyOf(value)
-    }
+    export fn config(source) = andThen(JsonRead::parsed(source, "hosted.config-invalid"), policyOf)
 
     export fn contentHost(source, policy: HostedRequest::Policy) = {
         let doc = Json::parse(source) ?: Json::Null
@@ -51,11 +48,8 @@ module HostedService {
         Json::Obj { members } => {
             let secret = AuthText::field(value, "secret")
             let expiry = JsonRead::number(JsonRead::field(value, "expiresAtUnixSeconds"))
-            if length(members) != 2 || !validSecret(secret) || secret == active || expiry <= HostedRequest::maxOverlapSeconds {
-                invalidConfig()
-            } else {
-                Success { value: Maybe::some(HostedRequest::EdgeSecretOverlap { secret: secret, expiresAtUnixSeconds: expiry }) }
-            }
+            if length(members) != 2 || !validSecret(secret) || secret == active || expiry <= HostedRequest::maxOverlapSeconds { invalidConfig() }
+            else { Success { value: Maybe::some(HostedRequest::EdgeSecretOverlap { secret: secret, expiresAtUnixSeconds: expiry }) } }
         }
         _ => invalidConfig()
     }
@@ -103,12 +97,8 @@ module HostedService {
     } else { cachedAnonymous(headers, mime, body, cacheControl, extra) }
 
     fn reply(status, mime, body) = replyWith(status, mime, body, "")
-
-    fn problemWith(status, code, headers) = replyWith(status, problemType,
-        "{\"code\":\"${code}\",\"status\":${status}}", headers)
-
+    fn problemWith(status, code, headers) = replyWith(status, problemType, "{\"code\":\"${code}\",\"status\":${status}}", headers)
     let notFound = "api.not-found"
-
     fn problem(status, code) = problemWith(status, code, "")
 
     fn probe(method, path, _headers, _body) = if method == "GET" && path == "/v1/ready" {
@@ -428,7 +418,6 @@ module HostedService {
     }
 
     fn unknownPublisher(cors) = problemWith(404, "catalog.unknown-publisher", cors)
-
     fn unavailable(cors) = problemWith(503, "registry.not-ready", cors)
 
     fn contentRequest(headers, host, method, path) = host != "" && (HostedRequest::publicHost(headers) ?: "") == host
@@ -499,12 +488,8 @@ module HostedService {
     /// Production: catalog reads go through one in-process memo of the verified row [PLAN-ROLLOUT-EDGE].
     export fn serve(policy, contentHost, login, callback, session, passkeys, reviews) = {
         warmed()
-        served(policy, contentHost, login, callback, session, passkeys, reviews)
-    }
-
-    fn served(policy, contentHost, login, callback, session, passkeys, reviews) = match CatalogMemo::create() {
-        Error { message } => Error { message: message }
-        Success { value } => withListeners(policy, contentHost, "0.0.0.0", 8080, 8081, fn() => CatalogMemo::read(value, Database::timedPublicCatalog, Database::refreshPublicCatalog, Host::utcSeconds),
-            fn(digest) => HostedSource::mounted("/run/registry-source", digest), login, callback, session, passkeys, reviews, waitForRequests)
+        andThen(CatalogMemo::create(), fn(memo) => withListeners(policy, contentHost, "0.0.0.0", 8080, 8081,
+                fn() => CatalogMemo::read(memo, Database::timedPublicCatalog, Database::refreshPublicCatalog, Host::utcSeconds),
+                fn(digest) => HostedSource::mounted("/run/registry-source", digest), login, callback, session, passkeys, reviews, waitForRequests))
     }
 }
