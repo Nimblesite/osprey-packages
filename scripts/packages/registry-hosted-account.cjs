@@ -259,7 +259,10 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
   }));
   payload = {packages:[entry, ...tagged, tagged[0]]};
   await open(page, website, '/tags/', 'Tags');
-  assert.deepEqual(await page.locator('#package-details .prose-cover').boundingBox(), homePanel);
+  // The static page carries the hero before data arrives (#70); the rendered directory never repeats it.
+  await page.locator('#package-details .prose-chip').first().waitFor();
+  assert.deepEqual(await page.locator('main > header.prose-cover').boundingBox(), homePanel);
+  assert.equal(await page.locator('#package-details .prose-cover').count(), 0, 'one hero per tags page');
   await follow(page, 'link', 'networking', 'networking');
   assert.equal(await page.locator('.prose-package').count(), 5);
   await page.getByRole('link', {name:entry.key, exact:true}).click();

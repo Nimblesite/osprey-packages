@@ -91,7 +91,7 @@ function packageReply(state, call) {
   const bind = call.method === 'POST' && /^\/v1\/packages\/([0-9a-f-]+)\/repository$/.exec(call.path);
   if (bind) {
     // GitHub refuses the bind of a package whose repository this person does not administer.
-    if (bind[1] === refusedPkg) return [409, {code:'repository.admin-required', status:409}];
+    if (bind[1] === refusedPkg) return [403, {code:'repository.github-admin-required', status:403}];
     if (state.pendingBinding === bind[1]) {
       state.pendingBinding = null;
       return [409, {code:'repository.verification-pending', status:409}];
@@ -356,7 +356,7 @@ async function linkEvery(page, state, website) {
   await page.getByRole('button', {name:'Connect 3 packages to this repository', exact:true}).click();
   await page.getByText('Done. Reload to release the linked packages.').waitFor();
   assert.deepEqual(await page.locator('#link-results li').allTextContents(), ['@acme/flash-attn: Connected.', '@acme/fs: Connected.',
-    '@acme/web: Only an admin of that GitHub repository can link it.']);
+    '@acme/web: GitHub does not list your signed-in account as an admin of that repository. Sign in with an account that administers it, or ask its owner for admin access.']);
   const binds = state.calls.slice(before).filter(call => call.method === 'POST');
   assert.deepEqual(binds.map(call => call.path), [flashPkg, fsPkg, refusedPkg].map(id => `/v1/packages/${id}/repository`), 'one bind per unlinked package, never the linked one');
   assert.deepEqual(binds.map(call => JSON.parse(call.body).subdirectory), ['src/osprey/packages/flash_attn', 'src/osprey/packages/fs', 'src/osprey/packages/web']);

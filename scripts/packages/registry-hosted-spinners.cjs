@@ -148,6 +148,8 @@ async function checkSpinners({ page, website, api, failures }) {
     });
   });
   const invitationsGate = await routeGated(api + '/v1/invitations', () => ({ json: { invitations: [] } }));
+  // The signed-in console lists the account's passkeys beside its packages.
+  await page.route(api + '/v1/auth/passkey/enrollment/list', route => route.fulfill({ headers, json: { passkeys: [] } }));
   const logoutGate = await routeGated(api + '/v1/auth/logout', () => ({ status: 503, json: { code: 'registry.not-ready', status: 503 } }));
   const packagesNav = page.goto(website + '/packages/mine/', { waitUntil: 'domcontentloaded' });
   await assertVisibleSpinner(page.locator('#console-root'), '/packages/mine/ account load (#42)');
