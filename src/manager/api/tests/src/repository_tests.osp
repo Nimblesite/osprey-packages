@@ -24,6 +24,9 @@ module RepositoryTests {
     let unprocessable = "unprocessable"
     let candidateServer = "candidate-server"
     let sourceOutage = "source-outage"
+    let fixtureOutage = "fixture.outage"
+    let installationsServer = "installations-server"
+    let visibleRepos = ["atlas/net", "beacon/lamp"]
     let stamp = "2026-11-29T10:00:00Z"
     let installUrl = "https://github.com/apps/osprey-packages/installations/new"
     fn bindJson(repoId, branch) = "{\"organizationId\":\"${org}\",\"repositoryId\":\"${repoId}\",\"branch\":\"${branch}\"}"
@@ -87,7 +90,7 @@ module RepositoryTests {
     fn githubRead(path, variant) = if endsWith(path, "/collaborators/ada/permission") || startsWith(path, "/user/") { adminRead(path, variant) }
     else if variant == "paged" { pages(path, 1, "/installation/repositories", fullRepositories) }
     else if variant == "paged-branches" { pages(path, 1, "${repoPath}/branches", fullBranches) }
-    else if variant == sourceOutage && startsWith(path, repoPath + "/") { Error { message: "fixture.outage" } }
+    else if variant == sourceOutage && startsWith(path, repoPath + "/") { Error { message: fixtureOutage } }
     else if path == "/installation/repositories?per_page=100&page=1" { candidateRead(variant) }
     else if path == "${repoPath}/branches?per_page=100&page=1" { branchRead(variant) }
     else { sourceRead(path, variant) }
@@ -125,7 +128,7 @@ module RepositoryTests {
         let resolved = resolve("", "tag", "v1") ?: HostedRepositories::Resolution { commit: "", message: "", author: "", date: "" }
         checkAll("GitHub installation reads are bounded and resolve exact commits", [
                 length(picked) == 2, (listGet(picked, 0) ?: absent()).fullName == "atlas/net",
-                structuralEquals(names(candidates("")), ["atlas/net", "beacon/lamp"]),
+                structuralEquals(names(candidates("")), visibleRepos),
                 (listGet(picked, 1) ?: absent()).private && (listGet(picked, 1) ?: absent()).id == "6161",
                 structuralEquals(branches("", "4242") ?: [], ["main", "release/v1"]),
                 (resolve("", "commit", ForgeTests::commit) ?: resolved).commit == ForgeTests::commit,
@@ -150,8 +153,8 @@ module RepositoryTests {
         checkAll("candidates span installations and keep only what the caller administers", [
                 !contains(visible, "atlas/web") && !contains(visible, "beacon/secret"),
                 isEmpty(filterList(["7203", "x"], fn(acct) => Fixture::code(candidatesOf("", acct)) != ForgeGithub::refused)),
-                isEmpty(filterList(["installations-server", "installations-shape", "permission-server"], fn(variant) => Fixture::code(candidates(variant)) != ForgeGithub::unavailable)),
-                structuralEquals(names(candidates("uninstalled")), ["atlas/net", "beacon/lamp"]),
+                isEmpty(filterList([installationsServer, "installations-shape", "permission-server"], fn(variant) => Fixture::code(candidates(variant)) != ForgeGithub::unavailable)),
+                structuralEquals(names(candidates("uninstalled")), visibleRepos),
                 Fixture::code(branches("uninstalled", "4242")) == ForgeGithub::refused,
                 Fixture::code(resolve("uninstalled", "tag", "v1")) == ForgeGithub::refused,
                 // A workflow grant names the bound repository as GitHub spells it; one the App cannot read is unknown.
@@ -161,7 +164,7 @@ module RepositoryTests {
     }
 
     fn pickerRead(variant, picker, now, account) = withPicker(variant, picker, fn() => Success { value: now }, fn() => perform HostedRepositories::Gateway.candidates(account))
-    fn serverUnavailable(picker, now, account) = Fixture::code(pickerRead("installations-server", picker, now, account)) == ForgeGithub::unavailable
+    fn serverUnavailable(picker, now, account) = Fixture::code(pickerRead(installationsServer, picker, now, account)) == ForgeGithub::unavailable
 
     /// #56: one account's picker is served from memory for 60 seconds, then read again; no other account ever sees it,
     /// and a failed read is never remembered.
@@ -171,8 +174,8 @@ module RepositoryTests {
             let failed = serverUnavailable(picker, 1000, ReviewHttpTests::github)
             let first = names(pickerRead("", picker, 1000, ReviewHttpTests::github))
             checkAll("the repository picker memo keeps one account's list for 60 seconds", [
-                    failed, structuralEquals(first, ["atlas/net", "beacon/lamp"]),
-                    structuralEquals(names(pickerRead("installations-server", picker, 1059, ReviewHttpTests::github)), first),
+                    failed, structuralEquals(first, visibleRepos),
+                    structuralEquals(names(pickerRead(installationsServer, picker, 1059, ReviewHttpTests::github)), first),
                     serverUnavailable(picker, 1060, ReviewHttpTests::github),
                     serverUnavailable(picker, 1001, "7203"),
                     serverUnavailable(picker, 999, ReviewHttpTests::github)
@@ -246,7 +249,7 @@ module RepositoryTests {
             ForgeGithub::replyLine("GET", "/installation/repositories?per_page=100&page=1", Fixture::status(500)) == "forge: GET /installation/repositories status 500",
             ForgeGithub::replyLine("POST", "/app/installations/77/access_tokens", Fixture::status(403)) == "forge: POST /app/installations/77/access_tokens status 403",
             isEmpty(filterList([
-                        { msg: "fixture.outage", expected: "fixture.outage" },
+                        { msg: fixtureOutage, expected: fixtureOutage },
                         { msg: "free text with a token ghs_x", expected: "unclassified" }
                     ], fn(c) => ForgeGithub::replyLine("GET", "/user/7201", Error { message: c.msg }) != "forge: GET /user/7201 transport ${c.expected}")),
             ForgeGithub::replyLine("GET", "/user/7201", Fixture::ok("{}")) == "",

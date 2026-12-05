@@ -152,7 +152,9 @@ module ReleaseHttpTests {
     fn docsReplies(policy, served) = {
         let digest = pin(served)
         let contentHost = "content.example.test"
-        let rawHtml = "<html><body><script src=\"../assets/search-index.js\"></script>\n<script>console.log(1);</script>\n</body></html>"
+        let inlineScript = "console.log(1);"
+        let docsIndex = "/docs/api/index.html"
+        let rawHtml = "<html><body><script src=\"../assets/search-index.js\"></script>\n<script>${inlineScript}</script>\n</body></html>"
         let extracted = HostedDocs::extractInlineScript(rawHtml, "api/index.html")
         let bundle = HostedDocs::encodeBundle([
                 Release::File { relPath: "api/index.html", content: extracted.html },
@@ -163,24 +165,24 @@ module ReleaseHttpTests {
         let fetch = fn(host, target, suffix, extra) => HostedService::publicRequest(policy, contentHost, "GET", HostedSource::prefix + target + suffix,
             "Host: " + host + "\r\nX-Edge-Host: " + host + "\r\nX-Edge-Secret: test-only-secret-with-at-least-32-bytes" + extra, "", fn() => Success { value: projection(served) },
             read, HostedLogin::unavailable, fn(_p, _h) => HostedLogin::unavailable(), noSession, HostedLogin::noPasskeys(), ReviewHttpTests::operations())
-        let html = fetch(contentHost, digest, "/docs/api/index.html", "")
+        let html = fetch(contentHost, digest, docsIndex, "")
         let css = fetch(contentHost, digest, "/docs/assets/theme.css", "")
         let js = fetch(contentHost, digest, "/docs/assets/reference.js", "")
-        let onApi = fetch("api.example.test", digest, "/docs/api/index.html", "")
-        let withCookie = fetch(contentHost, digest, "/docs/api/index.html", "\r\nCookie: __Host-registry=opaque")
+        let onApi = fetch("api.example.test", digest, docsIndex, "")
+        let withCookie = fetch(contentHost, digest, docsIndex, "\r\nCookie: __Host-registry=opaque")
         let traversal = fetch(contentHost, digest, "/docs/../secret.json", "")
         let missing = fetch(contentHost, digest, "/docs/api/missing.html", "")
         let absent = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
-        let unlistedDocs = fetch(contentHost, absent, "/docs/api/index.html", "")
+        let unlistedDocs = fetch(contentHost, absent, docsIndex, "")
         let servedOk = fn(r, mime, body) => r.status == 200 && r.contentType == mime && r.partialBody == body
         checkAll("per-digest API docs serve on cookieless content origin with strict CSP and never on API origin (#104)", [
-                extracted.script == "console.log(1);",
+                extracted.script == inlineScript,
                 contains(extracted.html, "<script src=\"../assets/reference.js\"></script>"),
-                !contains(extracted.html, "console.log(1);"),
+                !contains(extracted.html, inlineScript),
                 servedOk(html, "text/html; charset=utf-8", extracted.html),
                 contains(html.headers, HostedDocs::csp) && contains(html.headers, immutable) && !contains(html.headers, "Set-Cookie"),
                 servedOk(css, "text/css; charset=utf-8", "body{margin:0}"),
-                servedOk(js, "application/javascript; charset=utf-8", "console.log(1);"),
+                servedOk(js, "application/javascript; charset=utf-8", inlineScript),
                 line(onApi) == problemLine(404, unknownRelease),
                 withCookie.status == 421,
                 (traversal.status == 400 || traversal.status == 404) && Fixture::code(HostedDocs::parsePath(HostedSource::prefix + digest + "/docs/../secret.json")) == unknownRelease,
