@@ -22,7 +22,7 @@ module WorkflowOidc {
     let maxLifetime = 600
 
     export effect Jwks {
-        fetch: fn(string, string) -> Result<string, string>
+        fetch: fn(string, string, bool) -> Result<string, string>
     }
 
     export type Claims = {
@@ -92,9 +92,16 @@ module WorkflowOidc {
                         } })) }
     }
 
-    fn verifySignature(jwksOrigin, header, signingInput, sigB64) = andThen(perform Jwks.fetch(jwksOrigin, jwksPath), fn(jwksJson) =>
-        andThen(JsonRead::parsed(jwksJson, keyFailed), fn(doc) => andThen(selectKey(header, doc), fn(key) =>
-                Checked::mapError(Jwt::signedBy(header, key, sigB64, signingInput), fn(_r) => invalid))))
+    fn resolveKey(jwksOrigin, header, force) = andThen(perform Jwks.fetch(jwksOrigin, jwksPath, force), fn(jwksJson) =>
+        andThen(JsonRead::parsed(jwksJson, keyFailed), fn(doc) => selectKey(header, doc)))
+
+    fn verifySignature(jwksOrigin, header, signingInput, sigB64) = {
+        let key = match resolveKey(jwksOrigin, header, false) {
+            Success { value } => Success { value: value }
+            Error { message } => if message == keyFailed { resolveKey(jwksOrigin, header, true) } else { Error { message: message } }
+        }
+        andThen(key, fn(found) => Checked::mapError(Jwt::signedBy(header, found, sigB64, signingInput), fn(_r) => invalid))
+    }
 
     /// The claims of a token split into its `h`.`p`.`s` sections, once its header, claims and RS256 signature all hold.
     fn verifiedParts(jwksOrigin, expectedAudience, now, h, p, s) = andThen(section(h), fn(header) =>

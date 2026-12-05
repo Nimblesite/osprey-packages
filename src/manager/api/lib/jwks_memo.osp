@@ -1,0 +1,71 @@
+namespace registry_api;
+import registry::Json
+
+/// In-process memo of GitHub Actions OIDC JWKS [PACKAGE-HOSTED-PUBLISH-CI-IDENTITY].
+/// One `Channel(1)` cell serializes reads and refreshes: valid responses stay cached for
+/// `refreshSeconds`, unknown-`kid` refreshes wait `minRefreshSeconds` to stop amplification,
+/// and failed, malformed or oversized responses are never cached.
+module JwksMemo {
+    export type Entry = { origin: string, body: string, fetchedAt: int }
+    export let refreshSeconds = 300
+    export let minRefreshSeconds = 30
+    export let maxBytes = 65536
+
+    fn empty() = Entry { origin: "", body: "", fetchedAt: 0 }
+
+    export fn create() = match Channel(1) {
+        Success { value } => {
+            send(value, empty())
+            Success { value: value }
+        }
+        Error { message } => Error { message: message }
+    }
+
+    fn valid(body) = body != "" && byteLength(body) <= maxBytes && match Json::parse(body) {
+        Success => true
+        Error => false
+    }
+
+    fn fresh(entry: Entry, origin, now) = entry.body != "" && entry.origin == origin
+    && now >= entry.fetchedAt && now - entry.fetchedAt < refreshSeconds
+
+    fn cooling(entry: Entry, origin, now) = entry.body != "" && entry.origin == origin
+    && now >= entry.fetchedAt && now - entry.fetchedAt < minRefreshSeconds
+
+    fn pull(origin, fetch, now) = match fetch() {
+        Error => Error { message: WorkflowOidc::keyFailed }
+        Success { value } => if valid(value) { Success { value: Entry { origin: origin, body: value, fetchedAt: now } } }
+        else { Error { message: WorkflowOidc::keyFailed } }
+    }
+
+    fn settle(cell, fallback: Entry, result) = match result {
+        Success { value } => {
+            send(cell, value)
+            Success { value: value.body }
+        }
+        Error { message } => {
+            send(cell, fallback)
+            Error { message: message }
+        }
+    }
+
+    /// The cached JWKS body for `origin`, fetching once per `refreshSeconds`.
+    export fn read(cell, origin, fetch, clock) = match clock() {
+        Error => andThen(pull(origin, fetch, 0), fn(entry) => Success { value: entry.body })
+        Success { value: now } => {
+            let held = recv(cell)
+            if fresh(held, origin, now) { settle(cell, held, Success { value: held }) }
+            else { settle(cell, empty(), pull(origin, fetch, now)) }
+        }
+    }
+
+    /// Force-refresh `origin` after a missing `kid`, respecting `minRefreshSeconds` cooldown.
+    export fn refresh(cell, origin, fetch, clock) = match clock() {
+        Error => andThen(pull(origin, fetch, 0), fn(entry) => Success { value: entry.body })
+        Success { value: now } => {
+            let held = recv(cell)
+            if cooling(held, origin, now) { settle(cell, held, Error { message: WorkflowOidc::keyFailed }) }
+            else { settle(cell, held, pull(origin, fetch, now)) }
+        }
+    }
+}
