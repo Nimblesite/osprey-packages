@@ -327,6 +327,8 @@ A workflow can initiate a package release automatically. Every version still goe
 
   The database stores exactly the grant the passkey signed: a grant whose fields differ from the signed challenge payload is refused.
 
+  One signature can grant the same workflow to several packages: the signed grant lists their IDs (`packageIds`, sorted and distinct, at most 256). The package editor offers, ticked by default, every other package of the account bound to the same repository. The database creates one grant per listed package or none: each must be bound to that repository and administered by the signer.
+
   It is stored as a `workflow` principal holding `publish-release` for that one package. A workflow principal is never a custodian, never administers and never grants. Revoking the grant, rebinding the package or changing its release branch ends it at once.
 - **Workflow identity `[PACKAGE-HOSTED-PUBLISH-CI-IDENTITY]`.** The job requests a GitHub Actions OIDC token with audience `packages-api.ospreylang.dev`. The API verifies it against GitHub's published keys (issuer `https://token.actions.githubusercontent.com`, RS256, lifetime of 10 minutes or less, `nbf`/`exp` checked). It then matches `repository_id`, `workflow_ref`, `ref` and `environment` to exactly one current grant. When GitHub also supplies `job_workflow_ref`, it must equal `workflow_ref`. A grant authorizes one workflow identity.
   - The token may only create a release intent, and only for its own `sha` claim: the commit the workflow is running. It names no other commit, tag or branch. That commit must still be reachable from the bound branch.

@@ -2960,26 +2960,33 @@ functions:
   # [PACKAGE-HOSTED-PUBLISH-CI-GRANT] Passkey-signed workflow grant creation by the package administrator.
   - schema: registry
     name: create_workflow_publisher
-    arguments: [{name: pkg, type: uuid}, {name: repo, type: bigint}, {name: full_name, type: text}, {name: wf_path, type: text}, {name: ref_pat, type: text}, {name: env_name, type: text}, {name: days, type: integer}, {name: value, type: text}, {name: credential, type: text}, {name: auth_data, type: text}, {name: client_data, type: text}, {name: sig, type: text}]
+    arguments: [{name: pkgs, type: "uuid[]"}, {name: repo, type: bigint}, {name: full_name, type: text}, {name: wf_path, type: text}, {name: ref_pat, type: text}, {name: env_name, type: text}, {name: days, type: integer}, {name: value, type: text}, {name: credential, type: text}, {name: auth_data, type: text}, {name: client_data, type: text}, {name: sig, type: text}]
     returns: uuid
     language: plpgsql
     volatility: volatile
     executeRoles: [registry_session_runtime]
     body: >-
-      DECLARE me uuid := registry.review_session_principal(); used uuid; signed text; cred uuid; wf_principal uuid := gen_random_uuid(); made uuid;
+      DECLARE me uuid := registry.review_session_principal(); used uuid; signed text; cred uuid; pkg uuid; wf_principal uuid; made uuid;
       BEGIN
-        IF me IS NULL OR days < 1 OR days > 365 THEN RETURN NULL; END IF;
+        IF me IS NULL OR days < 1 OR days > 365 OR cardinality(pkgs) IS NULL OR cardinality(pkgs) < 1 OR cardinality(pkgs) > 256
+          OR (SELECT count(DISTINCT p) FROM unnest(pkgs) p WHERE p IS NOT NULL) <> cardinality(pkgs) THEN RETURN NULL; END IF;
         UPDATE registry.webauthn_challenges SET consumed_at=statement_timestamp()
         WHERE challenge=value AND purpose='workflow-grant' AND principal_id=me AND consumed_at IS NULL AND expires_at>statement_timestamp() RETURNING id, payload INTO used, signed;
         IF used IS NULL THEN RETURN NULL; END IF;
         -- The grant stored is exactly the grant the passkey signed: every field, never what the request claims beside it.
-        IF signed::jsonb - 'nonce' IS DISTINCT FROM jsonb_build_object('environment',env_name,'expiresDays',days,'packageId',pkg::text,'refPattern',ref_pat,
+        -- One signature may grant several packages bound to the same repository: the signed list is exactly `pkgs`, in order.
+        IF signed::jsonb - 'nonce' IS DISTINCT FROM jsonb_build_object('environment',env_name,'expiresDays',days,
+          'packageIds',(SELECT jsonb_agg(p::text ORDER BY p) FROM unnest(pkgs) p),'refPattern',ref_pat,
           'repositoryFullName',full_name,'repositoryId',repo::text,'workflowPath',wf_path) THEN RETURN NULL; END IF;
         SELECT c.id INTO cred FROM registry.publisher_credentials c WHERE c.credential_id=credential AND c.principal_id=me AND c.revoked_at IS NULL;
         IF cred IS NULL THEN RETURN NULL; END IF;
-        INSERT INTO registry.principals(id,kind,state,credential_epoch,created_at) VALUES (wf_principal,'workflow','active',1,statement_timestamp());
-        INSERT INTO registry.workflow_publishers(id,package_id,principal_id,principal_kind,repository_id,repository_full_name,workflow_path,ref_pattern,environment,granted_by,credential_id,authenticator_data,client_data_json,signature,created_at,expires_at)
-        VALUES (gen_random_uuid(),pkg,wf_principal,'workflow',repo,full_name,wf_path,ref_pat,NULLIF(env_name,''),me,cred,auth_data,client_data,sig,statement_timestamp(),statement_timestamp()+make_interval(days => days)) RETURNING id INTO made;
+        -- Every package or none: row security refuses a package the signer does not administer or that is bound elsewhere.
+        FOREACH pkg IN ARRAY pkgs LOOP
+          wf_principal := gen_random_uuid();
+          INSERT INTO registry.principals(id,kind,state,credential_epoch,created_at) VALUES (wf_principal,'workflow','active',1,statement_timestamp());
+          INSERT INTO registry.workflow_publishers(id,package_id,principal_id,principal_kind,repository_id,repository_full_name,workflow_path,ref_pattern,environment,granted_by,credential_id,authenticator_data,client_data_json,signature,created_at,expires_at)
+          VALUES (gen_random_uuid(),pkg,wf_principal,'workflow',repo,full_name,wf_path,ref_pat,NULLIF(env_name,''),me,cred,auth_data,client_data,sig,statement_timestamp(),statement_timestamp()+make_interval(days => days)) RETURNING id INTO made;
+        END LOOP;
         RETURN made;
       EXCEPTION WHEN unique_violation OR check_violation OR insufficient_privilege THEN RETURN NULL;
       END

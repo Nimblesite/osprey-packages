@@ -27,8 +27,20 @@ module ConsoleWorkflows {
 
     fn settingsPath(path) = "/packages/${ConsoleData::packageKey(path)}/settings/"
 
+    let everyValue = "every"
+
+    /// The account's other packages bound to the same GitHub repository as `pkg`: one passkey signature can grant them all.
+    fn siblings(account, pkg) = filterList(ConsoleData::packages(account), fn(other) => ConsoleData::bool(other, "bound")
+        && ConsoleData::text(other, repositoryIdKey) == ConsoleData::text(pkg, repositoryIdKey) && ConsoleData::text(other, "id") != ConsoleData::text(pkg, "id"))
+
+    /// Checked by default: grant the same workflow to every other package of this repository in the same signature.
+    fn everyChoice(others) = if isEmpty(others) { "" } else {
+        "<label><input type=\"checkbox\" name=\"everyPackage\" value=\"${everyValue}\" checked> Also grant the ${length(others)} other " +
+        "package${if length(others) == 1 { "" } else { "s" }} bound to this repository: ${esc(join(mapList(others, fn(o) => ConsoleData::text(o, "key")), ", "))}</label>"
+    }
+
     /// The section for a bound package: its grants, then the form that adds one.
-    export fn section(pkg) = {
+    export fn section(pkg, account) = {
         let branch = ConsoleData::text(pkg, "branch")
         let repository = esc(ConsoleData::text(pkg, repositoryIdKey))
         "<section><h2>Release from GitHub Actions</h2><p>A workflow in the bound repository (GitHub ID ${repository}) can release the exact commit it runs on, without a person present. " +
@@ -39,7 +51,8 @@ module ConsoleWorkflows {
             ConsolePages::field("workflow-path", "Workflow file", pathKey, ".github/workflows/release.yml", "Path of the workflow file in that repository.", "required ${textRules}") +
             ConsolePages::field("workflow-ref", "Ref", "refPattern", "refs/heads/${branch}", "refs/heads/<branch>, or refs/tags/<prefix>* for tag releases.", "required ${textRules}") +
             ConsolePages::field("workflow-environment", "GitHub environment (optional)", "environment", "", "Blank for none.", textRules) +
-            ConsolePages::field("workflow-days", "Days valid", "expiresDays", "365", "1 to 365.", "required type=\"number\" min=\"1\" max=\"365\""),
+            ConsolePages::field("workflow-days", "Days valid", "expiresDays", "365", "1 to 365.", "required type=\"number\" min=\"1\" max=\"365\"") +
+            everyChoice(siblings(account, pkg)),
             "Grant with your passkey") +
         "</section>"
     }
@@ -51,10 +64,14 @@ module ConsoleWorkflows {
         andThen(refused(n >= 1 && n <= 365 && startsWith(ConsoleData::field(fields, 0), ".github/workflows/")
                 && (startsWith(ConsoleData::field(fields, 1), "refs/heads/") || startsWith(ConsoleData::field(fields, 1), "refs/tags/"))), fn(_ok) => Success { value: n }))
 
+    /// The other packages the grant covers: the repository's siblings when the box is ticked, else none.
+    fn others(account, pkg, fields) = if ConsoleData::field(fields, 4) == everyValue { mapList(siblings(account, pkg), fn(o) => Json::str(ConsoleData::text(o, "id"))) } else { [] }
+
     /// The canonical grant request for `pkg` from the form fields; the API adds the repository's GitHub name.
-    fn grantOf(pkg, fields) = andThen(checked(fields), fn(n) => Canonical::serialize(Json::obj([
+    fn grantOf(pkg, fields, account) = andThen(checked(fields), fn(n) => Canonical::serialize(Json::obj([
                     Json::strMember("environment", ConsoleData::field(fields, 2)),
                     Json::member("expiresDays", Json::num(n)),
+                    Json::member("packageIds", Json::arr(listPrepend(others(account, pkg, fields), Json::str(ConsoleData::text(pkg, "id"))))),
                     Json::strMember("refPattern", ConsoleData::field(fields, 1)),
                     Json::strMember(repositoryIdKey, ConsoleData::text(pkg, repositoryIdKey)),
                     Json::strMember(pathKey, ConsoleData::field(fields, 0))
@@ -85,8 +102,8 @@ module ConsoleWorkflows {
 
     fn revoke(pkg, id) = if ConsoleData::uuid(id) { post(pkg, "/${id}/revoke", "") } else { ConsoleMessage::invalid("Choose a grant to revoke.") }
 
-    fn forPackage(pkg, action, fields) = if action == listAction { "GET\n/v1/packages/${ConsoleData::text(pkg, "id")}${suffix}\n" }
-    else if action == grantAction { sent(grantOf(pkg, fields), pkg, "/challenges", badGrant) }
+    fn forPackage(pkg, action, fields, account) = if action == listAction { "GET\n/v1/packages/${ConsoleData::text(pkg, "id")}${suffix}\n" }
+    else if action == grantAction { sent(grantOf(pkg, fields, account), pkg, "/challenges", badGrant) }
     else if action == grantedAction { sent(signed(ConsoleData::field(fields, 0), ConsoleData::field(fields, 1)), pkg, "", "Your passkey returned no credential. Try again.") }
     else if action == clearAction { sentAt(clearRequest(fields), pkg, clearSuffix, "/challenges", badReason) }
     else if action == clearedAction { sentAt(signedClear(ConsoleData::field(fields, 0), ConsoleData::field(fields, 1)), pkg, clearSuffix, "", "Your passkey returned no credential. Try again.") }
@@ -95,7 +112,7 @@ module ConsoleWorkflows {
     /// `METHOD\npath\nbody` for one workflow grant action on the page's package.
     export fn request(action, path, account, fields) = {
         let pkg = ConsoleData::packageAt(account, path)
-        if Json::isNull(pkg) { ConsoleMessage::invalid("You do not administer ${ConsoleData::packageKey(path)}.") } else { forPackage(pkg, action, fields) }
+        if Json::isNull(pkg) { ConsoleMessage::invalid("You do not administer ${ConsoleData::packageKey(path)}.") } else { forPackage(pkg, action, fields, account) }
     }
 
     fn row(g) = {
@@ -124,7 +141,7 @@ module ConsoleWorkflows {
     else if action == listAction && code == 200 { listed(body) }
     else if action == grantAction && code == 200 { challenged(body, grantedAction, "grant", false) }
     else if action == clearAction && code == 200 { challenged(body, clearedAction, "quarantineClear", true) }
-    else if action == grantedAction && code == 201 { ConsoleMessage::ok("Workflow granted. It can release this package from the named ref.", settingsPath(path), "") }
+    else if action == grantedAction && code == 201 { ConsoleMessage::ok("Workflow granted. It can release from the named ref.", settingsPath(path), "") }
     else if action == clearedAction && code == 200 { ConsoleMessage::ok("Quarantine cleared and recorded in the audit log.", "/packages/${ConsoleData::packageKey(path)}/release/", "") }
     else if action == revokeAction && code == 200 { ConsoleMessage::ok("Workflow grant revoked.", settingsPath(path), "") }
     else if code == 400 { ConsoleMessage::error(if action == clearAction || action == clearedAction { badReason } else { badGrant }) }
