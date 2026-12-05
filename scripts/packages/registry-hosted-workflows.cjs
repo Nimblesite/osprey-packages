@@ -100,6 +100,19 @@ async function constraintRefusals(page, state) {
     assert.equal(await page.locator(`#${id}`).getAttribute('aria-invalid'), 'true', `${id} invalid in multi-field submit`);
   }
   assert.equal(state.posts.length, 0, 'multi-field invalid submit must not POST');
+  // Editing an invalid field into a different constraint failure updates its message live; blurring an emptied field flags it.
+  await grantWith(page, {...valid, 'Days valid':'0'});
+  const lowMessage = (await page.locator('#workflow-days-error').textContent()).trim();
+  await fill(page, 'Days valid', '366');
+  const highMessage = (await page.locator('#workflow-days-error').textContent()).trim();
+  assert.ok(highMessage.length > 0 && highMessage !== lowMessage, `expected updated message for 366, got ${JSON.stringify(highMessage)}`);
+  await fill(page, 'Days valid', valid['Days valid']);
+  await fill(page, 'Workflow file', '');
+  await page.locator('#workflow-path').blur();
+  await page.locator('#workflow-path-error').waitFor({state:'visible', timeout:2000});
+  assert.equal(await page.locator('#workflow-path').getAttribute('aria-invalid'), 'true', 'blurring emptied required field sets aria-invalid');
+  await fill(page, 'Workflow file', valid['Workflow file']);
+  assert.equal((await page.locator('#workflow-path-error').textContent()).trim(), '', 'fixing blurred field clears error');
 }
 
 // Every malformed field is refused by the guest with the same guidance, and nothing is sent.
