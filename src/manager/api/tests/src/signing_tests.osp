@@ -75,7 +75,8 @@ module SigningTests {
     else if routine == purposeRoutine { Success { value: "release" } }
     else if routine == "publisher_credential_key" { Success { value: spki() } }
     else if listContains([issueRoutine, "enroll_publisher_credential", "authorize_release", "create_workflow_publisher",
-            "revoke_workflow_publisher"], routine) { Success { value: row } }
+            "revoke_workflow_publisher", "clear_repository_quarantine"], routine) { Success { value: row } }
+    else if routine == "package_quarantine_details" { Success { value: "{\"bindingCheckId\":\"${intent}\",\"quarantineUntil\":\"2026-12-06T12:00:00Z\"}" } }
     else if routine == "list_workflow_publishers" { Success { value: "[{\"id\":\"${row}\"}]" } }
     else { Error { message: "fixture.unexpected-routine" } }
 
@@ -269,6 +270,29 @@ module SigningTests {
                 WorkflowRoutes::ownsAdmin(grants), WorkflowRoutes::ownsAdmin(grantChallenges), WorkflowRoutes::ownsAdmin(revoke),
                 !WorkflowRoutes::ownsAdmin(WorkflowRoutes::packagesPrefix + "not-a-uuid" + WorkflowRoutes::grantsSuffix),
                 !WorkflowRoutes::ownsAdmin(grants + "/" + row), !WorkflowRoutes::ownsAdmin(WorkflowRoutes::packagesPrefix + packageId)
+        ])
+        quarantineClear()
+    }
+
+    fn quarantineClear() = {
+        let s = standard()
+        let clearPath = WorkflowRoutes::packagesPrefix + packageId + WorkflowRoutes::quarantineClearSuffix
+        let clearChallenges = WorkflowRoutes::packagesPrefix + packageId + WorkflowRoutes::quarantineClearChallengesSuffix
+        let signed = "{\"action\":\"clear-quarantine\",\"bindingCheckId\":\"${intent}\",\"nonce\":\"${nonce}\",\"packageId\":\"${packageId}\",\"quarantineUntil\":\"2026-12-06T12:00:00Z\",\"reason\":\"verified rebind\"}"
+        let chal = WebAuthn::intentChallenge(signed) ?: ""
+        let clearReq = "{\"credential\":${credential(get, chal, assertionSig)},\"reason\":\"verified rebind\"}"
+        let badCode = "!" + WorkflowRoutes::badRequest
+        let denied = "!" + WorkflowRoutes::grantDenied
+        checkAll("quarantine clear: passkey-signed challenge and audited clear (#109, #124)", [
+                WorkflowRoutes::ownsAdmin(clearPath), WorkflowRoutes::ownsAdmin(clearChallenges),
+                contains(admin(s, "POST", clearChallenges, "{\"reason\":\"verified rebind\"}"), "\"quarantineClear\":${signed}"),
+                contains(admin(s, "POST", clearChallenges, "{\"reason\":\"verified rebind\"}"), "\"challenge\":\"${chal}\""),
+                admin(s, "POST", clearChallenges, "{\"reason\":\"   \"}") == badCode,
+                admin(answering("package_quarantine_details", ""), "POST", clearChallenges, "{\"reason\":\"ok\"}") == denied,
+                admin(s, "POST", clearPath, clearReq) == "{\"id\":\"${row}\"}",
+                admin(answering("clear_repository_quarantine", noRow), "POST", clearPath, clearReq) == denied,
+                admin(signer(session, false), "POST", clearPath, clearReq) == "!" + refused,
+                admin(s, "POST", clearPath, "{\"credential\":{},\"reason\":\"\"}") == badCode
         ])
     }
 

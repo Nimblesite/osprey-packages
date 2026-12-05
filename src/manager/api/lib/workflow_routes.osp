@@ -18,6 +18,8 @@ module WorkflowRoutes {
     export let packagesPrefix = "/v1/packages/"
     export let grantsSuffix = "/workflow-publishers"
     export let challengesSuffix = "/workflow-publishers/challenges"
+    export let quarantineClearSuffix = "/quarantine-clear"
+    export let quarantineClearChallengesSuffix = "/quarantine-clear/challenges"
     export let ciPackagesPrefix = "/v1/ci/packages/"
     export let ciIntentsPrefix = "/v1/ci/intents/"
     export let badRequest = "ci.request"
@@ -58,9 +60,10 @@ module WorkflowRoutes {
 
     fn tail(path) = drop(path, byteLength(packagesPrefix) + byteLength(pkgId(path)))
 
-    /// True for package-admin workflow grant routes (cookie + CSRF protected).
+    /// True for package-admin workflow grant and quarantine-clear routes (cookie + CSRF protected).
     export fn ownsAdmin(path) = startsWith(path, packagesPrefix) && Bytes::canonicalUuid(pkgId(path))
     && (tail(path) == grantsSuffix || tail(path) == challengesSuffix
+        || tail(path) == quarantineClearSuffix || tail(path) == quarantineClearChallengesSuffix
         || (startsWith(tail(path), grantsSuffix + "/") && endsWith(tail(path), "/revoke")))
 
     /// True for GitHub Actions CI routes (Bearer OIDC or Sigstore bundle, no browser cookie).
@@ -105,6 +108,15 @@ module WorkflowRoutes {
     fn listGrants(s: PublisherSigning::Signer, pkg) = andThen(s.call("list_workflow_publishers", ["uuid"], [pkg]), fn(rows) =>
         andThen(JsonRead::parsed(rows, badRequest), fn(arr) => Canonical::serialize(Json::obj([Json::member("workflows", arr)]))))
 
+    fn issuePayloadChallenge(s: PublisherSigning::Signer, purpose, shown, payload) = {
+        use nonced <- andThen(PublisherSigning::withNonce(payload, s.nonce()))
+        use challenge <- andThen(WebAuthn::intentChallenge(nonced))
+        PublisherSigning::issueSignedChallenge(s, purpose, challenge, nonced, shown)
+    }
+
+    fn verifyDocCredential(s, doc) = andThen(Canonical::serialize(JsonRead::field(doc, "credential")),
+        fn(credJson) => PublisherSigning::verifyGrantCredential(s, credJson))
+
     /// The signed grant names the bound repository as GitHub spells it now, never as typed [PACKAGE-HOSTED-PUBLISH-CI-GRANT].
     fn grantChallenge(s, pkg, body) = {
         use doc <- andThen(requestDoc(body))
@@ -112,17 +124,14 @@ module WorkflowRoutes {
         use fullName <- andThen(if Forge::repositoryOk(repository) { perform HostedRepositories::Gateway.name(repository) } else { Error { message: badRequest } })
         use g <- andThen(grantOf(doc, fullName))
         use payload <- andThen(grantPayload(pkg, g))
-        use nonced <- andThen(PublisherSigning::withNonce(payload, s.nonce()))
-        use challenge <- andThen(WebAuthn::intentChallenge(nonced))
-        PublisherSigning::issueGrantChallenge(s, challenge, nonced)
+        issuePayloadChallenge(s, "workflow-grant", "grant", payload)
     }
 
     fn createGrant(s, pkg, body) = {
         use doc <- andThen(requestDoc(body))
         let signed = JsonRead::field(doc, "grant")
         use g <- andThen(grantOf(signed, JsonRead::textOf(signed, fullNameKey)))
-        use credJson <- andThen(Canonical::serialize(JsonRead::field(doc, "credential")))
-        use a <- andThen(PublisherSigning::verifyGrantCredential(s, credJson))
+        use a <- andThen(verifyDocCredential(s, doc))
         andThen(s.call("create_workflow_publisher", ["uuid", "bigint", "", "", "", "", "integer", "", "", "", "", ""], [
                     pkg, g.repositoryId, g.fullName, g.workflowPath, g.refPattern, g.environment, toString(g.days),
                     a.challenge, a.credentialId, a.authData, a.clientData, a.sig
@@ -140,16 +149,52 @@ module WorkflowRoutes {
     if !Bytes::canonicalUuid(grantId) { Error { message: badRequest } }
     else { andThen(s.call("revoke_workflow_publisher", ["uuid", "uuid"], [pkg, grantId]), idReply) }
 
-    /// Route package-admin workflow grant operations.
+    fn clearReason(doc) = {
+        let reason = trim(JsonRead::textOf(doc, "reason"))
+        if Bytes::sized(reason, 1, 500) { Success { value: reason } } else { Error { message: badRequest } }
+    }
+
+    fn quarantineClearChallenge(s: PublisherSigning::Signer, pkg, body) = {
+        use doc <- andThen(requestDoc(body))
+        use reason <- andThen(clearReason(doc))
+        use raw <- andThen(s.call("package_quarantine_details", ["uuid"], [pkg]))
+        use details <- andThen(if raw == "" { Error { message: grantDenied } } else { JsonRead::parsed(raw, grantDenied) })
+        use payload <- andThen(Canonical::serialize(Json::obj([
+                        Json::strMember("action", "clear-quarantine"),
+                        Json::strMember("bindingCheckId", JsonRead::textOf(details, "bindingCheckId")),
+                        Json::strMember("packageId", pkg),
+                        Json::strMember("quarantineUntil", JsonRead::textOf(details, "quarantineUntil")),
+                        Json::strMember("reason", reason)
+        ])))
+        issuePayloadChallenge(s, "quarantine-clear", "quarantineClear", payload)
+    }
+
+    fn clearQuarantine(s: PublisherSigning::Signer, pkg, body) = {
+        use doc <- andThen(requestDoc(body))
+        use reason <- andThen(clearReason(doc))
+        use a <- andThen(verifyDocCredential(s, doc))
+        andThen(s.call("clear_repository_quarantine", ["uuid", "", "", "", "", "", ""], [
+                    pkg, reason, a.challenge, a.credentialId, a.authData, a.clientData, a.sig
+            ]), idReply)
+    }
+
+    fn postAdmin(s: PublisherSigning::Signer, pkg, rest, body) = match rest {
+        "/workflow-publishers/challenges" => grantChallenge(s, pkg, body)
+        "/workflow-publishers" => createGrant(s, pkg, body)
+        "/quarantine-clear/challenges" => quarantineClearChallenge(s, pkg, body)
+        "/quarantine-clear" => clearQuarantine(s, pkg, body)
+        _ => if startsWith(rest, grantsSuffix + "/") && endsWith(rest, "/revoke") {
+            revokeGrant(s, pkg, between(rest, grantsSuffix + "/", byteLength("/revoke")))
+        } else { Error { message: badRequest } }
+    }
+
+    /// Route package-admin workflow grant and quarantine-clear operations.
     export fn routeAdmin(s: PublisherSigning::Signer, method, path, body) = {
         let pkg = pkgId(path)
         let rest = tail(path)
         if method == "GET" && rest == grantsSuffix { listGrants(s, pkg) }
-        else if method == "POST" && rest == challengesSuffix { grantChallenge(s, pkg, body) }
-        else if method == "POST" && rest == grantsSuffix { createGrant(s, pkg, body) }
-        else if method == "POST" && startsWith(rest, grantsSuffix + "/") && endsWith(rest, "/revoke") {
-            revokeGrant(s, pkg, between(rest, grantsSuffix + "/", byteLength("/revoke")))
-        } else { Error { message: badRequest } }
+        else if method == "POST" { postAdmin(s, pkg, rest, body) }
+        else { Error { message: badRequest } }
     }
 
     fn bearerToken(headers) = match HostedHeaders::find(headers, "authorization") {
