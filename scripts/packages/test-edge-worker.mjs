@@ -112,6 +112,24 @@ assert.deepEqual(await probe.json(), { authenticated: false });
 assert.equal(originHits, before + 1);
 assert.equal(store.size, 2, 'a signed-out session probe must never enter cache');
 
+// 7. Content-origin per-digest API documentation caches immutably when anonymous and never shares with Cookie (#104).
+const docsUrl = `https://packages-content.ospreylang.dev/v1/releases/sha256:${'a'.repeat(64)}/docs/api/index.html`;
+const docsCsp = "default-src 'none'; style-src 'self'; script-src 'self'";
+nextOriginResponse = () => new Response('<html><body>docs</body></html>', {
+  status: 200,
+  headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'public, max-age=31536000, immutable', 'Content-Security-Policy': docsCsp },
+});
+const docsMiss = await worker.fetch(req(docsUrl, { 'X-Edge-Host': 'evil.example' }), env, ctx);
+assert.equal(docsMiss.status, 200);
+assert.equal(lastOriginHeaders.get('X-Edge-Host'), 'packages-content.ospreylang.dev');
+assert.equal(docsMiss.headers.get('content-security-policy'), docsCsp);
+const docsHitsBeforeCache = originHits;
+const docsHit = await worker.fetch(req(docsUrl), env, ctx);
+assert.equal(docsHit.status, 200);
+assert.equal(originHits, docsHitsBeforeCache, 'cached content-origin docs must not hit origin');
+await worker.fetch(req(docsUrl, { Cookie: '__Host-registry=abc' }), env, ctx);
+assert.equal(originHits, docsHitsBeforeCache + 1, 'credentialed request to content-origin docs must bypass cache');
+
 // Public detail navigations use the catalog status and the existing Pages shell.
 const websiteRequests = [];
 let pagesReply = () => new Response('package shell', { headers: { 'Content-Type': 'text/html' } });
