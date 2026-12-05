@@ -374,6 +374,7 @@ module WorkflowTests {
         ciGrantPermutations()
         ciAuthorization()
         ciStatuses()
+        jwksCachePermutations()
     }
 
     fn jwksRotationCheck(goodKeys, emptyKeys) = MemoTests::counter(fn(fetches) => match JwksMemo::create() {
@@ -385,8 +386,7 @@ module WorkflowTests {
                             MemoTests::bump(fetches)
                             Success { value: if MemoTests::seen(fetches) == 1 { emptyKeys } else { goodKeys } }
                         }
-                        let clock = fn() => Success { value: if fresh { 1030 } else { 1000 } }
-                        if fresh { JwksMemo::refresh(rotCell, origin, pullRot, clock) } else { JwksMemo::read(rotCell, origin, pullRot, clock) }
+                        JwksMemo::access(rotCell, origin, pullRot, fn() => Success { value: if fresh { 1030 } else { 1000 } }, fresh)
                     }
                 }
                 let ok = match h(fn() => WorkflowOidc::verify(jwksOk, audience, loggedAt, token("good"))) {
@@ -397,21 +397,13 @@ module WorkflowTests {
             }
     })
 
-    fn jwksReadStep(cell, count, origin, answer, now) = {
+    fn jwksStep(cell, count, origin, body, now, force) = {
         let pull = fn() => {
             MemoTests::bump(count)
-            answer
+            Success { value: body }
         }
         let clock = if now < 0 { fn() => Error { message: "host.clock-unavailable" } } else { fn() => Success { value: now } }
-        Fixture::answer(JwksMemo::read(cell, origin, pull, clock))
-    }
-
-    fn jwksRefreshStep(cell, count, origin, answer, now) = {
-        let pull = fn() => {
-            MemoTests::bump(count)
-            answer
-        }
-        Fixture::answer(JwksMemo::refresh(cell, origin, pull, fn() => Success { value: now }))
+        Fixture::answer(JwksMemo::access(cell, origin, pull, clock, force)) + "|" + toString(MemoTests::seen(count))
     }
 
     /// [PACKAGE-HOSTED-PUBLISH-CI-IDENTITY]: JWKS memo caches valid responses, expires on TTL, refreshes rotated keys after cooldown, and never caches errors.
@@ -420,19 +412,16 @@ module WorkflowTests {
         Success { value: cell } => MemoTests::counter(fn(count) => {
                 let good = readFile(dir + "oidc-jwks.json") ?: ""
                 let empty = "{\"keys\":[]}"
-                let rd = fn(origin, body, now) => jwksReadStep(cell, count, origin, Success { value: body }, now)
-                let rf = fn(body, now) => jwksRefreshStep(cell, count, jwksOk, Success { value: body }, now)
-                let ok1 = rd(jwksOk, good, 1000) == good && MemoTests::seen(count) == 1
-                let ok2 = rd(jwksOk, empty, 1100) == good && MemoTests::seen(count) == 1
-                let cooled = rf(empty, 1010) == refusedWith(WorkflowOidc::keyFailed) && MemoTests::seen(count) == 1
-                let rotated = rf(empty, 1030) == empty && MemoTests::seen(count) == 2
-                let expired = rd(jwksOk, good, 1330) == good && MemoTests::seen(count) == 3
-                let backwards = rd(jwksOk, good, 1200) == good && MemoTests::seen(count) == 4
-                let badJson = rd("https://other.example.test", "not-json", 1200) == refusedWith(WorkflowOidc::keyFailed)
-                let tooBig = rd("https://other.example.test", "{\"k\":\"" + (repeat("a", 65536) ?: "") + "\"}", 1200) == refusedWith(WorkflowOidc::keyFailed)
-                let blind = rd(jwksOk, good, -1) == good && MemoTests::seen(count) == 7
+                let err = refusedWith(WorkflowOidc::keyFailed)
+                let other = "https://other.example.test"
                 let _r = jwksRotationCheck(good, empty)
-                checkAll("jwks: cached within TTL, refreshed on rotation/expiry, errors never cached", [ok1, ok2, cooled, rotated, expired, backwards, badJson, tooBig, blind])
+                let step = fn(o, b, t, f) => jwksStep(cell, count, o, b, t, f)
+                let actual = join([step(jwksOk, good, 1000, false), step(jwksOk, empty, 1100, false), step(jwksOk, empty, 1010, true),
+                        step(jwksOk, empty, 1030, true), step(jwksOk, good, 1330, false), step(jwksOk, good, 1200, false),
+                        step(other, "not-json", 1200, false), step(other, "{\"k\":\"" + (repeat("a", 65536) ?: "") + "\"}", 1200, false),
+                        step(jwksOk, good, -1, false)], ";")
+                let expected = join([good + "|1", good + "|1", err + "|1", empty + "|2", good + "|3", good + "|4", err + "|5", err + "|6", good + "|7"], ";")
+                check("jwks: cached within TTL, refreshed on rotation/expiry, errors never cached", expected, actual)
         })
     }
 
@@ -445,6 +434,5 @@ module WorkflowTests {
         test("workflow: chain, validity and signature", signaturePermutations)
         test("workflow: Rekor SET and complete Sigstore bundle", bundlePermutations)
         test("workflow: CI intents and authorization over every token, grant, bundle and status", ciRoutes)
-        test("workflow: JWKS cache hit, expiry, rotation refresh and cooldown", jwksCachePermutations)
     }
 }

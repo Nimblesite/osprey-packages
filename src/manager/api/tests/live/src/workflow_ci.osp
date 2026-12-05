@@ -1,0 +1,194 @@
+namespace registry_live_tests;
+import registry::Bytes
+import registry::JsonRead
+import registry_api::HostedHeaders
+import registry_api::HostedRepositories
+import registry_api::JwksMemo
+import registry_api::WorkflowOidc
+import registry_api::WorkflowRoutes
+import registry_api::WorkflowSignature
+import registry_host::Host
+
+/// End-to-end GitHub Actions workflow publishing on real PostgreSQL [PACKAGE-HOSTED-PUBLISH-CI]
+/// [PACKAGE-HOSTED-PUBLISH-CI-GRANT] [PACKAGE-HOSTED-PUBLISH-CI-IDENTITY] [PACKAGE-HOSTED-PUBLISH-CI-SIGNATURE]:
+/// passkey-signed workflow grants, JWKS-cached RS256 OIDC verification, every identity refusal
+/// including PostgreSQL JTI replay and revoked grants, automatic version reservation, dynamic
+/// Fulcio/Rekor Sigstore bundle authorization, and collector handoff. Leaves no rows behind.
+module WorkflowCi {
+    let dir = "target/sigstore-fixture/"
+    let audience = "https://packages.example.test"
+    let jwksOrigin = "https://jwks.example.test"
+    let commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let loggedAt = 1796083260
+    let intentsPath = "/v1/ci/packages/@acme/net/intents"
+    let autoBody = "{\"breaking\":false}"
+
+    fn ensureFixture() = if (readFile(dir + "oidc-revoked.jwt") ?: "") != "" { true }
+    else { perform Host::Process.run("scripts/packages/sigstore-fixture.sh target/sigstore-fixture >/dev/null 2>&1").status == 0 }
+
+    fn workflowCall(routine, casts, values) = {
+        let script = "BEGIN; SET LOCAL registry.session_digest = ''; SET LOCAL registry.session_issuer = ''; SET LOCAL registry.session_subject = ''; SET LOCAL registry.session_provider = ''; SELECT " + Passkeys::callSql(routine, casts, values) + "; COMMIT;"
+        let res = CatalogWriter::piped("registry_session_runtime", script)
+        if res.status == 0 { Success { value: trim(res.stdout) } } else { Error { message: "db.refused" } }
+    }
+
+    fn ops(reachable) = WorkflowRoutes::ciOperations(audience, jwksOrigin,
+        WorkflowSignature::Trust { root: dir + "root.pem", intermediate: dir + "intermediate.pem", rekorKey: dir + "rekor.pub.pem", rekorLogId: trim(readFile(dir + "rekor.logid") ?: "") },
+        fn() => Success { value: loggedAt },
+        fn(routine, casts, values) => workflowCall(routine, casts, values),
+        fn(_repo, _branch, sha) => Success { value: reachable && sha == commit },
+        fn(exp) => (Host::utcSeconds() ?: loggedAt) + (exp - loggedAt))
+
+    fn pullJwks(cell, count, origin, fresh) = {
+        let pull = fn() => {
+            let n = recv(count)
+            send(count, n + 1)
+            Success { value: readFile(dir + "oidc-jwks.json") ?: "" }
+        }
+        JwksMemo::access(cell, origin, pull, fn() => Success { value: loggedAt }, fresh)
+    }
+
+    fn jwksHandler(cell, count) = handler WorkflowOidc::Jwks {
+        fetch origin path fresh => if path != WorkflowOidc::jwksPath { Error { message: "fixture.path" } }
+        else { pullJwks(cell, count, origin, fresh) }
+    }
+
+    fn ciPost(cell, count, reachable, name, path, body) = {
+        let jwt = if name == "" { "" } else { readFile(dir + "oidc-${name}.jwt") ?: "" }
+        let headers = if jwt == "" { [] } else { [HostedHeaders::Header { name: "Authorization", value: "Bearer " + jwt }] }
+        match jwksHandler(cell, count)(fn() => WorkflowRoutes::routeCi(ops(reachable), headers, path, body)) {
+            Success { value } => value
+            Error { message } => "!" + message
+        }
+    }
+
+    fn grantBody(repoId, env) = "{\"repositoryId\":\"${repoId}\",\"repositoryFullName\":\"acme/net\",\"workflowPath\":\".github/workflows/release.yml\",\"refPattern\":\"refs/heads/main\",\"environment\":\"${env}\",\"expiresDays\":30}"
+
+    fn admin(who, method, path, body) = match WorkflowRoutes::routeAdmin(Passkeys::signer(who, Passkeys::origin), method, path, body) {
+        Success { value } => value
+        Error { message } => "!" + message
+    }
+
+    fn submitGrant(who, pkg, spec, challenge) = {
+        let cred = Passkeys::assertChallenge(challenge)
+        admin(who, "POST", WorkflowRoutes::packagesPrefix + pkg + WorkflowRoutes::grantsSuffix, "{\"grant\":${spec},\"credential\":${cred}}")
+    }
+
+    fn createGrant(who, pkg, repoId, env) = {
+        let spec = grantBody(repoId, env)
+        let ch = admin(who, "POST", WorkflowRoutes::packagesPrefix + pkg + WorkflowRoutes::challengesSuffix, spec)
+        let challenge = Ownership::textAt(ch, "publicKey/challenge")
+        if challenge == "" { ch } else { submitGrant(who, pkg, spec, challenge) }
+    }
+
+    fn bindPackage(ada, pkg) = {
+        let req = Ownership::asSession(ada, "registry.request_binding_check('${pkg}',4242,'main','packages/net')")
+        req == "new" && Publication::attestBinding(ada.github)
+        && Ownership::asSession(ada, "registry.bind_repository('${pkg}',4242,'main','packages/net')") == pkg
+    }
+
+    fn signBundle(leafName, paeB64) = {
+        let res = perform Host::Process.run("scripts/packages/sigstore-fixture.sh --sign target/sigstore-fixture " + Host::shellWord(leafName) + " " + Host::shellWord(paeB64))
+        if res.status == 0 { res.stdout } else { "" }
+    }
+
+    fn verifyIdentityRefusals(cell, count) = {
+        let post = fn(name) => autoIntent(cell, count, true, name)
+        let cases = [
+            ["audience", "!" + WorkflowOidc::invalid], ["issuer", "!" + WorkflowOidc::invalid],
+            ["hs256", "!" + WorkflowOidc::invalid], ["expired", "!" + WorkflowOidc::expired],
+            ["stranger", "!" + WorkflowOidc::grantRefused], ["workflow", "!" + WorkflowOidc::grantRefused],
+            ["dev", "!" + WorkflowOidc::grantRefused], ["good", "!" + WorkflowOidc::grantRefused],
+            ["trigger", "!" + WorkflowOidc::triggerRefused], ["fork", "!" + WorkflowOidc::forkRefused],
+            ["pull", "!" + WorkflowOidc::forkRefused]
+        ]
+        isEmpty(filterList(cases, fn(c) => post(listGet(c, 0) ?: "") != (listGet(c, 1) ?: "")))
+    }
+
+    fn verifyAuthorization(cell, count, grantId, intentId, paeB64) = {
+        let authPath = "/v1/ci/intents/${intentId}/authorize"
+        let postAuth = fn(leafName) => ciPost(cell, count, true, "", authPath, "{\"grantId\":\"${grantId}\",\"bundle\":${signBundle(leafName, paeB64)}}")
+        let wrongRun = postAuth("wrong-run") == "!ci.run"
+        let wrongEnv = postAuth("wrong-environment") == "!ci.environment"
+        let ok = postAuth("good") == "{\"id\":\"${intentId}\",\"status\":\"authorized\"}"
+        let pending = Ownership::collector("registry.pending_release_intent()")
+        let handedOff = Ownership::textAt(pending, "id") == intentId
+        && Ownership::textAt(pending, "environment") == "prod"
+        && Ownership::textAt(pending, "workflowInvocation") == "https://github.com/acme/net/actions/runs/7654/attempts/3"
+        wrongRun && wrongEnv && ok && handedOff
+    }
+
+    fn cleanup() = join([
+            "DELETE FROM registry.workflow_oidc_jtis;",
+            "DELETE FROM registry.release_intents;",
+            "DELETE FROM registry.workflow_publishers;",
+            "DELETE FROM registry.repository_binding_events;",
+            "DELETE FROM registry.package_repositories;",
+            "DELETE FROM registry.repository_binding_checks;",
+            Passkeys::cleanup,
+            "DELETE FROM registry.package_permissions;",
+            "DELETE FROM registry.packages;",
+            "DELETE FROM registry.memberships;",
+            "DELETE FROM registry.organizations;",
+            "DELETE FROM registry.browser_sessions;",
+            "DELETE FROM registry.auth_bindings WHERE provider_subject IN ('7401','7402');",
+            "DELETE FROM registry.principals p WHERE NOT EXISTS (SELECT FROM registry.auth_bindings b WHERE b.principal_id=p.id);"
+        ], " ")
+
+    fn revokeGrant(ada, pkg, grantId) = Ownership::textAt(admin(ada, "POST",
+            WorkflowRoutes::packagesPrefix + pkg + WorkflowRoutes::grantsSuffix + "/${grantId}/revoke", ""), "id") == grantId
+
+    fn autoIntent(cell, count, reachable, name) = ciPost(cell, count, reachable, name, intentsPath, autoBody)
+
+    fn numAt(json, path) = JsonRead::number(Ownership::at(json, path))
+
+    fn refusedGrant(who, pkg, repo) = startsWith(createGrant(who, pkg, repo, "prod"), "!")
+
+    fn verifyRevokeAndBump(cell, count, ada, pkg, grantProd) = {
+        let grantOpen = Ownership::textAt(createGrant(ada, pkg, "4242", ""), "id")
+        let created2 = autoIntent(cell, count, true, "listed")
+        let version2 = Bytes::canonicalUuid(Ownership::textAt(created2, "intent")) && numAt(created2, "payload/ordinal") == 2
+        revokeGrant(ada, pkg, grantProd) && Bytes::canonicalUuid(grantOpen)
+        && autoIntent(cell, count, false, "same-job") == "!" + HostedRepositories::outsideBranch
+        && version2 && revokeGrant(ada, pkg, grantOpen)
+        && autoIntent(cell, count, true, "revoked") == "!" + WorkflowOidc::grantRefused
+    }
+
+    fn runScenario(cell, count, ada, eve) = {
+        let org = Ownership::asSession(ada, "registry.create_organization('acme', 'Acme Corp')")
+        let pkg = Ownership::asSession(ada, "registry.create_package('${org}', 'net')")
+        let bound = bindPackage(ada, pkg)
+        let enrolled = Passkeys::enrolFresh(ada)
+        let grantProd = Ownership::textAt(createGrant(ada, pkg, "4242", "prod"), "id")
+        let adminOk = Bytes::canonicalUuid(grantProd) && refusedGrant(ada, pkg, "9999") && refusedGrant(eve, pkg, "4242")
+        && contains(admin(ada, "GET", WorkflowRoutes::packagesPrefix + pkg + WorkflowRoutes::grantsSuffix, ""), grantProd)
+        let refusals = verifyIdentityRefusals(cell, count)
+        let created = autoIntent(cell, count, true, "prod")
+        let intentId = Ownership::textAt(created, "intent")
+        let version1 = Ownership::textAt(created, "payload/package") == "@acme/net" && Ownership::textAt(created, "payload/commit") == commit
+        && numAt(created, "payload/epoch") == 1 && numAt(created, "payload/ordinal") == 1
+        let replayed = autoIntent(cell, count, true, "prod") == "!" + WorkflowRoutes::jtiReplayed
+        let authorized = verifyAuthorization(cell, count, grantProd, intentId, Ownership::textAt(created, "paeBase64"))
+        let followUp = verifyRevokeAndBump(cell, count, ada, pkg, grantProd)
+        let cachedJwks = {
+            let n = recv(count)
+            send(count, n)
+            n == 1
+        }
+        checkAll("GitHub Actions workflow release E2E on real PostgreSQL [PACKAGE-HOSTED-PUBLISH-CI-IDENTITY]", [
+                bound, enrolled, Bytes::canonicalUuid(grantProd), adminOk, refusals,
+                Bytes::canonicalUuid(intentId), version1, replayed, authorized, followUp, cachedJwks
+        ])
+    }
+
+    fn executeWith(cell, count) = {
+        send(count, 0)
+        if ensureFixture() { runScenario(cell, count, Ownership::person("a", "6a1f0e8e-1c1d-4f3a-9b5e-1e2d3c4b7401", "7401"), Ownership::person("b", "6a1f0e8e-1c1d-4f3a-9b5e-1e2d3c4b7402", "7402")) } else { check("workflow CI fixture", "ok", "failed") }
+        Success { value: 0 }
+    }
+
+    export fn run() = {
+        let ran = andThen(JwksMemo::create(), fn(cell) => andThen(Channel(1), fn(count) => executeWith(cell, count)))
+        checkAll("workflow CI scenario cleanup", [(ran ?: -1) == 0, Ownership::owner(cleanup()).status == 0])
+    }
+}

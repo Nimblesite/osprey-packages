@@ -13,59 +13,41 @@ module JwksMemo {
 
     fn empty() = Entry { origin: "", body: "", fetchedAt: 0 }
 
-    export fn create() = match Channel(1) {
-        Success { value } => {
-            send(value, empty())
-            Success { value: value }
-        }
-        Error { message } => Error { message: message }
-    }
+    export fn create() = andThen(Channel(1), fn(cell) => {
+            send(cell, empty())
+            Success { value: cell }
+    })
 
     fn valid(body) = body != "" && byteLength(body) <= maxBytes && match Json::parse(body) {
         Success => true
         Error => false
     }
 
-    fn fresh(entry: Entry, origin, now) = entry.body != "" && entry.origin == origin
-    && now >= entry.fetchedAt && now - entry.fetchedAt < refreshSeconds
+    fn within(entry: Entry, origin, now, window) = entry.body != "" && entry.origin == origin
+    && now >= entry.fetchedAt && now - entry.fetchedAt < window
 
-    fn cooling(entry: Entry, origin, now) = entry.body != "" && entry.origin == origin
-    && now >= entry.fetchedAt && now - entry.fetchedAt < minRefreshSeconds
-
-    fn pull(origin, fetch, now) = match fetch() {
-        Error => Error { message: WorkflowOidc::keyFailed }
-        Success { value } => if valid(value) { Success { value: Entry { origin: origin, body: value, fetchedAt: now } } }
-        else { Error { message: WorkflowOidc::keyFailed } }
+    fn reply(cell, next: Entry, out) = {
+        send(cell, next)
+        out
     }
 
-    fn settle(cell, fallback: Entry, result) = match result {
-        Success { value } => {
-            send(cell, value)
-            Success { value: value.body }
-        }
-        Error { message } => {
-            send(cell, fallback)
-            Error { message: message }
-        }
+    fn store(cell, fallback, origin, fetch, now) = match fetch() {
+        Success { value } => if valid(value) { reply(cell, Entry { origin: origin, body: value, fetchedAt: now }, Success { value: value }) }
+        else { reply(cell, fallback, Error { message: WorkflowOidc::keyFailed }) }
+        Error => reply(cell, fallback, Error { message: WorkflowOidc::keyFailed })
     }
 
-    /// The cached JWKS body for `origin`, fetching once per `refreshSeconds`.
-    export fn read(cell, origin, fetch, clock) = match clock() {
-        Error => andThen(pull(origin, fetch, 0), fn(entry) => Success { value: entry.body })
+    fn direct(fetch) = andThen(fetch(), fn(value) =>
+        if valid(value) { Success { value: value } } else { Error { message: WorkflowOidc::keyFailed } })
+
+    /// Read (`force = false`) or force-refresh (`force = true`) cached JWKS for `origin`.
+    export fn access(cell, origin, fetch, clock, force) = match clock() {
+        Error => direct(fetch)
         Success { value: now } => {
             let held = recv(cell)
-            if fresh(held, origin, now) { settle(cell, held, Success { value: held }) }
-            else { settle(cell, empty(), pull(origin, fetch, now)) }
-        }
-    }
-
-    /// Force-refresh `origin` after a missing `kid`, respecting `minRefreshSeconds` cooldown.
-    export fn refresh(cell, origin, fetch, clock) = match clock() {
-        Error => andThen(pull(origin, fetch, 0), fn(entry) => Success { value: entry.body })
-        Success { value: now } => {
-            let held = recv(cell)
-            if cooling(held, origin, now) { settle(cell, held, Error { message: WorkflowOidc::keyFailed }) }
-            else { settle(cell, held, pull(origin, fetch, now)) }
+            if force && within(held, origin, now, minRefreshSeconds) { reply(cell, held, Error { message: WorkflowOidc::keyFailed }) }
+            else if !force && within(held, origin, now, refreshSeconds) { reply(cell, held, Success { value: held.body }) }
+            else { store(cell, if force { held } else { empty() }, origin, fetch, now) }
         }
     }
 }

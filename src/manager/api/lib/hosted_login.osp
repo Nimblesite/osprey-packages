@@ -284,28 +284,17 @@ module HostedLogin {
                 if reply.status == 200 { Success { value: reply.body } } else { Error { message: WorkflowOidc::keyFailed } })
             match memo {
                 Error => pull()
-                Success { value } => if fresh { JwksMemo::refresh(value, origin, pull, now) } else { JwksMemo::read(value, origin, pull, now) }
+                Success { value } => JwksMemo::access(value, origin, pull, now, fresh)
             }
         }
     }
 
-    fn ciOps(config: Settings) = WorkflowRoutes::CiOperations {
-        audience: ciAudience(config.oauth),
-        jwksOrigin: WorkflowOidc::issuer,
-        trust: WorkflowSignature::productionTrust("/etc/osprey-registry/trust/sigstore"),
-        now: now,
-        claimJti: fn(digest, exp) => andThen(BrowserSessions::workflowRoutine("claim_workflow_oidc_jti", ["", "bigint"], [digest, toString(exp)]),
-            fn(r) => Success { value: r == "t" || r == "true" }),
-        matchGrants: fn(repoId, scopeName, name) => BrowserSessions::workflowRoutine("match_workflow_grants", ["bigint", "", ""], [repoId, scopeName, name]),
-        commitReachable: fn(repoId, branch, sha) => match perform HostedRepositories::Gateway.resolve(repoId, branch, "commit", sha) {
+    fn ciOps(config: Settings) = WorkflowRoutes::ciOperations(ciAudience(config.oauth), WorkflowOidc::issuer,
+        WorkflowSignature::productionTrust("/etc/osprey-registry/trust/sigstore"), now, BrowserSessions::workflowRoutine,
+        fn(repoId, branch, sha) => match perform HostedRepositories::Gateway.resolve(repoId, branch, "commit", sha) {
             Success => Success { value: true }
             Error { message } => if message == HostedRepositories::outsideBranch { Success { value: false } } else { Error { message: message } }
-        },
-        requestIntent: fn(grantId, sha, epoch, ordinal, invocation) => BrowserSessions::workflowRoutine("request_workflow_release",
-            ["uuid", "", "bigint", "bigint", ""], [grantId, sha, toString(epoch), toString(ordinal), invocation]),
-        intentDetails: fn(intentId, grantId) => BrowserSessions::workflowRoutine("workflow_intent_details", ["uuid", "uuid"], [intentId, grantId]),
-        authorizeIntent: fn(intentId, grantId, bundle) => BrowserSessions::workflowRoutine("authorize_workflow_release", ["uuid", "uuid", ""], [intentId, grantId, bundle])
-    }
+        }, fn(exp) => exp)
 
     fn workflowCiCall(config, memo, headers, path, body) =
     ProviderNative::transport()(fn() => consoleForge(config)(fn() => jwksFetcher(memo)(fn() =>
