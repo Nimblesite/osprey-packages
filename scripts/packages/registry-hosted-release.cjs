@@ -422,6 +422,7 @@ async function changeRole(page, state, row, login, membership, role) {
   await row.getByLabel(`Role for ${login}`, {exact:true}).selectOption(role);
   await row.getByRole('button', {name:'Change role'}).click();
   await page.getByText('Member role changed.', {exact:true}).waitFor();
+  assert.equal(await page.locator('form [data-console-error]').filter({hasText:/\S/}).count(), 1, 'only the latest answer stays on screen');
   lastCall(state, 'POST', `/v1/organizations/${org}/memberships/${membership}/role`, `{"role":"${role}"}`);
 }
 

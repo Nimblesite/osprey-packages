@@ -367,6 +367,8 @@ function bindConsole(parts) {
     const form = event.target.closest('form[data-console-action]');
     if (!form) return;
     event.preventDefault();
+    // One answer on screen at a time: a new submission clears every form's earlier status.
+    for (const stale of workspace.querySelectorAll('form [data-console-error]')) stale.textContent = '';
     const sent = form.dataset.consoleEach ? callEach(form) : call(form, form.dataset.consoleAction);
     sent.catch(error => showError(form, error.message));
   });
