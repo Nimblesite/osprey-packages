@@ -207,18 +207,38 @@ module PublishTests {
         ])
     }
 
+    /// The runner's answers: its commit, the GitHub OIDC token (or a failure) and the cosign bundle (or a failure).
+    fn ciCommands(oidcOk, signOk, runnerSha) = fn(cmd) =>
+    if contains(cmd, "GITHUB_SHA") { registry_host::Host::Run { status: 0, stdout: runnerSha, stderr: "" } }
+    else if contains(cmd, "ACTIONS_ID_TOKEN_REQUEST_URL") {
+        if oidcOk { registry_host::Host::Run { status: 0, stdout: "{\"value\":\"gh-oidc-jwt\"}", stderr: "" } }
+        else { registry_host::Host::Run { status: 1, stdout: "", stderr: "no oidc" } }
+    } else if signOk { registry_host::Host::Run { status: 0, stdout: "{\"mediaType\":\"application/vnd.dev.sigstore.bundle.v0.3+json\"}", stderr: "" } }
+    else { registry_host::Host::Run { status: 1, stdout: "", stderr: "cosign failed" } }
+
+    /// A run the registry refuses with `body` and `status` when it asks for an intent.
+    fn ciRefused(status, body) = hostedWith(["--ci", "--registry", apiOrigin, "--project", project], ciCommands(true, true, commitHash),
+        fn(_path) => registry_host::Host::Reply { status: status, etag: "", body: body }, [])
+
+    /// A missing or ended workflow grant says what to do; other refusals stay a bare code.
+    fn ciRefusals() = {
+        let ungranted = ciRefused(403, "{\"code\":\"ci.grant\",\"status\":403}")
+        checkAll("publish --ci explains a missing workflow grant and keeps other codes bare", [
+                ungranted.report.status == 1, (listGet(ungranted.report.lines, 0) ?: "") == "ci.grant",
+                contains(listGet(ungranted.report.lines, 1) ?: "", "Grant this workflow under Release from GitHub Actions in the package's settings"),
+                length(ungranted.posted) == 1,
+                refusedWith(ciRefused(401, "{\"code\":\"ci.oidc-invalid\",\"status\":401}"), "ci.oidc-invalid"),
+                refusedWith(ciRefused(409, "{\"code\":\"source.outside-branch\",\"status\":409}"), "source.outside-branch"),
+                refusedWith(ciRefused(503, "not json"), "publish.reply 503")
+        ])
+    }
+
     /// `publish --ci` requests OIDC JWT, creates intent, signs PAE with cosign and posts Sigstore bundle [PACKAGE-HOSTED-PUBLISH-CI].
     fn ciPublish() = {
         let grantId = "55555555-5555-4555-8555-555555555555"
         let signed = "{\"commit\":\"${commitHash}\",\"epoch\":2,\"intent\":\"${intentId}\",\"ordinal\":8,\"package\":\"@demo/one\"}"
         let pae = Dsse::base64(Dsse::workflowIntentPae(signed))
-        let runCase = fn(args, oidcOk, signOk, framing, runnerSha, acknowledgment) => hostedWith(args, fn(cmd) =>
-            if contains(cmd, "GITHUB_SHA") { registry_host::Host::Run { status: 0, stdout: runnerSha, stderr: "" } }
-            else if contains(cmd, "ACTIONS_ID_TOKEN_REQUEST_URL") {
-                if oidcOk { registry_host::Host::Run { status: 0, stdout: "{\"value\":\"gh-oidc-jwt\"}", stderr: "" } }
-                else { registry_host::Host::Run { status: 1, stdout: "", stderr: "no oidc" } }
-            } else if signOk { registry_host::Host::Run { status: 0, stdout: "{\"mediaType\":\"application/vnd.dev.sigstore.bundle.v0.3+json\"}", stderr: "" } }
-            else { registry_host::Host::Run { status: 1, stdout: "", stderr: "cosign failed" } }, fn(path) =>
+        let runCase = fn(args, oidcOk, signOk, framing, runnerSha, acknowledgment) => hostedWith(args, ciCommands(oidcOk, signOk, runnerSha), fn(path) =>
             if endsWith(path, "/intents") { registry_host::Host::Reply { status: 201, etag: "", body: "{\"grantId\":\"${grantId}\",\"intent\":\"${intentId}\",\"paeBase64\":\"${framing}\",\"payload\":${signed}}" } }
             else { registry_host::Host::Reply { status: 200, etag: "", body: acknowledgment } }, [])
         let ciArgs = ["--ci", "--registry", apiOrigin, "--project", project]
@@ -284,5 +304,6 @@ module PublishTests {
         test("publish: hosted --commit, --tag and --branch", hostedSources)
         test("publish: hosted refusals", hostedRefusals)
         test("publish: --ci OIDC + cosign workflow release", ciPublish)
+        test("publish: --ci refusals", ciRefusals)
     }
 }
