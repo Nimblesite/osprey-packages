@@ -25,6 +25,7 @@
 - `.agents/rules/*.md` (code, database, tests, CI, models): read the one whose `paths` match before editing. `.claude/rules` links there; 🪟 clone with `-c core.symlinks=true`
 
 ## 🤝 Workflow
+- 🏷️ **TMC names = repo + harness + number** (`OspreyPackagesClaude1`, `OspreyPackagesCodex1`, `OspreyPackagesPi1`): anyone reading TMC must see which repo and which harness an agent is. Register under that name; ❌ names without both
 - 🐛 Duplication + dead code = bugs → run [deslop](https://deslop.live/docs/for-ai/). Minimize deps; ❌ build artifacts in git
 - 1 branch, 1 worktree; commit + push regularly; ❌ subagents, linked worktrees, git hooks, commit co-authoring
 - 🤖 Legwork → pi: ONLY `zai/glm-5.4` or `kimi-coding/k3.1-pro`
