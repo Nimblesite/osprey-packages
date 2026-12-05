@@ -31,6 +31,21 @@ async function assertButtonFlow(button, label, pending, waitSettled) {
   assert.equal(await button.isDisabled(), false);
 }
 
+// The frame never moves while a page loads: the header is pinned at the top at one height, and <main> fills the
+// viewport below it whether a spinner or content shows, so the footer never rides up into view and then drops away.
+async function steadyFrame(page, label) {
+  const frame = await page.evaluate(() => {
+    const bar = document.querySelector('.prose-bar').getBoundingClientRect();
+    const main = document.querySelector('main').getBoundingClientRect();
+    const footer = document.querySelector('.prose-footer').getBoundingClientRect();
+    return { barTop: bar.top, barHeight: bar.height, mainTop: main.top + scrollY, mainHeight: main.height, footerTop: footer.top + scrollY, viewport: innerHeight };
+  });
+  assert.equal(frame.barTop, 0, `${label}: header pinned to the top`);
+  assert.equal(Math.round(frame.barHeight), 76, `${label}: header keeps its fixed height`);
+  assert.ok(frame.mainHeight >= frame.viewport - frame.barHeight - 1, `${label}: main fills the viewport below the header (${JSON.stringify(frame)})`);
+  assert.ok(frame.footerTop >= frame.viewport - 1, `${label}: footer stays below the fold (${JSON.stringify(frame)})`);
+}
+
 async function assertCompiledOnce(page, minInstantiates, label) {
   const stats = await page.evaluate(() => window.__wasmStats);
   assert.equal(stats.bytesInstantiates, 0, `${label}: never recompile site.wasm via WebAssembly.instantiate(bytes)`);
@@ -154,6 +169,7 @@ async function checkSpinners({ page, website, api, failures }) {
   const packagesNav = page.goto(website + '/packages/mine/', { waitUntil: 'domcontentloaded' });
   await assertVisibleSpinner(page.locator('#console-root'), '/packages/mine/ account load (#42)');
   await page.locator('#console-root [role="status"]').waitFor({ state: 'visible' });
+  await steadyFrame(page, '/packages/mine/ while the account loads');
   const loadingBox = await page.locator('#console-root').boundingBox();
   assert.ok(loadingBox && loadingBox.height >= 200, `console loading holds vertical space (${loadingBox?.height}px >= 200) (#42)`);
   accountGate.release();
@@ -161,20 +177,27 @@ async function checkSpinners({ page, website, api, failures }) {
   await page.getByRole('heading', { name: '@acme/lib', level: 2 }).waitFor();
   await spinnerCleared(page, '#console-root', '/packages/mine/ spinner clears (#42)');
   await modestConsole(page, '/packages/mine/');
+  await steadyFrame(page, '/packages/mine/ loaded');
 
   accountGate = gate();
   await page.goto(website + '/publishers/mine/');
   await assertVisibleSpinner(page.locator('#console-root'), 'account load');
+  await steadyFrame(page, '/publishers/mine/ while the account loads');
   accountGate.release();
   await assertVisibleSpinner(page.locator('#invitation-list'), 'invitations load');
   invitationsGate.release();
   await page.getByText('No pending invitations.', { exact: true }).waitFor();
   await spinnerCleared(page, '#invitation-list');
+  await steadyFrame(page, '/publishers/mine/ loaded');
   assert.equal(await page.getByRole('button', { name: 'Sign out' }).count(), 1, '/publishers/mine/: single Sign out in nav (#43)');
   await assertCompiledOnce(page, 4, 'console /publishers/mine/');
   await assertButtonFlow(page.locator('.prose-desktop-nav [data-nav-sign-out]'), 'nav sign-out', logoutGate,
     () => page.waitForFunction(() => !document.querySelector('.prose-desktop-nav [data-nav-sign-out] progress.prose-spinner')));
 
+  for (const path of ['/docs/', '/docs/publishing/', '/publishers/new/']) {
+    await page.goto(website + path);
+    await steadyFrame(page, path);
+  }
   // 5. Console form submit spinner (/publishers/new/)
   const createOrgGate = await routeGated(api + '/v1/organizations', problemReply('organization.exists', 409));
   await page.goto(website + '/publishers/new/');
