@@ -105,7 +105,11 @@ module Native {
         ensure dir => ensured(dir)
     }
 
-    let timeoutMs = 10000
+    /// One request may wait out a registry API cold start (Cloud Run scales to zero; its startup probe allows 60 s).
+    let timeoutMs = 30000
+    /// Pauses before each retry of a GET that failed in transport: reads are idempotent, so a cold start or a reset
+    /// connection costs a wait, never a failed lock or fetch.
+    let readRetries = [2000, 5000]
 
     fn replyOf(response) = {
         let reply = Host::Reply {
@@ -135,7 +139,18 @@ module Native {
         Error { message } => transportFailure(message)
     }
 
-    fn fetched(base, path) = requested(base, fn(client) => httpGetResponse(client, path, ""))
+    fn fetchedAfter(base, path, retry) = match requested(base, fn(client) => httpGetResponse(client, path, "")) {
+        Success { value } => Success { value: value }
+        Error { message } => match listGet(readRetries, retry) {
+            Success { value: wait } => {
+                sleep(wait)
+                fetchedAfter(base, path, retry + 1)
+            }
+            Error => Error { message: message }
+        }
+    }
+
+    fn fetched(base, path) = fetchedAfter(base, path, 0)
 
     fn posted(base, path, body, headers) = requested(base, fn(client) => httpPostResponse(client, path, body, headers))
 
