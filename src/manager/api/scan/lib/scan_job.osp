@@ -12,6 +12,7 @@ module ScanJob {
         bundle: fn(string, string) -> Result<string, string>
         settings: fn() -> Result<string, string>
         store: fn(string, string) -> Result<string, string>
+        docs: fn(string, string) -> Result<string, string>
     }
 
     fn query(statement, values) = perform Inputs.query(Database::scanScript(statement, values))
@@ -71,9 +72,16 @@ module ScanJob {
     fn published(id, found) = andThen(query(Database::routine("publish_approved_release", ["uuid", "", "", "", ""]), listedArgs(id, found)),
         Database::confirmedRow(id, "publication.release-refused"))
 
-    /// Store the canonical bundle, then publish `id` with the listing its frozen files yield.
+    /// Docs are best effort and slow for large packages, so they follow the publication: the insert must land
+    /// within two minutes of the source re-check, and a docs failure never unpublishes or blocks a release.
+    fn documented(digest, bytes, id) = {
+        let _docs = perform Inputs.docs(digest, bytes)
+        Success { value: id }
+    }
+
+    /// Store the canonical bundle, publish `id` with the listing its frozen files yield, then build its docs.
     fn released(id) = fn(dir, digest, bytes) => andThen(PublicationScan::listed(dir, digest, bytes), fn(found) =>
-        andThen(perform Inputs.store(digest, bytes), fn(_stored) => published(id, found)))
+        andThen(perform Inputs.store(digest, bytes), fn(_stored) => andThen(published(id, found), fn(done) => documented(digest, bytes, done))))
 
     fn release(doc) = {
         let id = JsonRead::textOf(doc, "id")
