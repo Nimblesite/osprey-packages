@@ -61,6 +61,138 @@ function writeCatalog(out) {
   }
 }
 
+function safeHref(raw) {
+  const value = raw.trim();
+  if (!value) return '';
+  if (value.startsWith('/') && !value.startsWith('//') && !value.startsWith('/\\')) return value;
+  try {
+    const parsed = new URL(value);
+    return ['https:', 'mailto:'].includes(parsed.protocol) ? parsed.href : '';
+  } catch {
+    return '';
+  }
+}
+
+// Pure-DOM markdown renderer: never touches innerHTML, disables raw HTML and remote images, and allows only safe links.
+function appendInline(parent, text) {
+  const token = /(!\[[^\]]*\]\([^)]+\)|`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\[[^\]\n]+\]\([^)\n]+\))/gu;
+  let cursor = 0;
+  for (const match of text.matchAll(token)) {
+    if (match.index > cursor) parent.append(document.createTextNode(text.slice(cursor, match.index)));
+    const raw = match[0];
+    if (raw.startsWith('![')) {
+      const alt = raw.slice(2, raw.indexOf(']'));
+      if (alt) parent.append(document.createTextNode(alt));
+    } else if (raw.startsWith('`')) {
+      const code = document.createElement('code');
+      code.textContent = raw.slice(1, -1);
+      parent.append(code);
+    } else if (raw.startsWith('**')) {
+      const strong = document.createElement('strong');
+      strong.textContent = raw.slice(2, -2);
+      parent.append(strong);
+    } else if (raw.startsWith('*')) {
+      const em = document.createElement('em');
+      em.textContent = raw.slice(1, -1);
+      parent.append(em);
+    } else if (raw.startsWith('[')) {
+      const split = raw.indexOf('](');
+      const label = raw.slice(1, split);
+      const href = safeHref(raw.slice(split + 2, -1));
+      if (href) {
+        const a = document.createElement('a');
+        a.href = href;
+        if (!href.startsWith('/')) a.rel = 'noopener noreferrer';
+        a.textContent = label;
+        parent.append(a);
+      } else {
+        parent.append(document.createTextNode(label));
+      }
+    }
+    cursor = match.index + raw.length;
+  }
+  if (cursor < text.length) parent.append(document.createTextNode(text.slice(cursor)));
+}
+
+function renderReadme(section, markdown) {
+  const heading = document.createElement('h2');
+  heading.textContent = 'README';
+  const nodes = [heading];
+  const lines = markdown.replace(/\r\n?/gu, '\n').split('\n');
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) { i++; continue; }
+    if (line.startsWith('```')) {
+      const codeLines = [];
+      i++;
+      while (i < lines.length && !lines[i].startsWith('```')) { codeLines.push(lines[i]); i++; }
+      if (i < lines.length) i++;
+      const pre = document.createElement('pre');
+      const code = document.createElement('code');
+      code.textContent = codeLines.join('\n');
+      pre.append(code);
+      nodes.push(pre);
+      continue;
+    }
+    const headingMatch = /^(#{1,6})\s+(.*)$/u.exec(line);
+    if (headingMatch) {
+      const level = Math.min(headingMatch[1].length + 2, 6);
+      const h = document.createElement(`h${level}`);
+      appendInline(h, headingMatch[2].trim());
+      nodes.push(h);
+      i++;
+      continue;
+    }
+    if (/^[-*]\s+/u.test(line) || /^\d+\.\s+/u.test(line)) {
+      const ordered = /^\d+\.\s+/u.test(line);
+      const pat = ordered ? /^\d+\.\s+(.*)$/u : /^[-*]\s+(.*)$/u;
+      const list = document.createElement(ordered ? 'ol' : 'ul');
+      while (i < lines.length && pat.test(lines[i])) {
+        const li = document.createElement('li');
+        appendInline(li, pat.exec(lines[i])[1]);
+        list.append(li);
+        i++;
+      }
+      nodes.push(list);
+      continue;
+    }
+    if (/^>\s+/u.test(line)) {
+      const quote = document.createElement('blockquote');
+      const parts = [];
+      while (i < lines.length && /^>\s+/u.test(lines[i])) { parts.push(lines[i].replace(/^>\s+/u, '')); i++; }
+      const p = document.createElement('p');
+      appendInline(p, parts.join(' '));
+      quote.append(p);
+      nodes.push(quote);
+      continue;
+    }
+    const para = [];
+    do {
+      para.push(lines[i].trim());
+      i++;
+    } while (i < lines.length && lines[i].trim() && !lines[i].startsWith('```') && !/^(#{1,6}\s|[-*]\s|\d+\.\s|>\s)/u.test(lines[i]));
+    const p = document.createElement('p');
+    appendInline(p, para.join(' '));
+    nodes.push(p);
+  }
+  section.replaceChildren(...nodes);
+  section.hidden = false;
+}
+
+async function loadReadme() {
+  const section = results.querySelector('[data-readme-path]');
+  if (!section) return;
+  try {
+    const endpoint = new URL(binding.dataset.catalog);
+    endpoint.pathname = section.dataset.readmePath;
+    const response = await fetch(endpoint, {credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(10000)});
+    if (!response.ok) return;
+    const text = await response.text();
+    if (text.trim() && text.length <= 65536) renderReadme(section, text);
+  } catch { /* older releases or transient readme failures keep the section hidden */ }
+}
+
 function writeHtml(text, canonical) {
   results.innerHTML = text;
   setStatusLoading(status, '', false);
@@ -68,6 +200,7 @@ function writeHtml(text, canonical) {
   if (heading && kind === 'detail') document.title = `${heading.textContent} · Osprey Packages`;
   if (canonical) writeCanonical(canonical);
   if (location.hash) document.getElementById(location.hash.slice(1))?.scrollIntoView();
+  void loadReadme();
 }
 
 function writeCanonical(canonical) {

@@ -218,8 +218,36 @@ async function checkCase({page, website}, current, [visit, read, reply, expected
   assert.deepEqual(robots, expected === 'Page not found.' ? ['noindex'] : [], `${visit} ${JSON.stringify(reply)} robots`);
 }
 
-async function checkPackageDocsLink(page, website, current) {
+async function checkPackageDocsLink(page, website, api, current) {
   const digest = 'sha256:' + 'a'.repeat(64);
+  const readmeUrl = `${api}/v1/releases/${digest}/readme`;
+  const readmeBody = [
+    '# Demo One',
+    '',
+    'Install with `osprey-pkg add @demo/one` for **fast** and *safe* builds.',
+    '',
+    'See [package guide](/docs/packages/) and [Osprey](https://www.ospreylang.dev/) — never [evil](javascript:alert(1)), [data](data:text/html,hi), [proto](//evil.example), [slash](/\\evil.example) or ![pic](https://evil.example/a.png).',
+    '',
+    '>\tTab quote',
+    '',
+    '<script>window.__readmeXss = 1;</script><img src="x" onerror="window.__readmeXss = 2">',
+    '',
+    '## Quickstart',
+    '',
+    '- First item',
+    '- Second item',
+    '',
+    '```osprey',
+    'fn main() = 0',
+    '```',
+  ].join('\n');
+  let readmeStatus = 200;
+  await page.route(readmeUrl, route => route.fulfill({
+    status: readmeStatus,
+    headers: { 'access-control-allow-origin': website },
+    contentType: 'text/plain; charset=utf-8',
+    body: readmeStatus === 200 ? readmeBody : '{"code":"release.readme-unavailable","status":404}',
+  }));
   current.reply = {
     status: 200,
     body: JSON.stringify({
@@ -237,6 +265,29 @@ async function checkPackageDocsLink(page, website, current) {
   await docsLink.waitFor();
   assert.equal((await docsLink.textContent()).trim(), 'API documentation');
   assert.equal(await docsLink.getAttribute('href'), `https://content.example.test/v1/releases/${digest}/docs/api/index.html`);
+  // README renders safe markdown prose and neutralizes raw HTML, images, and unsafe link schemes.
+  const readme = page.locator('.prose-readme');
+  await readme.waitFor({ state: 'visible' });
+  assert.equal((await readme.locator('h2').textContent()).trim(), 'README');
+  assert.equal((await readme.locator('h3').first().textContent()).trim(), 'Demo One');
+  assert.equal((await readme.locator('h4').first().textContent()).trim(), 'Quickstart');
+  assert.equal((await readme.locator('strong').first().textContent()).trim(), 'fast');
+  assert.equal((await readme.locator('em').first().textContent()).trim(), 'safe');
+  assert.deepEqual(await readme.locator('ul li').allTextContents(), ['First item', 'Second item']);
+  assert.equal((await readme.locator('blockquote').textContent()).trim(), 'Tab quote');
+  assert.equal((await readme.locator('pre code').textContent()).trim(), 'fn main() = 0');
+  assert.deepEqual(await readme.locator('a').evaluateAll(nodes => nodes.map(n => [n.textContent, n.getAttribute('href')])), [
+    ['package guide', '/docs/packages/'],
+    ['Osprey', 'https://www.ospreylang.dev/'],
+  ]);
+  assert.equal(await readme.locator('script, img').count(), 0, 'raw HTML and remote images are never rendered');
+  assert.equal(await page.evaluate(() => window.__readmeXss), undefined, 'README never executes script');
+  // Older releases without a README keep the section hidden without errors.
+  readmeStatus = 404;
+  await page.goto(website + '/packages/@demo/one/');
+  await docsLink.waitFor();
+  assert.equal(await readme.isVisible(), false, 'missing README hides the README section');
+  await page.unroute(readmeUrl);
 }
 
 const checkHostedCatalog = browser => withHostedPage(browser, async fixture => {
@@ -259,7 +310,7 @@ const checkHostedCatalog = browser => withHostedPage(browser, async fixture => {
   }
   await checkGuides(page, website);
   await checkRetry(page, website, current);
-  await checkPackageDocsLink(page, website, current);
+  await checkPackageDocsLink(page, website, api, current);
   await checkWithoutScript(page, website);
   await checkMenu(page, website);
   await checkAccessibility(page, website);

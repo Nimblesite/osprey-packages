@@ -10,8 +10,6 @@ import registry::Canonical
 import registry::PublicCatalog
 import registry::JsonRead
 import registry::Maybe
-import registry::Paths
-import registry::Release
 import registry::Sha256
 
 /// Process liveness and public ingress use separate listeners [PACKAGE-HOSTED-TOPOLOGY].
@@ -357,7 +355,7 @@ module HostedService {
 
     fn catalogDocument(headers, doc, path, cors, source, contentHost) = if path == "/v1/packages" { cachedJsonReply(headers, doc, cors) }
     else if HostedDocs::isDocsPath(path) { docsReply(headers, doc, path, source, contentHost) }
-    else if startsWith(path, HostedSource::prefix) { releaseResponse(headers, HostedSource::request(doc, path, source), endsWith(path, HostedSource::licenseSuffix), cors) }
+    else if startsWith(path, HostedSource::prefix) { releaseResponse(headers, HostedSource::request(doc, path, source), path, cors) }
     else if startsWith(path, publisherPrefix) { publisherDocument(headers, JsonRead::items(JsonRead::field(doc, "packages")), path, cors) }
     else { packageDocument(headers, doc, path, cors) }
 
@@ -370,16 +368,15 @@ module HostedService {
         }
     }
 
-    fn releaseLicense(headers, release: Release::Served, cors) = {
-        let files = filterList(release.files, fn(file) => Paths::licenseDocument(file.relPath))
-        if isEmpty(files) { problem(404, "release.license-unavailable") }
-        else { cachedReply(headers, "text/plain; charset=utf-8", join(mapList(files, fn(file) => "${file.relPath}\n\n${file.content}"), "\n\n"), immutableCache, cors) }
-    }
+    fn releaseText(headers, text, code, cors) = if text == "" { problemWith(404, code, cors) }
+    else { cachedReply(headers, "text/plain; charset=utf-8", text, immutableCache, cors) }
 
-    fn releaseResponse(headers, resolution, license, cors) = match resolution {
+    fn releaseResponse(headers, resolution, path, cors) = match resolution {
         Error { message } => if message == HostedSource::unknownRelease { problemWith(404, "catalog.unknown-release", cors)
         } else { unavailable(cors) }
-        Success { value } => if license { releaseLicense(headers, value.release, cors) } else if value.download {
+        Success { value } => if endsWith(path, HostedSource::licenseSuffix) { releaseText(headers, HostedSource::licenseText(value.release), "release.license-unavailable", cors) }
+        else if endsWith(path, HostedSource::readmeSuffix) { releaseText(headers, HostedSource::readmeText(value.release), "release.readme-unavailable", cors) }
+        else if value.download {
             match Bundle::encode(value.release) {
                 Success { value } => cachedReply(headers, jsonType, value, immutableCache, cors + "Content-Disposition: attachment; filename=\"osprey-source.json\"\r\n")
                 Error => unavailable(cors)
@@ -422,7 +419,7 @@ module HostedService {
 
     fn contentRequest(headers, host, method, path) = host != "" && (HostedRequest::publicHost(headers) ?: "") == host
     && method == "GET" && startsWith(path, HostedSource::prefix)
-    && (endsWith(path, HostedSource::attachmentSuffix) || endsWith(path, HostedSource::licenseSuffix) || HostedDocs::isDocsPath(path))
+    && (endsWith(path, HostedSource::attachmentSuffix) || endsWith(path, HostedSource::licenseSuffix) || endsWith(path, HostedSource::readmeSuffix) || HostedDocs::isDocsPath(path))
     && !HostedHeaders::has(headers, "cookie") && !HostedHeaders::has(headers, authorizationHeader)
 
     fn requestPolicy(policy, contentHost, method, path, fields) =
