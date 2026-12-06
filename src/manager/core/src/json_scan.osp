@@ -39,11 +39,37 @@ module JsonScan {
         } else { ended(text) }
     }
 
-    fn readChunk(text, i) = match scanByte(text, i, "") {
-        Error { message } => Error { message: message }
-        Success { value } => Success { value: Chunk {
-                piece: value.text, cursor: value.next, complete: (byteAt(text, i) ?: 0) == quote
-            } }
+    /// Bytes one chunk may read: a 256-byte run or a 12-byte surrogate-pair escape fits with room to spare.
+    let chunkWindow = 512
+
+    /// `message`'s `code@offset` failure moved `base` bytes later.
+    fn rebased(message, base) = {
+        let code = Bytes::before(message, "@")
+        failure(code, (parseInt(drop(message, byteLength(code) + 1)) ?: 0) + base)
+    }
+
+    /// Decoding progress inside one window: the next byte, the text so far, the closing quote, a failure.
+    type Walk = { pos: int, out: string, done: bool, failed: string }
+
+    /// Bytes a window decodes before handing over; any one piece after it still fits in the window.
+    let walkSpan = 256
+
+    fn walkStep(window, w: Walk) = if w.done || w.failed != "" || w.pos >= walkSpan { w } else {
+        match scanByte(window, w.pos, w.out) {
+            Error { message } => Walk { pos: w.pos, out: w.out, done: false, failed: message }
+            Success { value } => Walk { pos: value.next, out: value.text, done: (byteAt(window, w.pos) ?: 0) == quote, failed: "" }
+        }
+    }
+
+    /// Decode pieces from a window of `text` at `i`, not from `text` itself: the runtime measures a
+    /// string on every byte read, so windowing keeps a whole scan linear in the text (#146). The window
+    /// is the rest of the text whenever a piece could reach its end, so end-of-text failures agree.
+    fn readChunk(text, i) = {
+        let size = byteLength(text)
+        let window = substring(text, i, if i + chunkWindow < size { i + chunkWindow } else { size }) ?: ""
+        let walked = fold(range(0, walkSpan), Walk { pos: 0, out: "", done: false, failed: "" }, fn(w, _) => walkStep(window, w))
+        if walked.failed != "" { rebased(walked.failed, i) }
+        else { Success { value: Chunk { piece: walked.out, cursor: walked.pos + i, complete: walked.done } } }
     }
 
     fn scanBlock(text, i, budget) -> Result<Chunk, string> = if budget <= 1 { readChunk(text, i) } else {
