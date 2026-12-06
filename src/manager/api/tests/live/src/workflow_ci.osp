@@ -212,16 +212,19 @@ module WorkflowCi {
         Ownership::owner("CREATE OR REPLACE FUNCTION registry.osprey_extra_security() RETURNS boolean LANGUAGE sql STABLE AS 'SELECT ${value}'").status == 0
     }
 
+    fn ospreyIntent(cell, count, environment) = ciPost(cell, count, true, environment, "/v1/ci/packages/@osprey/net/intents", autoBody)
+    fn authorizeIntent(cell, count, created, grantId) = ciPost(cell, count, true, "", "/v1/ci/intents/${Ownership::textAt(created, "intent")}/authorize",
+        "{\"grantId\":\"${grantId}\",\"bundle\":${signBundle("good", Ownership::textAt(created, "paeBase64"))}}")
+
     fn pendingId() = Ownership::textAt(Ownership::collector(pendingIntent), "id")
 
     /// [PACKAGE-HOSTED-PUBLISH-CI-EXTRA-SECURITY] with the flag off: a second @osprey workflow intent goes to the
     /// collector with no cosignature and no cosign step, but only while a seated roster member signed its grant.
     fn verifyOspreyUncosigned(cell, count, ada, grantId) = {
         let off = extraSecurity(false)
-        let created = ciPost(cell, count, true, "osprey-open", "/v1/ci/packages/@osprey/net/intents", autoBody)
+        let created = ospreyIntent(cell, count, "osprey-open")
         let intentId = Ownership::textAt(created, "intent")
-        let authReply = ciPost(cell, count, true, "", "/v1/ci/intents/${intentId}/authorize",
-            "{\"grantId\":\"${grantId}\",\"bundle\":${signBundle("good", Ownership::textAt(created, "paeBase64"))}}")
+        let authReply = authorizeIntent(cell, count, created, grantId)
         let noCosignStep = Ownership::asSession(ada, "registry.cosign_eligible(${Ownership::principalOf("7401")},'${intentId}')") == "f"
         let pendingAtOnce = pendingId() == intentId
         let unseated = Ownership::owner("DELETE FROM registry.publication_roster").status == 0
@@ -240,10 +243,9 @@ module WorkflowCi {
         let pkg = setupPkg(ada, "osprey", "Osprey")
         let seated = Ownership::owner("SELECT registry.appoint_publication_principal('osprey',1,'https://supabase.example.test/auth/v1','7401')").status == 0
         let grantId = prodGrant(ada, pkg)
-        let created = ciPost(cell, count, true, "osprey", "/v1/ci/packages/@osprey/net/intents", autoBody)
+        let created = ospreyIntent(cell, count, "osprey")
         let intentId = Ownership::textAt(created, "intent")
-        let authReply = ciPost(cell, count, true, "", "/v1/ci/intents/${intentId}/authorize",
-            "{\"grantId\":\"${grantId}\",\"bundle\":${signBundle("good", Ownership::textAt(created, "paeBase64"))}}")
+        let authReply = authorizeIntent(cell, count, created, grantId)
         let heldBeforeCosign = Ownership::collector(pendingIntent) == ""
         let cosigned = Passkeys::signAgain(ada, intentId, "@osprey/net")
         let collected = withAssembled("@osprey/net", fn(digest, bytes) => collectCi("@osprey/net", digest, bytes) == intentId)

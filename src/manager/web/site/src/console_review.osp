@@ -46,8 +46,11 @@ module ConsoleReview {
 
     fn findings(doc) = "<ul>" + join(mapList(ConsoleData::items(doc, "messages"), fn(m) => "<li>${esc(JsonRead::text(m))}</li>"), "") + "</ul>"
 
+    /// The hidden release id and digest an approval form sends.
+    export fn fields(id, digest) = ConsolePages::hidden("release", id) + ConsolePages::hidden("digest", digest)
+
     fn approveForm(id, digest, version) = ConsolePages::form("approve",
-        ConsolePages::hidden("release", id) + ConsolePages::hidden("digest", digest) + "<p class=\"console-error\" data-console-error role=\"status\"></p>", "Approve ${version}")
+        fields(id, digest) + ConsolePages::errorSlot, "Approve ${version}")
 
     fn progress(doc, path, version) = match ConsoleData::text(doc, "status") {
         "pending-scan" => words("Fetched and frozen. The security scan is running.") + following(path)
@@ -78,19 +81,11 @@ module ConsoleReview {
         else { ok("<dl><dt>Version</dt><dd>${version}</dd><dt>Digest</dt><dd><code>${ConsoleData::text(doc, "digest")}</code></dd></dl>${shown}") }
     }
 
-    /// An @osprey release from GitHub Actions is fetched only after a second publisher's passkey cosign
-    /// [PACKAGE-HOSTED-PUBLISH-CI-COSIGN], so the page that follows it links that step.
-    fn cosignHint(path) = {
-        let key = ConsoleData::packageKey(path)
-        if !startsWith(key, "@osprey/") || releaseOf(path) == "" { "" }
-        else { "<p>An @osprey release from GitHub Actions starts only after a second publisher cosigns it. <a href=\"/packages/${esc(key)}/release/?intent=${releaseOf(path)}\">Cosign with your passkey</a></p>" }
-    }
-
     fn received(body, path) = ConsoleMessage::fromJson(body, fn(value) => receipt(value, path))
 
     export fn reply(action, code, body, path) = if code == 401 { ConsoleMessage::sessionEnded }
     else if action == "receipt" && code == 200 { received(body, path) }
-    else if action == "receipt" && code == 404 { ok(words("Signed. The registry is fetching this commit from GitHub. This status updates on its own.") + cosignHint(path) + following(path)) }
+    else if action == "receipt" && code == 404 { ok(words("Signed. The registry is fetching this commit from GitHub. This status updates on its own.") + following(path)) }
     else if action == "approve" && code == 204 { ok(approved(path)) }
     else if action == "approve" && code == 403 { ConsoleMessage::error("Only an appointed release reviewer can approve, and only once the scan accepts the release.") }
     else if action == "approve" && code == 400 { ConsoleMessage::error(badDigest) }

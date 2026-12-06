@@ -1,0 +1,110 @@
+namespace registry_web;
+import registry::Digests
+import registry::Names
+import registry::Json
+
+/// The approvals dashboard at `/approvals/`: every version awaiting the reviewer, one row each, with what is
+/// being approved (version, digest, how it was signed and when it was scanned) and a link to approve it on
+/// its release page. It reads the account's `readyReviews`, the same queue `/packages/mine/` lists
+/// [PLAN-REVIEW-NOTIFY] (#154).
+module ConsoleApprovals {
+    export let path = "/approvals/"
+    export let actions = ["approve-all"]
+    let bulkPath = "/v1/reviews/approve"
+    let bulkLimit = 50
+    let runPrefix = "https://github.com/"
+
+    fn esc(text) = Html::escape(text)
+
+    fn heading() = "<header class=\"console-cover\"><h1 class=\"console-heading\">Approvals</h1>" +
+    "<p>Every release whose security scan passed and that waits for your approval. Approving publishes it at once.</p></header>"
+
+    /// How the version was signed: a GitHub Actions run (linked when the registry recorded it) or a passkey.
+    fn signing(item) = match ConsoleData::text(item, "signedBy") {
+        "workflow" => {
+            let run = ConsoleData::text(item, "run")
+            if startsWith(run, runPrefix) { "Signed by <a href=\"${esc(run)}\">a GitHub Actions run</a>" } else { "Signed by GitHub Actions" }
+        }
+        "passkey" => "Signed with a passkey"
+        _ => ""
+    }
+
+    fn scanned(item) = {
+        let at = ConsoleData::text(item, "scannedAt")
+        if at == "" { "" } else { "<span>Scanned <time datetime=\"${esc(at)}\">${esc(at)}</time></span>" }
+    }
+
+    fn digestOf(item) = match Digests::parse(ConsoleData::text(item, "digest")) {
+        Success { value } => "<span><code>${esc(value)}</code></span>"
+        Error => ""
+    }
+
+    fn row(item, key, version, id) = "<li class=\"console-row\"><h2>${esc(key)} ${version}</h2>${digestOf(item)}" +
+    "<span>${signing(item)}</span>${scanned(item)}" +
+    "<nav aria-label=\"${esc(key)} ${version} actions\"><a class=\"console-button\" href=\"${ConsoleReview::statusPath(key, id)}\">Review and approve</a></nav></li>"
+
+    /// `render(key, version, id)` for a pending version, or nothing when its id, version or key is malformed.
+    export fn validated(item, render) = {
+        let id = ConsoleData::text(item, "id")
+        let version = ConsoleData::versionOf(item, "ordinal")
+        match Names::parse(ConsoleData::text(item, "key")) {
+            Success { value } => if ConsoleData::uuid(id) && ConsoleData::versionOk(version) { render(Names::display(value), version, id) } else { "" }
+            Error => ""
+        }
+    }
+
+    fn pending(item) = validated(item, fn(key, version, id) => row(item, key, version, id))
+
+    /// The id and digest of a well-formed pending version, the pair the "Approve all" form sends.
+    fn pairOf(item) = hiddenPair(pending(item) != "", ConsoleData::text(item, "id"), ConsoleData::text(item, "digest"))
+    fn hiddenPair(shown, id, digest) =
+    if shown && Digests::isValid(digest) { ConsoleReview::fields(id, digest) } else { "" }
+
+    fn approveAll(items) = {
+        let pairs = join(mapList(items, pairOf), "")
+        if pairs == "" { "" } else {
+            ConsolePages::form("approve-all", pairs + ConsolePages::errorSlot, "Approve all")
+        }
+    }
+
+    /// The whole dashboard for the signed-in account.
+    export fn page(account) = {
+        let items = ConsoleData::items(account, "readyReviews")
+        let rows = join(mapList(items, pending), "")
+        heading() + if rows == "" { "<p role=\"status\">No releases are waiting for your approval.</p>" }
+        else { approveAll(items) + "<ul class=\"console-rows\" aria-label=\"Releases awaiting approval\">${rows}</ul>" }
+    }
+
+    fn approvalAt(fields, i) = approval(ConsoleData::field(fields, i * 2), ConsoleData::field(fields, i * 2 + 1))
+    fn approval(id, digest) = if ConsoleData::uuid(id) && Digests::isValid(digest) {
+        [Json::obj([Json::member("id", Json::str(id)), Json::member("digest", Json::str(digest))])]
+    } else { [] }
+
+    fn bulkBody(approvals) = ConsoleRequests::body("POST", bulkPath, [Json::member("approvals", Json::arr(approvals))])
+
+    /// The "Approve all" request: every id and digest pair the dashboard rendered, in one call.
+    export fn request(fields) = {
+        let count = length(filterList(toList(range(0, length(fields))), fn(i) => i % 2 == 0))
+        let approvals = foldList(toList(range(0, count)), [], fn(found, i) => listConcat(found, approvalAt(fields, i)))
+        if count == 0 || count > bulkLimit || length(fields) % 2 != 0 || length(approvals) != count {
+            ConsoleMessage::invalid(reload)
+        } else { bulkBody(approvals) }
+    }
+
+    let reload = "Reload the approvals, then approve again."
+
+    fn counts(doc, key) = length(ConsoleData::items(doc, key))
+
+    fn counted(doc) = {
+        let approved = counts(doc, "approved")
+        let refused = counts(doc, "refused")
+        let tail = if refused == 0 { "" } else { " ${refused} could not be approved; reload to see them." }
+        "ok\n\n\n<p role=\"status\">Approved ${approved}. The registry publishes them at once.${tail}</p>"
+    }
+
+    export fn reply(code, body) = if code == 401 { ConsoleMessage::sessionEnded }
+    else if code == 200 { ConsoleMessage::fromJson(body, counted) }
+    else if code == 403 { ConsoleMessage::error("None could be approved: only an appointed release reviewer can approve, and only once the scan accepts the release.") }
+    else if code == 400 { ConsoleMessage::error(reload) }
+    else { ConsoleMessage::unavailable }
+}

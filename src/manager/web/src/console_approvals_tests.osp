@@ -1,0 +1,78 @@
+namespace registry_web;
+
+/// The approvals dashboard: every version awaiting the reviewer, what is being approved, and the way to
+/// approve it; malformed queue entries never render a link [PLAN-REVIEW-NOTIFY] (#154).
+module ConsoleApprovalsTests {
+    let intent = "77777777-7777-4777-8777-777777777777"
+    let other = "88888888-8888-4888-8888-888888888888"
+    let digest = "sha256:abababababababababababababababababababababababababababababababab"
+    let workflowRun = "https://github.com/Nimblesite/osprey-native/actions/runs/7654/attempts/3"
+    let path = "/approvals/"
+
+    fn item(id, key, ordinal, signedBy, runLink) = "{\"id\":\"${id}\",\"key\":\"${key}\",\"epoch\":1,\"ordinal\":${ordinal},\"digest\":\"${digest}\"," +
+    "\"scannedAt\":\"2026-12-06T07:00:00Z\",\"signedBy\":\"${signedBy}\",\"run\":\"${runLink}\"}"
+
+    fn queue(items) = "{\"readyReviews\":[${join(items, ",")}]}"
+    fn dashboard(items) = Console::reply("account", 200, queue(items), path)
+
+    fn bothPending() = dashboard([item(intent, "@osprey/signal-flow", 6, "workflow", workflowRun), item("nope", "@acme/net", 3, "passkey", ""),
+            item(other, "@acme/net", 2, "passkey", "")])
+
+    fn listing() = {
+        let both = bothPending()
+        let malformed = dashboard([item("nope", "@acme/net", 3, "passkey", ""), item(intent, "not a key", 4, "passkey", ""),
+                item(intent, "@acme/net", 0, "passkey", ""), item(intent, "@acme/forged", 5, "workflow", "javascript:alert(1)")])
+        let empty = dashboard([])
+        checkAll("approvals dashboard lists each pending version with its evidence and approval link", [
+                ConsoleData::recognized(path), contains(Console::page(path), "data-console-title=\"Approvals\""),
+                ConsoleTests::hasAll(both, ["<h1 class=\"console-heading\">Approvals</h1>", "aria-label=\"Releases awaiting approval\"",
+                        "<h2>@osprey/signal-flow e1.r6</h2>", "<code>${digest}</code>",
+                        "Signed by <a href=\"${workflowRun}\">a GitHub Actions run</a>", "<time datetime=\"2026-12-06T07:00:00Z\">",
+                        "href=\"/packages/@osprey/signal-flow/release/?release=${intent}\">Review and approve</a>",
+                        "<h2>@acme/net e1.r2</h2>", "Signed with a passkey",
+                        "href=\"/packages/@acme/net/release/?release=${other}\">Review and approve</a>"]),
+                ConsoleTests::lacksAll(malformed, ["e1.r3", "e1.r4", "not a key", "javascript:", "?release=nope"])
+                && contains(malformed, "@acme/forged e1.r5") && contains(malformed, "Signed by GitHub Actions"),
+                hasAndLacksEmpty(empty)
+        ])
+    }
+
+    fn hasAndLacksEmpty(html) = contains(html, "No releases are waiting for your approval.") && !contains(html, "console-row")
+
+    fn navigation() = checkAll("the header links the dashboard for a signed-in person", [
+            contains(Shell::page("Approvals · Osprey Packages", "", path, ""), "<a href=\"/approvals/\" data-session=\"in\" hidden aria-current=\"page\">Approvals</a>"),
+            contains(Shell::page("Osprey Packages", "", "/", ""), "<a href=\"/approvals/\" data-session=\"in\" hidden>Approvals</a>")
+    ])
+
+    fn ask(fields) = Console::request("approve-all", path, "{}", fields)
+    fn answer(code, body) = Console::reply("approve-all", code, body, path)
+    let otherDigest = "sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+    let reload = "invalid\nReload the approvals, then approve again."
+
+    /// Approve all: one form carries every well-formed pending version, one request approves them, and the
+    /// reply counts the approved and refused [PLAN-REVIEW-NOTIFY] (#154).
+    fn approveAll() = {
+        let both = bothPending()
+        let fifty = foldList(toList(range(0, 51)), [], fn(found, _i) => listConcat(found, [intent, digest]))
+        checkAll("approve all sends every pending id and digest in one request and reports the outcome", [
+                ConsoleTests::hasAll(both, ["data-console-action=\"approve-all\"", ">Approve all</button>",
+                        "<input type=\"hidden\" name=\"release\" value=\"${intent}\"><input type=\"hidden\" name=\"digest\" value=\"${digest}\">",
+                        "<input type=\"hidden\" name=\"release\" value=\"${other}\">"]),
+                !contains(both, "value=\"nope\""), !contains(dashboard([]), "approve-all"),
+                ask([intent, digest, other, otherDigest]) ==
+                "POST\n/v1/reviews/approve\n{\"approvals\":[{\"digest\":\"${digest}\",\"id\":\"${intent}\"},{\"digest\":\"${otherDigest}\",\"id\":\"${other}\"}]}",
+                ask([]) == reload, ask([intent]) == reload, ask([intent, "latest"]) == reload, ask(["nope", digest]) == reload,
+                ask(fifty) == reload,
+                contains(answer(200, "{\"approved\":[\"${intent}\",\"${other}\"],\"refused\":[]}"), "Approved 2. The registry publishes them at once.</p>"),
+                contains(answer(200, "{\"approved\":[\"${intent}\"],\"refused\":[\"${other}\"]}"), "Approved 1. The registry publishes them at once. 1 could not be approved"),
+                startsWith(answer(403, "{}"), "error\nNone could be approved"), answer(400, "{}") == "error\nReload the approvals, then approve again.",
+                answer(401, "") == ConsoleMessage::sessionEnded, answer(500, "") == ConsoleMessage::unavailable
+        ])
+    }
+
+    export fn run() = {
+        test("console: approve all", approveAll)
+        test("console: approvals dashboard", listing)
+        test("console: approvals navigation", navigation)
+    }
+}

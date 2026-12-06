@@ -1,7 +1,7 @@
 // Chromium journey through the account-driven publisher, package and release console. The guest
 // builds every request; these mocks assert methods, paths, canonical bodies and CSRF on each mutation.
 const assert = require('node:assert/strict');
-const { withHostedPage, open, follow, followTo, fill, fitsViewport, overflowing } = require('./registry-browser-fixture.cjs');
+const { withHostedPage, open, openRedirect, follow, followTo, fill, fitsViewport, overflowing } = require('./registry-browser-fixture.cjs');
 
 const csrfToken = 'sha256:' + 'd'.repeat(64);
 const org = '22222222-2222-4222-8222-222222222222';
@@ -187,16 +187,14 @@ async function invite(page, login, answer) {
 // Signed out, Publish a package keeps its destination through GitHub sign-in; a stored destination
 // that is not a console page is dropped [PACKAGE-HOSTED-ROUTES-CONSOLE-PACKAGES].
 async function signInJourney(page, state, website, session) {
-  await page.goto(website + '/packages/mine/');
-  await page.waitForURL(website + '/signin/');
+  await openRedirect(page, website, '/packages/mine/', '/signin/');
   await page.evaluate(() => sessionStorage.setItem('registry-return', '//evil.example/'));
   session.value = 200;
   await open(page, website, '/packages/mine/', 'Your packages');
   assert.equal(page.url(), website + '/packages/mine/');
   assert.equal(await page.evaluate(() => sessionStorage.getItem('registry-return')), null);
   session.value = 401;
-  await page.goto(website + '/publishers/new/?next=package');
-  await page.waitForURL(website + '/signin/');
+  await openRedirect(page, website, '/publishers/new/?next=package', '/signin/');
   assert.equal(await page.evaluate(() => sessionStorage.getItem('registry-return')), '/publishers/new/?next=package');
   await page.getByRole('link', {name:'Sign in with GitHub', exact:true}).click();
   await page.waitForURL(website + '/publishers/new/?next=package');
@@ -249,7 +247,7 @@ async function releaseLatest(page, state, website) {
   await checkControls(page);
   // One tap requests the intent and goes straight on to the passkey challenge; a refused challenge keeps the retry button.
   state.override = {status:403, body:{code:'forbidden'}, path:`/v1/releases/${intent}/challenges`};
-  await submitSeeing(page, 'release', 'Request release', 'You need the publish-release permission for this package.');
+  await submitSeeing(page, 'release', 'Request release', 'You need the publish-release permission to sign this release. GitHub Actions releases need no passkey, only your approval on the Approvals page (/approvals/).');
   lastCall(state, 'POST', `/v1/packages/${pkg}/releases`, `{"commit":"${commit}","epoch":1,"ordinal":1}`);
   const requested = state.calls.findLastIndex(call => call.path === `/v1/packages/${pkg}/releases`);
   assert.deepEqual(state.calls.slice(requested + 1).map(call => call.method + ' ' + call.path), [`POST /v1/releases/${intent}/challenges`]);
@@ -558,8 +556,7 @@ const checkHostedRelease = browser => withHostedPage(browser, async ({page, webs
   const state = fixture();
   const session = {value:401};
   await routeApi(page, api, website, state, session);
-  await page.goto(website + '/packages/mine/');
-  await page.waitForURL(website + '/signin/');
+  await openRedirect(page, website, '/packages/mine/', '/signin/');
   await page.getByRole('link', {name:'Sign in with GitHub', exact:true}).waitFor();
   assert.equal(await page.locator('[data-console-workspace]').isVisible(), false);
   await signInJourney(page, state, website, session);
@@ -575,8 +572,7 @@ const checkHostedRelease = browser => withHostedPage(browser, async ({page, webs
   await permissionControls(page, state);
   await invitationControls(page, state, website);
   await followStatus(page, state, website);
-  await page.goto(website + '/release/');
-  await page.waitForURL(website + '/packages/mine/');
+  await openRedirect(page, website, '/release/', '/packages/mine/');
   await page.getByRole('heading', {name:'Your packages', exact:true}).waitFor();
   assert.deepEqual(failures, []);
 });
