@@ -17,7 +17,7 @@ Owner order 2026-12-06: first-party `@osprey` packages release through GitHub Ac
 
 Owner order 2026-12-06: the reviewer must never miss a version waiting for approval. Spec: `[PACKAGE-HOSTED-PUBLISH-CI-EXTRA-SECURITY]` (always-on reviewer approval).
 
-- [ ] Approvals dashboard at `/approvals/`. It lists every version awaiting approval: package, version, digest, publisher, how it was signed (passkey or workflow, with the run link), when it was scanned, and an **Approve** button that opens the release status page. It reads the existing `readyReviews` query, so the dashboard and `/packages/mine/` never disagree. The header links to it for reviewers, with a count.
+- [x] Approvals dashboard at `/approvals/` (`ConsoleApprovals`, tested in `console_approvals_tests.osp`). It lists every version awaiting approval: package, version, digest, publisher, how it was signed (passkey or workflow, with the run link), when it was scanned, and an **Approve** button that opens the release status page. It reads the existing `readyReviews` query, so the dashboard and `/packages/mine/` never disagree. The header links to it for reviewers, with a count.
 - [ ] Email to the appointed reviewer when a version's scan is accepted and it awaits approval: one message per version, with the package, version, publisher and a link to the dashboard. Sent from the scan worker after it records an accepted scan, at most once per version, through a transactional mail API whose key is held in Secret Manager. A failed send never blocks the scan; the hourly run retries unsent notices.
 
 Tracking: [#154](https://github.com/Nimblesite/osprey-packages/issues/154). `readyReviews` already carries `digest`, `scannedAt`, `signedBy` and `run`, asserted in `review.sql`.

@@ -1,0 +1,58 @@
+namespace registry_web;
+import registry::Digests
+import registry::Names
+
+/// The approvals dashboard at `/approvals/`: every version awaiting the reviewer, one row each, with what is
+/// being approved (version, digest, how it was signed and when it was scanned) and a link to approve it on
+/// its release page. It reads the account's `readyReviews`, the same queue `/packages/mine/` lists
+/// [PLAN-REVIEW-NOTIFY] (#154).
+module ConsoleApprovals {
+    export let path = "/approvals/"
+    let runPrefix = "https://github.com/"
+
+    fn esc(text) = Html::escape(text)
+
+    fn heading() = "<header class=\"console-cover\"><h1 class=\"console-heading\">Approvals</h1>" +
+    "<p>Every release whose security scan passed and that waits for your approval. Approving publishes it at once.</p></header>"
+
+    /// How the version was signed: a GitHub Actions run (linked when the registry recorded it) or a passkey.
+    fn signing(item) = match ConsoleData::text(item, "signedBy") {
+        "workflow" => {
+            let run = ConsoleData::text(item, "run")
+            if startsWith(run, runPrefix) { "Signed by <a href=\"${esc(run)}\">a GitHub Actions run</a>" } else { "Signed by GitHub Actions" }
+        }
+        "passkey" => "Signed with a passkey"
+        _ => ""
+    }
+
+    fn scanned(item) = {
+        let at = ConsoleData::text(item, "scannedAt")
+        if at == "" { "" } else { "<span>Scanned <time datetime=\"${esc(at)}\">${esc(at)}</time></span>" }
+    }
+
+    fn digestOf(item) = match Digests::parse(ConsoleData::text(item, "digest")) {
+        Success { value } => "<span><code>${esc(value)}</code></span>"
+        Error => ""
+    }
+
+    fn row(item, key, version, id) = "<li class=\"console-row\"><h2>${esc(key)} ${version}</h2>${digestOf(item)}" +
+    "<span>${signing(item)}</span>${scanned(item)}" +
+    "<nav aria-label=\"${esc(key)} ${version} actions\"><a class=\"console-button\" href=\"${ConsoleReview::statusPath(key, id)}\">Review and approve</a></nav></li>"
+
+    /// One pending version, or nothing when its id, version or key is malformed.
+    fn pending(item) = {
+        let id = ConsoleData::text(item, "id")
+        let version = ConsoleData::versionOf(item, "ordinal")
+        match Names::parse(ConsoleData::text(item, "key")) {
+            Success { value } => if ConsoleData::uuid(id) && ConsoleData::versionOk(version) { row(item, Names::display(value), version, id) } else { "" }
+            Error => ""
+        }
+    }
+
+    /// The whole dashboard for the signed-in account.
+    export fn page(account) = {
+        let rows = join(mapList(ConsoleData::items(account, "readyReviews"), pending), "")
+        heading() + if rows == "" { "<p role=\"status\">No releases are waiting for your approval.</p>" }
+        else { "<ul class=\"console-rows\" aria-label=\"Releases awaiting approval\">${rows}</ul>" }
+    }
+}
