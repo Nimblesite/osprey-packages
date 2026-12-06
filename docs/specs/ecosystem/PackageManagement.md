@@ -462,6 +462,11 @@ ordinal of the newest epoch, at the next epoch with `--breaking`, or at `1.1`
 for a new package. The authenticated `publish` of the Registry Trust and Discovery spec replaces this once
 the trust plane exists.
 
+For `[PACKAGE-SOURCE-CANONICAL]`, each declared asset must exist at its exact
+manifest path and match its declared byte length and SHA-256. Folder and
+hosted release assembly, bundle verification, and offline verification check
+those declarations against the same file bytes used to compute `SourceDigest`.
+
 **`[PACKAGE-LICENSE-DISTRIBUTION]`** Root `LICENSE`, `COPYING`, `NOTICE`, `NOTICES`, `AUTHORS` and `THIRD_PARTY_NOTICES` files, including `.txt` and `.md` forms, and the complete `LICENSES/` directory are included automatically, case-insensitively, without asset declarations. They participate in `SourceDigest` and remain in the source bundle and installed tree. When copied source, adapted implementation or licensed data is incorporated, its applicable ownership, conditions and modification notices are retained. Reimplementing an API or using an oracle does not by itself impose the reference package's license. Applications redistributing compiled derivatives must supply the applicable documents with their distribution.
 
 ### Endpoints
