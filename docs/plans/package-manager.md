@@ -32,6 +32,7 @@ Items no agent can complete, because each needs a person or an outside party:
 - [Released Osprey only](released-osprey.md)
 - [Publisher console](console.md)
 - [GitHub Actions deployment](github-actions-deployment.md)
+- [Osprey extra security flag](osprey-extra-security.md)
 - [Operational launch](launch.md)
 - [Hosted rollout: contracts, ownership and login](hosted-foundations.md)
 - [Hosted rollout: publication and first-party packages](hosted-publication.md)
