@@ -7,12 +7,34 @@ import registry_host::Host
 module CloudObjects {
     let failure = "publication.object-store"
 
-    fn created(bucket, name, bytes, token, existing) = andThen(perform Supabase::Provider.request("POST", "https://storage.googleapis.com",
-            "/upload/storage/v1/b/${bucket}/o?uploadType=media&ifGenerationMatch=0&name=${name}",
-            "Authorization: Bearer ${token}\r\nContent-Type: application/json", bytes), fn(reply) =>
-        if reply.status == 200 { Success { value: name } }
-        else if reply.status == 412 { existing() }
-        else { Error { message: failure } })
+    /// Insert attempts for one object: a transient refusal (429, 5xx or a transport error) is retried after
+    /// 250, 500 and 1000 ms, so an approved release is not left for the hourly run (#153).
+    let pausesMs = [250, 500, 1000]
+    export let attempts = 4
+
+    fn transient(status) = status == 429 || status >= 500
+
+    fn insert(bucket, name, bytes, token) = perform Supabase::Provider.request("POST", "https://storage.googleapis.com",
+        "/upload/storage/v1/b/${bucket}/o?uploadType=media&ifGenerationMatch=0&name=${name}",
+        "Authorization: Bearer ${token}\r\nContent-Type: application/json", bytes)
+
+    fn paused(ms, next) = {
+        sleep(ms)
+        next()
+    }
+
+    fn again(bucket, name, bytes, token, existing, n) = if n >= attempts { Error { message: failure } }
+    else { paused(listGet(pausesMs, n - 1) ?: 1000, fn() => attempted(bucket, name, bytes, token, existing, n + 1)) }
+
+    fn attempted(bucket, name, bytes, token, existing, n) = match insert(bucket, name, bytes, token) {
+        Success { value } => if value.status == 200 { Success { value: name } }
+        else if value.status == 412 { existing() }
+        else if transient(value.status) { again(bucket, name, bytes, token, existing, n) }
+        else { Error { message: failure } }
+        Error => again(bucket, name, bytes, token, existing, n)
+    }
+
+    fn created(bucket, name, bytes, token, existing) = attempted(bucket, name, bytes, token, existing, 1)
 
     export fn createWithSuffix(bucket, job, digest, suffix, bytes, existing) = if byteLength(bucket) < 3 || byteLength(bucket) > 63
     || !Bytes::everyByte(bucket, fn(b) => Bytes::isLowerDigitIn(b, [Bytes::hyphen]))
