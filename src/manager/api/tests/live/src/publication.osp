@@ -93,7 +93,7 @@ module Publication {
     }
     fn collect(digest, bytes) = collectAs(digest, bytes, "7201") ?: "error"
     fn scanner(call) = Ownership::selectAs("registry_scan_worker", call)
-    let cleanup = "DELETE FROM registry.public_catalog; DELETE FROM registry.releases; DELETE FROM registry.release_approvals; DELETE FROM registry.release_reviewers; DELETE FROM registry.review_scans; DELETE FROM registry.scan_claims; DELETE FROM registry.review_submissions; DELETE FROM registry.publication_source_authorities; DELETE FROM registry.release_intents; DELETE FROM registry.repository_binding_events; DELETE FROM registry.package_repositories; DELETE FROM registry.repository_binding_checks; DELETE FROM registry.package_permissions; DELETE FROM registry.packages; DELETE FROM registry.invitations; DELETE FROM registry.memberships; DELETE FROM registry.organizations; DELETE FROM registry.browser_sessions; DELETE FROM registry.auth_bindings WHERE provider_subject IN ('7201','7202','7203'); DELETE FROM registry.principals p WHERE NOT EXISTS (SELECT FROM registry.auth_bindings b WHERE b.principal_id=p.id);"
+    let cleanup = "DELETE FROM registry.public_catalog; DELETE FROM registry.release_docs; DELETE FROM registry.releases; DELETE FROM registry.release_approvals; DELETE FROM registry.release_reviewers; DELETE FROM registry.review_scans; DELETE FROM registry.scan_claims; DELETE FROM registry.review_submissions; DELETE FROM registry.publication_source_authorities; DELETE FROM registry.release_intents; DELETE FROM registry.repository_binding_events; DELETE FROM registry.package_repositories; DELETE FROM registry.repository_binding_checks; DELETE FROM registry.package_permissions; DELETE FROM registry.packages; DELETE FROM registry.invitations; DELETE FROM registry.memberships; DELETE FROM registry.organizations; DELETE FROM registry.browser_sessions; DELETE FROM registry.auth_bindings WHERE provider_subject IN ('7201','7202','7203'); DELETE FROM registry.principals p WHERE NOT EXISTS (SELECT FROM registry.auth_bindings b WHERE b.principal_id=p.id);"
 
     fn listedEntry(entry, digest, adaId) = CatalogReleases::atlasNet(entry, "HTTP tools", "http,web") && match PublicCatalog::field(entry, "releases") {
         Json::Arr { items } => length(items) == 1 && match listGet(items, 0) {
@@ -166,6 +166,15 @@ module Publication {
         let outageVisible = ScanWorkerTests::claimOutageReported(job, digest, bytes)
         let published = outageVisible && Ownership::answers("SELECT count(*) FROM registry.releases WHERE id='${job}' AND digest='${digest}'", "1")
         checkAll("a scan claim outage is reported and the separately approved digest publishes", [outageVisible, published])
+        let docsRow = "SELECT state||' '||reason FROM registry.release_docs WHERE release_id='${job}'"
+        let docsFailed = "failed fixture.docs-unavailable"
+        let docsRecorded = Ownership::answers(docsRow, docsFailed)
+        let nothingUndocumented = (worker(job, digest, bytes, ScanJob::backfill) ?: "") == "idle"
+        let forgotten = CatalogWriter::sql("DELETE FROM registry.release_docs").status == 0
+        let backfilled = (worker(job, digest, bytes, ScanJob::backfill) ?: "") == "failed" && Ownership::answers(docsRow, docsFailed)
+        let forgedDocs = scanner("1; INSERT INTO registry.release_docs VALUES ('${job}','generated','',now() - interval '1 day')") == "error"
+        checkAll("a release's docs outcome is recorded, and the scanner backfills a release with none [PACKAGE-HOSTED-API-DOCS] (#161)", [
+                docsRecorded, nothingUndocumented, forgotten, backfilled, forgedDocs, Ownership::answers(docsRow, docsFailed)])
         let replayed = unpublishable(job, digest, bytes, "Other")
         let listed = CatalogWriter::refreshed() && catalogLists(digest, adaId)
         let landed = !contains(Ownership::asSession(ada, accountListing), "\"inFlight\" : {")

@@ -1406,6 +1406,26 @@ tables:
   # Published releases, the public catalog's only source [PACKAGE-HOSTED-ROUTES-CATALOG]
   # [PACKAGE-OWNERSHIP-DATABASE]. One row per release digest, immutable but for its activation state;
   # summary, keywords, warnings and notices are the release manifest's canonical JSON text.
+  # [PACKAGE-HOSTED-API-DOCS] One docs outcome per published release: generated, or failed with the compiler's reason.
+  # A release with no row is undocumented and the scanner backfills it.
+  - name: release_docs
+    schema: registry
+    columns:
+      - { name: release_id, type: Uuid, isNullable: false }
+      - { name: state, type: Text, isNullable: false, checkConstraint: "state IN ('generated', 'failed')" }
+      - { name: reason, type: Text, isNullable: false, checkConstraint: "length(reason) <= 500" }
+      - { name: attempted_at, type: DateTimeOffset, isNullable: false }
+    primaryKey: { columns: [release_id] }
+    foreignKeys:
+      - { columns: [release_id], referencedSchema: registry, referencedTable: releases, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
+    rowLevelSecurity:
+      enabled: true
+      forced: true
+      policies:
+        - { name: scanner_reads_docs, permissive: true, operations: [Select], roles: [registry_scan_worker], using: "current_setting('session_authorization') = 'registry_scan_worker'" }
+        - { name: scanner_records_docs, permissive: true, operations: [Insert], roles: [registry_scan_worker], withCheck: "current_setting('session_authorization') = 'registry_scan_worker' AND attempted_at = statement_timestamp()" }
+        - { name: scanner_rerecords_docs, permissive: true, operations: [Update], roles: [registry_scan_worker], using: "current_setting('session_authorization') = 'registry_scan_worker'", withCheck: "attempted_at = statement_timestamp()" }
+
   - name: releases
     schema: registry
     columns:
@@ -1621,6 +1641,7 @@ grants:
   - { schema: registry, target: Table, objectName: organizations, privileges: [SELECT], roles: [registry_scan_worker] }
   - { schema: registry, target: Table, objectName: releases, privileges: [SELECT], roles: [registry_catalog_writer] }
   - { schema: registry, target: Table, objectName: releases, privileges: [SELECT, INSERT], roles: [registry_scan_worker] }
+  - { schema: registry, target: Table, objectName: release_docs, privileges: [SELECT, INSERT, UPDATE], roles: [registry_scan_worker] }
   - { schema: registry, target: Table, objectName: release_approvals, privileges: [SELECT], roles: [registry_scan_worker] }
   - { schema: registry, target: Table, objectName: release_approvals, privileges: [SELECT], roles: [registry_publication_collector] }
   - { schema: registry, target: Table, objectName: releases, privileges: [SELECT], roles: [registry_publication_collector] }
@@ -2231,6 +2252,29 @@ functions:
       JOIN registry.organizations o ON o.id=p.organization_id
       WHERE o.handle=scope AND p.name=pkg_name AND r.epoch=release_epoch AND r.ordinal>=floor AND r.state='eligible'
       ORDER BY r.ordinal DESC LIMIT 1
+
+  # [PACKAGE-HOSTED-API-DOCS] Record one release's docs outcome; a later attempt replaces it.
+  - schema: registry
+    name: record_release_docs
+    arguments: [{ name: release_digest, type: text }, { name: outcome, type: text }, { name: why, type: text }]
+    returns: uuid
+    volatility: volatile
+    executeRoles: [registry_scan_worker]
+    body: >-
+      INSERT INTO registry.release_docs(release_id,state,reason,attempted_at)
+      SELECT r.id,outcome,left(why,500),statement_timestamp() FROM registry.releases r WHERE r.digest=release_digest
+      ON CONFLICT (release_id) DO UPDATE SET state=EXCLUDED.state,reason=EXCLUDED.reason,attempted_at=EXCLUDED.attempted_at
+      RETURNING release_id
+
+  # [PACKAGE-HOSTED-API-DOCS] The newest eligible release with no docs outcome, or NULL: the scanner's backfill.
+  - schema: registry
+    name: undocumented_release
+    returns: text
+    executeRoles: [registry_scan_worker]
+    body: >-
+      SELECT r.digest FROM registry.releases r WHERE r.state='eligible'
+      AND NOT EXISTS (SELECT FROM registry.release_docs d WHERE d.release_id=r.id)
+      ORDER BY r.published_at DESC,r.id LIMIT 1
 
   # Publish the approved version with the discovery text its frozen manifest declares; a replay answers the same id.
   - schema: registry
