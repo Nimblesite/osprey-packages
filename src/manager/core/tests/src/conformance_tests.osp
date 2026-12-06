@@ -46,11 +46,39 @@ module ConformanceTests {
         ])
     }
 
+    let ensureRoot = "target/native-ensure"
+
+    fn ensure(dir) = Native::tree()(fn() => perform Host::Tree.ensure(dir))
+
+    fn kind(path) = kindOf(path) ?: "missing"
+
+    /// `ensure` is `mkdir -p` without a shell (#127): nested, absolute, repeated and slash-trailing paths all land as
+    /// directories, and a path under a regular file is refused as `host.mkdir`.
+    fn nativeEnsure() = {
+        let nested = ensureRoot + "/a/b/c"
+        let absolute = (env("PWD") ?: ".") + "/" + ensureRoot + "/abs/x"
+        let blocker = ensureRoot + "/file"
+        let rooted = ensure(ensureRoot) ?: -1
+        let wrote = writeFile(blocker, "x")
+        checkAll("native ensure creates every level, idempotently, and refuses a path under a file", [
+                rooted == 0, (ensure(nested) ?: -1) == 0, kind(ensureRoot + "/a") == "dir", kind(ensureRoot + "/a/b") == "dir", kind(nested) == "dir",
+                (ensure(nested) ?: -1) == 0, (ensure(ensureRoot + "/a/b/d/") ?: -1) == 0, kind(ensureRoot + "/a/b/d") == "dir",
+                (ensure(absolute) ?: -1) == 0, kind(absolute) == "dir",
+                (wrote ?: -1) == 1, kind(blocker) == "file",
+                match ensure(blocker + "/under") {
+                    Success => false
+                    Error { message } => startsWith(message, "host.mkdir: ")
+                },
+                kind(blocker) == "file"
+        ])
+    }
+
     /// The language gate: classification by extension, the doctor inventory
     /// of word builtins, and a live walk of the checked-in package system.
     export fn run() = {
         test("conformance: available word builtins are not blocked", bitwiseInventory)
         test("conformance: classification", classification)
         test("conformance: checked-in tree", fn() => Native::process()(checkedInTree))
+        test("native host: ensure creates directories without a shell", nativeEnsure)
     }
 }
