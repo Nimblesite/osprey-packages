@@ -34,17 +34,35 @@ module Bytes {
     /// The printable-ASCII text of `bytes`, or "" when any byte is outside 1..127.
     export fn ascii(bytes) = if foldList(bytes, true, fn(ok, b) => ok && b > 0 && b < 128) { join(mapList(bytes, fn(b) => fromCodePoint(b) ?: ""), "") } else { "" }
 
-    export fn ofString(s) = range(0, byteLength(s)) |> map(fn(i) => at(s, i)) |> toList
-
     fn windowEnd(text, i) = if i + runWindow < byteLength(text) { i + runWindow } else { byteLength(text) }
+
+    /// The bytes of `text` from `i` to the end of its read window. The runtime measures a string
+    /// on every `byteAt`, so indexing a large text directly costs its length per byte; reading
+    /// 256-byte windows keeps byte reads linear in the text (#146).
+    fn windowOf(text, i) = match substring(text, i, windowEnd(text, i)) {
+        Success { value } => value
+        Error => ""
+    }
+
+    fn chunkAt(chunks, i) = match listGet(chunks, intDiv(i, runWindow)) {
+        Success { value } => at(value, i % runWindow)
+        Error => 0
+    }
+
+    export fn ofString(s) = {
+        let chunks = range(0, intDiv(byteLength(s) + runWindow - 1, runWindow)) |> map(fn(k) => windowOf(s, k * runWindow)) |> toList
+        range(0, byteLength(s)) |> map(fn(i) => chunkAt(chunks, i)) |> toList
+    }
 
     /// The end of the run of bytes of `text` satisfying `keep` that starts at
     /// `i`, looking at most 256 bytes ahead. Recursive scanners consume one
     /// run per call, so a long string costs a stack frame per window rather
     /// than per byte: Osprey does not guarantee tail calls, and per-byte
     /// recursion overflows the stack near 6,000 bytes.
-    export fn runEnd(text, i, keep) = fold(range(i, windowEnd(text, i)), i, fn(end, k) =>
-        if end == k && keep(at(text, k)) { k + 1 } else { end })
+    export fn runEnd(text, i, keep) = {
+        let window = windowOf(text, i)
+        fold(range(0, byteLength(window)), i, fn(end, k) => if end == i + k && keep(at(window, k)) { end + 1 } else { end })
+    }
 
     /// Four big-endian bytes of a value in 0..2^32-1.
     export fn u32be(n) = [
