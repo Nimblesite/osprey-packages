@@ -1,5 +1,6 @@
 namespace registry_api_tests;
 import registry_host::Host
+import registry_api::HostedDocs
 import registry_api::HostedSource
 import registry_api::CloudObjects
 import registry_api::Supabase
@@ -32,17 +33,28 @@ module ObjectTests {
 
     fn compareExisting(root) = {
         let path = root + "/" + hexName()
+        let docsPath = root + "/" + drop(pin, 7) + ".docs.json"
+        let docsKey = pin + HostedDocs::docsKeySuffix
+        let docsBody = "{\"api/index.html\":\"<h1>ok</h1>\"}"
         /// Whether `content` lands on disk and a retry at `status` answers `expected`.
         let landed = fn(content, status, expected) => Fixture::code(writeFile(path, content)) == "" && retry(root, status) == expected
+        let badRelPaths = ["", "/api/index.html", "api/index.html/", "../secret.html", "api/../x.html", "api//index.html", "api\\index.html",
+            "api/index.json", "api/run.sh", "api/bin.exe", "api/file\n.html", repeat("a", 197) ?: "" + ".html"]
         check("missing mounted release is unavailable", "source.unavailable", Fixture::code(HostedSource::mounted(root, pin)))
+        check("missing mounted docs is unavailable", HostedDocs::unavailable, Fixture::code(HostedSource::mounted(root, docsKey)))
         check("missing object cannot acknowledge a retry", "refused", retry(root, 0))
-        checkAll("an existing immutable object acknowledges only identical bytes", [
+        checkAll("an existing immutable object acknowledges only identical bytes; docs mount and path checks fail closed", [
                 landed("short", 0, "refused"),
                 landed("forged", 0, "refused"),
                 landed("frozen", 0, path), retry(root, 1) == "refused",
-                (HostedSource::mounted(root, pin) ?: "") == "frozen", Fixture::code(HostedSource::mounted(root, "../outside")) == "digest.algorithm"
+                (HostedSource::mounted(root, pin) ?: "") == "frozen", Fixture::code(HostedSource::mounted(root, "../outside")) == "digest.algorithm",
+                Fixture::code(writeFile(docsPath, docsBody)) == "",
+                (HostedSource::mounted(root, docsKey) ?: "") == docsBody,
+                Fixture::code(HostedSource::mounted(root, "../outside/docs")) == "digest.algorithm",
+                HostedDocs::safeRelPath("api/index.html"), HostedDocs::safeRelPath("assets/theme.css"), HostedDocs::safeRelPath("assets/reference.js"),
+                isEmpty(filterList(badRelPaths, HostedDocs::safeRelPath))
         ])
-        let removed = perform Host::Process.run("rm -f " + Host::shellWord(path) + " && rmdir " + Host::shellWord(root))
+        let removed = perform Host::Process.run("rm -f " + Host::shellWord(path) + " " + Host::shellWord(docsPath) + " && rmdir " + Host::shellWord(root))
         check("private fixture directory removed", 0, removed.status)
     }
 

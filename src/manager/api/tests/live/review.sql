@@ -60,6 +60,7 @@ BEGIN
 END $$;
 ROLLBACK TO workflow_scope;
 \ir workflow_versions.sql
+\ir quarantine_clear.sql
 INSERT INTO package_repositories(package_id,repository_id,branch,subdirectory,bound_by,bound_at)
 VALUES(md5('pkg')::uuid,42,'main','',md5('alice')::uuid,now()-interval '1 day');
 INSERT INTO release_intents(id,package_id,publisher_id,repository_id,commit_sha,epoch,ordinal,requested_at,authorized_at,credential_id,authenticator_data,client_data_json,signature) SELECT md5(n::text)::uuid,md5('pkg')::uuid,md5('alice')::uuid,42,repeat('a',40),1,n,now(),now(),md5('alice-key')::uuid,repeat('A',50),repeat('A',20),repeat('A',8) FROM generate_series(1,3) n;
@@ -564,9 +565,22 @@ DO $$ BEGIN
   IF registry.bind_repository(md5('pkg')::uuid,42,'main','') IS DISTINCT FROM md5('pkg')::uuid THEN
     RAISE EXCEPTION 'could not restore the original source tuple'; END IF;
 END $$;
+-- Clear the rebind quarantine through the passkey-signed audited path (#109, #124).
+DO $$
+DECLARE
+  chk uuid;
+  q_until timestamp with time zone;
+  chal text := repeat('Z', 43);
+BEGIN
+  SELECT r.binding_check_id, r.quarantine_until INTO chk, q_until FROM registry.package_repositories r WHERE r.package_id=md5('pkg')::uuid;
+  PERFORM registry.issue_webauthn_challenge('quarantine-clear', '', chal,
+    json_build_object('action','clear-quarantine','bindingCheckId',COALESCE(chk::text,''),'packageId',md5('pkg')::uuid::text,
+      'quarantineUntil',to_char(q_until AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"'),'reason','fixture elapsed time','nonce','n3')::text);
+  IF registry.clear_repository_quarantine(md5('pkg')::uuid, 'fixture elapsed time', chal, 'YWxpY2Uta2V5LWZpeHR1cmU', repeat('A',50), repeat('A',20), repeat('A',8)) IS NULL THEN
+    RAISE EXCEPTION 'could not clear fixture quarantine through signed path';
+  END IF;
+END $$;
 RESET SESSION AUTHORIZATION;
--- Move only the quarantine deadline in the disposable fixture to represent elapsed time.
-UPDATE registry.package_repositories SET quarantine_until=statement_timestamp()-interval '1 second' WHERE package_id=md5('pkg')::uuid;
 SET LOCAL SESSION AUTHORIZATION registry_scan_worker;
 DO $$ BEGIN
   IF registry.approved_release_job() IS NOT NULL THEN

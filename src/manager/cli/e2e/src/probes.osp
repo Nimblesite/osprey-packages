@@ -83,17 +83,21 @@ module Probes {
         built.status
     }
 
-    fn healthy() = match perform Host::Web.get(base, "/v1/health") {
+    fn healthy(at) = match perform Host::Web.get(at, "/v1/health") {
         Success { value } => value.status == 200
         Error => false
     }
 
-    fn retry(attempt) = {
+    fn retry(at, attempt) = {
         let _slept = sh("sleep 0.2")
-        awaitServer(attempt + 1)
+        awaitServer(at, attempt + 1)
     }
 
-    fn awaitServer(attempt) = if attempt >= 100 { false } else if healthy() { true } else { retry(attempt) }
+    /// True once `at` answers health, polling every 0.2 s until the 100th attempt.
+    fn awaitServer(at, attempt) = if attempt >= 100 { false } else if healthy(at) { true } else { retry(at, attempt) }
+
+    /// Port 9 never serves the registry: waiting on it retries, then gives up, whatever the timing.
+    let deadBase = "http://127.0.0.1:9"
 
     fn replyText(r) = "${r.status} ${r.etag} ${r.body}"
 
@@ -234,16 +238,22 @@ module Probes {
         let _manifest = copyConsumerFile(dir, "osprey.toml")
         let _main = copyConsumerFile(dir, "src/main.osp")
         let locked = against(dir, ["lock"])
+        let lockedTrees = installedPackages(dir)
         let _fetched = against(dir, ["fetch"])
         let verified = verifyOffline(dir)
         let built = buildProcess(cwd)(fn() => Dispatch::run(["build", "--compiler", compiler(cwd), "--run", "--project", dir]))
         [
             observation("consumer lock bytes match the fixture", fixtureLockText(), readFile("${dir}/osprey.lock") ?: ""),
             observation("consumer lock prints + lines", expectedPlus(newest(catalog)), joinedPlus(locked)),
+            observation("consumer lock downloads only its closure, never the whole registry", join(consumerClosure, "\n"), lockedTrees),
+            observation("consumer fetch installs only its closure", join(consumerClosure, "\n"), installedPackages(dir)),
             observation("consumer verify reports the package count", "verified 3 packages", firstLine(verified)),
             observation("consumer project builds and runs", consumerLine, firstLine(built))
         ]
     }
+
+    /// The package keys with a tree under the project's `.osprey/packages`, sorted, one per line.
+    fn installedPackages(dir) = trim(sh("cd ${Host::shellWord(dir)}/.osprey/packages && ls -d @*/* | LC_ALL=C sort").stdout)
 
     fn fixtureLockText() = JsonRead::text(JsonRead::field(Json::parse(readFile("${managerDir}/core/tests/fixtures/lock/consumer.json") ?: "") ?: Json::Null, "text"))
 
@@ -348,7 +358,7 @@ module Probes {
     fn stop() = {
         let _killed = sh("kill $(cat ${work}/server.pid)")
         let _slept = sh("sleep 0.5")
-        observation("server stops", "false", "${healthy()}")
+        observation("server stops", "false", "${healthy(base)}")
     }
 
     fn concatAll(groups) = foldList(groups, [], fn(out, group) => listConcat(out, group))
@@ -372,8 +382,9 @@ module Probes {
         let cwd = trim(sh("pwd").stdout)
         let catalog = catalogOf(cwd)
         let built = start(cwd)
-        let up = awaitServer(0)
-        let header = [observation("server binary builds", "0", "${built}"), observation("server answers on loopback", "true", "${up}")]
+        let up = awaitServer(base, 0)
+        let header = [observation("server binary builds", "0", "${built}"), observation("server answers on loopback", "true", "${up}"),
+            observation("a port that never answers is retried, then given up", "false", "${awaitServer(deadBase, 97)}")]
         if up { listConcat(header, running(cwd, catalog)) } else { listConcat(header, [stop()]) }
     }
 }

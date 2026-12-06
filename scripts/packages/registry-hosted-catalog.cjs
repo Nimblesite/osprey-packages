@@ -52,11 +52,13 @@ async function checkGuides(page, website) {
     assert.ok(guide.includes(text), `guide names ${text}`);
   await page.goto(website + '/docs/publishing/');
   const publishing = await page.locator('main').innerText();
-  assert.equal(await page.locator('main').getByRole('link', {name:'Release a package', exact:true}).getAttribute('href'), '/packages/mine/');
+  // Each publishing step links to the page it happens on.
+  assert.equal(await page.locator('main').getByRole('link', {name:'Create a publisher and its package', exact:true}).getAttribute('href'), '/publishers/new/?next=package');
+  assert.equal(await page.locator('main').getByRole('link', {name:'Your packages', exact:true}).getAttribute('href'), '/packages/mine/');
   // [PACKAGE-HOSTED-ROUTES-CONSOLE-NAV] The retired four-step form redirects into the console.
   await page.goto(website + '/release/');
   await page.waitForURL(website + '/packages/mine/');
-  for (const text of ['40-character commit hash', 'license = "MIT"', 'summary =', 'keywords =', 'up to twelve tags'])
+  for (const text of ['Request release', 'Another commit, tag or branch', 'license = "MIT"', 'summary =', 'keywords =', 'up to twelve tags'])
     assert.ok(publishing.includes(text), `publishing guide names ${text}`);
   assert.ok(guide.includes('audit status unverified') && guide.includes('nobody has vouched for it'), 'guide explains audit unverified');
   for (const text of [guide, publishing]) for (const stale of ['127.0.0.1', 'make registry-serve', './target/osprey-pkg', 'in development'])
@@ -68,7 +70,10 @@ async function checkGuides(page, website) {
   assert.equal(await footer.getByRole('link', {name:'Package guide'}).getAttribute('href'), '/docs/packages/');
   assert.equal(await footer.getByRole('link', {name:'Package manager docs'}).getAttribute('href'), '/docs/package-manager/');
   assert.equal(await primary.getByRole('link', {name:'Docs'}).getAttribute('href'), '/docs/');
+  // The Docs sub-navigation belongs to Docs pages: it lists every guide and marks the open one.
+  await page.goto(website + '/docs/publishing/');
   assert.deepEqual(await page.locator('nav.prose-doc-menu a').allTextContents(), ['Docs', 'Package guide', 'Publishing guide', 'Package manager reference']);
+  assert.deepEqual(await page.locator('nav.prose-doc-menu [aria-current=page]').allTextContents(), ['Publishing guide']);
   assert.equal(await footer.getByRole('link', {name:'Publishing guide'}).getAttribute('href'), '/docs/publishing/');
 }
 
@@ -78,10 +83,15 @@ async function checkRetry(page, website, current) {
   await page.goto(website + '/');
   const retry = page.getByRole('button', {name:'Retry', exact:true});
   await retry.waitFor();
+  // Only the catalog's own browse links depend on the catalog; the signed-in "Your work" links stay usable.
+  assert.deepEqual(await page.locator('[data-catalog-browse] a').evaluateAll(nodes => nodes.map(node => [node.getAttribute('href'), node.getAttribute('aria-disabled')])),
+    [[null, 'true'], [null, 'true']]);
+  assert.deepEqual(await page.locator('.prose-your-work a').evaluateAll(nodes => nodes.map(node => node.getAttribute('href'))),
+    ['/packages/mine/', '/publishers/mine/', '/docs/publishing/']);
   current.reply = {status:200, body:'{"packages":[]}'};
   await clickAwaiting(retry, page, 'No packages published yet.');
   assert.equal(await retry.isVisible(), false);
-  assert.deepEqual(await page.locator('.prose-browse a').evaluateAll(nodes => nodes.map(node => node.getAttribute('href'))), ['/publishers/', '/tags/']);
+  assert.deepEqual(await page.locator('[data-catalog-browse] a').evaluateAll(nodes => nodes.map(node => node.getAttribute('href'))), ['/publishers/', '/tags/']);
 }
 
 // Without JavaScript the catalog pages explain why nothing loads instead of promising packages forever.
@@ -199,13 +209,34 @@ async function checkCase({page, website}, current, [visit, read, reply, expected
   const retryable = expected !== 'Page not found.';
   assert.equal(await page.getByRole('button', {name:'Retry', exact:true}).isVisible(), retryable, `${visit} ${JSON.stringify(reply)} retry`);
   if (visit === '/') {
-    const links = page.locator('.prose-browse a');
+    const links = page.locator('[data-catalog-browse] a');
     assert.deepEqual(await links.evaluateAll(nodes => nodes.map(node => [node.getAttribute('aria-disabled'), node.hasAttribute('href')])),
       [['true', false], ['true', false]], 'dead browse links are disabled');
   }
   // Only a missing page leaves the search index; a busy or failed read stays indexable.
   const robots = await page.locator('meta[name=robots]').evaluateAll(nodes => nodes.map(node => node.content));
   assert.deepEqual(robots, expected === 'Page not found.' ? ['noindex'] : [], `${visit} ${JSON.stringify(reply)} robots`);
+}
+
+async function checkPackageDocsLink(page, website, current) {
+  const digest = 'sha256:' + 'a'.repeat(64);
+  current.reply = {
+    status: 200,
+    body: JSON.stringify({
+      packages: [{
+        key: '@demo/one',
+        summary: 'Demo package',
+        keywords: [],
+        warnings: [],
+        releases: [{ digest, epoch: 1, ordinal: 1, licenseExpression: 'MIT', notices: [], publisherId: '11111111-1111-4111-8111-111111111111', publisherName: 'Demo' }],
+      }],
+    }),
+  };
+  await page.goto(website + '/packages/@demo/one/');
+  const docsLink = page.locator('.prose-release a.prose-docs-link');
+  await docsLink.waitFor();
+  assert.equal((await docsLink.textContent()).trim(), 'API documentation');
+  assert.equal(await docsLink.getAttribute('href'), `https://content.example.test/v1/releases/${digest}/docs/api/index.html`);
 }
 
 const checkHostedCatalog = browser => withHostedPage(browser, async fixture => {
@@ -228,6 +259,7 @@ const checkHostedCatalog = browser => withHostedPage(browser, async fixture => {
   }
   await checkGuides(page, website);
   await checkRetry(page, website, current);
+  await checkPackageDocsLink(page, website, current);
   await checkWithoutScript(page, website);
   await checkMenu(page, website);
   await checkAccessibility(page, website);

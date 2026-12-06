@@ -1,6 +1,7 @@
 namespace registry_live_tests;
 import registry::Bundle
 import registry::Bytes
+import registry::Canonical
 import registry::JsonRead
 import registry::Release
 import registry::ReleaseFiles
@@ -69,9 +70,14 @@ module WorkflowCi {
         }
     }
 
-    fn grantBody(repoId, env) = "{\"repositoryId\":\"${repoId}\",\"repositoryFullName\":\"acme/net\",\"workflowPath\":\".github/workflows/release.yml\",\"refPattern\":\"refs/heads/main\",\"environment\":\"${env}\",\"expiresDays\":30}"
+    fn grantBody(repoId, env) = groupBody(repoId, env, "")
+    fn groupBody(repoId, env, listed) = "{${listed}\"repositoryId\":\"${repoId}\",\"workflowPath\":\".github/workflows/release.yml\",\"refPattern\":\"refs/heads/main\",\"environment\":\"${env}\",\"expiresDays\":30}"
 
-    fn admin(who, method, path, body) = match WorkflowRoutes::routeAdmin(Passkeys::signer(who, Passkeys::origin), method, path, body) {
+    /// The GitHub App reads repository 4242 as acme/net, the name its OIDC tokens carry.
+    fn named() = MountedSessions::stubGateway(fn(_dir) => Error { message: HostedRepositories::unknownSource },
+        fn(repo) => if repo == "4242" { Success { value: "acme/net" } } else { Error { message: HostedRepositories::unknownRepository } })
+
+    fn admin(who, method, path, body) = match named()(fn() => WorkflowRoutes::routeAdmin(Passkeys::signer(who, Passkeys::origin), method, path, body)) {
         Success { value } => value
         Error { message } => "!" + message
     }
@@ -81,17 +87,44 @@ module WorkflowCi {
         admin(who, "POST", WorkflowRoutes::packagesPrefix + pkg + WorkflowRoutes::grantsSuffix, "{\"grant\":${spec},\"credential\":${cred}}")
     }
 
-    fn createGrant(who, pkg, repoId, env) = {
-        let spec = grantBody(repoId, env)
-        let ch = admin(who, "POST", WorkflowRoutes::packagesPrefix + pkg + WorkflowRoutes::challengesSuffix, spec)
+    /// Request a grant, then submit the grant the API signed, passed through `edit`.
+    fn createGrantAs(who, pkg, repoId, env, edit) = submitSigned(who, pkg, grantBody(repoId, env), edit)
+
+    fn submitSigned(who, pkg, body, edit) = {
+        let ch = admin(who, "POST", WorkflowRoutes::packagesPrefix + pkg + WorkflowRoutes::challengesSuffix, body)
         let challenge = Ownership::textAt(ch, "publicKey/challenge")
-        if challenge == "" { ch } else { submitGrant(who, pkg, spec, challenge) }
+        if challenge == "" { ch } else { submitGrant(who, pkg, edit(Canonical::serialize(Ownership::at(ch, "grant")) ?: ""), challenge) }
+    }
+    fn createGrant(who, pkg, repoId, env) = createGrantAs(who, pkg, repoId, env, fn(grant) => grant)
+    /// The stored grant is the signed grant: any field changed after signing is refused.
+    fn tamperedGrant(who, pkg) = createGrantAs(who, pkg, "4242", "prod", fn(grant) => replace(grant, "release.yml", "other.yml") ?: "") == "!" + WorkflowRoutes::grantDenied
+
+    fn bindPackage(ada, pkg) = bindAt(ada, pkg, "packages/net")
+
+    fn bindAt(ada, pkg, folder) = {
+        let req = Ownership::asSession(ada, "registry.request_binding_check('${pkg}',4242,'main','${folder}')")
+        req == "new" && Publication::attestBinding(ada.github)
+        && Ownership::asSession(ada, "registry.bind_repository('${pkg}',4242,'main','${folder}')") == pkg
     }
 
-    fn bindPackage(ada, pkg) = {
-        let req = Ownership::asSession(ada, "registry.request_binding_check('${pkg}',4242,'main','packages/net')")
-        req == "new" && Publication::attestBinding(ada.github)
-        && Ownership::asSession(ada, "registry.bind_repository('${pkg}',4242,'main','packages/net')") == pkg
+    /// One passkey signature grants `pkg` and `others` together, or none of them.
+    fn groupGrant(who, pkg, others) = submitSigned(who, pkg,
+        groupBody("4242", "prod", "\"packageIds\":[" + join(mapList(others, fn(id) => "\"${id}\""), ",") + "],"), fn(grant) => grant)
+
+    fn grantsOf(ada, pkg) = admin(ada, "GET", WorkflowRoutes::packagesPrefix + pkg + WorkflowRoutes::grantsSuffix, "")
+
+    /// [PACKAGE-HOSTED-PUBLISH-CI-GRANT]: a package bound to the same repository joins one signed grant; an unbound
+    /// package in the list refuses the whole grant and leaves every package as it was.
+    fn verifyGroupGrants(ada, pkg) = {
+        let org = Ownership::asSession(ada, "(SELECT organization_id FROM registry.packages WHERE id='${pkg}')")
+        let dns = Ownership::asSession(ada, "registry.create_package('${org}', 'dns')")
+        let loose = Ownership::asSession(ada, "registry.create_package('${org}', 'loose')")
+        let bound = bindAt(ada, dns, "packages/dns")
+        let refused = groupGrant(ada, pkg, [dns, loose]) == "!" + WorkflowRoutes::grantDenied
+        let untouched = contains(grantsOf(ada, dns), "\"workflows\":[]")
+        let made = Bytes::canonicalUuid(Ownership::textAt(groupGrant(ada, pkg, [dns]), "id"))
+        bound && refused && untouched && made && Ownership::textAt(grantsOf(ada, dns), "workflows/0/repositoryFullName") == "acme/net"
+        && contains(grantsOf(ada, loose), "\"workflows\":[]")
     }
 
     fn signBundle(leafName, paeB64) = {
@@ -223,8 +256,9 @@ module WorkflowCi {
         let pkg = setupPkg(ada, "acme", "Acme Corp")
         let enrolled = Passkeys::enrolFresh(ada)
         let grantProd = prodGrant(ada, pkg)
-        let adminOk = Bytes::canonicalUuid(grantProd) && refusedGrant(ada, pkg, "9999") && refusedGrant(eve, pkg, "4242")
-        && contains(admin(ada, "GET", WorkflowRoutes::packagesPrefix + pkg + WorkflowRoutes::grantsSuffix, ""), grantProd)
+        let refusedOk = Bytes::canonicalUuid(grantProd) && refusedGrant(ada, pkg, "9999") && refusedGrant(eve, pkg, "4242") && tamperedGrant(ada, pkg)
+        let listed = admin(ada, "GET", WorkflowRoutes::packagesPrefix + pkg + WorkflowRoutes::grantsSuffix, "")
+        let adminOk = refusedOk && Ownership::textAt(listed, "workflows/0/repositoryFullName") == "acme/net" && contains(listed, grantProd)
         let refusals = verifyIdentityRefusals(cell, count)
         let created = autoIntent(cell, count, true, "prod")
         let intentId = Ownership::textAt(created, "intent")
@@ -235,6 +269,7 @@ module WorkflowCi {
         let delivered = verifyPipeline(intentId)
         let followUp = verifyRevokeAndBump(cell, count, ada, pkg, grantProd)
         let ospreyCosign = verifyOspreyCosign(cell, count, ada)
+        let grouped = verifyGroupGrants(ada, pkg)
         let cachedJwks = {
             let n = recv(count)
             send(count, n)
@@ -242,7 +277,7 @@ module WorkflowCi {
         }
         checkAll("GitHub Actions workflow release E2E on real PostgreSQL [PACKAGE-HOSTED-PUBLISH-CI-IDENTITY]", [
                 pkg != "", enrolled, Bytes::canonicalUuid(grantProd), adminOk, refusals,
-                Bytes::canonicalUuid(intentId), version1, replayed, authorized, delivered, followUp, ospreyCosign, cachedJwks
+                Bytes::canonicalUuid(intentId), version1, replayed, authorized, delivered, followUp, ospreyCosign, grouped, cachedJwks
         ])
     }
 

@@ -24,7 +24,12 @@
 ## 📐 Scoped rules
 - `.agents/rules/*.md` (code, database, tests, CI, models): read the one whose `paths` match before editing. `.claude/rules` links there; 🪟 clone with `-c core.symlinks=true`
 
+## 📈 Quality mandate
+- 🎯 **Every session leaves the software better than it found it.** Leaner code: dead and duplicated code gone, static analysis one notch stricter, code reshaped to match this file's rules, tools and packages current. Faster and cheaper: profiled hot paths, shorter CI runs, smaller cloud, Supabase, GitHub and AI bills
+- 🧪 **Prove it, finish it, ship it clearly.** More coverage, a higher mutation score from extra assertions and input permutations, formal verification ratcheted up wherever it reaches; unfinished work completed; UI/UX defects fixed; specs, plans, tests, code and docs agreeing with each other; user sentiment in GitHub issues answered; website docs simpler and clearer with sharper messaging, SEO tuned to Google Trends and page metadata kept current
+
 ## 🤝 Workflow
+- 🏷️ **TMC names = repo + harness + number** (`OspreyPackagesClaude1`, `OspreyPackagesCodex1`, `OspreyPackagesPi1`): anyone reading TMC must see which repo and which harness an agent is. Register under that name; ❌ names without both
 - 🐛 Duplication + dead code = bugs → run [deslop](https://deslop.live/docs/for-ai/). Minimize deps; ❌ build artifacts in git
 - 1 branch, 1 worktree; commit + push regularly; ❌ subagents, linked worktrees, git hooks, commit co-authoring
 - 🤖 Legwork → pi: ONLY `zai/glm-5.4` or `kimi-coding/k3.1-pro`

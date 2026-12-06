@@ -86,13 +86,30 @@ module Native {
         else { Success { value: Host::Walk { regular: listed(regular), executable: listed(executable), special: listed(special) } } }
     }
 
-    /// Tree answered by the system `find` and `mkdir -p`.
+    /// `dir` and each of its ancestors, shortest first, split at `/`; the empty prefix of an absolute path is skipped.
+    fn ancestry(dir) = filterList(listReverse(foldList(split(dir, "/") ?: [dir], [], fn(prefixes, part) => match listGet(prefixes, 0) {
+                    Success { value: last } => listPrepend(prefixes, last + "/" + part)
+                    Error => [part]
+        })), fn(prefix) => prefix != "")
+
+    /// `mkdir -p` through the runtime's `makeDir`, one level at a time, with no shell, so it also works on Windows (#127).
+    fn ensured(dir) = foldList(ancestry(dir), Success { value: 0 }, fn(made, prefix) =>
+        andThen(made, fn(_level) => match makeDir(prefix) {
+                Success => Success { value: 0 }
+                Error { message } => Error { message: "host.mkdir: ${message}" }
+    }))
+
+    /// Tree answered by the system `find` and the runtime's `makeDir`.
     export fn tree() = handler Host::Tree {
         walk root => walked(root)
-        ensure dir => pathOk("mkdir -p", dir, "host.mkdir")
+        ensure dir => ensured(dir)
     }
 
-    let timeoutMs = 10000
+    /// One request may wait out a registry API cold start (Cloud Run scales to zero; its startup probe allows 60 s).
+    let timeoutMs = 30000
+    /// Pauses before each retry of a GET that failed in transport: reads are idempotent, so a cold start or a reset
+    /// connection costs a wait, never a failed lock or fetch.
+    let readRetries = [2000, 5000]
 
     fn replyOf(response) = {
         let reply = Host::Reply {
@@ -122,7 +139,18 @@ module Native {
         Error { message } => transportFailure(message)
     }
 
-    fn fetched(base, path) = requested(base, fn(client) => httpGetResponse(client, path, ""))
+    fn fetchedAfter(base, path, retry) = match requested(base, fn(client) => httpGetResponse(client, path, "")) {
+        Success { value } => Success { value: value }
+        Error { message } => match listGet(readRetries, retry) {
+            Success { value: wait } => {
+                sleep(wait)
+                fetchedAfter(base, path, retry + 1)
+            }
+            Error => Error { message: message }
+        }
+    }
+
+    fn fetched(base, path) = fetchedAfter(base, path, 0)
 
     fn posted(base, path, body, headers) = requested(base, fn(client) => httpPostResponse(client, path, body, headers))
 

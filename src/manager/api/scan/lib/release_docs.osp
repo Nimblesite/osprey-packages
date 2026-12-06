@@ -1,0 +1,84 @@
+namespace registry_scan;
+import registry::Bundle
+import registry::Digests
+import registry::Paths
+import registry::Release
+import registry_api::HostedDocs
+import registry_host::Host
+
+/// Generate a per-digest API documentation bundle from a verified frozen release using the pinned
+/// released Osprey compiler [PACKAGE-HOSTED-ROUTES-CATALOG] [PACKAGE-RELEASED-OSPREY] (#104).
+module ReleaseDocs {
+    let failed = "docs.generate-failed"
+
+    fn parentOf(path) = {
+        let parts = split(path, "/") ?: []
+        let count = length(parts)
+        let last = listGet(parts, count - 1) ?: ""
+        if count <= 1 { "" } else { substring(path, 0, byteLength(path) - byteLength(last) - 1) ?: "" }
+    }
+
+    fn writeValidated(root, file: Release::File) = {
+        let target = root + "/" + file.relPath
+        let dir = parentOf(target)
+        andThen(if dir == "" { Success { value: 0 } } else { perform Host::Tree.ensure(dir) },
+            fn(_) => perform Host::Files.write(target, file.content))
+    }
+
+    fn writeFileAt(root, file: Release::File) = andThen(Paths::validate(file.relPath), fn(_) => writeValidated(root, file))
+
+    fn writeAll(root, files) = foldList(files, Success { value: 0 }, fn(acc, file) =>
+        andThen(acc, fn(_) => writeFileAt(root, file)))
+
+    type Collected = { files: List<Release::File>, script: string }
+
+    fn addHtmlFile(acc: Collected, relPath, text) = {
+        let extracted = HostedDocs::extractInlineScript(text, relPath)
+        let nextScript = if acc.script != "" { acc.script } else { extracted.script }
+        Collected { files: listConcat(acc.files, [Release::File { relPath: relPath, content: extracted.html }]), script: nextScript }
+    }
+
+    fn addFile(acc: Collected, relPath, text) = if endsWith(relPath, ".html") { addHtmlFile(acc, relPath, text) }
+    else { Collected { files: listConcat(acc.files, [Release::File { relPath: relPath, content: text }]), script: acc.script } }
+
+    fn collectOutputs(outDir, paths) = foldList(filterList(paths, HostedDocs::safeRelPath), Success { value: Collected { files: [], script: "" } },
+        fn(acc, rel) => andThen(acc, fn(found) =>
+            andThen(perform Host::Files.read(outDir + "/" + rel), fn(text) =>
+                Success { value: addFile(found, rel, text) })))
+
+    fn withReferenceScript(found: Collected) = if found.script == "" { found.files }
+    else { listConcat(found.files, [Release::File { relPath: "assets/reference.js", content: found.script }]) }
+
+    fn hasApiIndex(files) = !isEmpty(filterList(files, fn(f: Release::File) => f.relPath == "api/index.html"))
+
+    fn bundleFromDir(outDir) = andThen(perform Host::Tree.walk(outDir), fn(walk) =>
+        andThen(collectOutputs(outDir, walk.regular), fn(found) => {
+                let files = withReferenceScript(found)
+                if !hasApiIndex(files) { Error { message: failed } }
+                else { HostedDocs::encodeBundle(files) }
+    }))
+
+    fn runCompiler(compiler, srcDir, outDir) = {
+        let cmd = "${Host::shellWord(compiler)} --docs ${Host::shellWord(srcDir)} --docs-dir ${Host::shellWord(outDir)} --docs-format html --docs-no-builtins"
+        let run = perform Host::Process.run(cmd)
+        if run.status == 0 { bundleFromDir(outDir) } else { Error { message: failed } }
+    }
+
+    fn cleanup(tmpDir) = {
+        let _ = perform Host::Process.run("rm -rf ${Host::shellWord(tmpDir)}")
+        0
+    }
+
+    fn generateIn(compiler, tmpDir, release: Release::Served) = {
+        let srcDir = tmpDir + "/src"
+        let outDir = tmpDir + "/out"
+        let result = andThen(perform Host::Tree.ensure(srcDir), fn(_) =>
+            andThen(writeAll(srcDir, release.files), fn(_) => runCompiler(compiler, srcDir, outDir)))
+        let _ = cleanup(tmpDir)
+        result
+    }
+
+    /// Generate the canonical per-digest `.docs.json` bundle from verified frozen `bytes`.
+    export fn generate(compiler, digest, bytes) = andThen(Bundle::verify(bytes, digest), fn(release) =>
+        generateIn(compiler, "/tmp/osprey-docs-" + Digests::hexOf(digest), release))
+}

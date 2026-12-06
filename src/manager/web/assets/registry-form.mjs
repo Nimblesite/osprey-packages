@@ -185,6 +185,7 @@ function contextPath(state, named) {
 // One adapter for all console forms and loaders. `data-console-target` names where a returned
 // fragment goes; selects with data-console-load load on change, other loaders load when shown.
 const returnKey = 'registry-return';
+const flashKey = 'registry-flash';
 function bindConsole(parts) {
   const workspace = document.querySelector('[data-console-workspace]');
   const script = document.querySelector('script[data-guest]');
@@ -208,6 +209,8 @@ function bindConsole(parts) {
     return element.matches('form') ? element.querySelector('button:not([type=button])') : null;
   }
   function showLoading(element, action) {
+    // A follow-up check keeps the status it is refreshing on screen instead of flashing a spinner.
+    if (element.dataset.consoleDelay) return () => {};
     const button = submitButtonOf(element);
     if (button) {
       element.setAttribute('aria-busy', 'true');
@@ -242,7 +245,9 @@ function bindConsole(parts) {
   async function replyTo(request, action, generation) {
     const [method, path, payload = ''] = request;
     let result = ['0', ''];
-    for (const wait of [0, 750, 1500, 3000, 6000]) {
+    // A new binding waits on the collector's independent GitHub check, which can include a cold start: keep asking
+    // for about 90 s before showing the pending message [PACKAGE-HOSTED-PUBLISH-FLOW].
+    for (const wait of [0, 750, 1500, 3000, 6000, 10000, 15000, 20000, 30000]) {
       if (wait) await new Promise(resolve => setTimeout(resolve, wait));
       if (generation !== state.generation) return ['0', ''];
       const response = await send(path, payload, method);
@@ -309,7 +314,8 @@ function bindConsole(parts) {
     else if (message && !(fragment && (target === element || !element.isConnected))) showError(element, message);
     const marker = target.querySelector('[data-console-publisher]');
     if (marker) localStorage.setItem('registry-publisher', marker.dataset.consolePublisher);
-    if (next) { location.assign(next); return true; }
+    // The words outlive the navigation: the next page shows them once at the top of the workspace.
+    if (next) { if (message) sessionStorage.setItem(flashKey, message); location.assign(next); return true; }
     if (fragment) { element.closest('dialog')?.close('resolved'); loadWithin(target); restoreSaved(target); startAuto(target); }
     return false;
   }
@@ -335,7 +341,11 @@ function bindConsole(parts) {
     for (const loader of root.querySelectorAll('[data-console-load]:not(select)')) {
       if (!loader.dataset.loading) {
         loader.dataset.loading = 'true';
-        call(loader, loader.dataset.consoleLoad).catch(error => showError(loader, error.message));
+        const load = () => call(loader, loader.dataset.consoleLoad).catch(error => showError(loader, error.message));
+        // A delayed loader re-checks a moving state in place, and stops once its page or fragment is gone.
+        const delay = Number(loader.dataset.consoleDelay ?? 0) * 1000;
+        if (delay > 0) setTimeout(() => { if (loader.isConnected && state.active) load(); }, delay);
+        else load();
       }
     }
   }
@@ -355,10 +365,36 @@ function bindConsole(parts) {
     }
     status.textContent = 'Done. Reload to release the linked packages.';
   }
+  function fieldError(control) {
+    return (control.id && document.getElementById(`${control.id}-error`))
+      || control.closest('form')?.querySelector('[data-console-error]');
+  }
+  // Sync inline error text and aria-invalid with native constraint validation (:user-invalid after interaction,
+  // or immediately on submit's non-bubbling `invalid` event).
+  function syncValidity(control, active = false) {
+    if (!control?.matches?.('input, select, textarea') || !control.closest('form[data-console-action]')) return;
+    const invalid = active ? !control.validity.valid : control.matches(':user-invalid');
+    const slot = fieldError(control);
+    if (invalid) {
+      control.setAttribute('aria-invalid', 'true');
+      if (slot) slot.textContent = control.validationMessage;
+    } else if (control.hasAttribute('aria-invalid')) {
+      control.setAttribute('aria-invalid', 'false');
+      if (slot) slot.textContent = '';
+    }
+  }
+  workspace.addEventListener('invalid', event => syncValidity(event.target, true), true);
+  workspace.addEventListener('blur', event => syncValidity(event.target), true);
+  workspace.addEventListener('input', event => {
+    if (event.target?.getAttribute?.('aria-invalid') === 'true') syncValidity(event.target, true);
+  });
   workspace.addEventListener('submit', event => {
     const form = event.target.closest('form[data-console-action]');
     if (!form) return;
     event.preventDefault();
+    // One answer on screen at a time: a new submission clears every form's earlier status.
+    for (const stale of workspace.querySelectorAll('form [data-console-error]')) stale.textContent = '';
+    for (const field of form.querySelectorAll('[aria-invalid="true"]')) field.setAttribute('aria-invalid', 'false');
     const sent = form.dataset.consoleEach ? callEach(form) : call(form, form.dataset.consoleAction);
     sent.catch(error => showError(form, error.message));
   });
@@ -374,6 +410,7 @@ function bindConsole(parts) {
     event.target.returnValue = '';
   }, true);
   workspace.addEventListener('change', event => {
+    syncValidity(event.target);
     const opener = event.target.closest('[data-console-dialog]');
     if (opener?.checked) document.getElementById(opener.dataset.consoleDialog)?.showModal();
     const loader = event.target.closest('select[data-console-load]');
@@ -383,6 +420,16 @@ function bindConsole(parts) {
   document.addEventListener('click', event => {
     if (event.target.closest('a[href$="/v1/auth/github/start"]')) sessionStorage.setItem(returnKey, location.pathname + location.search);
   });
+  function showFlash() {
+    const message = sessionStorage.getItem(flashKey);
+    sessionStorage.removeItem(flashKey);
+    if (!message) return;
+    const note = document.createElement('p');
+    note.className = 'console-flash';
+    note.setAttribute('role', 'status');
+    note.textContent = message;
+    workspace.prepend(note);
+  }
   async function resume() {
     const saved = sessionStorage.getItem(returnKey);
     sessionStorage.removeItem(returnKey);
@@ -398,6 +445,7 @@ function bindConsole(parts) {
       state.active = true;
       if (await resume()) return;
       workspace.hidden = false;
+      showFlash();
       loadWithin(workspace);
     },
     close() {

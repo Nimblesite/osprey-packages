@@ -11,14 +11,19 @@ const pkg = '33333333-3333-4333-8333-333333333333';
 const unbound = '44444444-4444-4444-8444-444444444444';
 const org = '22222222-2222-4222-8222-222222222222';
 const grantId = '66666666-6666-4666-8666-666666666666';
+// Bound to the same repository as @osprey/json, so one signature can grant both; @osprey/synth is bound elsewhere.
+const twin = '55555555-5555-4555-8555-555555555555';
+const stranger = '77777777-7777-4777-8777-777777777777';
 const grants = `/v1/packages/${pkg}/workflow-publishers`;
-const badGrant = 'Check the repository (owner/name), workflow path (.github/workflows/<file>.yml), ref (refs/heads/<branch> or refs/tags/<prefix>*) and days (1 to 365).';
+const badGrant = 'Check the workflow path (.github/workflows/<file>.yml), ref (refs/heads/<branch> or refs/tags/<prefix>*) and days (1 to 365).';
 const failed = 'The passkey step was cancelled or failed. Try again.';
 const b64u = bytes => Buffer.from(bytes).toString('base64url');
 
 function account() {
   const bound = {id:pkg, key:'@osprey/json', organizationId:org, epoch:1, nextOrdinal:1, bound:true, repositoryId:'4242', branch:'main', subdirectory:'src/osprey/packages/json'};
-  return {organizations:[{id:org, handle:'osprey', name:'Osprey'}], packages:[bound,
+  const twinPackage = {...bound, id:twin, key:'@osprey/graphics', subdirectory:'src/osprey/packages/graphics'};
+  const strangerPackage = {...bound, id:stranger, key:'@osprey/synth', repositoryId:'9999', subdirectory:'src/synth'};
+  return {organizations:[{id:org, handle:'osprey', name:'Osprey'}], packages:[bound, twinPackage, strangerPackage,
     {id:unbound, key:'@osprey/fs', organizationId:org, epoch:1, nextOrdinal:1, bound:false, repositoryId:null, branch:null, subdirectory:null}]};
 }
 
@@ -51,7 +56,9 @@ function challenge(state, json, grant) {
   const allow = state.answers.shift() ?? 'known';
   if (allow === 403) return json({code:'ci.grant-denied', status:403}, 403);
   const allowCredentials = allow === 'none' ? [] : [{type:'public-key', id:allow === 'known' ? state.credentialId : b64u(randomBytes(16))}];
-  return json({publicKey:{challenge:state.challenge, rpId:state.rpId, allowCredentials, userVerification:'required', timeout:3000}, grant});
+  // The API names the bound repository as GitHub spells it; the request never carries a name.
+  assert.equal(grant.repositoryFullName, undefined);
+  return json({publicKey:{challenge:state.challenge, rpId:state.rpId, allowCredentials, userVerification:'required', timeout:3000}, grant:{...grant, repositoryFullName:'Nimblesite/osprey'}});
 }
 
 function granted(state, json, body) {
@@ -68,12 +75,58 @@ async function grantWith(page, fields, words) {
   if (words) await page.locator('form[data-console-action="workflow-grant"] [data-console-error]').getByText(words, {exact:true}).waitFor();
 }
 
-const valid = {'GitHub repository (owner/name)':'Nimblesite/osprey', 'Workflow file':'.github/workflows/publish-packages.yml', 'Ref':'refs/heads/main', 'GitHub environment (optional)':'', 'Days valid':'365'};
-const canonical = '{"environment":"","expiresDays":365,"refPattern":"refs/heads/main","repositoryFullName":"Nimblesite/osprey","repositoryId":"4242","workflowPath":".github/workflows/publish-packages.yml"}';
+const valid = {'Workflow file':'.github/workflows/publish-packages.yml', 'Ref':'refs/heads/main', 'GitHub environment (optional)':'', 'Days valid':'365'};
+const requestFor = ids => JSON.stringify({environment:'', expiresDays:365, packageIds:ids, refPattern:'refs/heads/main', repositoryId:'4242', workflowPath:'.github/workflows/publish-packages.yml'});
+// The box is ticked by default: the grant covers this package and its repository's other package.
+const canonical = requestFor([pkg, twin]);
+const every = 'Also grant the 1 other package bound to this repository: @osprey/graphics';
+
+// Native constraint failures (empty required fields, out-of-range days) must show visible inline errors,
+// sync aria-invalid, send nothing, and clear once the visitor fixes the field.
+async function constraintRefusals(page, state) {
+  const cases = [
+    ['Workflow file', 'workflow-path', ''],
+    ['Ref', 'workflow-ref', ''],
+    ['Days valid', 'workflow-days', ''],
+    ['Days valid', 'workflow-days', '0'],
+    ['Days valid', 'workflow-days', '366'],
+  ];
+  for (const [label, id, value] of cases) {
+    await grantWith(page, {...valid, [label]:value});
+    const error = page.locator(`#${id}-error`);
+    await error.waitFor({state:'visible', timeout:2000});
+    assert.ok((await error.textContent()).trim().length > 0, `${id} should show a validation message for ${JSON.stringify(value)}`);
+    assert.equal(await page.locator(`#${id}`).getAttribute('aria-invalid'), 'true', `${id} should be aria-invalid`);
+    assert.equal(state.posts.length, 0, `${id}=${value} must not POST`);
+    await fill(page, label, valid[label]);
+    assert.equal((await error.textContent()).trim(), '', `${id} error should clear once valid`);
+    assert.equal(await page.locator(`#${id}`).getAttribute('aria-invalid'), 'false', `${id} aria-invalid should clear`);
+  }
+  await grantWith(page, {...valid, 'Workflow file':'', 'Ref':''});
+  for (const id of ['workflow-path', 'workflow-ref']) {
+    await page.locator(`#${id}-error`).waitFor({state:'visible', timeout:2000});
+    assert.equal(await page.locator(`#${id}`).getAttribute('aria-invalid'), 'true', `${id} invalid in multi-field submit`);
+  }
+  assert.equal(state.posts.length, 0, 'multi-field invalid submit must not POST');
+  // Editing an invalid field into a different constraint failure updates its message live; blurring an emptied field flags it.
+  await grantWith(page, {...valid, 'Days valid':'0'});
+  const lowMessage = (await page.locator('#workflow-days-error').textContent()).trim();
+  await fill(page, 'Days valid', '366');
+  const highMessage = (await page.locator('#workflow-days-error').textContent()).trim();
+  assert.ok(highMessage.length > 0 && highMessage !== lowMessage, `expected updated message for 366, got ${JSON.stringify(highMessage)}`);
+  await fill(page, 'Days valid', valid['Days valid']);
+  await fill(page, 'Workflow file', '');
+  await page.locator('#workflow-path').blur();
+  await page.locator('#workflow-path-error').waitFor({state:'visible', timeout:2000});
+  assert.equal(await page.locator('#workflow-path').getAttribute('aria-invalid'), 'true', 'blurring emptied required field sets aria-invalid');
+  await fill(page, 'Workflow file', valid['Workflow file']);
+  assert.equal((await page.locator('#workflow-path-error').textContent()).trim(), '', 'fixing blurred field clears error');
+}
 
 // Every malformed field is refused by the guest with the same guidance, and nothing is sent.
 async function refusals(page, state) {
-  for (const wrong of [{'GitHub repository (owner/name)':'osprey'}, {'GitHub repository (owner/name)':'a/b/c'}, {'Workflow file':'publish.yml'}, {'Workflow file':'.github/publish.yml'},
+  await constraintRefusals(page, state);
+  for (const wrong of [{'Workflow file':'publish.yml'}, {'Workflow file':'.github/publish.yml'},
     {'Ref':'main'}, {'Ref':'heads/main'}]) {
     await grantWith(page, {...valid, ...wrong}, badGrant);
     assert.equal(state.posts.length, 0, JSON.stringify(wrong));
@@ -91,6 +144,8 @@ const checkHostedWorkflows = browser => withHostedPage(browser, async ({page, we
   await page.getByText('No workflow can release this package yet.', {exact:true}).waitFor();
   assert.deepEqual([await page.getByLabel('Ref', {exact:true}).inputValue(), await page.getByLabel('Workflow file', {exact:true}).inputValue(),
     await page.getByLabel('Days valid', {exact:true}).inputValue()], ['refs/heads/main', '.github/workflows/release.yml', '365']);
+  assert.equal(await page.getByLabel(every, {exact:true}).isChecked(), true, 'the repository\'s other packages are granted by default');
+  assert.equal(await page.getByText('@osprey/synth').count(), 0, 'a package bound to another repository is never offered');
   await refusals(page, state);
   // No enrolled passkey, a refused administrator and a passkey the authenticator does not hold each stop before any grant.
   state.answers.push('none', 403, 'unknown');
@@ -101,15 +156,29 @@ const checkHostedWorkflows = browser => withHostedPage(browser, async ({page, we
   // The enrolled passkey signs the exact grant; the page reloads listing it as active, with a Revoke control.
   await grantWith(page, {...valid, 'GitHub environment (optional)':'release'});
   await page.getByText('Nimblesite/osprey/.github/workflows/publish-packages.yml', {exact:true}).waitFor();
+  // The reloaded page says what happened, once: the confirmation is a status line, not a silent reload.
+  await page.locator('.console-flash[role=status]').getByText('Workflow granted. It can release from the named ref.', {exact:true}).waitFor();
   const signed = JSON.parse(state.posts.at(-1).body);
   assert.equal(state.posts.at(-1).path, grants);
-  assert.deepEqual(signed.grant, {...JSON.parse(canonical), environment:'release'});
+  assert.deepEqual(signed.grant, {...JSON.parse(canonical), environment:'release', repositoryFullName:'Nimblesite/osprey'});
+  assert.equal(await page.getByLabel('GitHub repository (owner/name)').count(), 0, 'the repository is the bound one, never typed');
   const row = page.locator('.console-grant').first();
   assert.match(await row.innerText(), /refs\/heads\/main · environment release · active until 2027-12-04T09:00:00Z/);
   await row.getByRole('button', {name:'Revoke', exact:true}).click();
   await page.locator('.console-grant').filter({hasText:'revoked'}).waitFor();
+  await page.locator('.console-flash[role=status]').getByText('Workflow grant revoked.', {exact:true}).waitFor();
+  assert.equal(await page.locator('.console-flash').count(), 1, 'each confirmation replaces the last, shown once');
   assert.equal(state.posts.at(-1).path, `${grants}/${grantId}/revoke`);
   assert.equal(await page.locator('.console-grant').getByRole('button', {name:'Revoke'}).count(), 0, 'a revoked grant has no Revoke control');
+  // Unticked, the grant covers this package alone.
+  state.answers.push(403);
+  await page.getByLabel(every, {exact:true}).uncheck();
+  await grantWith(page, valid, 'Only the package administrator can grant a workflow, only for the bound repository, and only with their enrolled passkey.');
+  assert.deepEqual([state.posts.at(-1).path, state.posts.at(-1).body], [grants + '/challenges', requestFor([pkg])]);
+  // The settings page of the package bound elsewhere offers no other package.
+  await open(page, website, '/packages/@osprey/synth/settings/', '@osprey/synth settings');
+  await page.getByRole('heading', {name:'Release from GitHub Actions', exact:true}).waitFor();
+  assert.equal(await page.locator('input[name="everyPackage"]').count(), 0, 'no other package shares its repository');
   assert.deepEqual(failures, []);
   await page.close();
 });

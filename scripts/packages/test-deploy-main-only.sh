@@ -58,6 +58,19 @@ case "$url" in
 esac
 MOCK
 chmod +x "$work/bin/"*
+# Advancing releases runs on any branch (it deploys nothing) and names deploy.env's project and region, never gcloud's default.
+mkdir -p "$work/advance"
+cat > "$work/advance/gcloud" <<'MOCK'
+#!/bin/sh
+echo "$*" >> "$ADVANCE_LOG"
+MOCK
+chmod +x "$work/advance/gcloud"
+(cd "$work/repo" && ADVANCE_LOG="$work/advance.log" PATH="$work/advance:$PATH" src/manager/ops/deploy.sh production advance 2>/dev/null)
+printf '%s\n' 'run jobs execute osprey-registry-production-collect --region=us-central1 --project=test-project --wait' \
+  'run jobs execute osprey-registry-production-scan --region=us-central1 --project=test-project --wait' | diff - "$work/advance.log"
+printf '#!/bin/sh\nexit 1\n' > "$work/advance/gcloud"
+if (cd "$work/repo" && PATH="$work/advance:$PATH" src/manager/ops/deploy.sh production advance 2>/dev/null); then echo "a failed collector run passed advance" >&2; exit 1; fi
+
 smoke() { (cd "$work/repo" && PATH="$work/bin:$PATH" CATALOG_STATUS="$1" WEBSITE_REDIRECT="${2-308 https://packages.example.test/release/?from=registry}" src/manager/ops/deploy.sh production smoke); }
 smoke 200
 if smoke 200 "308 https://packages.example.test/"; then echo "wrong website redirect passed" >&2; exit 1; fi

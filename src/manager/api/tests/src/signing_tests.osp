@@ -6,6 +6,7 @@ import registry::Json
 import registry::Sha256
 import registry::WebAuthn
 import registry_api::PublisherSigning
+import registry_api::HostedRepositories
 import registry_api::WorkflowRoutes
 import registry_host::Host
 
@@ -74,7 +75,8 @@ module SigningTests {
     else if routine == purposeRoutine { Success { value: "release" } }
     else if routine == "publisher_credential_key" { Success { value: spki() } }
     else if listContains([issueRoutine, "enroll_publisher_credential", "authorize_release", "create_workflow_publisher",
-            "revoke_workflow_publisher"], routine) { Success { value: row } }
+            "revoke_workflow_publisher", "clear_repository_quarantine"], routine) { Success { value: row } }
+    else if routine == "package_quarantine_details" { Success { value: "{\"bindingCheckId\":\"${intent}\",\"quarantineUntil\":\"2026-12-06T12:00:00Z\"}" } }
     else if routine == "list_workflow_publishers" { Success { value: "[{\"id\":\"${row}\"}]" } }
     else { Error { message: "fixture.unexpected-routine" } }
 
@@ -220,17 +222,27 @@ module SigningTests {
     let grants = WorkflowRoutes::packagesPrefix + packageId + WorkflowRoutes::grantsSuffix
     let grantChallenges = WorkflowRoutes::packagesPrefix + packageId + WorkflowRoutes::challengesSuffix
     let revoke = grants + "/" + row + "/revoke"
-    let grantFields = "\"refPattern\":\"refs/heads/main\",\"repositoryFullName\":\"acme/net\",\"repositoryId\":\"4242\",\"workflowPath\":\"${workflowFile}\""
+    let requestFields = "\"refPattern\":\"refs/heads/main\",\"repositoryId\":\"4242\",\"workflowPath\":\"${workflowFile}\""
+    /// The grant as signed: the API names repository 4242 as GitHub spells it, whatever the request typed.
+    let grantFields = "\"refPattern\":\"refs/heads/main\",\"repositoryFullName\":\"atlas/net\",\"repositoryId\":\"4242\",\"workflowPath\":\"${workflowFile}\""
 
     /// A grant request with `extra` fields first; the expiry is the last field.
-    fn grantRequest(extra, days) = "{${extra}\"environment\":\"\",${grantFields},\"expiresDays\":${days}}"
+    fn grantRequest(extra, days) = "{${extra}\"environment\":\"\",${requestFields},\"expiresDays\":${days}}"
 
     /// The grant a package admin's passkey signs: the request in canonical form, the package and the API's nonce.
-    let grantSigned = "{\"environment\":\"\",\"expiresDays\":30,\"nonce\":\"${nonce}\",\"packageId\":\"${packageId}\",${grantFields}}"
+    let grantSigned = "{\"environment\":\"\",\"expiresDays\":30,\"nonce\":\"${nonce}\",\"packageIds\":[\"${packageId}\"],${grantFields}}"
+    /// Another package of the same repository, sorting before and after the page's package.
+    let earlier = "11111111-1111-4111-8111-111111111111"
+    let later = "33333333-3333-4333-8333-333333333333"
+    /// One signature granting `earlier`, the page's package and `later`, always sorted and distinct.
+    let groupSigned = "{\"environment\":\"\",\"expiresDays\":30,\"nonce\":\"${nonce}\",\"packageIds\":[\"${earlier}\",\"${packageId}\",\"${later}\"],${grantFields}}"
+    fn listing(ids) = "\"packageIds\":[" + join(mapList(ids, fn(id) => "\"${id}\""), ",") + "],"
 
-    fn admin(s, method, path, body) = Fixture::answer(WorkflowRoutes::routeAdmin(s, method, path, body))
+    fn adminOn(variant, s, method, path, body) = Fixture::answer(RepositoryTests::fakeGateway(variant)(fn() => WorkflowRoutes::routeAdmin(s, method, path, body)))
+    fn admin(s, method, path, body) = adminOn("", s, method, path, body)
 
     fn grantCreation(grant) = "{\"credential\":${credential(get, WebAuthn::intentChallenge(grantSigned) ?: "", assertionSig)},\"grant\":${grant}}"
+    let signedGrant = "{\"environment\":\"\",${grantFields},\"expiresDays\":30}"
 
     /// A package admin lists, signs, creates and revokes workflow grants; malformed grants and unrecorded rows never land.
     fn workflowGrants() = {
@@ -239,21 +251,35 @@ module SigningTests {
         let unrevoked = answering("revoke_workflow_publisher", noRow)
         let unlisted = answering("list_workflow_publishers", "not-json")
         let good = grantRequest("", "30")
-        let mutations = [["\"4242\"", "\"0042\""], ["acme/net", "acme"], ["acme/net", "acme//net"], ["acme/net", "/acme/net"],
+        let mutations = [["\"4242\"", "\"0042\""],
             [workflowFile, ".github/workflows/../x.yml"], [workflowFile, ".github/workflows/release.txt"], [workflowFile, "workflows/release.yml"],
             ["refs/heads/main", "main"], ["refs/heads/main", "refs/heads/a b"], ["\"environment\":\"\"", "\"environment\":\"${repeat("e", 256) ?: ""}\""]]
         let refusedGrants = listConcat([grantRequest("", "0"), grantRequest("", "366"), grantRequest("", "\"30\""), "{}", "[]", "not-json"],
             mapList(mutations, fn(m) => replace(good, listGet(m, 0) ?: "", listGet(m, 1) ?: "") ?: ""))
         let bad = "!" + WorkflowRoutes::badRequest
+        let groups = [[later, earlier], [earlier, later, packageId], [later, earlier, later, earlier, packageId]]
+        let badGroups = [[], ["not-a-uuid"], [earlier, "11111111-1111-4111-8111-11111111111"], [earlier, "AAAAAAAA-1111-4111-8111-111111111111"]]
+        let numeric = "{\"packageIds\":[7],\"environment\":\"\",${requestFields},\"expiresDays\":30}"
+        let textual = "{\"packageIds\":\"${earlier}\",\"environment\":\"\",${requestFields},\"expiresDays\":30}"
+        let tooMany = mapList(range(0, 257) |> toList, fn(_i) => earlier)
+        checkAll("workflow grants: one passkey signature grants a sorted, distinct package list; malformed lists are refused", [
+                isEmpty(filterList(groups, fn(ids) => !contains(admin(s, "POST", grantChallenges, grantRequest(listing(ids), "30")), "\"grant\":${groupSigned}"))),
+                isEmpty(filterList(badGroups, fn(ids) => admin(s, "POST", grantChallenges, grantRequest(listing(ids), "30")) != bad)),
+                admin(s, "POST", grantChallenges, numeric) == bad, admin(s, "POST", grantChallenges, textual) == bad,
+                admin(s, "POST", grantChallenges, grantRequest(listing(tooMany), "30")) == bad,
+                admin(s, "POST", grantChallenges, grantRequest("\"packageIds\":null,", "30")) != bad
+        ])
         checkAll("workflow grants: an admin's passkey signs exactly the grant created; malformed grants are refused", [
                 admin(s, "GET", grants, "") == "{\"workflows\":[{\"id\":\"${row}\"}]}",
                 admin(unlisted, "GET", grants, "") == bad,
                 contains(admin(s, "POST", grantChallenges, good), "\"grant\":${grantSigned}"),
+                contains(admin(s, "POST", grantChallenges, replace(good, "{", "{\"repositoryFullName\":\"evil/net\",") ?: ""), "\"grant\":${grantSigned}"),
+                adminOn("missing", s, "POST", grantChallenges, good) == "!" + HostedRepositories::unknownRepository,
                 contains(admin(s, "POST", grantChallenges, good), "\"challenge\":\"${WebAuthn::intentChallenge(grantSigned) ?: ""}\""),
                 isEmpty(filterList(refusedGrants, fn(g) => admin(s, "POST", grantChallenges, g) != bad)),
-                admin(s, "POST", grants, grantCreation(good)) == "{\"id\":\"${row}\"}",
-                admin(unrecorded, "POST", grants, grantCreation(good)) == "!" + WorkflowRoutes::grantDenied,
-                admin(signer(session, false), "POST", grants, grantCreation(good)) == "!" + refused,
+                admin(s, "POST", grants, grantCreation(signedGrant)) == "{\"id\":\"${row}\"}",
+                admin(unrecorded, "POST", grants, grantCreation(signedGrant)) == "!" + WorkflowRoutes::grantDenied,
+                admin(signer(session, false), "POST", grants, grantCreation(signedGrant)) == "!" + refused,
                 admin(s, "POST", grants, grantCreation(grantRequest("", "0"))) == bad,
                 admin(s, "POST", revoke, "") == "{\"id\":\"${row}\"}",
                 admin(unrevoked, "POST", revoke, "") == "!" + WorkflowRoutes::grantDenied,
@@ -262,6 +288,29 @@ module SigningTests {
                 WorkflowRoutes::ownsAdmin(grants), WorkflowRoutes::ownsAdmin(grantChallenges), WorkflowRoutes::ownsAdmin(revoke),
                 !WorkflowRoutes::ownsAdmin(WorkflowRoutes::packagesPrefix + "not-a-uuid" + WorkflowRoutes::grantsSuffix),
                 !WorkflowRoutes::ownsAdmin(grants + "/" + row), !WorkflowRoutes::ownsAdmin(WorkflowRoutes::packagesPrefix + packageId)
+        ])
+        quarantineClear()
+    }
+
+    fn quarantineClear() = {
+        let s = standard()
+        let clearPath = WorkflowRoutes::packagesPrefix + packageId + WorkflowRoutes::quarantineClearSuffix
+        let clearChallenges = WorkflowRoutes::packagesPrefix + packageId + WorkflowRoutes::quarantineClearChallengesSuffix
+        let signed = "{\"action\":\"clear-quarantine\",\"bindingCheckId\":\"${intent}\",\"nonce\":\"${nonce}\",\"packageId\":\"${packageId}\",\"quarantineUntil\":\"2026-12-06T12:00:00Z\",\"reason\":\"verified rebind\"}"
+        let chal = WebAuthn::intentChallenge(signed) ?: ""
+        let clearReq = "{\"credential\":${credential(get, chal, assertionSig)},\"reason\":\"verified rebind\"}"
+        let badCode = "!" + WorkflowRoutes::badRequest
+        let denied = "!" + WorkflowRoutes::grantDenied
+        checkAll("quarantine clear: passkey-signed challenge and audited clear (#109, #124)", [
+                WorkflowRoutes::ownsAdmin(clearPath), WorkflowRoutes::ownsAdmin(clearChallenges),
+                contains(admin(s, "POST", clearChallenges, "{\"reason\":\"verified rebind\"}"), "\"quarantineClear\":${signed}"),
+                contains(admin(s, "POST", clearChallenges, "{\"reason\":\"verified rebind\"}"), "\"challenge\":\"${chal}\""),
+                admin(s, "POST", clearChallenges, "{\"reason\":\"   \"}") == badCode,
+                admin(answering("package_quarantine_details", ""), "POST", clearChallenges, "{\"reason\":\"ok\"}") == denied,
+                admin(s, "POST", clearPath, clearReq) == "{\"id\":\"${row}\"}",
+                admin(answering("clear_repository_quarantine", noRow), "POST", clearPath, clearReq) == denied,
+                admin(signer(session, false), "POST", clearPath, clearReq) == "!" + refused,
+                admin(s, "POST", clearPath, "{\"credential\":{},\"reason\":\"\"}") == badCode
         ])
     }
 

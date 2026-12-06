@@ -20,7 +20,7 @@ retry.addEventListener('click', () => {
 
 function offerRetry() {
   retry.hidden = false;
-  for (const link of document.querySelectorAll('.prose-browse a')) {
+  for (const link of document.querySelectorAll('[data-catalog-browse] a')) {
     link.setAttribute('aria-disabled', 'true');
     link.removeAttribute('href');
   }

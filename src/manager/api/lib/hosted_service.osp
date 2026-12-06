@@ -29,10 +29,7 @@ module HostedService {
     let publicCache = "public, max-age=60, s-maxage=300, stale-while-revalidate=600"
     let immutableCache = "public, max-age=31536000, immutable"
 
-    export fn config(source) = match Json::parse(source) {
-        Error => Error { message: "hosted.config-invalid" }
-        Success { value } => policyOf(value)
-    }
+    export fn config(source) = andThen(JsonRead::parsed(source, "hosted.config-invalid"), policyOf)
 
     export fn contentHost(source, policy: HostedRequest::Policy) = {
         let doc = Json::parse(source) ?: Json::Null
@@ -51,11 +48,8 @@ module HostedService {
         Json::Obj { members } => {
             let secret = AuthText::field(value, "secret")
             let expiry = JsonRead::number(JsonRead::field(value, "expiresAtUnixSeconds"))
-            if length(members) != 2 || !validSecret(secret) || secret == active || expiry <= HostedRequest::maxOverlapSeconds {
-                invalidConfig()
-            } else {
-                Success { value: Maybe::some(HostedRequest::EdgeSecretOverlap { secret: secret, expiresAtUnixSeconds: expiry }) }
-            }
+            if length(members) != 2 || !validSecret(secret) || secret == active || expiry <= HostedRequest::maxOverlapSeconds { invalidConfig() }
+            else { Success { value: Maybe::some(HostedRequest::EdgeSecretOverlap { secret: secret, expiresAtUnixSeconds: expiry }) } }
         }
         _ => invalidConfig()
     }
@@ -103,12 +97,8 @@ module HostedService {
     } else { cachedAnonymous(headers, mime, body, cacheControl, extra) }
 
     fn reply(status, mime, body) = replyWith(status, mime, body, "")
-
-    fn problemWith(status, code, headers) = replyWith(status, problemType,
-        "{\"code\":\"${code}\",\"status\":${status}}", headers)
-
+    fn problemWith(status, code, headers) = replyWith(status, problemType, "{\"code\":\"${code}\",\"status\":${status}}", headers)
     let notFound = "api.not-found"
-
     fn problem(status, code) = problemWith(status, code, "")
 
     fn probe(method, path, _headers, _body) = if method == "GET" && path == "/v1/ready" {
@@ -132,12 +122,12 @@ module HostedService {
         }
     }
 
-    fn dispatch(headers, policy, method, path, body, catalog, source, login, callback, session, passkeys, reviews) = {
+    fn dispatch(headers, policy, contentHost, method, path, body, catalog, source, login, callback, session, passkeys, reviews) = {
         let origin = if HostedHeaders::has(headers, "origin") { policy.allowedOrigin } else { "" }
         let cors = if origin == "" { "" } else { browserHeaders(origin) }
         if path == "/v1/ready" { problem(404, notFound) }
         else if method == "OPTIONS" { preflight(headers, origin) }
-        else if method == "GET" && (path == "/v1/packages" || (startsWith(path, "/v1/packages/") && !WorkflowRoutes::ownsAdmin(path)) || startsWith(path, publisherPrefix) || startsWith(path, HostedSource::prefix)) { catalogResponse(headers, catalog(), path, cors, source) }
+        else if method == "GET" && (path == "/v1/packages" || (startsWith(path, "/v1/packages/") && !WorkflowRoutes::ownsAdmin(path)) || startsWith(path, publisherPrefix) || startsWith(path, HostedSource::prefix)) { catalogResponse(headers, catalog(), path, cors, source, contentHost) }
         else if method == "GET" && startsWith(path, HostedReview::receipts) { receiptRequest(headers, path, cors, reviews.receipt) }
         else if method == "GET" && path == HostedLogin::startPath { loginResponse(login(), cors) }
         else if method == "GET" && Bytes::before(path, "?") == OAuth::callbackPath {
@@ -339,8 +329,8 @@ module HostedService {
         problemWith(503, "auth.session-unavailable", headers + expiredFlow)
     } else { unavailable(headers) }
 
-    fn catalogResponse(headers, result, path, cors, source) = match andThen(result, PublicCatalog::decode) {
-        Success { value } => catalogDocument(headers, Json::obj([Json::member("packages", Json::arr(value))]), path, cors, source)
+    fn catalogResponse(headers, result, path, cors, source, contentHost) = match andThen(result, PublicCatalog::decode) {
+        Success { value } => catalogDocument(headers, Json::obj([Json::member("packages", Json::arr(value))]), path, cors, source, contentHost)
         Error => unavailable(cors)
     }
 
@@ -358,11 +348,18 @@ module HostedService {
 
     fn cachedJsonReply(headers, doc, cors) = cachedSerialized(headers, Canonical::serialize(doc), publicCache, cors)
 
-    fn catalogDocument(headers, doc, path, cors, source) = if path == "/v1/packages" { cachedJsonReply(headers, doc, cors) } else if startsWith(path, HostedSource::prefix) {
-        releaseResponse(headers, HostedSource::request(doc, path, source), endsWith(path, HostedSource::licenseSuffix), cors)
-    } else if startsWith(path, publisherPrefix) {
-        publisherDocument(headers, JsonRead::items(JsonRead::field(doc, "packages")), path, cors)
-    } else { packageDocument(headers, doc, path, cors) }
+    fn docsReply(headers, doc, path, source, contentHost) = if contentHost != "" && (HostedRequest::publicHost(headers) ?: "") != contentHost {
+        problem(404, HostedSource::unknownRelease)
+    } else { match HostedDocs::request(doc, path, source) {
+            Error { message } => problem(404, if message == HostedSource::unknownRelease { message } else { HostedDocs::unavailable })
+            Success { value } => cachedReply(headers, value.contentType, value.body, immutableCache, HostedDocs::csp)
+        } }
+
+    fn catalogDocument(headers, doc, path, cors, source, contentHost) = if path == "/v1/packages" { cachedJsonReply(headers, doc, cors) }
+    else if HostedDocs::isDocsPath(path) { docsReply(headers, doc, path, source, contentHost) }
+    else if startsWith(path, HostedSource::prefix) { releaseResponse(headers, HostedSource::request(doc, path, source), endsWith(path, HostedSource::licenseSuffix), cors) }
+    else if startsWith(path, publisherPrefix) { publisherDocument(headers, JsonRead::items(JsonRead::field(doc, "packages")), path, cors) }
+    else { packageDocument(headers, doc, path, cors) }
 
     fn packageDocument(headers, doc, path, cors) = {
         let requested = drop(path, byteLength("/v1/packages/"))
@@ -421,11 +418,11 @@ module HostedService {
     }
 
     fn unknownPublisher(cors) = problemWith(404, "catalog.unknown-publisher", cors)
-
     fn unavailable(cors) = problemWith(503, "registry.not-ready", cors)
 
     fn contentRequest(headers, host, method, path) = host != "" && (HostedRequest::publicHost(headers) ?: "") == host
-    && method == "GET" && startsWith(path, HostedSource::prefix) && (endsWith(path, HostedSource::attachmentSuffix) || endsWith(path, HostedSource::licenseSuffix))
+    && method == "GET" && startsWith(path, HostedSource::prefix)
+    && (endsWith(path, HostedSource::attachmentSuffix) || endsWith(path, HostedSource::licenseSuffix) || HostedDocs::isDocsPath(path))
     && !HostedHeaders::has(headers, "cookie") && !HostedHeaders::has(headers, authorizationHeader)
 
     fn requestPolicy(policy, contentHost, method, path, fields) =
@@ -448,7 +445,7 @@ module HostedService {
             HostedHeaders::Reject { status, code } => problem(status, code)
             _ => if method == "POST" && path == logoutPath && body != "" { problem(400, "req.logout-body") }
             else if method == "POST" && startsWith(path, HostedReview::prefix) && body != "" { problem(400, HostedReview::badRequest) }
-            else { dispatch(fields, policy, method, path, body, catalog, source, login, callback, session, passkeys, reviews) }
+            else { dispatch(fields, policy, contentHost, method, path, body, catalog, source, login, callback, session, passkeys, reviews) }
         }
     }
 
@@ -478,21 +475,21 @@ module HostedService {
         }
     }
     /// Before listening, the catalog database and the metadata server answer, up to 30 tries a second
-    /// apart (`Warmup`); the outcome is logged as calls taken or a refusal code, never a secret.
-    fn warmed() = print("warmup: " + match Warmup::all([Database::timedPublicCatalog, fn() => ProviderNative::transport()(LoginKms::credentials)], 30, 1000) {
-            Success { value } => "${value} calls"
-            Error { message } => message
-    })
+    /// apart (`Warmup`, overridable via `REGISTRY_WARMUP_ATTEMPTS` within `1..30`); the outcome is
+    /// logged as calls taken or a refusal code, never a secret (#59).
+    fn warmed() = {
+        let attempts = Warmup::budget((perform Host::Process.run("printenv REGISTRY_WARMUP_ATTEMPTS")).stdout)
+        print("warmup: " + match Warmup::all([Database::timedPublicCatalog, fn() => ProviderNative::transport()(LoginKms::credentials)], attempts, 1000) {
+                Success { value } => "${value} calls"
+                Error { message } => message
+        })
+    }
 
     /// Production: catalog reads go through one in-process memo of the verified row [PLAN-ROLLOUT-EDGE].
     export fn serve(policy, contentHost, login, callback, session, passkeys, reviews) = {
         warmed()
-        served(policy, contentHost, login, callback, session, passkeys, reviews)
-    }
-
-    fn served(policy, contentHost, login, callback, session, passkeys, reviews) = match CatalogMemo::create() {
-        Error { message } => Error { message: message }
-        Success { value } => withListeners(policy, contentHost, "0.0.0.0", 8080, 8081, fn() => CatalogMemo::read(value, Database::timedPublicCatalog, Database::refreshPublicCatalog, Host::utcSeconds),
-            fn(digest) => HostedSource::mounted("/run/registry-source", digest), login, callback, session, passkeys, reviews, waitForRequests)
+        andThen(CatalogMemo::create(), fn(memo) => withListeners(policy, contentHost, "0.0.0.0", 8080, 8081,
+                fn() => CatalogMemo::read(memo, Database::timedPublicCatalog, Database::refreshPublicCatalog, Host::utcSeconds),
+                fn(digest) => HostedSource::mounted("/run/registry-source", digest), login, callback, session, passkeys, reviews, waitForRequests))
     }
 }

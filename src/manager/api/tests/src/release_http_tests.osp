@@ -10,6 +10,7 @@ import registry_api::HostedLogin
 import registry_api::HostedPublishers
 import registry_api::HostedRepositories
 import registry_api::HostedService
+import registry_api::HostedDocs
 import registry_api::HostedSource
 import registry_api::Supabase
 
@@ -148,6 +149,48 @@ module ReleaseHttpTests {
 
     let settings = "{\"apiHost\":\"api.example.test\",\"websiteOrigin\":\"https://packages.example.test\",\"edgeSecret\":\"test-only-secret-with-at-least-32-bytes\"}"
 
+    fn docsReplies(policy, served) = {
+        let digest = pin(served)
+        let contentHost = "content.example.test"
+        let inlineScript = "console.log(1);"
+        let docsIndex = "/docs/api/index.html"
+        let rawHtml = "<html><body><script src=\"../assets/search-index.js\"></script>\n<script>${inlineScript}</script>\n</body></html>"
+        let extracted = HostedDocs::extractInlineScript(rawHtml, "api/index.html")
+        let bundle = HostedDocs::encodeBundle([
+                Release::File { relPath: "api/index.html", content: extracted.html },
+                Release::File { relPath: "assets/theme.css", content: "body{margin:0}" },
+                Release::File { relPath: "assets/reference.js", content: extracted.script }
+        ]) ?: ""
+        let read = fn(key) => if key == digest + HostedDocs::docsKeySuffix { Success { value: bundle } } else { mounted(served)(key) }
+        let fetch = fn(host, target, suffix, extra) => HostedService::publicRequest(policy, contentHost, "GET", HostedSource::prefix + target + suffix,
+            "Host: " + host + "\r\nX-Edge-Host: " + host + "\r\nX-Edge-Secret: test-only-secret-with-at-least-32-bytes" + extra, "", fn() => Success { value: projection(served) },
+            read, HostedLogin::unavailable, fn(_p, _h) => HostedLogin::unavailable(), noSession, HostedLogin::noPasskeys(), ReviewHttpTests::operations())
+        let html = fetch(contentHost, digest, docsIndex, "")
+        let css = fetch(contentHost, digest, "/docs/assets/theme.css", "")
+        let js = fetch(contentHost, digest, "/docs/assets/reference.js", "")
+        let onApi = fetch("api.example.test", digest, docsIndex, "")
+        let withCookie = fetch(contentHost, digest, docsIndex, "\r\nCookie: __Host-registry=opaque")
+        let traversal = fetch(contentHost, digest, "/docs/../secret.json", "")
+        let missing = fetch(contentHost, digest, "/docs/api/missing.html", "")
+        let absent = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        let unlistedDocs = fetch(contentHost, absent, docsIndex, "")
+        let servedOk = fn(r, mime, body) => r.status == 200 && r.contentType == mime && r.partialBody == body
+        checkAll("per-digest API docs serve on cookieless content origin with strict CSP and never on API origin (#104)", [
+                extracted.script == inlineScript,
+                contains(extracted.html, "<script src=\"../assets/reference.js\"></script>"),
+                !contains(extracted.html, inlineScript),
+                servedOk(html, "text/html; charset=utf-8", extracted.html),
+                contains(html.headers, HostedDocs::csp) && contains(html.headers, immutable) && !contains(html.headers, "Set-Cookie"),
+                servedOk(css, "text/css; charset=utf-8", "body{margin:0}"),
+                servedOk(js, "application/javascript; charset=utf-8", inlineScript),
+                line(onApi) == problemLine(404, unknownRelease),
+                withCookie.status == 421,
+                (traversal.status == 400 || traversal.status == 404) && Fixture::code(HostedDocs::parsePath(HostedSource::prefix + digest + "/docs/../secret.json")) == unknownRelease,
+                line(missing) == problemLine(404, HostedDocs::unavailable),
+                line(unlistedDocs) == problemLine(404, unknownRelease)
+        ])
+    }
+
     fn releases() = constructed(HostedService::config(settings), settingsLabel, fn(policy) =>
         match fixture() {
             Error { message } => check("fixture release", "assembled", message)
@@ -155,6 +198,7 @@ module ReleaseHttpTests {
                 releaseReplies(policy, value)
                 unreadable(policy, value)
                 tamperedObjects(policy, value)
+                docsReplies(policy, value)
             }
     })
 

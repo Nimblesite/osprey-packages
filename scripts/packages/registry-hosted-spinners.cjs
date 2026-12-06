@@ -31,6 +31,21 @@ async function assertButtonFlow(button, label, pending, waitSettled) {
   assert.equal(await button.isDisabled(), false);
 }
 
+// The frame never moves while a page loads: the header is pinned at the top at one height, and <main> fills the
+// viewport below it whether a spinner or content shows, so the footer never rides up into view and then drops away.
+async function steadyFrame(page, label) {
+  const frame = await page.evaluate(() => {
+    const bar = document.querySelector('.prose-bar').getBoundingClientRect();
+    const main = document.querySelector('main').getBoundingClientRect();
+    const footer = document.querySelector('.prose-footer').getBoundingClientRect();
+    return { barTop: bar.top, barHeight: bar.height, mainTop: main.top + scrollY, mainHeight: main.height, footerTop: footer.top + scrollY, viewport: innerHeight };
+  });
+  assert.equal(frame.barTop, 0, `${label}: header pinned to the top`);
+  assert.equal(Math.round(frame.barHeight), 76, `${label}: header keeps its fixed height`);
+  assert.ok(frame.mainHeight >= frame.viewport - frame.barHeight - 1, `${label}: main fills the viewport below the header (${JSON.stringify(frame)})`);
+  assert.ok(frame.footerTop >= frame.viewport - 1, `${label}: footer stays below the fold (${JSON.stringify(frame)})`);
+}
+
 async function assertCompiledOnce(page, minInstantiates, label) {
   const stats = await page.evaluate(() => window.__wasmStats);
   assert.equal(stats.bytesInstantiates, 0, `${label}: never recompile site.wasm via WebAssembly.instantiate(bytes)`);
@@ -87,19 +102,25 @@ async function checkSpinners({ page, website, api, failures }) {
     await catalogGate.wait;
     await route.fulfill({ headers, ...catalogReply });
   });
-  for (const [path, reply, settledText] of [
+  for (const [path, reply, settledText, hero] of [
     ['/', { status: 200, json: { packages: [] } }, 'No packages published yet.'],
     ['/', { status: 503, body: '{}' }, 'The package catalog is temporarily busy. Please retry in a moment.'],
     ['/packages/@acme/missing/', { status: 404, body: '{}' }, 'Page not found.'],
+    ['/publishers/', { status: 200, json: { packages: [] } }, 'No publisher has released a package yet.', 'Publishers'],
+    ['/tags/', { status: 200, json: { packages: [] } }, 'No tags have five packages yet.', 'Tags'],
   ]) {
     catalogGate = gate();
     catalogReply = reply;
     const nav = page.goto(website + path, { waitUntil: 'domcontentloaded' });
     await assertVisibleSpinner(page.locator('#catalog-status'), `catalog ${path} ${reply.status}`);
     assert.equal(await page.locator('#catalog-status').getAttribute('aria-busy'), 'true');
+    // #70: an index page's hero is in the static HTML, so it shows before the catalog answers.
+    if (hero) assert.equal(await page.getByRole('heading', { level: 1, name: hero, exact: true }).isVisible(), true, `${path}: hero on first paint`);
+    await steadyFrame(page, `catalog ${path} while loading`);
     catalogGate.release();
     await nav;
     await page.getByText(settledText, { exact: true }).waitFor();
+    await steadyFrame(page, `catalog ${path} loaded`);
     await spinnerCleared(page, '#catalog-status');
     assert.equal(await page.locator('#catalog-status').getAttribute('aria-busy'), null);
     await assertCompiledOnce(page, 3, `catalog ${path} ${reply.status}`);
@@ -148,10 +169,13 @@ async function checkSpinners({ page, website, api, failures }) {
     });
   });
   const invitationsGate = await routeGated(api + '/v1/invitations', () => ({ json: { invitations: [] } }));
+  // The signed-in console lists the account's passkeys beside its packages.
+  await page.route(api + '/v1/auth/passkey/enrollment/list', route => route.fulfill({ headers, json: { passkeys: [] } }));
   const logoutGate = await routeGated(api + '/v1/auth/logout', () => ({ status: 503, json: { code: 'registry.not-ready', status: 503 } }));
   const packagesNav = page.goto(website + '/packages/mine/', { waitUntil: 'domcontentloaded' });
   await assertVisibleSpinner(page.locator('#console-root'), '/packages/mine/ account load (#42)');
   await page.locator('#console-root [role="status"]').waitFor({ state: 'visible' });
+  await steadyFrame(page, '/packages/mine/ while the account loads');
   const loadingBox = await page.locator('#console-root').boundingBox();
   assert.ok(loadingBox && loadingBox.height >= 200, `console loading holds vertical space (${loadingBox?.height}px >= 200) (#42)`);
   accountGate.release();
@@ -159,20 +183,35 @@ async function checkSpinners({ page, website, api, failures }) {
   await page.getByRole('heading', { name: '@acme/lib', level: 2 }).waitFor();
   await spinnerCleared(page, '#console-root', '/packages/mine/ spinner clears (#42)');
   await modestConsole(page, '/packages/mine/');
+  await steadyFrame(page, '/packages/mine/ loaded');
 
   accountGate = gate();
   await page.goto(website + '/publishers/mine/');
   await assertVisibleSpinner(page.locator('#console-root'), 'account load');
+  await steadyFrame(page, '/publishers/mine/ while the account loads');
   accountGate.release();
   await assertVisibleSpinner(page.locator('#invitation-list'), 'invitations load');
   invitationsGate.release();
   await page.getByText('No pending invitations.', { exact: true }).waitFor();
   await spinnerCleared(page, '#invitation-list');
+  await steadyFrame(page, '/publishers/mine/ loaded');
   assert.equal(await page.getByRole('button', { name: 'Sign out' }).count(), 1, '/publishers/mine/: single Sign out in nav (#43)');
   await assertCompiledOnce(page, 4, 'console /publishers/mine/');
   await assertButtonFlow(page.locator('.prose-desktop-nav [data-nav-sign-out]'), 'nav sign-out', logoutGate,
     () => page.waitForFunction(() => !document.querySelector('.prose-desktop-nav [data-nav-sign-out] progress.prose-spinner')));
 
+  for (const path of ['/docs/', '/docs/publishing/', '/publishers/new/']) {
+    await page.goto(website + path);
+    await steadyFrame(page, path);
+  }
+  // On a phone the frame holds too: the header keeps its height and the footer stays below the fold.
+  const desktop = page.viewportSize();
+  await page.setViewportSize({ width: 390, height: 844 });
+  for (const path of ['/docs/', '/docs/publishing/', '/publishers/new/']) {
+    await page.goto(website + path);
+    await steadyFrame(page, `${path} on a phone`);
+  }
+  await page.setViewportSize(desktop);
   // 5. Console form submit spinner (/publishers/new/)
   const createOrgGate = await routeGated(api + '/v1/organizations', problemReply('organization.exists', 409));
   await page.goto(website + '/publishers/new/');

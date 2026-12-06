@@ -363,6 +363,16 @@ tables:
       - { columns: [binding_check_id], referencedSchema: registry, referencedTable: repository_binding_checks, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
     triggers:
       - *serialize_publication_authority
+      - name: require_signed_quarantine_clear
+        events: [Update]
+        raiseWhen: >-
+          old.quarantine_until is not null and old.quarantine_until > statement_timestamp()
+          and (new.quarantine_until is null or new.quarantine_until < old.quarantine_until)
+          and (new.repository_id <> old.repository_id or new.branch <> old.branch or new.subdirectory <> old.subdirectory
+            or new.bound_by <> old.bound_by or new.bound_at <> old.bound_at
+            or new.binding_check_id <> old.binding_check_id or (new.binding_check_id is null) <> (old.binding_check_id is null)
+            or not registry.quarantine_clear_authorized(new.package_id, old.binding_check_id, old.quarantine_until))
+        errorMessage: quarantine cannot be cleared early without a passkey-signed quarantine_clear_events record
     rowLevelSecurity:
       enabled: true
       forced: true
@@ -391,6 +401,21 @@ tables:
             AND binding_check_id IS NOT NULL AND registry.binding_check_consumed(package_id,bound_by,repository_id,branch,subdirectory,binding_check_id)
             AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = package_repositories.package_id AND p.state = 'active'
             AND EXISTS (SELECT 1 FROM registry.memberships m WHERE m.id = p.admin_membership_id AND m.state = 'active' AND m.principal_id = package_repositories.bound_by))
+        - name: admin_clears_quarantine
+          permissive: true
+          operations: [Update]
+          roles: [registry_session_runtime]
+          using: >-
+            current_setting('session_authorization') = 'registry_session_runtime'
+            AND quarantine_until > statement_timestamp()
+            AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = package_repositories.package_id AND p.state = 'active'
+            AND EXISTS (SELECT 1 FROM registry.memberships m WHERE m.id = p.admin_membership_id AND m.state = 'active' AND m.principal_id = registry.review_session_principal()))
+          withCheck: >-
+            current_setting('session_authorization') = 'registry_session_runtime'
+            AND quarantine_until IS NULL
+            AND EXISTS (SELECT 1 FROM registry.quarantine_clear_events e WHERE e.package_id = package_repositories.package_id
+              AND (e.binding_check_id = package_repositories.binding_check_id OR (e.binding_check_id IS NULL AND package_repositories.binding_check_id IS NULL))
+              AND e.cleared_by = registry.review_session_principal() AND e.cleared_at = statement_timestamp())
         - { name: member_sees_repository, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = package_repositories.package_id)" }
         - { name: workflow_grant_repository, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND registry.workflow_scope_covers(package_repositories.package_id)" }
         - { name: collector_repositories, permissive: true, operations: [Select], roles: [registry_publication_collector], using: "current_setting('session_authorization') = 'registry_publication_collector'" }
@@ -1440,7 +1465,7 @@ tables:
     columns:
       - { name: id, type: Uuid, isNullable: false }
       - { name: principal_id, type: Uuid, isNullable: false }
-      - { name: purpose, type: Text, isNullable: false, checkConstraint: "purpose IN ('enroll','release','workflow-grant','cosign')" }
+      - { name: purpose, type: Text, isNullable: false, checkConstraint: "purpose IN ('enroll','release','workflow-grant','cosign','quarantine-clear')" }
       - { name: intent_id, type: Uuid, isNullable: true }
       - { name: challenge, type: Text, isNullable: false, checkConstraint: "challenge ~ '^[A-Za-z0-9_-]{43}$'" }
       - { name: expires_at, type: DateTimeOffset, isNullable: false }
@@ -1466,6 +1491,7 @@ tables:
             AND consumed_at IS NULL AND expires_at = statement_timestamp() + interval '5 minutes'
             AND ((purpose = 'enroll' AND intent_id IS NULL AND payload IS NULL)
               OR (purpose = 'workflow-grant' AND intent_id IS NULL AND payload IS NOT NULL)
+              OR (purpose = 'quarantine-clear' AND intent_id IS NULL AND payload IS NOT NULL)
               OR (purpose = 'release' AND intent_id IS NOT NULL AND payload IS NOT NULL
                 AND EXISTS (SELECT 1 FROM registry.release_intents i WHERE i.id = webauthn_challenges.intent_id
                 AND i.publisher_id = webauthn_challenges.principal_id AND i.authorized_at IS NULL))
@@ -1477,6 +1503,53 @@ tables:
           using: "current_setting('session_authorization') = 'registry_session_runtime' AND principal_id = registry.review_session_principal() AND consumed_at IS NULL AND expires_at > statement_timestamp()"
           withCheck: "current_setting('session_authorization') = 'registry_session_runtime' AND principal_id = registry.review_session_principal() AND consumed_at = statement_timestamp()"
         - { name: collector_reads_release_challenges, permissive: true, operations: [Select], roles: [registry_publication_collector], using: "current_setting('session_authorization') = 'registry_publication_collector' AND purpose IN ('release', 'cosign') AND consumed_at IS NOT NULL" }
+
+  # [PACKAGE-HOSTED-PUBLISH-FLOW] Audited, passkey-signed early rebind quarantine clears (#109, #124).
+  - name: quarantine_clear_events
+    schema: registry
+    columns:
+      - { name: id, type: Uuid, isNullable: false }
+      - { name: package_id, type: Uuid, isNullable: false }
+      - { name: binding_check_id, type: Uuid, isNullable: true }
+      - { name: cleared_by, type: Uuid, isNullable: false }
+      - { name: credential_id, type: Uuid, isNullable: false }
+      - { name: challenge_id, type: Uuid, isNullable: false }
+      - { name: authenticator_data, type: Text, isNullable: false, checkConstraint: "length(authenticator_data) BETWEEN 50 AND 1400 AND authenticator_data ~ '^[A-Za-z0-9_-]+$'" }
+      - { name: client_data_json, type: Text, isNullable: false, checkConstraint: "length(client_data_json) BETWEEN 20 AND 2800 AND client_data_json ~ '^[A-Za-z0-9_-]+$'" }
+      - { name: signature, type: Text, isNullable: false, checkConstraint: "signature ~ '^[A-Za-z0-9_-]{8,200}$'" }
+      - { name: previous_quarantine_until, type: DateTimeOffset, isNullable: false }
+      - { name: reason, type: Text, isNullable: false, checkConstraint: "length(btrim(reason)) BETWEEN 1 AND 500" }
+      - { name: cleared_at, type: DateTimeOffset, isNullable: false }
+    primaryKey: { columns: [id] }
+    uniqueConstraints:
+      - { name: uq_quarantine_clear_challenge, columns: [challenge_id] }
+    foreignKeys:
+      - { columns: [package_id], referencedSchema: registry, referencedTable: packages, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
+      - { columns: [binding_check_id], referencedSchema: registry, referencedTable: repository_binding_checks, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
+      - { columns: [cleared_by], referencedSchema: registry, referencedTable: principals, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
+      - { columns: [credential_id], referencedSchema: registry, referencedTable: publisher_credentials, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
+      - { columns: [challenge_id], referencedSchema: registry, referencedTable: webauthn_challenges, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
+    rowLevelSecurity:
+      enabled: true
+      forced: true
+      policies:
+        - name: admin_logs_quarantine_clear
+          permissive: true
+          operations: [Insert]
+          roles: [registry_session_runtime]
+          withCheck: >-
+            current_setting('session_authorization') = 'registry_session_runtime'
+            AND cleared_at = statement_timestamp() AND cleared_by = registry.review_session_principal()
+            AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = quarantine_clear_events.package_id AND p.state = 'active'
+              AND EXISTS (SELECT 1 FROM registry.memberships m WHERE m.id = p.admin_membership_id AND m.state = 'active' AND m.principal_id = quarantine_clear_events.cleared_by))
+            AND EXISTS (SELECT 1 FROM registry.publisher_credentials c WHERE c.id = quarantine_clear_events.credential_id
+              AND c.principal_id = quarantine_clear_events.cleared_by AND c.revoked_at IS NULL)
+            AND EXISTS (SELECT 1 FROM registry.webauthn_challenges w WHERE w.id = quarantine_clear_events.challenge_id
+              AND w.principal_id = quarantine_clear_events.cleared_by AND w.purpose = 'quarantine-clear' AND w.consumed_at = statement_timestamp())
+            AND EXISTS (SELECT 1 FROM registry.package_repositories r WHERE r.package_id = quarantine_clear_events.package_id
+              AND (r.binding_check_id = quarantine_clear_events.binding_check_id OR (r.binding_check_id IS NULL AND quarantine_clear_events.binding_check_id IS NULL))
+              AND r.quarantine_until = quarantine_clear_events.previous_quarantine_until AND r.quarantine_until > statement_timestamp())
+        - { name: member_sees_quarantine_clear_events, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = quarantine_clear_events.package_id)" }
 
 roles:
   - { name: registry_catalog_reader, login: true }
@@ -1516,6 +1589,7 @@ grants:
   - { schema: registry, target: Table, objectName: repository_binding_checks, privileges: [SELECT, UPDATE], roles: [registry_publication_collector] }
   - { schema: registry, target: Table, objectName: package_repositories, privileges: [SELECT, INSERT, UPDATE], roles: [registry_session_runtime] }
   - { schema: registry, target: Table, objectName: repository_binding_events, privileges: [SELECT, INSERT], roles: [registry_session_runtime] }
+  - { schema: registry, target: Table, objectName: quarantine_clear_events, privileges: [SELECT, INSERT], roles: [registry_session_runtime] }
   - { schema: registry, target: Table, objectName: release_intents, privileges: [SELECT, INSERT, UPDATE], roles: [registry_session_runtime] }
   - { schema: registry, target: Table, objectName: publisher_credentials, privileges: [SELECT, INSERT], roles: [registry_session_runtime] }
   - { schema: registry, target: Table, objectName: webauthn_challenges, privileges: [SELECT, INSERT, UPDATE], roles: [registry_session_runtime] }
@@ -2886,23 +2960,33 @@ functions:
   # [PACKAGE-HOSTED-PUBLISH-CI-GRANT] Passkey-signed workflow grant creation by the package administrator.
   - schema: registry
     name: create_workflow_publisher
-    arguments: [{name: pkg, type: uuid}, {name: repo, type: bigint}, {name: full_name, type: text}, {name: wf_path, type: text}, {name: ref_pat, type: text}, {name: env_name, type: text}, {name: days, type: integer}, {name: value, type: text}, {name: credential, type: text}, {name: auth_data, type: text}, {name: client_data, type: text}, {name: sig, type: text}]
+    arguments: [{name: pkgs, type: "uuid[]"}, {name: repo, type: bigint}, {name: full_name, type: text}, {name: wf_path, type: text}, {name: ref_pat, type: text}, {name: env_name, type: text}, {name: days, type: integer}, {name: value, type: text}, {name: credential, type: text}, {name: auth_data, type: text}, {name: client_data, type: text}, {name: sig, type: text}]
     returns: uuid
     language: plpgsql
     volatility: volatile
     executeRoles: [registry_session_runtime]
     body: >-
-      DECLARE me uuid := registry.review_session_principal(); used uuid; cred uuid; wf_principal uuid := gen_random_uuid(); made uuid;
+      DECLARE me uuid := registry.review_session_principal(); used uuid; signed text; cred uuid; pkg uuid; wf_principal uuid; made uuid;
       BEGIN
-        IF me IS NULL OR days < 1 OR days > 365 THEN RETURN NULL; END IF;
+        IF me IS NULL OR days < 1 OR days > 365 OR cardinality(pkgs) IS NULL OR cardinality(pkgs) < 1 OR cardinality(pkgs) > 256
+          OR (SELECT count(DISTINCT p) FROM unnest(pkgs) p WHERE p IS NOT NULL) <> cardinality(pkgs) THEN RETURN NULL; END IF;
         UPDATE registry.webauthn_challenges SET consumed_at=statement_timestamp()
-        WHERE challenge=value AND purpose='workflow-grant' AND principal_id=me AND consumed_at IS NULL AND expires_at>statement_timestamp() RETURNING id INTO used;
+        WHERE challenge=value AND purpose='workflow-grant' AND principal_id=me AND consumed_at IS NULL AND expires_at>statement_timestamp() RETURNING id, payload INTO used, signed;
         IF used IS NULL THEN RETURN NULL; END IF;
+        -- The grant stored is exactly the grant the passkey signed: every field, never what the request claims beside it.
+        -- One signature may grant several packages bound to the same repository: the signed list is exactly `pkgs`, in order.
+        IF signed::jsonb - 'nonce' IS DISTINCT FROM jsonb_build_object('environment',env_name,'expiresDays',days,
+          'packageIds',(SELECT jsonb_agg(p::text ORDER BY p) FROM unnest(pkgs) p),'refPattern',ref_pat,
+          'repositoryFullName',full_name,'repositoryId',repo::text,'workflowPath',wf_path) THEN RETURN NULL; END IF;
         SELECT c.id INTO cred FROM registry.publisher_credentials c WHERE c.credential_id=credential AND c.principal_id=me AND c.revoked_at IS NULL;
         IF cred IS NULL THEN RETURN NULL; END IF;
-        INSERT INTO registry.principals(id,kind,state,credential_epoch,created_at) VALUES (wf_principal,'workflow','active',1,statement_timestamp());
-        INSERT INTO registry.workflow_publishers(id,package_id,principal_id,principal_kind,repository_id,repository_full_name,workflow_path,ref_pattern,environment,granted_by,credential_id,authenticator_data,client_data_json,signature,created_at,expires_at)
-        VALUES (gen_random_uuid(),pkg,wf_principal,'workflow',repo,full_name,wf_path,ref_pat,NULLIF(env_name,''),me,cred,auth_data,client_data,sig,statement_timestamp(),statement_timestamp()+make_interval(days => days)) RETURNING id INTO made;
+        -- Every package or none: row security refuses a package the signer does not administer or that is bound elsewhere.
+        FOREACH pkg IN ARRAY pkgs LOOP
+          wf_principal := gen_random_uuid();
+          INSERT INTO registry.principals(id,kind,state,credential_epoch,created_at) VALUES (wf_principal,'workflow','active',1,statement_timestamp());
+          INSERT INTO registry.workflow_publishers(id,package_id,principal_id,principal_kind,repository_id,repository_full_name,workflow_path,ref_pattern,environment,granted_by,credential_id,authenticator_data,client_data_json,signature,created_at,expires_at)
+          VALUES (gen_random_uuid(),pkg,wf_principal,'workflow',repo,full_name,wf_path,ref_pat,NULLIF(env_name,''),me,cred,auth_data,client_data,sig,statement_timestamp(),statement_timestamp()+make_interval(days => days)) RETURNING id INTO made;
+        END LOOP;
         RETURN made;
       EXCEPTION WHEN unique_violation OR check_violation OR insufficient_privilege THEN RETURN NULL;
       END
@@ -3053,4 +3137,56 @@ functions:
         UPDATE registry.release_intents SET authorized_at=statement_timestamp(), sigstore_bundle=bundle
         WHERE id=intent AND workflow_grant_id=grant_id AND authorized_at IS NULL AND invalidated_at IS NULL RETURNING id INTO done;
         RETURN done;
+      END
+
+  # [PACKAGE-HOSTED-PUBLISH-FLOW] Whether an early quarantine clear has a matching passkey-signed audit row in this statement (#109, #124).
+  - schema: registry
+    name: quarantine_clear_authorized
+    arguments: [{name: pkg, type: uuid}, {name: chk, type: uuid}, {name: prev_until, type: timestamp with time zone}]
+    returns: boolean
+    executeRoles: [registry_session_runtime]
+    body: >-
+      SELECT EXISTS (SELECT 1 FROM registry.quarantine_clear_events e WHERE e.package_id=pkg
+      AND e.binding_check_id IS NOT DISTINCT FROM chk AND e.previous_quarantine_until=prev_until AND e.cleared_at=statement_timestamp())
+
+  # [PACKAGE-HOSTED-PUBLISH-FLOW] Active quarantine details for a package administrator requesting an early clear (#109, #124).
+  - schema: registry
+    name: package_quarantine_details
+    arguments: [{name: pkg, type: uuid}]
+    returns: text
+    executeRoles: [registry_session_runtime]
+    body: >-
+      SELECT json_build_object('bindingCheckId',COALESCE(r.binding_check_id::text,''),
+      'quarantineUntil',to_char(r.quarantine_until AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"'))::text
+      FROM registry.package_repositories r
+      JOIN registry.packages p ON p.id=r.package_id AND p.state='active'
+      JOIN registry.memberships m ON m.id=p.admin_membership_id AND m.state='active' AND m.principal_id=registry.review_session_principal()
+      WHERE r.package_id=pkg AND r.quarantine_until>statement_timestamp()
+
+  # [PACKAGE-HOSTED-PUBLISH-FLOW] Passkey-signed, audited early clear of an active rebind quarantine (#109, #124).
+  - schema: registry
+    name: clear_repository_quarantine
+    arguments: [{name: pkg, type: uuid}, {name: clear_reason, type: text}, {name: value, type: text}, {name: credential, type: text}, {name: auth_data, type: text}, {name: client_data, type: text}, {name: sig, type: text}]
+    returns: uuid
+    language: plpgsql
+    volatility: volatile
+    executeRoles: [registry_session_runtime]
+    body: >-
+      DECLARE me uuid := registry.review_session_principal(); used uuid; signed text; cred uuid; chk uuid; q_until timestamp with time zone; made uuid;
+      BEGIN
+        IF me IS NULL OR length(btrim(COALESCE(clear_reason,''))) NOT BETWEEN 1 AND 500 THEN RETURN NULL; END IF;
+        SELECT r.binding_check_id, r.quarantine_until INTO chk, q_until FROM registry.package_repositories r WHERE r.package_id=pkg AND r.quarantine_until>statement_timestamp() FOR UPDATE;
+        IF q_until IS NULL THEN RETURN NULL; END IF;
+        UPDATE registry.webauthn_challenges SET consumed_at=statement_timestamp()
+        WHERE challenge=value AND purpose='quarantine-clear' AND principal_id=me AND consumed_at IS NULL AND expires_at>statement_timestamp() RETURNING id, payload INTO used, signed;
+        IF used IS NULL THEN RETURN NULL; END IF;
+        IF signed::jsonb - 'nonce' IS DISTINCT FROM jsonb_build_object('action','clear-quarantine','bindingCheckId',COALESCE(chk::text,''),'packageId',pkg::text,
+          'quarantineUntil',to_char(q_until AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"'),'reason',btrim(clear_reason)) THEN RETURN NULL; END IF;
+        SELECT c.id INTO cred FROM registry.publisher_credentials c WHERE c.credential_id=credential AND c.principal_id=me AND c.revoked_at IS NULL;
+        IF cred IS NULL THEN RETURN NULL; END IF;
+        INSERT INTO registry.quarantine_clear_events(id,package_id,binding_check_id,cleared_by,credential_id,challenge_id,authenticator_data,client_data_json,signature,previous_quarantine_until,reason,cleared_at)
+        VALUES (gen_random_uuid(),pkg,chk,me,cred,used,auth_data,client_data,sig,q_until,btrim(clear_reason),statement_timestamp()) RETURNING id INTO made;
+        UPDATE registry.package_repositories SET quarantine_until=NULL WHERE package_id=pkg;
+        RETURN made;
+      EXCEPTION WHEN unique_violation OR check_violation OR insufficient_privilege THEN RETURN NULL;
       END

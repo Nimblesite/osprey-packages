@@ -363,12 +363,16 @@ module ForgeGithub {
     else { andThen(token(app, repository, clock), fn(granted) => resolveWith(granted, repository, branch, kind, name)) }
 
     /// Installation reads for the package and release editors. Tokens stay inside this handler.
-    export fn console(app: App, clock) = handler HostedRepositories::Gateway {
-        candidates github => consoleCandidates(app, clock, github)
+    export fn console(app: App, clock, memo) = handler HostedRepositories::Gateway {
+        candidates github => CandidatesMemo::access(memo, github, fn() => consoleCandidates(app, clock, github), clock)
         branches repository => andThen(token(app, repository, clock), fn(granted) => arrayPages(granted, "/repositories/${repository}/branches", branchOf, 1, []))
         resolve repository branch kind name => consoleResolve(app, clock, repository, branch, kind, name)
         install => installUrl(app)
         manifest repository branch subdirectory => if !HostedOwnership::branchOk(branch) || !HostedOwnership::subdirectoryOk(subdirectory) { Error { message: refused } }
         else { andThen(token(app, repository, clock), fn(granted) => manifestWith(granted, repository, branch, subdirectory)) }
+        // A repository the App cannot read is unknown to it: the console says to give the App access.
+        name repository => Checked::mapError(andThen(token(app, repository, clock), fn(granted) => andThen(get(granted, "/repositories/${repository}"), fn(doc) =>
+                    andThen(candidateOf(doc), fn(c) => if c.id == repository { Success { value: c.fullName } } else { Error { message: refused } }))),
+            fn(message) => if message == refused { HostedRepositories::unknownRepository } else { message })
     }
 }

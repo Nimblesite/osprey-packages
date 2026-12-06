@@ -1,0 +1,94 @@
+namespace registry_api;
+import registry::Bytes
+import registry::Canonical
+import registry::Digests
+import registry::Json
+import registry::Paths
+import registry::Release
+
+/// Per-digest compiler-generated API documentation served on the cookieless content origin
+/// [PACKAGE-HOSTED-ROUTES-CATALOG] [PACKAGE-PUBLISH] (#104).
+module HostedDocs {
+    export let suffix = "/docs/"
+    export let docsKeySuffix = "/docs"
+    export let unavailable = "release.docs-unavailable"
+    export let maxBundleBytes = 16777216
+    export let csp = "Content-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'\r\nReferrer-Policy: no-referrer\r\n"
+
+    export type Target = { digest: string, relPath: string }
+    export type Served = { contentType: string, body: string }
+    export type Extracted = { html: string, script: string }
+    type Split = { head: string, tail: string }
+    type Mime = { ext: string, value: string }
+
+    let inlineStart = "</script>\n<script>"
+    let inlineEnd = "</script>\n</body>"
+    let mimes = [
+        Mime { ext: ".html", value: "text/html; charset=utf-8" },
+        Mime { ext: ".css", value: "text/css; charset=utf-8" },
+        Mime { ext: ".js", value: "application/javascript; charset=utf-8" },
+        Mime { ext: ".svg", value: "image/svg+xml" }
+    ]
+
+    fn splitOnce(text, sep) = {
+        let head = Bytes::before(text, sep)
+        Split { head: head, tail: drop(text, byteLength(head) + byteLength(sep)) }
+    }
+
+    /// Whether `path` targets a release's generated API documentation under `/v1/releases/<digest>/docs/...`.
+    export fn isDocsPath(path) = startsWith(path, HostedSource::prefix)
+    && contains(drop(path, byteLength(HostedSource::prefix)), suffix)
+
+    /// MIME type for an allowed documentation asset extension, or `""` when disallowed.
+    export fn mimeType(relPath) = match listGet(filterList(mimes, fn(m: Mime) => endsWith(relPath, m.ext)), 0) {
+        Success { value } => value.value
+        Error => ""
+    }
+
+    /// Strict relative path validation reusing `Paths::validate`, bounded to allowed documentation asset extensions.
+    export fn safeRelPath(rel) = match Paths::validate(rel) {
+        Success => Bytes::sized(rel, 1, 200) && mimeType(rel) != ""
+        Error => false
+    }
+
+    fn parseValidated(path) = {
+        let parts = splitOnce(drop(path, byteLength(HostedSource::prefix)), suffix)
+        match Digests::parse(parts.head) {
+            Error => Error { message: HostedSource::unknownRelease }
+            Success => if safeRelPath(parts.tail) { Success { value: Target { digest: parts.head, relPath: parts.tail } } }
+            else { Error { message: HostedSource::unknownRelease } }
+        }
+    }
+
+    /// Parse `/v1/releases/<digest>/docs/<relPath>` into a validated digest and safe relative path.
+    export fn parsePath(path) = if !isDocsPath(path) { Error { message: HostedSource::unknownRelease } } else { parseValidated(path) }
+
+    /// Encode generated documentation files into one canonical per-digest JSON object keyed by relative path.
+    export fn encodeBundle(files) = Canonical::serialize(Json::obj(
+            mapList(files, fn(f: Release::File) => Json::strMember(f.relPath, f.content))))
+
+    /// Look up one exact relative path in a parsed docs bundle JSON object.
+    export fn lookup(bundleJson, relPath) = andThen(Json::parse(bundleJson), fn(doc) => match Json::get(doc, relPath) {
+            Success { value: Json::Str { text } } => Success { value: text }
+            _ => Error { message: unavailable }
+    })
+
+    fn splitInlineScript(html, relPath) = {
+        let first = splitOnce(html, inlineStart)
+        let second = splitOnce(first.tail, inlineEnd)
+        let prefix = if contains(relPath, "/") { "../" } else { "" }
+        Extracted { html: "${first.head}</script>\n<script src=\"${prefix}assets/reference.js\"></script>\n</body>${second.tail}", script: second.head }
+    }
+
+    /// Move the compiler's inline `<script>` block to an external `assets/reference.js` so strict CSP works without `'unsafe-inline'`.
+    export fn extractInlineScript(html, relPath) = if !contains(html, inlineStart) || !contains(html, inlineEnd) {
+        Extracted { html: html, script: "" }
+    } else { splitInlineScript(html, relPath) }
+
+    /// Authorize a per-digest docs read against the fresh public projection and return its MIME type and body.
+    export fn request(doc, path, read) = andThen(parsePath(path), fn(target) =>
+        if !HostedSource::isListed(doc, target.digest) { Error { message: HostedSource::unknownRelease } }
+        else { andThen(read(target.digest + docsKeySuffix), fn(bundle) =>
+                andThen(lookup(bundle, target.relPath), fn(body) =>
+                    Success { value: Served { contentType: mimeType(target.relPath), body: body } })) })
+}

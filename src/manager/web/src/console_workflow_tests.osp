@@ -7,17 +7,24 @@ module ConsoleWorkflowTests {
     let org = "22222222-2222-4222-8222-222222222222"
     let pkg = "33333333-3333-4333-8333-333333333333"
     let grantId = "66666666-6666-4666-8666-666666666666"
+    /// Bound to the same repository as @acme/net, so one signature can grant it too.
+    let twin = "44444444-4444-4444-8444-444444444444"
+    /// Bound to another repository: never offered beside @acme/net.
+    let stranger = "55555555-5555-4555-8555-555555555555"
     let path = "/packages/@acme/net/settings/"
     let grants = "/v1/packages/${pkg}/workflow-publishers"
-    let account = "{\"organizations\":[{\"id\":\"${org}\",\"handle\":\"acme\",\"name\":\"Acme\"}],\"packages\":[{\"id\":\"${pkg}\",\"key\":\"@acme/net\",\"organizationId\":\"${org}\",\"epoch\":1,\"nextOrdinal\":1,\"bound\":true,\"repositoryId\":\"4242\",\"branch\":\"main\",\"subdirectory\":\"\"},{\"id\":\"${grantId}\",\"key\":\"@acme/fs\",\"organizationId\":\"${org}\",\"epoch\":1,\"nextOrdinal\":1,\"bound\":false}]}"
-    let valid = ["acme/net", ".github/workflows/release.yml", "refs/tags/v*", "prod", "30"]
+    let account = "{\"organizations\":[{\"id\":\"${org}\",\"handle\":\"acme\",\"name\":\"Acme\"}],\"packages\":[{\"id\":\"${pkg}\",\"key\":\"@acme/net\",\"organizationId\":\"${org}\",\"epoch\":1,\"nextOrdinal\":1,\"bound\":true,\"repositoryId\":\"4242\",\"branch\":\"main\",\"subdirectory\":\"\"},{\"id\":\"${grantId}\",\"key\":\"@acme/fs\",\"organizationId\":\"${org}\",\"epoch\":1,\"nextOrdinal\":1,\"bound\":false},{\"id\":\"${twin}\",\"key\":\"@acme/dns\",\"organizationId\":\"${org}\",\"epoch\":1,\"nextOrdinal\":1,\"bound\":true,\"repositoryId\":\"4242\",\"branch\":\"main\",\"subdirectory\":\"\"},{\"id\":\"${stranger}\",\"key\":\"@acme/web\",\"organizationId\":\"${org}\",\"epoch\":1,\"nextOrdinal\":1,\"bound\":true,\"repositoryId\":\"9999\",\"branch\":\"main\",\"subdirectory\":\"\"}]}"
+    let valid = [".github/workflows/release.yml", "refs/tags/v*", "prod", "30"]
+    /// The request names the bound repository by ID only; the API adds its GitHub name to the grant it signs.
+    fn requestedFor(ids) = "{\"environment\":\"prod\",\"expiresDays\":30,\"packageIds\":[" + join(mapList(ids, fn(id) => "\"${id}\""), ",") + "],\"refPattern\":\"refs/tags/v*\",\"repositoryId\":\"4242\",\"workflowPath\":\".github/workflows/release.yml\"}"
     let canonical = "{\"environment\":\"prod\",\"expiresDays\":30,\"refPattern\":\"refs/tags/v*\",\"repositoryFullName\":\"acme/net\",\"repositoryId\":\"4242\",\"workflowPath\":\".github/workflows/release.yml\"}"
-    let badGrant = "invalid\nCheck the repository (owner/name), workflow path (.github/workflows/<file>.yml), ref (refs/heads/<branch> or refs/tags/<prefix>*) and days (1 to 365)."
+    let badGrant = "invalid\nCheck the workflow path (.github/workflows/<file>.yml), ref (refs/heads/<branch> or refs/tags/<prefix>*) and days (1 to 365)."
     let credential = "{\"id\":\"k\",\"response\":{\"signature\":\"s\"}}"
 
     let grantAction = "workflow-grant"
     let grantedAction = "workflow-granted"
     let revokeAction = "workflow-revoke"
+    let quarantineClear = "quarantine-clear"
     let unavailable = "error\nThe registry is unavailable. Try again shortly."
 
     fn request(action, fields) = Console::request(action, path, account, fields)
@@ -26,13 +33,19 @@ module ConsoleWorkflowTests {
 
     fn requests() = checkAll("workflow grants: requests carry the canonical grant and refuse every malformed field", [
             request("workflows", []) == "GET\n${grants}\n",
-            request(grantAction, valid) == "POST\n${grants}/challenges\n${canonical}",
+            request(grantAction, valid) == "POST\n${grants}/challenges\n${requestedFor([pkg])}",
+            request(grantAction, listConcat(valid, ["every"])) == "POST\n${grants}/challenges\n${requestedFor([pkg, twin])}",
+            request(grantAction, listConcat(valid, ["other"])) == "POST\n${grants}/challenges\n${requestedFor([pkg])}",
+            !contains(request(grantAction, listConcat(valid, ["every"])), stranger),
             request(grantedAction, [canonical, credential]) == "POST\n${grants}\n{\"credential\":${credential},\"grant\":${canonical}}",
             request(revokeAction, [grantId]) == "POST\n${grants}/${grantId}/revoke\n",
             request(revokeAction, ["nope"]) == "invalid\nChoose a grant to revoke.",
             request(grantedAction, [canonical, "not json"]) == "invalid\nYour passkey returned no credential. Try again.",
             Console::request("workflows", "/packages/@ghost/nope/settings/", account, []) == "invalid\nYou do not administer @ghost/nope.",
-            isEmpty(filterList([with(0, "net"), with(0, "a/b/c"), with(1, "release.yml"), with(2, "main"), with(4, "0"), with(4, "366"), with(4, "x")],
+            request(quarantineClear, ["verified rebind"]) == "POST\n/v1/packages/${pkg}/quarantine-clear/challenges\n{\"reason\":\"verified rebind\"}",
+            request(quarantineClear, ["   "]) == "invalid\nGive a short reason for clearing the quarantine (1 to 500 characters).",
+            request("quarantine-cleared", ["verified rebind", credential]) == "POST\n/v1/packages/${pkg}/quarantine-clear\n{\"credential\":${credential},\"reason\":\"verified rebind\"}",
+            isEmpty(filterList([with(0, "release.yml"), with(0, "workflows/release.yml"), with(1, "main"), with(1, "heads/main"), with(3, "0"), with(3, "366"), with(3, "x"), with(3, "")],
                     fn(fields) => request(grantAction, fields) != badGrant))
     ])
 
@@ -48,13 +61,17 @@ module ConsoleWorkflowTests {
                 reply(grantAction, 200, "{\"publicKey\":{\"allowCredentials\":[{\"id\":\"k\"}],\"challenge\":\"c\"},\"grant\":${canonical}}") ==
                 "webauthn\nget\n{\"allowCredentials\":[{\"id\":\"k\"}],\"challenge\":\"c\"}\nworkflow-granted\n${canonical}\nThe passkey step was cancelled or failed. Try again.",
                 startsWith(reply(grantAction, 200, "{\"publicKey\":{\"allowCredentials\":[]}}"), "error\nEnrol a passkey first"),
-                reply(grantedAction, 201, "{}") == "ok\nWorkflow granted. It can release this package from the named ref.\n${path}\n",
+                reply(grantedAction, 201, "{}") == "ok\nWorkflow granted. It can release from the named ref.\n${path}\n",
                 reply(revokeAction, 200, "{}") == "ok\nWorkflow grant revoked.\n${path}\n",
                 reply(grantAction, 400, "") == "error\n" + drop(badGrant, 8),
                 startsWith(reply(grantedAction, 403, ""), "error\nOnly the package administrator"),
+                startsWith(reply(grantAction, 404, ""), "error\nThe registry's GitHub App cannot read the bound repository"),
                 reply("workflows", 401, "") == "error\nYour session has ended. Sign in again.",
                 reply("workflows", 200, "not json") == unavailable,
                 reply(grantAction, 200, "not json") == unavailable,
+                reply(quarantineClear, 200, "{\"publicKey\":{\"allowCredentials\":[{\"id\":\"k\"}],\"challenge\":\"c\"},\"quarantineClear\":{\"reason\":\"verified rebind\"}}") ==
+                "webauthn\nget\n{\"allowCredentials\":[{\"id\":\"k\"}],\"challenge\":\"c\"}\nquarantine-cleared\nverified rebind\nThe passkey step was cancelled or failed. Try again.",
+                reply("quarantine-cleared", 200, "{\"id\":\"${grantId}\"}") == "ok\nQuarantine cleared and recorded in the audit log.\n/packages/@acme/net/release/\n",
                 reply("workflows", 503, "") == unavailable
         ])
     }
@@ -64,7 +81,10 @@ module ConsoleWorkflowTests {
         let unbound = Console::reply("account", 200, account, "/packages/@acme/fs/settings/")
         checkAll("workflow grants: only a bound package offers them, with its release branch as the default ref", [
                 contains(bound, "<h2>Release from GitHub Actions</h2>"), contains(bound, "value=\"refs/heads/main\""),
-                contains(bound, "data-console-load=\"workflows\""), !contains(unbound, "Release from GitHub Actions")
+                contains(bound, "data-console-load=\"workflows\""), !contains(unbound, "Release from GitHub Actions"),
+                contains(bound, "<input type=\"checkbox\" name=\"everyPackage\" value=\"every\" checked> Also grant the 1 other package bound to this repository: @acme/dns</label>"),
+                !contains(bound, "@acme/web"), !contains(Console::reply("account", 200, account, "/packages/@acme/web/settings/"), "name=\"everyPackage\""),
+                contains(bound, "bound repository (GitHub ID 4242)"), !contains(bound, "GitHub repository (owner/name)"), !contains(bound, "name=\"repositoryFullName\"")
         ])
     }
 

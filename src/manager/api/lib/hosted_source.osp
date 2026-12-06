@@ -26,6 +26,9 @@ module HostedSource {
         listConcat(matches, mapList(filterList(items(pkg, "releases"), fn(release) => text(release, "digest") == digest),
                 fn(release) => Listed { key: text(pkg, "key"), entry: release })))
 
+    /// Whether `digest` appears exactly once in the fresh public catalog projection.
+    export fn isListed(doc, digest) = length(declared(doc, digest)) == 1
+
     fn matches(value: Release::Served, key, entry) = Names::display(value.id.key) == key
     && value.id.epoch == JsonRead::number(field(entry, "epoch"))
     && value.id.ordinal == JsonRead::number(field(entry, "ordinal"))
@@ -61,14 +64,28 @@ module HostedSource {
         }
     }
 
+    fn mountedDocs(root, digest) = {
+        let raw = substring(digest, 0, byteLength(digest) - byteLength(HostedDocs::docsKeySuffix)) ?: ""
+        andThen(Digests::parse(raw), fn(pin) => readMountedDocs(root, pin))
+    }
+
     /// Cloud Run mounts the published-only bucket read-only. Object names are digest-derived.
-    export fn mounted(root, digest) = andThen(Digests::parse(digest), fn(pin) => readMounted(root, pin))
+    export fn mounted(root, digest) = if endsWith(digest, HostedDocs::docsKeySuffix) { mountedDocs(root, digest) }
+    else { andThen(Digests::parse(digest), fn(pin) => readMounted(root, pin)) }
 
     fn readMounted(root, digest) = {
         let path = root + "/" + Digests::hexOf(digest) + ".json"
         match fileSize(path) {
             Success { value } => if Bundle::sizeCode(value) == "" { readFile(path) } else { Error { message: "source.too-large" } }
             Error => Error { message: unavailableCode }
+        }
+    }
+
+    fn readMountedDocs(root, digest) = {
+        let path = root + "/" + Digests::hexOf(digest) + ".docs.json"
+        match fileSize(path) {
+            Success { value } => if value <= HostedDocs::maxBundleBytes { readFile(path) } else { Error { message: HostedDocs::unavailable } }
+            Error => Error { message: HostedDocs::unavailable }
         }
     }
 }
