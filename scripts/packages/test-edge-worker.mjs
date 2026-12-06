@@ -10,7 +10,12 @@ globalThis.caches = {
   default: {
     async match(req) {
       if (cacheTime >= (expiresAt.get(req.url) ?? Infinity)) return undefined;
-      return store.get(req.url)?.clone();
+      const hit = store.get(req.url)?.clone();
+      if (!hit) return undefined;
+      // The zone's Browser Cache TTL (4 h) rewrites max-age on what the cache serves, as production does (#156).
+      const headers = new Headers(hit.headers);
+      headers.set('Cache-Control', (headers.get('Cache-Control') ?? '').replace(/max-age=\d+/u, 'max-age=14400'));
+      return new Response(hit.body, { status: hit.status, headers });
     },
     async put(req, res) {
       const ttl = /(?:^|,\s*)s-maxage=(\d+)/u.exec(res.headers.get('Cache-Control') ?? '');
@@ -71,6 +76,12 @@ assert.equal(lastOriginHeaders.get('X-Edge-Host'), 'packages-api.ospreylang.dev'
 allowLimit = false;
 const cached = await worker.fetch(req('https://packages-api.ospreylang.dev/v1/packages'), env, ctx);
 assert.equal(cached.status, 200);
+// A hit reaches the browser with the API's own browser lifetime, never the zone's 4-hour override, so an approved
+// version is not hidden in a visitor's browser for hours (#156); the stored copy's bookkeeping header never leaks.
+assert.equal(first.headers.get('Cache-Control'), 'public, max-age=60, s-maxage=300');
+assert.equal(cached.headers.get('Cache-Control'), 'public, max-age=60, s-maxage=300');
+assert.equal(cached.headers.get('X-Origin-Cache-Control'), null);
+assert.equal(first.headers.get('X-Origin-Cache-Control'), null);
 assert.equal(originHits, 1, 'cached anonymous GET must not hit origin or rate limiter');
 // A rate-limited website read is a 429 the browser can read: CORS for the website only, Retry-After exposed.
 const limitedHits = originHits;

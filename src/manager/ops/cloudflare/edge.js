@@ -34,6 +34,25 @@ function revalidateRelease(response) {
   });
 }
 
+// [PACKAGE-HOSTED-EDGE] The stored copy carries the API's own Cache-Control, and every hit is answered with it:
+// the zone's Browser Cache TTL would otherwise stretch max-age to hours on served hits, hiding new versions (#156).
+const ORIGIN_CACHE_CONTROL = "X-Origin-Cache-Control";
+
+function stored(response) {
+  const headers = new Headers(response.headers);
+  headers.set(ORIGIN_CACHE_CONTROL, response.headers.get("Cache-Control") ?? "");
+  return new Response(response.clone().body, { status: response.status, statusText: response.statusText, headers });
+}
+
+function served(hit) {
+  const original = hit.headers.get(ORIGIN_CACHE_CONTROL);
+  if (original === null) return hit;
+  const headers = new Headers(hit.headers);
+  headers.delete(ORIGIN_CACHE_CONTROL);
+  headers.set("Cache-Control", original);
+  return new Response(hit.body, { status: hit.status, statusText: hit.statusText, headers });
+}
+
 // The website must read a 429 to show its retry message, so only its own Origin gets CORS and Retry-After.
 function rateLimited(request, env) {
   const headers = new Headers({ "Retry-After": "10", Vary: "Origin" });
@@ -96,7 +115,7 @@ export default {
     const cacheKey = cacheableReq && cache ? cacheKeyFor(request, env, releaseRead) : null;
     if (cacheKey) {
       const hit = await cache.match(cacheKey);
-      if (hit && (!releaseRead || hit.headers.get("Cache-Control") === RELEASE_CACHE_CONTROL)) return hit;
+      if (hit && (!releaseRead || hit.headers.get(ORIGIN_CACHE_CONTROL) === RELEASE_CACHE_CONTROL)) return served(hit);
     }
     if (!(await allowed(request, env)).success) return rateLimited(request, env);
     const headers = new Headers(request.headers);
@@ -106,7 +125,7 @@ export default {
     const origin = await fetch(url, { method: request.method, headers, body: request.body, redirect: "manual" });
     const response = releaseRead ? revalidateRelease(origin) : origin;
     if (cacheKey && response.status === 200 && isPublicResponse(response)) {
-      const put = cache.put(cacheKey, response.clone());
+      const put = cache.put(cacheKey, stored(response));
       if (ctx?.waitUntil) ctx.waitUntil(put); else await put;
     }
     return response;
