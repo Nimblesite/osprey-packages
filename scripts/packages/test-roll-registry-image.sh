@@ -27,8 +27,8 @@ roll() { : > "$ROLLOUT_LOG"; SCANNER_STATUS="$1" bash "$root/scripts/packages/ro
 inventory="run jobs list --region=region --project=project --format=value(metadata.name)"
 update="--region=region --project=project --image=$image --quiet"
 service="run services update registry $update"
-scan="run jobs update registry-scan $update"
-collect="run jobs update registry-collect $update"
+scan="run jobs update registry-scan $update --max-retries=2"
+collect="run jobs update registry-collect $update --max-retries=2"
 expect_calls() { printf '%s\n' "$@" | diff - "$ROLLOUT_LOG"; }
 roll ok "$image"
 expect_calls "$inventory" "$scan" "$collect" "$service"
