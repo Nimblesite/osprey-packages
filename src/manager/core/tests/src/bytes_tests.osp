@@ -19,6 +19,28 @@ module BytesTests {
             !Bytes::wellFormed([-1])
     ])
 
+    fn repeated(piece, count) = join(mapList(range(0, count) |> toList, fn(_) => piece), "")
+
+    /// The bytes of `s` read one index at a time: the reference the windowed reader must equal.
+    fn byteByByte(s) = Fixtures::ints(mapList(range(0, byteLength(s)) |> toList, fn(i) => byteAt(s, i) ?: -1))
+
+    fn isA(b) = b == 97
+
+    /// Lengths around the 256-byte read window, with a two-byte character straddling each edge.
+    fn windowedReads() = {
+        let texts = [repeated("a", 255), repeated("a", 256), repeated("a", 257), repeated("a", 255) + "é" + "z",
+            repeated("ab", 300), repeated("x", 511) + "é", repeated("é", 400), ""]
+        let run = repeated("a", 600) + "b"
+        checkAll("windowed byte reads equal byte-by-byte reads across every window edge", [
+                isEmpty(filterList(texts, fn(s) => Fixtures::ints(Bytes::ofString(s)) != byteByByte(s))),
+                length(Bytes::ofString(repeated("é", 400))) == 800,
+                structuralEquals(mapList([0, 1, 255, 256, 344, 345, 500, 600, 601], fn(i) => Bytes::runEnd(run, i, isA)),
+                    [256, 257, 511, 512, 600, 600, 600, 600, 601]),
+                Bytes::runEnd("bbb", 0, isA) == 0,
+                Bytes::runEnd("", 0, isA) == 0
+        ])
+    }
+
     fn intsAt(xs) = fn(i, j) => Order::compareInts(listGet(xs, i) ?: 0, listGet(xs, j) ?: 0)
 
     /// The index permutation that sorts `xs`, as `Fixtures::ints` spells it.
@@ -49,6 +71,7 @@ module BytesTests {
     /// canonical string sets of `Order`.
     export fn run() = {
         test("bytes: encodings", encodings)
+        test("bytes: windowed reads", windowedReads)
         test("order: sorting", sorting)
         test("order: canonical sets", sets)
     }
