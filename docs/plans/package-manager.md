@@ -2,6 +2,29 @@
 
 > **ONE WAY TO RELEASE.** A package version reaches the public registry one way only: a publisher signs an intent for a commit in the package's bound GitHub repository, and the registry fetches, freezes, scans and publishes that commit itself ([`[PACKAGE-HOSTED-PUBLISH-FLOW]`](../specs/ecosystem/PackageRegistryDeploymentAndOwnership.md#releasing-from-a-github-repository-package-hosted-publish-flow)).
 
+## 🚨 FIX FIRST: API documentation is never published `[PLAN-API-DOCS]`
+
+Owner order 2026-12-06. Every package page links **API documentation**, and every link is dead. Tracking: [#161](https://github.com/Nimblesite/osprey-packages/issues/161) (also [#104](https://github.com/Nimblesite/osprey-packages/issues/104)). Spec: [`[PACKAGE-HOSTED-API-DOCS]`](../specs/ecosystem/PackageRegistryDeploymentAndOwnership.md#api-documentation-package-hosted-api-docs).
+
+**Evidence:**
+- `GET packages-content…/v1/releases/<digest>/docs/api/index.html` returns 404 `release.docs-unavailable` for every published release (signal-flow e1.r6 and e1.r4, native e1.r10, graphics e1.r2).
+- The same request from a browser that holds any cookie for the content host returns 421 `req.host`.
+- The scanner logs `docs: skipped <digest> (docs.generate-failed)` on every publication.
+
+**Root causes:**
+1. `ReleaseDocs::generate` (`src/manager/api/scan/lib/release_docs.osp`) compiles the release's files **alone**. Every import from a dependency is unresolved: signal-flow e1.r6 reports `unknown symbol path ui::Pick`, `Runtime::step`, `Canvases::pointer`… from `@osprey/native`. So the compiler emits no `api/index.html`, and the bundle is refused.
+2. `publishDocs` (`src/manager/api/scan/src/main.osp`) turns that failure into `Success "skipped"`. The release publishes with a dead docs link, and nothing fails, alerts or retries.
+3. `contentRequest` (`src/manager/api/lib/hosted_service.osp`) refuses any request carrying `Cookie`, so real browsers get 421 instead of docs.
+
+**Steps, in order; each is ticked only with its passing test or live check:**
+- [ ] 1. **Resolve dependencies into the docs sandbox.** Before running the compiler, write the release's exact locked dependency closure from the release store into the docs workspace, as `osprey-pkg fetch` lays it out: each dependency's verified bundle by digest (`.osprey/packages/<key>/<digest>/`), plus a generated `osprey.toml`/lock naming them. Generate exactly as a consumer builds. Verify each dependency against its digest first, and never fetch from the network or from Osprey source.
+- [ ] 2. **Keep the compiler's error.** On failure, record the compiler's first diagnostic lines (no secrets) in the scan log and in a `release_docs` status row: `generated`, `failed: <reason>` or `too-large`. Never print a bare "skipped".
+- [ ] 3. **No silent dead link.** The package page shows **API documentation** only when the docs object exists for that digest. A release whose docs failed shows "API documentation could not be generated" with the reason. Tested in `presentation_tests.osp` and the hosted browser test.
+- [ ] 4. **The content host ignores cookies.** `contentRequest` admits GET requests for docs, README and license on the content host whatever `Cookie` they carry: it never reads or trusts them and never sets them. `Authorization` stays refused. Test: a docs GET with `Cookie: _ga=x` returns 200, not 421.
+- [ ] 5. **Live publication test.** In `src/manager/api/tests/live`, a package that imports a dependency publishes, and its `/docs/api/index.html` returns 200 with the dependency's types linked. Run it with the pinned released compiler (`[PACKAGE-RELEASED-OSPREY]`).
+- [ ] 6. **Backfill.** Add a one-shot scanner mode, run from GitHub Actions only, that generates and stores docs for every eligible release that has none. Then confirm in production that each package page's docs link returns 200.
+- [ ] 7. **Alert.** Alert on any docs failure for a published release, alongside the existing worker alerts.
+
 Goal: deliver the registry this plan's contracts fix: a local engine with canonical digests, locks and a complete resolver; a verifiable public registry with TUF trust, hosted ownership behind the same Osprey API, hermetic publication and fair discovery; and a hardened general-availability launch. The folder registry, verified fetch/install, deterministic resolver, locks, overlays and folder publish already run (`make _registry-test`, CI job `test`: client suites under GC, API and WASM suites under ARC).
 
 Contract: [Package Management](../specs/ecosystem/PackageManagement.md), [Trust and Discovery](../specs/ecosystem/PackageRegistryTrustAndDiscovery.md), [Domain Model](../specs/ecosystem/PackageDomainModel.md), [Domain Invariants](../specs/ecosystem/PackageDomainInvariants.md), [Evidence and Fair Discovery](../specs/ecosystem/PackageEvidenceAndDiscovery.md), [Python-Flavor Ports](https://github.com/Nimblesite/osprey/blob/main/docs/specs/ecosystem/0043-PythonFlavorPorts.md), [Deployment and Ownership](../specs/ecosystem/PackageRegistryDeploymentAndOwnership.md), [Organization Governance](../specs/ecosystem/OrganizationPackageGovernance.md)
