@@ -17,7 +17,41 @@ module ReleaseFiles {
     /// receiver spelled out when reading that shared field.
     fn withDigest(id: Identity::ReleaseId, digest) = id { digest: digest }
 
-    fn digested(id, files) = andThen(Source::digest(mapList(files, fn(file) => Source::entryOf(file.relPath, Bytes::ofString(file.content)))), fn(value) => Success { value: Release::Served { id: withDigest(id, value), files: sorted(files) } })
+    fn assetDeclarations(files) = {
+        let manifests = filterList(files, fn(f: Release::File) => f.relPath == "osprey.toml")
+        match listGet(manifests, 0) {
+            Success { value } => match Toml::parse(value.content) {
+                Success { value } => ManifestDeps::assets(value)
+                Error => Success { value: [] }
+            }
+            Error => Success { value: [] }
+        }
+    }
+
+    fn assetCode(entries, asset: ManifestModel::Asset) = match mapGet(entries, asset.path) {
+        Error => "source.asset-missing ${asset.path}"
+        Success { value } => if value.byteLength != asset.byteLength { "source.asset-length ${asset.path}" }
+        else if Digests::format(value.digest) != asset.digest { "source.asset-digest ${asset.path}" }
+        else { "" }
+    }
+
+    fn indexEntry(index, entry: Source::Entry) = mapSet(index, entry.path, entry)
+
+    fn checkedAssets(entries, assets, treeDigest) = {
+        let indexed = foldList(entries, Map(), indexEntry)
+        let code = Order::firstText(mapList(assets, fn(asset) => assetCode(indexed, asset)))
+        if code == "" { Success { value: treeDigest } } else { Error { message: code } }
+    }
+
+    /// The pinned tree digest, with declared assets checked against the same hashed entries.
+    /// Implements [PACKAGE-SOURCE-CANONICAL].
+    export fn digest(files) = {
+        let entries = mapList(files, fn(file: Release::File) => Source::entryOf(file.relPath, Bytes::ofString(file.content)))
+        andThen(Source::digest(entries), fn(treeDigest) => andThen(assetDeclarations(files), fn(assets) =>
+                if isEmpty(assets) { Success { value: treeDigest } } else { checkedAssets(entries, assets, treeDigest) }))
+    }
+
+    fn digested(id, files) = andThen(digest(files), fn(value) => Success { value: Release::Served { id: withDigest(id, value), files: sorted(files) } })
 
     fn totalBytes(files) = foldList(files, 0, fn(sum, file) => sum + byteLength(file.content))
 
@@ -36,7 +70,7 @@ module ReleaseFiles {
     /// Python-flavor marker, no source declares an ambient builtin's name
     /// (which could hide a call from the capability scan,
     /// [PACKAGE-CAPABILITY-CONFINEMENT]), and the file count and byte total
-    /// stay within the submission bounds. A folder release declares no assets yet.
+    /// stay within the submission bounds.
     fn contentCode(files) = if foldList(files, false, fn(found, file) => found || Source::lfsPointer(file.content)) { "source.lfs-pointer" }
     else if badPython(files) { "source.python-flavor-header" }
     else if Surface::shadowsBuiltin(files) { "source.shadowed-builtin" }
@@ -55,12 +89,20 @@ module ReleaseFiles {
 
     fn underRoot(path, root) = startsWith(path, "${root}/")
 
+    fn hostRootsOf(mf: ManifestModel::Manifest) = Maybe::fold(mf.publication, [], fn(p) => p.hostRoots)
+
+    /// An Osprey source under a declared `host_roots` folder: shipped and capability-scanned like any source,
+    /// compiled only by the application that consumes it. Nothing else there ships (no nested `osprey.toml`).
+    fn hostSource(mf, path) = (endsWith(path, ".osp") || endsWith(path, ".ospml"))
+    && foldList(hostRootsOf(mf), false, fn(found, root) => found || underRoot(path, root))
+
     /// True for a path a release of `mf` ships: publication metadata, its `source_roots`, declared
     /// flavor sources and assets, never generated caches. The CLI's folder publish and the hosted
     /// collector both freeze exactly this set, so the source scan covers everything that ships.
     /// Implements [PACKAGE-LICENSE-DISTRIBUTION] alongside source and asset selection.
     export fn shipped(mf: ManifestModel::Manifest, path) = if Paths::generatedCache(path) { false } else { Paths::publicationMetadata(path)
         || foldList(mf.sourceRoots, false, fn(found, root) => found || underRoot(path, root))
+        || hostSource(mf, path)
         || listContains(mf.pythonSources, path)
         || listContains(mf.typescriptSources, path)
         || listContains(mapList(mf.assets, fn(a) => a.path), path) }

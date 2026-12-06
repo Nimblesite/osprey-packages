@@ -121,6 +121,39 @@ module PublishTests {
         ])
     }
 
+    fn hostManifest() = manifestText() + "host_roots = [\"host\"]\n"
+
+    /// `host_roots` sources a consuming app compiles; the folder also holds files that must never ship.
+    fn hostFiles(entry) = [
+        Fixture::file("host/entry.ospml", entry),
+        Fixture::file("host/nested/slices.osp", "fn slice() = 1\n"),
+        Fixture::file("host/osprey.toml", "[project]\nname = \"host\"\n"),
+        Fixture::file("host/README.md", "host notes\n")
+    ]
+
+    fn hostPublish(entry) = {
+        let source = listConcat(RegistryFixture::projectFiles(hostManifest()), hostFiles(entry))
+        RegistryFixture::runWith(RegistryFixture::readRoutesAt(project, source), [Fixture::walkRoute(project, mapList(source, fn(f) => f.relPath))], [],
+            ["publish", "--folder", folder, "--project", project])
+    }
+
+    /// [PACKAGE-PUBLISH] `host_roots` ships its Osprey sources, scanned like any source, and nothing else there (#133).
+    fn hostRoots() = {
+        let a = hostPublish("fn hostEntry() = 2\n")
+        let shipped = fn(path) => RegistryFixture::writtenTo(a, "${folder}/@demo/one/1.1/${path}")
+        let refused = hostPublish("extern fn puts(text: string) -> int\nfn hostEntry() = puts(\"x\")\n")
+        checkAll("host_roots ships and scans its Osprey sources, never its manifest or other files", [
+                RegistryFixture::statusOf(a) == 0,
+                shipped("host/entry.ospml") == "fn hostEntry() = 2\n",
+                shipped("host/nested/slices.osp") == "fn slice() = 1\n",
+                shipped("osprey.toml") == hostManifest(),
+                RegistryFixture::writesTo(a, "${folder}/@demo/one/1.1/host/osprey.toml") == 0,
+                RegistryFixture::writesTo(a, "${folder}/@demo/one/1.1/host/README.md") == 0,
+                RegistryFixture::statusOf(refused) != 0,
+                RegistryFixture::writesTo(refused, "${folder}/@demo/one/1.1/host/entry.ospml") == 0
+        ])
+    }
+
     let apiOrigin = "https://packages-api.example.test"
     let commitHash = "0123456789abcdef0123456789abcdef01234567"
     let intentId = "44444444-4444-4444-8444-444444444444"
@@ -301,6 +334,7 @@ module PublishTests {
         test("publish: refusals", refusals)
         test("publish: rejects unclassified raw native externs", rejectsRawExtern)
         test("publish: licenses survive publication", licenses)
+        test("publish: host_roots ships scanned host sources only", hostRoots)
         test("publish: hosted --commit, --tag and --branch", hostedSources)
         test("publish: hosted refusals", hostedRefusals)
         test("publish: --ci OIDC + cosign workflow release", ciPublish)

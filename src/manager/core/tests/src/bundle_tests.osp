@@ -1,6 +1,7 @@
 namespace registry_tests;
 import registry::Bundle
 import registry::Bytes
+import registry::Identity
 import registry::Names
 import registry::Release
 import registry::ReleaseFiles
@@ -10,6 +11,7 @@ import registry::Source
 module BundleTests {
     /// The release the assembly cases bundle.
     let ledgerRelease = "@finch/ledger/1.3"
+    let ledgerKey = "@finch/ledger"
 
     // Independently computed golden `SourceDigest` for the two files below:
     //   entry = u32be(len(path)) || path || 0x00 || u64be(len(text)) || sha256(text)
@@ -54,7 +56,7 @@ module BundleTests {
     /// release ordering and exact file bytes.
     fn isGoldenRelease(value) = value.id.digest == goldenDigest &&
     structuralEquals([value.id.epoch, value.id.ordinal], [1, 3]) &&
-    Names::display(value.id.key) == "@finch/ledger" &&
+    Names::display(value.id.key) == ledgerKey &&
     joined(value.files) == "osprey.toml:key = ledger\n|src/main.osp:fn main() = 0\n"
 
     fn assemblesGolden() = match ReleaseFiles::assemble(ledgerRelease, twoFiles()) {
@@ -66,13 +68,38 @@ module BundleTests {
         let empty: List<Release::File> = []
         let overCount = range(0, 10001) |> map(fn(_i) => pythonSource("")) |> toList
         checkAll("assemble rejects bad paths, bad trees and empty releases", [
-                assemblyCode("@finch/ledger", twoFiles()) == "release-path.segments",
+                assemblyCode(ledgerKey, twoFiles()) == "release-path.segments",
                 assemblyCode("@Finch/ledger/1.3", twoFiles()) == "name.scope.chars",
                 assemblyCode(ledgerRelease, empty) == "release.empty",
                 assemblyCode(ledgerRelease, overCount) == "source.too-many-files",
                 assemblyCode(ledgerRelease, [Release::File { relPath: "../evil", content: "x" }]) == "path.dot-segment",
                 assemblyCode(ledgerRelease, [pythonSource("import os\n")]) == "source.python-flavor-header",
                 assemblyCode(ledgerRelease, [pythonSource("# osprey: flavor=python\n")]) == ""
+        ])
+    }
+
+    fn withAsset(text, size, digest, path) = [
+        Release::File { relPath: "osprey.toml", content: "[project]\nname = \"ledger\"\nsource_roots = [\"src\"]\n\n[[assets]]\npath = \"docs/intro.md\"\nkind = \"text\"\nrole = \"documentation\"\nbyte_length = ${size}\ndigest = \"${digest}\"\n" },
+        Release::File { relPath: path, content: text }
+    ]
+
+    fn assetBundleCode(files) = codeOf(andThen(Source::digest(mapList(files, fn(f) => Source::entryOf(f.relPath, Bytes::ofString(f.content)))), fn(digest) =>
+            andThen(Names::parse(ledgerKey), fn(key) => andThen(Bundle::encode(Release::Served {
+                            id: Identity::ReleaseId { key: key, epoch: 1, ordinal: 3, digest: digest },
+                            files: files
+                    }), fn(bundle) => Bundle::verify(bundle, digest)))))
+
+    fn acceptsAssetAs(files, expected) = assemblyCode(ledgerRelease, files) == expected && assetBundleCode(files) == expected
+
+    /// [PACKAGE-SOURCE-CANONICAL] A tree digest cannot excuse stale asset metadata.
+    fn assetDeclarations() = {
+        let digest = "sha256:edd3a863872a04239eb29ad4bc12fc892b3d4ae57cc7e786a3697816f8e141c2"
+        let path = "docs/intro.md"
+        checkAll("release assets must match their declared path, byte length and digest", [
+                acceptsAssetAs(withAsset("é\n", 3, digest, path), ""),
+                acceptsAssetAs(withAsset("é\n", 2, digest, path), "source.asset-length ${path}"),
+                acceptsAssetAs(withAsset("é\n", 3, wrongDigest, path), "source.asset-digest ${path}"),
+                acceptsAssetAs(withAsset("é\n", 3, digest, "docs/moved.md"), "source.asset-missing ${path}")
         ])
     }
 
@@ -185,6 +212,7 @@ module BundleTests {
         test("source: golden digest agreement", sourceAgrees)
         test("release files: assemble sorts and hashes", assemblesGolden)
         test("release files: rejection codes", assembleRejections)
+        test("release files: declared assets", assetDeclarations)
         test("bundle: canonical encode", encodesCanonically)
         test("bundle: decode(encode(x)) round-trip", roundTrips)
         test("bundle: verify accepts", verifyAccepts)
