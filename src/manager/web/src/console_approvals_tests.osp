@@ -43,7 +43,35 @@ module ConsoleApprovalsTests {
             contains(Shell::page("Osprey Packages", "", "/", ""), "<a href=\"/approvals/\" data-session=\"in\" hidden>Approvals</a>")
     ])
 
+    fn ask(fields) = Console::request("approve-all", path, "{}", fields)
+    fn answer(code, body) = Console::reply("approve-all", code, body, path)
+    let otherDigest = "sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+    let reload = "invalid\nReload the approvals, then approve again."
+
+    /// Approve all: one form carries every well-formed pending version, one request approves them, and the
+    /// reply counts the approved and refused [PLAN-REVIEW-NOTIFY] (#154).
+    fn approveAll() = {
+        let both = dashboard([item(intent, "@osprey/signal-flow", 6, "workflow", workflowRun), item("nope", "@acme/net", 3, "passkey", ""),
+                item(other, "@acme/net", 2, "passkey", "")])
+        let fifty = foldList(toList(range(0, 51)), [], fn(found, _i) => listConcat(found, [intent, digest]))
+        checkAll("approve all sends every pending id and digest in one request and reports the outcome", [
+                hasAll(both, ["data-console-action=\"approve-all\"", ">Approve all</button>",
+                        "<input type=\"hidden\" name=\"release\" value=\"${intent}\"><input type=\"hidden\" name=\"digest\" value=\"${digest}\">",
+                        "<input type=\"hidden\" name=\"release\" value=\"${other}\">"]),
+                !contains(both, "value=\"nope\""), !contains(dashboard([]), "approve-all"),
+                ask([intent, digest, other, otherDigest]) ==
+                "POST\n/v1/reviews/approve\n{\"approvals\":[{\"digest\":\"${digest}\",\"id\":\"${intent}\"},{\"digest\":\"${otherDigest}\",\"id\":\"${other}\"}]}",
+                ask([]) == reload, ask([intent]) == reload, ask([intent, "latest"]) == reload, ask(["nope", digest]) == reload,
+                ask(fifty) == reload,
+                contains(answer(200, "{\"approved\":[\"${intent}\",\"${other}\"],\"refused\":[]}"), "Approved 2. The registry publishes them at once.</p>"),
+                contains(answer(200, "{\"approved\":[\"${intent}\"],\"refused\":[\"${other}\"]}"), "Approved 1. The registry publishes them at once. 1 could not be approved"),
+                startsWith(answer(403, "{}"), "error\nNone could be approved"), answer(400, "{}") == "error\nReload the approvals, then approve again.",
+                answer(401, "") == ConsoleMessage::sessionEnded, answer(500, "") == ConsoleMessage::unavailable
+        ])
+    }
+
     export fn run() = {
+        test("console: approve all", approveAll)
         test("console: approvals dashboard", listing)
         test("console: approvals navigation", navigation)
     }
