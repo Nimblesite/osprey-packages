@@ -144,6 +144,47 @@ module LockTests {
         checkAll("an unknown word is lock.usage", [RegistryFixture::reported(a, 2, "lock.usage")])
     }
 
+    fn replaceRoute(webs, path, route) = mapList(webs, fn(w: RegistryFixture::WebRoute) => if w.path == path { route } else { w })
+
+    fn routeFor(path, status, body) = RegistryFixture::webRouteAt(RegistryFixture::base, path, status, body)
+
+    fn badOne2() = Fixture::served("@demo/one/1.2", [Fixture::file("osprey.toml", RegistryFixture::manifestText("one") + "\n[dependencies]\n\"@demo/two\" = { epoch = 1, min_release = 1 }\n"), Fixture::file("src/main.osp", "fn main() = 2\n")])
+
+    /// A permanently refused release (HTTP 422) is excluded with a warning like an invalid manifest so valid
+    /// siblings still resolve, while transient 503 outages and tampered bundles still fail closed (#137/#144).
+    fn refusedReleaseSkipped() = {
+        let one = RegistryFixture::one()
+        let one2 = badOne2()
+        let one3 = RegistryFixture::one3()
+        let two = RegistryFixture::two()
+        let badPath = RegistryFixture::sourcePath(one2)
+        let route422 = routeFor(badPath, 422, "{\"code\":\"source.asset-length docs/a.md\",\"status\":422}")
+        let warn = "lock.invalid-manifest ${RegistryFixture::compact(one2)} fetch.registry-status: 422"
+        let runWith = fn(served, route) => RegistryFixture::run(RegistryFixture::reads(RegistryFixture::rootManifest(1), served), replaceRoute(RegistryFixture::websOf(served), badPath, route), ["lock", "--project", RegistryFixture::project])
+        resolves("422 release warns and falls back to older valid sibling", runWith([one, one2, two], route422), 1, one, listPrepend(RegistryFixture::deltaLines("+", [one, two]), warn))
+        resolves("422 release warns and selects newer valid sibling", runWith([one, one2, one3, two], route422), 1, one3, listPrepend(RegistryFixture::deltaLines("+", [one3, two]), warn))
+        refuses("only-422 package fails closed after warning", runWith([one2, two], route422), [warn, "resolution.missing-package", "@demo/one"])
+        refuses("transient 503 fails closed", runWith([one, one2, two], routeFor(badPath, 503, "{\"code\":\"registry.not-ready\",\"status\":503}")), ["fetch.registry-status: 503"])
+        refuses("tampered bundle fails closed", runWith([one, one2, two], RegistryFixture::bundleRouteAt(RegistryFixture::base, badPath, one)), ["bundle.unexpected-digest"])
+    }
+
+    /// `lock --local` never fetches published bundles for locally overridden keys, even if a published release
+    /// of that key is refused with 422, while still fetching transitive registry dependencies.
+    fn overriddenSkipsPublishedFetch() = {
+        let one = RegistryFixture::one()
+        let two = RegistryFixture::two()
+        let localDir = "/abs/../local-one"
+        let mf = RegistryFixture::manifestText("one") + "\n[package]\nname = \"@demo/one\"\nlicense = \"MIT\"\nsummary = \"local\"\nkeywords = [\"one\"]\n\n[dependencies]\n\"@demo/two\" = { epoch = 1, min_release = 1 }\n"
+        let reads = listConcat([RegistryFixture::rootRead(RegistryFixture::rootManifest(0)), Fixture::readRoute("/abs/osprey.local.toml", "[overrides]\n\"@demo/one\" = { path = \"../local-one\", epoch = 1 }\n")], RegistryFixture::readRoutesAt(localDir, RegistryFixture::projectFiles(mf)))
+        let webs = replaceRoute(RegistryFixture::websOf([one, two]), RegistryFixture::sourcePath(one), routeFor(RegistryFixture::sourcePath(one), 422, "{\"code\":\"source.asset-length a.json\",\"status\":422}"))
+        let a = RegistryFixture::runWith(reads, [Fixture::walkRoute(localDir, ["osprey.toml", "src/main.osp"])], webs, ["lock", "--local", "--project", RegistryFixture::project])
+        checkAll("lock --local skips fetching published releases of overridden keys", [
+                RegistryFixture::accepted(a),
+                !listContains(RegistryFixture::fetchedOf(a), RegistryFixture::sourcePath(one)),
+                listContains(RegistryFixture::fetchedOf(a), RegistryFixture::sourcePath(two))
+        ])
+    }
+
     /// Every lock test.
-    export fn run() = testCases([{ name: "lock: two-package registry resolves with exact bytes and + lines", work: firstRun }, { name: "lock: a second run prints = lines", work: secondRun }, { name: "lock: a raised floor prints ~", work: changedFloor }, { name: "lock: a re-served digest is refused", work: releaseReplaced }, { name: "lock: a vanished release is refused and names the flag", work: releaseVanished }, { name: "lock: --accept-removals warns and drops", work: releaseVanishedAccepted }, { name: "lock: a corrupt current lock is refused", work: corruptLock }, { name: "lock: an invalid candidate manifest is excluded", work: invalidManifest }, { name: "lock: an ungranted surface is refused", work: ungrantedSurface }, { name: "lock: a granted surface is pinned", work: grantedSurface }, { name: "lock: usage", work: usage }])
+    export fn run() = testCases([{ name: "lock: two-package registry resolves with exact bytes and + lines", work: firstRun }, { name: "lock: a second run prints = lines", work: secondRun }, { name: "lock: a raised floor prints ~", work: changedFloor }, { name: "lock: a re-served digest is refused", work: releaseReplaced }, { name: "lock: a vanished release is refused and names the flag", work: releaseVanished }, { name: "lock: --accept-removals warns and drops", work: releaseVanishedAccepted }, { name: "lock: a corrupt current lock is refused", work: corruptLock }, { name: "lock: an invalid candidate manifest is excluded", work: invalidManifest }, { name: "lock: a permanently refused 422 release is excluded while 503 and tamper fail closed", work: refusedReleaseSkipped }, { name: "lock: --local skips fetching published releases of overridden keys", work: overriddenSkipsPublishedFetch }, { name: "lock: an ungranted surface is refused", work: ungrantedSurface }, { name: "lock: a granted surface is pinned", work: grantedSurface }, { name: "lock: usage", work: usage }])
 }
