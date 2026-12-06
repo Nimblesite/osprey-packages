@@ -454,7 +454,9 @@ At startup the server walks the root, validates each release, and computes its
 keyed by digest. A restart rebuilds it; there is no other state. The client's
 `publish --folder <registry-root> [--breaking]` places a project as the next
 release of that folder: the release tree is the manifest, every file under its
-`source_roots`, its `python_sources` and `typescript_sources`, its declared assets and its legal documents, checked and
+`source_roots`, its `python_sources` and `typescript_sources`, the `.osp` and `.ospml` files under its `[package]` `host_roots`
+(sources only a consuming application compiles, such as a native host entry; capability-scanned like any source, never a nested
+`osprey.toml`), its declared assets and its legal documents, checked and
 digested exactly as the server will before a byte is written, at the next
 ordinal of the newest epoch, at the next epoch with `--breaking`, or at `1.1`
 for a new package. The authenticated `publish` of the Registry Trust and Discovery spec replaces this once

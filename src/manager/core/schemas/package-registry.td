@@ -186,7 +186,8 @@ type PackageAsset { path: RelativePath byteLength: Int digest: Digest role: Pack
 union DependencyEdge { Runtime { requirement: DependencyRequirement } Build { requirement: DependencyRequirement } Test { requirement: DependencyRequirement } }
 type PackageDiscoveryMetadata { summary: String keywords: List<String> }
 union SourceFlavor { Default {} Ml {} }
-type PublishedPackageMetadata { package: PackageKey licenseExpression: String discovery: PackageDiscoveryMetadata }
+# hostRoots: folders whose Osprey sources ship and are capability-scanned but are compiled only by the consuming app (a native host entry).
+type PublishedPackageMetadata { package: PackageKey licenseExpression: String discovery: PackageDiscoveryMetadata hostRoots: Option<List<RelativePath>> }
 type PackageManifest {
   projectName: String
   sourceRoots: List<RelativePath>
