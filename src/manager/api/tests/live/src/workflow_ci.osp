@@ -29,6 +29,7 @@ module WorkflowCi {
     let loggedAt = 1796083260
     let intentsPath = "/v1/ci/packages/@acme/net/intents"
     let autoBody = "{\"breaking\":false}"
+    let pendingIntent = "registry.pending_release_intent()"
 
     fn ensureFixture() = if (readFile(dir + "oidc-osprey.jwt") ?: "") != "" { true }
     else { perform Host::Process.run("scripts/packages/sigstore-fixture.sh target/sigstore-fixture >/dev/null 2>&1").status == 0 }
@@ -151,7 +152,7 @@ module WorkflowCi {
         let wrongRun = postAuth("wrong-run") == "!ci.run"
         let wrongEnv = postAuth("wrong-environment") == "!ci.environment"
         let ok = postAuth("good") == "{\"id\":\"${intentId}\",\"status\":\"authorized\"}"
-        let pending = Ownership::collector("registry.pending_release_intent()")
+        let pending = Ownership::collector(pendingIntent)
         let handedOff = Ownership::textAt(pending, "id") == intentId
         && Ownership::textAt(pending, "environment") == "prod"
         && Ownership::textAt(pending, "workflowInvocation") == "https://github.com/acme/net/actions/runs/7654/attempts/3"
@@ -204,9 +205,38 @@ module WorkflowCi {
 
     fn verifyPipeline(intentId) = withAssembled("@acme/net", fn(digest, bytes) => deliverRelease(intentId, digest, bytes))
 
-    /// [PACKAGE-HOSTED-PUBLISH-CI-COSIGN]: an @osprey workflow intent waits for a seated roster member's
-    /// real P-256 passkey cosignature, and CollectJob re-verifies BOTH the Sigstore bundle and the cosignature.
+    /// Sets `osprey-extra-security` [PACKAGE-HOSTED-PUBLISH-CI-EXTRA-SECURITY] the way a reviewed change to its
+    /// one-line SQL function would.
+    fn extraSecurity(on) = {
+        let value = if on { "true" } else { "false" }
+        Ownership::owner("CREATE OR REPLACE FUNCTION registry.osprey_extra_security() RETURNS boolean LANGUAGE sql STABLE AS 'SELECT ${value}'").status == 0
+    }
+
+    fn pendingId() = Ownership::textAt(Ownership::collector(pendingIntent), "id")
+
+    /// [PACKAGE-HOSTED-PUBLISH-CI-EXTRA-SECURITY] with the flag off: a second @osprey workflow intent goes to the
+    /// collector with no cosignature and no cosign step, but only while a seated roster member signed its grant.
+    fn verifyOspreyUncosigned(cell, count, ada, grantId) = {
+        let off = extraSecurity(false)
+        let created = ciPost(cell, count, true, "osprey-open", "/v1/ci/packages/@osprey/net/intents", autoBody)
+        let intentId = Ownership::textAt(created, "intent")
+        let authReply = ciPost(cell, count, true, "", "/v1/ci/intents/${intentId}/authorize",
+            "{\"grantId\":\"${grantId}\",\"bundle\":${signBundle("good", Ownership::textAt(created, "paeBase64"))}}")
+        let noCosignStep = Ownership::asSession(ada, "registry.cosign_eligible(${Ownership::principalOf("7401")},'${intentId}')") == "f"
+        let pendingAtOnce = pendingId() == intentId
+        let unseated = Ownership::owner("DELETE FROM registry.publication_roster").status == 0
+        let heldWithoutRosterGrant = pendingId() == ""
+        let reseated = Ownership::owner("SELECT registry.appoint_publication_principal('osprey',1,'https://supabase.example.test/auth/v1','7401')").status == 0
+        off && Bytes::canonicalUuid(intentId) && ordinalOf(created) == 2
+        && authReply == "{\"id\":\"${intentId}\",\"status\":\"authorized\"}" && noCosignStep && pendingAtOnce
+        && unseated && heldWithoutRosterGrant && reseated && pendingId() == intentId
+    }
+
+    /// [PACKAGE-HOSTED-PUBLISH-CI-COSIGN]: with `osprey-extra-security` on, an @osprey workflow intent waits for a
+    /// seated roster member's real P-256 passkey cosignature, and CollectJob re-verifies BOTH the Sigstore bundle
+    /// and the cosignature. The flag is then turned off again, as it ships, for the uncosigned path.
     fn verifyOspreyCosign(cell, count, ada) = {
+        let on = extraSecurity(true)
         let pkg = setupPkg(ada, "osprey", "Osprey")
         let seated = Ownership::owner("SELECT registry.appoint_publication_principal('osprey',1,'https://supabase.example.test/auth/v1','7401')").status == 0
         let grantId = prodGrant(ada, pkg)
@@ -214,11 +244,12 @@ module WorkflowCi {
         let intentId = Ownership::textAt(created, "intent")
         let authReply = ciPost(cell, count, true, "", "/v1/ci/intents/${intentId}/authorize",
             "{\"grantId\":\"${grantId}\",\"bundle\":${signBundle("good", Ownership::textAt(created, "paeBase64"))}}")
-        let heldBeforeCosign = Ownership::collector("registry.pending_release_intent()") == ""
+        let heldBeforeCosign = Ownership::collector(pendingIntent) == ""
         let cosigned = Passkeys::signAgain(ada, intentId, "@osprey/net")
         let collected = withAssembled("@osprey/net", fn(digest, bytes) => collectCi("@osprey/net", digest, bytes) == intentId)
-        pkg != "" && seated && Bytes::canonicalUuid(grantId) && authReply == "{\"id\":\"${intentId}\",\"status\":\"authorized\"}"
-        && heldBeforeCosign && cosigned && collected
+        let uncosigned = verifyOspreyUncosigned(cell, count, ada, grantId)
+        on && pkg != "" && seated && Bytes::canonicalUuid(grantId) && authReply == "{\"id\":\"${intentId}\",\"status\":\"authorized\"}"
+        && heldBeforeCosign && cosigned && collected && uncosigned
     }
 
     fn cleanup() = join([
@@ -240,12 +271,14 @@ module WorkflowCi {
 
     fn numAt(json, path) = JsonRead::number(Ownership::at(json, path))
 
+    fn ordinalOf(json) = numAt(json, "payload/ordinal")
+
     fn refusedGrant(who, pkg, repo) = startsWith(createGrant(who, pkg, repo, "prod"), "!")
 
     fn verifyRevokeAndBump(cell, count, ada, pkg, grantProd) = {
         let grantOpen = Ownership::textAt(createGrant(ada, pkg, "4242", ""), "id")
         let created2 = autoIntent(cell, count, true, "listed")
-        let version2 = Bytes::canonicalUuid(Ownership::textAt(created2, "intent")) && numAt(created2, "payload/ordinal") == 2
+        let version2 = Bytes::canonicalUuid(Ownership::textAt(created2, "intent")) && ordinalOf(created2) == 2
         revokeGrant(ada, pkg, grantProd) && Bytes::canonicalUuid(grantOpen)
         && autoIntent(cell, count, false, "same-job") == "!" + HostedRepositories::outsideBranch
         && version2 && revokeGrant(ada, pkg, grantOpen)
@@ -263,7 +296,7 @@ module WorkflowCi {
         let created = autoIntent(cell, count, true, "prod")
         let intentId = Ownership::textAt(created, "intent")
         let version1 = Ownership::textAt(created, "payload/package") == "@acme/net" && Ownership::textAt(created, "payload/commit") == commit
-        && numAt(created, "payload/epoch") == 1 && numAt(created, "payload/ordinal") == 1
+        && numAt(created, "payload/epoch") == 1 && ordinalOf(created) == 1
         let replayed = autoIntent(cell, count, true, "prod") == "!" + WorkflowRoutes::jtiReplayed
         let authorized = verifyAuthorization(cell, count, grantProd, intentId, Ownership::textAt(created, "paeBase64"))
         let delivered = verifyPipeline(intentId)

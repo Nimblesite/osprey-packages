@@ -2466,6 +2466,17 @@ functions:
     executeRoles: [registry_publication_collector]
     body: INSERT INTO registry.scan_dispatches(submission_id) VALUES(job_id) ON CONFLICT DO NOTHING
 
+  # [PACKAGE-HOSTED-PUBLISH-CI-EXTRA-SECURITY] The `osprey-extra-security` flag: true requires the two-person
+  # rule, a roster passkey cosignature on every @osprey workflow release. Off for now
+  # (docs/plans/osprey-extra-security.md); turning it back on is this one-line change.
+  - schema: registry
+    name: osprey_extra_security
+    returns: boolean
+    volatility: stable
+    executeRoles: [registry_session_runtime, registry_publication_collector]
+    body: >-
+      SELECT false
+
   # The oldest release intent not yet frozen whose publisher still holds the grant, with its bound repository and release directory, or NULL.
   - schema: registry
     name: reject_collection
@@ -2491,7 +2502,7 @@ functions:
       'authenticatorData',COALESCE(i.authenticator_data,''),'clientDataJSON',COALESCE(i.client_data_json,''),'signature',COALESCE(i.signature,''),
       'sigstoreBundle',COALESCE(i.sigstore_bundle,''),'repositoryFullName',COALESCE(wp.repository_full_name,''),
       'workflowPath',COALESCE(wp.workflow_path,''),'refPattern',COALESCE(wp.ref_pattern,''),'environment',COALESCE(wp.environment,''),
-      'workflowInvocation',i.workflow_invocation,'cosignRequired',(i.workflow_grant_id IS NOT NULL AND o.handle='osprey'),
+      'workflowInvocation',i.workflow_invocation,'cosignRequired',(i.workflow_grant_id IS NOT NULL AND o.handle='osprey' AND registry.osprey_extra_security()),
       'cosign',json_build_object('id',i.id,'packageId',i.package_id,'repositoryId',i.repository_id::text,'branch',r.branch,'subdirectory',r.subdirectory,
       'commit',i.commit_sha,'epoch',i.epoch::text,'ordinal',i.ordinal::text,'signed',COALESCE(cw.payload,''),'challenge',COALESCE(cw.challenge,''),
       'publicKey',COALESCE(ck.public_key,''),'authenticatorData',COALESCE(cs.authenticator_data,''),'clientDataJSON',COALESCE(cs.client_data_json,''),
@@ -2506,7 +2517,9 @@ functions:
       LEFT JOIN registry.publisher_credentials ck ON ck.id=cs.credential_id AND ck.principal_id=cs.principal_id AND ck.revoked_at IS NULL
       JOIN registry.packages p ON p.id=i.package_id JOIN registry.organizations o ON o.id=p.organization_id
       WHERE i.authorized_at IS NOT NULL AND i.invalidated_at IS NULL
-      AND (i.workflow_grant_id IS NULL OR o.handle<>'osprey' OR (cw.id IS NOT NULL AND ck.id IS NOT NULL AND registry.can_submit_version(cs.principal_id,i.package_id)
+      AND (i.workflow_grant_id IS NULL OR o.handle<>'osprey'
+      OR (NOT registry.osprey_extra_security() AND EXISTS (SELECT FROM registry.publication_roster seat WHERE seat.organization_id=o.id AND seat.principal_id=wp.granted_by))
+      OR (cw.id IS NOT NULL AND ck.id IS NOT NULL AND registry.can_submit_version(cs.principal_id,i.package_id)
       AND EXISTS (SELECT FROM registry.publication_roster seat WHERE seat.organization_id=o.id AND seat.principal_id=cs.principal_id)
       AND EXISTS (SELECT FROM registry.publication_roster seat WHERE seat.organization_id=o.id AND seat.principal_id=wp.granted_by)))
       AND ((i.workflow_grant_id IS NULL AND w.id IS NOT NULL AND k.id IS NOT NULL)
@@ -2890,7 +2903,7 @@ functions:
     body: >-
       SELECT COALESCE(EXISTS (SELECT FROM registry.release_intents i JOIN registry.packages p ON p.id=i.package_id
       JOIN registry.organizations o ON o.id=p.organization_id JOIN registry.principals a ON a.id=person
-      WHERE i.id=intent AND i.workflow_grant_id IS NOT NULL AND i.authorized_at IS NOT NULL AND i.sigstore_bundle IS NOT NULL
+      WHERE registry.osprey_extra_security() AND i.id=intent AND i.workflow_grant_id IS NOT NULL AND i.authorized_at IS NOT NULL AND i.sigstore_bundle IS NOT NULL
       AND i.invalidated_at IS NULL AND o.handle='osprey' AND a.kind='human' AND a.state='active' AND i.publisher_id<>person
       AND registry.can_submit_version(person,i.package_id)
       AND EXISTS (SELECT FROM registry.publication_roster s WHERE s.organization_id=o.id AND s.principal_id=person)

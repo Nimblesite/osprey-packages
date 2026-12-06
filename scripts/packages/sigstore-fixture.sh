@@ -273,6 +273,7 @@ oidc dev ref=refs/heads/dev
 oidc stranger repo=evil/net
 oidc prod environment=prod
 oidc osprey environment=prod
+oidc osprey-open environment=prod
 oidc revoked
 oidc kid header='{"alg":"RS256","kid":"other-key","typ":"JWT"}'
 oidc hs256 header='{"alg":"HS256","kid":"oidc-fixture","typ":"JWT"}'
