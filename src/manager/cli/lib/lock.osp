@@ -41,6 +41,8 @@ module Lock {
     /// One listed release after its verified fetch: its identity, its verified
     /// files and its activation state (`Yanked` when the listing marks it, else `Eligible`).
     type Fetched = { fetchedRelease: Identity::ReleaseId, bundle: Release::Served, activation: string }
+    /// Verified bundles gathered across reachability rounds alongside permanent per-release refusals.
+    type FetchBatch = { bundles: List<Fetched>, refused: List<string> }
     /// The resolver's catalog plus the warning lines gathered on the way.
     type Catalog = { candidates: List<Resolution::Entry>, warnings: List<string> }
     /// The current lock: its releases and its packages, both empty without a lock.
@@ -117,7 +119,19 @@ module Lock {
     /// One listed release fetched, verified and installed under `project`, its files kept.
     fn activationOf(marked, release) = if Listing::isYanked(marked, release) { "Yanked" } else { "Eligible" }
 
-    fn fetchedOne(base, project, marked, release) = Folds::mapped(Fetch::fetched(project, base, Identity::digestOf(release)), fn(value) => Fetched { fetchedRelease: release, bundle: value, activation: activationOf(marked, release) })
+    /// Permanent per-release validation refusals (HTTP 422 from the registry or local asset/manifest
+    /// invalidity) exclude only that release with a warning; outages and tamper still fail closed (#137/#144).
+    fn permanentRefusal(message) = message == "fetch.registry-status: 422" || message == "release.manifest-invalid" || startsWith(message, "source.asset-")
+
+    fn fetchInto(base, project, marked, batch: FetchBatch, release) = match Fetch::fetched(project, base, Identity::digestOf(release)) {
+        Success { value } => Success { value: FetchBatch { bundles: listAppend(batch.bundles, Fetched { fetchedRelease: release, bundle: value, activation: activationOf(marked, release) }), refused: batch.refused } }
+        Error { message } => if permanentRefusal(message) {
+            Success { value: FetchBatch { bundles: batch.bundles, refused: listAppend(batch.refused, "${invalidCode} ${Lockfile::compact(release)} ${message}") } }
+        } else { Error { message: message } }
+    }
+
+    fn fetchSet(base, project, marked, releases) = foldList(releases, Success { value: FetchBatch { bundles: [], refused: [] } }, fn(acc, release) =>
+        andThen(acc, fn(batch) => fetchInto(base, project, marked, batch, release)))
 
     fn keyIn(keys, key) = Folds::any(keys, fn(k) => Names::same(k, key))
 
@@ -134,18 +148,24 @@ module Lock {
 
     /// Every listed release of the `frontier` keys, yanked ones included so a locked yank stays reproducible,
     /// then the keys those releases depend on, round by round until no new key appears. Only what the
-    /// project can reach is downloaded: never the whole registry. The first failure stops the run.
-    fn fetchRounds(base, project, marked, frontier, seen, fetched) = if isEmpty(frontier) { Success { value: fetched } }
-    else { andThen(Checked::collectAll(filterList(Listing::releasesOf(marked), fn(r) => keyIn(frontier, Identity::keyOf(r))), fn(release) => fetchedOne(base, project, marked, release)),
-            fn(round) => nextRound(base, project, marked, listConcat(seen, frontier), listConcat(fetched, round), dependencyKeys(round))) }
+    /// project can reach is downloaded: never the whole registry or locally overridden keys.
+    fn fetchRounds(base, project, marked, frontier, seen, batch: FetchBatch) = if isEmpty(frontier) { Success { value: batch } }
+    else { andThen(fetchSet(base, project, marked, filterList(Listing::releasesOf(marked), fn(r) => keyIn(frontier, Identity::keyOf(r)))),
+            fn(round: FetchBatch) => nextRound(base, project, marked, listConcat(seen, frontier),
+                FetchBatch { bundles: listConcat(batch.bundles, round.bundles), refused: listConcat(batch.refused, round.refused) },
+                dependencyKeys(round.bundles))) }
 
-    fn nextRound(base, project, marked, known, fetched, wanted) = fetchRounds(base, project, marked, filterList(wanted, fn(k) => !keyIn(known, k)), known, fetched)
+    fn nextRound(base, project, marked, known, batch, wanted) = fetchRounds(base, project, marked, filterList(wanted, fn(k) => !keyIn(known, k)), known, batch)
 
     /// The keys the root manifest and every local checkout depend on: where fetching starts.
     fn rootKeys(manifest, locals) = foldList(treesOf(locals), edgeKeys(ManifestModel::edgesOf(manifest)),
         fn(keys, t) => foldList(edgeKeys(Candidates::edgesOf(candidateOf(t))), keys, withKey))
 
-    fn fetchReachable(base, project, marked, manifest, locals) = fetchRounds(base, project, marked, rootKeys(manifest, locals), [], [])
+    fn fetchReachable(base, project, marked, manifest, locals) = {
+        let overridden = mapList(mappingsOf(locals), Overlay::keyOf)
+        let start = filterList(rootKeys(manifest, locals), fn(k) => !keyIn(overridden, k))
+        fetchRounds(base, project, marked, start, overridden, FetchBatch { bundles: [], refused: [] })
+    }
 
     // ---- the catalog ----
 
@@ -326,7 +346,8 @@ module Lock {
         }
     }
 
-    fn resolved(cmd, manifest, prev, locals, listing, warnings) = Reports::checked(fetchReachable(cmd.base, cmd.project, listing, manifest, locals), fn(value) => solved(cmd, manifest, prev, withLocals(catalogOf(value, warnings), locals), locals, value))
+    fn resolved(cmd, manifest, prev, locals, listing, warnings) = Reports::checked(fetchReachable(cmd.base, cmd.project, listing, manifest, locals),
+        fn(value) => solved(cmd, manifest, prev, withLocals(catalogOf(value.bundles, listConcat(warnings, value.refused)), locals), locals, value.bundles))
 
     fn withRemovals(cmd, manifest, prev, locals, listing) = {
         let gone = vanished(published(prev.current, locals), Listing::releasesOf(listing))
