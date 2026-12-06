@@ -64,7 +64,7 @@ function writeCatalog(out) {
 function safeHref(raw) {
   const value = raw.trim();
   if (!value) return '';
-  if (value.startsWith('/') && !value.startsWith('//')) return value;
+  if (value.startsWith('/') && !value.startsWith('//') && !value.startsWith('/\\')) return value;
   try {
     const parsed = new URL(value);
     return ['https:', 'mailto:'].includes(parsed.protocol) ? parsed.href : '';
@@ -157,10 +157,10 @@ function renderReadme(section, markdown) {
       nodes.push(list);
       continue;
     }
-    if (line.startsWith('> ')) {
+    if (/^>\s+/u.test(line)) {
       const quote = document.createElement('blockquote');
       const parts = [];
-      while (i < lines.length && lines[i].startsWith('> ')) { parts.push(lines[i].slice(2)); i++; }
+      while (i < lines.length && /^>\s+/u.test(lines[i])) { parts.push(lines[i].replace(/^>\s+/u, '')); i++; }
       const p = document.createElement('p');
       appendInline(p, parts.join(' '));
       quote.append(p);
@@ -168,10 +168,10 @@ function renderReadme(section, markdown) {
       continue;
     }
     const para = [];
-    while (i < lines.length && lines[i].trim() && !lines[i].startsWith('```') && !/^(#{1,6}\s|[-*]\s|\d+\.\s|>\s)/u.test(lines[i])) {
+    do {
       para.push(lines[i].trim());
       i++;
-    }
+    } while (i < lines.length && lines[i].trim() && !lines[i].startsWith('```') && !/^(#{1,6}\s|[-*]\s|\d+\.\s|>\s)/u.test(lines[i]));
     const p = document.createElement('p');
     appendInline(p, para.join(' '));
     nodes.push(p);

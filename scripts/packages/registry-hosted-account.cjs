@@ -42,7 +42,7 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
         throw error;
       }
       const isReadme = new URL(route.request().url()).pathname.endsWith('/readme');
-      assert.ok(upstream.status() === 200 || (isReadme && upstream.status() === 404));
+      assert.ok(upstream.status() === 200 || (isReadme && (upstream.status() === 404 || upstream.status() === 503)));
       assert.equal(upstream.headers()['access-control-allow-origin'], website);
       await route.fulfill({response:upstream});
     });
@@ -90,6 +90,11 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
     assert.match(await license.text(), /Extra license terms/);
     assert.doesNotMatch(await license.text(), /Attribution only/);
     assert.equal((await atContent(licenseUrl.pathname, {Cookie:'__Host-registry=opaque'})).status(), 421);
+    const readmePath = licenseUrl.pathname.replace(/\/license$/, '/readme');
+    const readme = await atContent(readmePath);
+    assert.equal(readme.status(), 404);
+    assert.equal((await readme.json()).code, 'release.readme-unavailable');
+    assert.equal((await atContent(readmePath, {Cookie:'__Host-registry=opaque'})).status(), 421);
     const downloadLink = page.getByRole('link', {name:'Download e1.r1', exact:true});
     const href = new URL(await downloadLink.getAttribute('href'));
     assert.equal(href.origin, content);

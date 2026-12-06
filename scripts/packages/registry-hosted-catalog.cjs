@@ -226,7 +226,9 @@ async function checkPackageDocsLink(page, website, api, current) {
     '',
     'Install with `osprey-pkg add @demo/one` for **fast** and *safe* builds.',
     '',
-    'See [package guide](/docs/packages/) and [Osprey](https://www.ospreylang.dev/) — never [evil](javascript:alert(1)) or [data](data:text/html,hi) or ![pic](https://evil.example/a.png).',
+    'See [package guide](/docs/packages/) and [Osprey](https://www.ospreylang.dev/) — never [evil](javascript:alert(1)), [data](data:text/html,hi), [proto](//evil.example), [slash](/\\evil.example) or ![pic](https://evil.example/a.png).',
+    '',
+    '>\tTab quote',
     '',
     '<script>window.__readmeXss = 1;</script><img src="x" onerror="window.__readmeXss = 2">',
     '',
@@ -272,6 +274,7 @@ async function checkPackageDocsLink(page, website, api, current) {
   assert.equal((await readme.locator('strong').first().textContent()).trim(), 'fast');
   assert.equal((await readme.locator('em').first().textContent()).trim(), 'safe');
   assert.deepEqual(await readme.locator('ul li').allTextContents(), ['First item', 'Second item']);
+  assert.equal((await readme.locator('blockquote').textContent()).trim(), 'Tab quote');
   assert.equal((await readme.locator('pre code').textContent()).trim(), 'fn main() = 0');
   assert.deepEqual(await readme.locator('a').evaluateAll(nodes => nodes.map(n => [n.textContent, n.getAttribute('href')])), [
     ['package guide', '/docs/packages/'],
