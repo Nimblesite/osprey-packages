@@ -63,13 +63,16 @@ function writeCatalog(out) {
 
 function safeHref(raw) {
   const value = raw.trim();
-  if (!value) return '';
-  if (value.startsWith('/') && !value.startsWith('//') && !value.startsWith('/\\')) return value;
+  if (!value) return null;
   try {
+    if (value.startsWith('/')) {
+      const parsed = new URL(value, location.origin);
+      return parsed.origin === location.origin ? parsed : null;
+    }
     const parsed = new URL(value);
-    return ['https:', 'mailto:'].includes(parsed.protocol) ? parsed.href : '';
+    return ['https:', 'mailto:'].includes(parsed.protocol) ? parsed : null;
   } catch {
-    return '';
+    return null;
   }
 }
 
@@ -101,8 +104,8 @@ function appendInline(parent, text) {
       const href = safeHref(raw.slice(split + 2, -1));
       if (href) {
         const a = document.createElement('a');
-        a.href = href;
-        if (!href.startsWith('/')) a.rel = 'noopener noreferrer';
+        a.href = href.href;
+        if (href.origin !== location.origin) a.rel = 'noopener noreferrer';
         a.textContent = label;
         parent.append(a);
       } else {
@@ -119,6 +122,8 @@ function renderReadme(section, markdown) {
   heading.textContent = 'README';
   const nodes = [heading];
   const lines = markdown.replace(/\r\n?/gu, '\n').split('\n');
+  const orderedItem = /^\d+\.\s+([\s\S]*)$/u;
+  const unorderedItem = /^[-*]\s+([\s\S]*)$/u;
   let i = 0;
   while (i < lines.length) {
     const line = lines[i];
@@ -144,13 +149,15 @@ function renderReadme(section, markdown) {
       i++;
       continue;
     }
-    if (/^[-*]\s+/u.test(line) || /^\d+\.\s+/u.test(line)) {
-      const ordered = /^\d+\.\s+/u.test(line);
-      const pat = ordered ? /^\d+\.\s+(.*)$/u : /^[-*]\s+(.*)$/u;
+    const ordered = orderedItem.test(line);
+    const itemPattern = ordered ? orderedItem : unorderedItem;
+    if (itemPattern.test(line)) {
       const list = document.createElement(ordered ? 'ol' : 'ul');
-      while (i < lines.length && pat.test(lines[i])) {
+      while (i < lines.length) {
+        const item = itemPattern.exec(lines[i]);
+        if (!item) break;
         const li = document.createElement('li');
-        appendInline(li, pat.exec(lines[i])[1]);
+        appendInline(li, item[1]);
         list.append(li);
         i++;
       }
