@@ -276,13 +276,17 @@ module Publish {
         Reports::checked(perform Host::Auth.post(origin, "/v1/ci/packages/${Names::display(key)}/intents",
                 "{\"breaking\":${toString(cmd.breaking)}}", jsonHeaders(jwt)), fn(reply) => ciIntentReply(origin, key, commit, reply)))
 
-    fn checkedCi(cmd, key) = Reports::checked(ciOrigin(if cmd.registry != "" { cmd.registry } else { Fetch::defaultRegistry }), fn(origin) =>
-        Reports::checked(runnerCommit(), fn(commit) => runCiKey(cmd, origin, key, commit)))
+    fn preflightCi(cmd, mf, key, origin) = Reports::checked(treeFiles(cmd.project, mf), fn(files) =>
+        Reports::checked(ReleaseFiles::assemble("${Names::display(key)}/1.1", files), fn(_assembled) =>
+            Reports::checked(runnerCommit(), fn(commit) => runCiKey(cmd, origin, key, commit))))
+
+    fn checkedCi(cmd, mf, key) = Reports::checked(ciOrigin(if cmd.registry != "" { cmd.registry } else { Fetch::defaultRegistry }),
+        fn(origin) => preflightCi(cmd, mf, key, origin))
 
     fn runCi(cmd) = if cmd.folder != "" || cmd.commit != "" || cmd.tag != "" || cmd.branch != "" {
         Reports::usageFor(usageCode, usageText)
     } else {
-        Project::withManifestAt(cmd.project, fn(mf) => Reports::checked(ManifestEdit::publicationKey(mf, noPackageCode), fn(key) => checkedCi(cmd, key)))
+        Project::withManifestAt(cmd.project, fn(mf) => Reports::checked(ManifestEdit::publicationKey(mf, noPackageCode), fn(key) => checkedCi(cmd, mf, key)))
     }
 
     fn withCommand(cmd) = if cmd.ci { runCi(cmd) }
