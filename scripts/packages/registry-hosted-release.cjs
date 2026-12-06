@@ -247,7 +247,7 @@ async function releaseLatest(page, state, website) {
   await checkControls(page);
   // One tap requests the intent and goes straight on to the passkey challenge; a refused challenge keeps the retry button.
   state.override = {status:403, body:{code:'forbidden'}, path:`/v1/releases/${intent}/challenges`};
-  await submitSeeing(page, 'release', 'Request release', 'You need the publish-release permission for this package.');
+  await submitSeeing(page, 'release', 'Request release', 'You need the publish-release permission to sign this release. GitHub Actions releases need no passkey, only your approval on the Approvals page (/approvals/).');
   lastCall(state, 'POST', `/v1/packages/${pkg}/releases`, `{"commit":"${commit}","epoch":1,"ordinal":1}`);
   const requested = state.calls.findLastIndex(call => call.path === `/v1/packages/${pkg}/releases`);
   assert.deepEqual(state.calls.slice(requested + 1).map(call => call.method + ' ' + call.path), [`POST /v1/releases/${intent}/challenges`]);
