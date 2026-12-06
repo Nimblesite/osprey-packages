@@ -28,7 +28,7 @@ Owner order 2026-12-06: once the reviewer approves, the package goes live; nobod
 
 Production evidence: most approvals went live in 133–326 s, but synth e1.r2 took 55 minutes and osc e1.r2 never published. A transient object-store error failed its publish, and the next scanner cold start (about 90 s) used up most of the 2-minute source-freshness window.
 
-- [x] Retry transient Cloud Storage failures (429, 5xx, transport errors) within the run, with bounded backoff. A 412 keeps the exact-bytes check. Done: `CloudObjects` tries 4 times, 250/500/1000 ms apart; `object_tests.osp` covers 503, 429, transport, persistent 500 and 403.
-- [x] A failed run of either worker is retried at once (`max_retries = 2`, set by the GitHub Actions image roll and Terraform) instead of waiting for the hourly schedule. Both workers are idempotent: keyed scan receipts and replay-safe publication.
-- [ ] Source freshness window: osc e1.r2 did not miss it. Its intent was invalidated out of band at 03:00:59 (no rebind event), before the 03:02 scanner run. Measure approval-to-live after deploy, and widen the window only if a production run misses it.
+- [ ] Retry transient Cloud Storage failures (429, 5xx, transport errors) within the run, with bounded backoff. A 412 keeps the exact-bytes check.
+- [ ] A failed publish of an approved version re-dispatches the collector at once, with bounded attempts, instead of waiting for the hourly schedule.
+- [ ] Measure source freshness from the scanner's own claim, so a cold start cannot use up the window. The publish still follows a source verification made after approval.
 - [ ] Live test: the first object-store insert fails transiently, and the approved version still publishes in the same cycle. Measure approval-to-live in production after deploy; target under 3 minutes.
