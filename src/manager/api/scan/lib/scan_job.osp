@@ -13,6 +13,7 @@ module ScanJob {
         settings: fn() -> Result<string, string>
         store: fn(string, string) -> Result<string, string>
         docs: fn(string, string) -> Result<string, string>
+        published: fn(string) -> Result<string, string>
     }
 
     fn query(statement, values) = perform Inputs.query(Database::scanScript(statement, values))
@@ -72,12 +73,31 @@ module ScanJob {
     fn published(id, found) = andThen(query(Database::routine("publish_approved_release", ["uuid", "", "", "", ""]), listedArgs(id, found)),
         Database::confirmedRow(id, "publication.release-refused"))
 
-    /// Docs are best effort and slow for large packages, so they follow the publication: the insert must land
-    /// within two minutes of the source re-check, and a docs failure never unpublishes or blocks a release.
+    let docsRecorded = "publication.docs-unrecorded"
+
+    fn recorded(digest, outcome, reason) = andThen(query(Database::routine("record_release_docs", ["", "", ""]), [digest, outcome, reason]),
+        fn(row) => if Bytes::canonicalUuid(row) { Success { value: outcome } } else { Error { message: docsRecorded } })
+
+    /// Build and store `digest`'s docs, then record the outcome: `generated`, or `failed` with the reason the
+    /// compiler or store gave, logged too [PACKAGE-HOSTED-API-DOCS].
+    fn documentedAs(digest, bytes) = match perform Inputs.docs(digest, bytes) {
+        Success => recorded(digest, "generated", "")
+        Error { message } => {
+            print("docs: failed " + digest + " (" + message + ")")
+            recorded(digest, "failed", message)
+        }
+    }
+
+    /// Docs are slow for large packages, so they follow the publication: the insert must land within two minutes
+    /// of the source re-check, and a docs failure never unpublishes or blocks a release.
     fn documented(digest, bytes, id) = {
-        let _docs = perform Inputs.docs(digest, bytes)
+        let _docs = documentedAs(digest, bytes)
         Success { value: id }
     }
+
+    /// Document the newest published release with no docs outcome yet, or "idle" when every one has one.
+    export fn backfill() = andThen(query("SELECT registry.undocumented_release()", []), fn(raw) => if raw == "" { Success { value: "idle" } }
+        else { andThen(Digests::parse(raw), fn(digest) => andThen(perform Inputs.published(digest), fn(bytes) => documentedAs(digest, bytes))) })
 
     /// Store the canonical bundle, publish `id` with the listing its frozen files yield, then build its docs.
     fn released(id) = fn(dir, digest, bytes) => andThen(PublicationScan::listed(dir, digest, bytes), fn(found) =>
@@ -95,9 +115,16 @@ module ScanJob {
 
     /// Publish an already approved version before contacting NAP for another job.
     /// Both operations run and a failure still reaches the scheduler [PACKAGE-HOSTED-PUBLISH-FLOW].
+    fn isIdle(result) = match result {
+        Success { value } => value == "idle"
+        Error => false
+    }
+
+    /// With nothing to publish or scan, one undocumented release gets its docs.
     export fn cycle(id) = {
         let released = publish()
         let scanned = run(id)
-        andThen(released, fn(value) => andThen(scanned, fn(_) => Success { value: value }))
+        let filled = if isIdle(released) && isIdle(scanned) { backfill() } else { Success { value: "idle" } }
+        andThen(released, fn(value) => andThen(scanned, fn(_) => andThen(filled, fn(_) => Success { value: value })))
     }
 }

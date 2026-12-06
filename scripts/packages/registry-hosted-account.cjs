@@ -89,12 +89,19 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
     assert.match(await license.text(), /Atlas license <terms>/);
     assert.match(await license.text(), /Extra license terms/);
     assert.doesNotMatch(await license.text(), /Attribution only/);
-    assert.equal((await atContent(licenseUrl.pathname, {Cookie:'__Host-registry=opaque'})).status(), 421);
+    // [PACKAGE-HOSTED-API-DOCS] The content host ignores cookies (#161); credentials stay refused.
+    const licenseWithCookie = await atContent(licenseUrl.pathname, {Cookie:'__Host-registry=opaque; _ga=GA1.1.1'});
+    assert.equal(licenseWithCookie.status(), 200);
+    assert.match(await licenseWithCookie.text(), /Atlas license <terms>/);
+    assert.equal(licenseWithCookie.headers()['set-cookie'], undefined);
+    assert.equal((await atContent(licenseUrl.pathname, {Authorization:'Bearer opaque'})).status(), 421);
     const readmePath = licenseUrl.pathname.replace(/\/license$/, '/readme');
     const readme = await atContent(readmePath);
     assert.equal(readme.status(), 404);
     assert.equal((await readme.json()).code, 'release.readme-unavailable');
-    assert.equal((await atContent(readmePath, {Cookie:'__Host-registry=opaque'})).status(), 421);
+    const readmeWithCookie = await atContent(readmePath, {Cookie:'__Host-registry=opaque'});
+    assert.equal(readmeWithCookie.status(), 404);
+    assert.equal((await readmeWithCookie.json()).code, 'release.readme-unavailable');
     const downloadLink = page.getByRole('link', {name:'Download e1.r1', exact:true});
     const href = new URL(await downloadLink.getAttribute('href'));
     assert.equal(href.origin, content);
@@ -106,7 +113,10 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
     assert.equal(source.key, '@atlas/net');
     assert.equal(source.digest, href.pathname.split('/')[3]);
     assert.equal(source.files.find(item => item.path === 'src/main.osp').text, 'fn main() = 0\n');
-    assert.equal((await atContent(href.pathname, {Cookie:'__Host-registry=opaque'})).status(), 421);
+    const sourceWithCookie = await atContent(href.pathname, {Cookie:'__Host-registry=opaque'});
+    assert.equal(sourceWithCookie.status(), 200);
+    assert.equal(JSON.parse(await sourceWithCookie.text()).key, '@atlas/net');
+    assert.equal((await atContent(href.pathname, {Authorization:'Bearer opaque'})).status(), 421);
     assert.equal((await atContent('/v1/packages')).status(), 421);
     const corrupted = new URL(await page.getByRole('link', {name:'Download e1.r2', exact:true}).getAttribute('href'));
     assert.equal((await atContent(corrupted.pathname)).status(), 422);

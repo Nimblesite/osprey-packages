@@ -1,0 +1,55 @@
+namespace registry;
+
+/// The derived project a build or a docs run compiles: the root's own `[project]`, its source roots plus every
+/// dependency tree's `source_roots`, `python_sources` and `typescript_sources`, in tree order. A dependency's
+/// `entry`, `[modules]` and `[system]` never enter it ([PACKAGE-HARDENING] C6). It lives at
+/// `<project>/.osprey/build/osprey.toml`, so every path is rebased two directories up.
+/// Shared by `osprey-pkg build` and the registry's docs sandbox [PACKAGE-HOSTED-API-DOCS].
+module DerivedProject {
+    /// One dependency tree, its directory relative to the project, and its accepted manifest.
+    export type Tree = { dir: string, manifest: ManifestModel::Manifest }
+
+    export let dir = ".osprey/build"
+    export let path = ".osprey/build/osprey.toml"
+
+    fn escaped(text) = replace(text, "\\", "\\\\") ?: text
+
+    /// A TOML basic string: backslashes and quotes escaped, so no manifest text breaks out of it.
+    fn quote(text) = "\"" + (replace(escaped(text), "\"", "\\\"") ?: escaped(text)) + "\""
+
+    fn rootPath(root) = "../../${root}"
+
+    // Shared field names need typed receivers (issue #273).
+    fn dirOf(t: Tree) = t.dir
+    fn manifestOf(t: Tree) = t.manifest
+    fn sourceRootsOf(m: ManifestModel::Manifest) = m.sourceRoots
+    fn pythonOf(m: ManifestModel::Manifest) = m.pythonSources
+    fn typescriptOf(m: ManifestModel::Manifest) = m.typescriptSources
+
+    fn treeSources(trees, listed) = foldList(trees, [], fn(acc, t) =>
+        listConcat(acc, mapList(listed(manifestOf(t)), fn(p) => rootPath("${dirOf(t)}/${p}"))))
+
+    /// The root's own entries of `listed`, then each tree's.
+    fn sources(manifest, trees, listed) = listConcat(mapList(listed(manifest), rootPath), treeSources(trees, listed))
+
+    fn sourcesLine(key, entries) = "${key} = [${join(mapList(entries, quote), ", ")}]"
+
+    fn optionLine(member, key, render) = Maybe::fold(member, [], fn(value) => ["${key} = ${quote(render(value))}"])
+
+    fn flavorText(flavor) = toLowerCase(ManifestModel::flavorName(flavor))
+
+    /// The optional `[project]` members, in this order: namespace, entry and flavor.
+    fn optionLines(manifest: ManifestModel::Manifest) = listConcat(
+        optionLine(manifest.defaultNamespace, "default_namespace", fn(ns) => ns),
+        listConcat(optionLine(manifest.entry, "entry", rootPath), optionLine(manifest.flavor, "flavor", flavorText)))
+
+    fn boolText(flag) = if flag { "true" } else { "false" }
+
+    /// The derived manifest text for `manifest` compiled with `trees`.
+    export fn text(manifest: ManifestModel::Manifest, trees) = {
+        let header = ["[project]", "name = ${quote(manifest.projectName)}", sourcesLine("source_roots", sources(manifest, trees, sourceRootsOf)),
+            sourcesLine("python_sources", sources(manifest, trees, pythonOf)), sourcesLine("typescript_sources", sources(manifest, trees, typescriptOf))]
+        let modules = ["[modules]", "allow_wildcard_imports = ${boolText(manifest.allowWildcardImports)}"]
+        join(listConcat(listConcat(header, optionLines(manifest)), modules), "\n")
+    }
+}
