@@ -4,10 +4,19 @@ import assert from 'node:assert/strict';
 import worker from '../../src/manager/ops/cloudflare/edge.js';
 
 const store = new Map();
+const expiresAt = new Map();
+let cacheTime = 0;
 globalThis.caches = {
   default: {
-    async match(req) { return store.get(req.url)?.clone(); },
-    async put(req, res) { store.set(req.url, res.clone()); },
+    async match(req) {
+      if (cacheTime >= (expiresAt.get(req.url) ?? Infinity)) return undefined;
+      return store.get(req.url)?.clone();
+    },
+    async put(req, res) {
+      const ttl = /(?:^|,\s*)s-maxage=(\d+)/u.exec(res.headers.get('Cache-Control') ?? '');
+      expiresAt.set(req.url, ttl ? cacheTime + Number(ttl[1]) : Infinity);
+      store.set(req.url, res.clone());
+    },
   },
 };
 
@@ -112,7 +121,7 @@ assert.deepEqual(await probe.json(), { authenticated: false });
 assert.equal(originHits, before + 1);
 assert.equal(store.size, 2, 'a signed-out session probe must never enter cache');
 
-// 7. Content-origin per-digest API documentation caches immutably when anonymous and never shares with Cookie (#104).
+// 7. Content-origin per-digest API documentation is cached when anonymous and never shares with Cookie (#104).
 const docsUrl = `https://packages-content.ospreylang.dev/v1/releases/sha256:${'a'.repeat(64)}/docs/api/index.html`;
 const docsCsp = "default-src 'none'; style-src 'self'; script-src 'self'";
 nextOriginResponse = () => new Response('<html><body>docs</body></html>', {
@@ -129,6 +138,43 @@ assert.equal(docsHit.status, 200);
 assert.equal(originHits, docsHitsBeforeCache, 'cached content-origin docs must not hit origin');
 await worker.fetch(req(docsUrl, { Cookie: '__Host-registry=abc' }), env, ctx);
 assert.equal(originHits, docsHitsBeforeCache + 1, 'credentialed request to content-origin docs must bypass cache');
+
+// [PACKAGE-HOSTED-EDGE] #141: old cache entries are isolated and new release hits expire before origin refusal.
+const releaseUrl = `https://packages-api.ospreylang.dev/v1/releases/sha256:${'b'.repeat(64)}/source`;
+const legacyPolicy = 'public, max-age=31536000, immutable';
+const currentPolicy = 'public, max-age=0, s-maxage=300, must-revalidate';
+for (const [web, headers] of [['0', {}], ['1', { Origin: env.WEBSITE_ORIGIN }]]) {
+  const priorResponse = () => new Response('legacy bundle', { headers: { 'Cache-Control': legacyPolicy } });
+  store.set(releaseUrl + '?__cf_web_origin=' + web, priorResponse());
+  store.set(releaseUrl + '?__cf_web_origin=' + web + '&__cf_release_cache=2', priorResponse());
+  nextOriginResponse = () => new Response('refused', { status: 503, headers: { 'Cache-Control': 'no-store' } });
+  const priorRefusal = await worker.fetch(req(releaseUrl, headers), env, ctx);
+  assert.equal(priorRefusal.status, 503, 'legacy cache policies must never serve a refused release');
+  assert.equal(await priorRefusal.text(), 'refused');
+
+  nextOriginResponse = () => new Response('checked bundle', { headers: { 'Cache-Control': legacyPolicy } });
+  const admitted = await worker.fetch(req(releaseUrl, headers), env, ctx);
+  assert.equal(admitted.status, 200);
+  assert.equal(admitted.headers.get('Cache-Control'), currentPolicy);
+  nextOriginResponse = () => new Response('refused', { status: 503, headers: { 'Cache-Control': 'no-store' } });
+  cacheTime += 299;
+  const fresh = await worker.fetch(req(releaseUrl, headers), env, ctx);
+  assert.equal(fresh.status, 200);
+  assert.equal(await fresh.text(), 'checked bundle');
+  cacheTime += 1;
+  const expired = await worker.fetch(req(releaseUrl, headers), env, ctx);
+  assert.equal(expired.status, 503);
+  assert.equal(expired.headers.get('Cache-Control'), 'no-store');
+
+  nextOriginResponse = () => new Response(null, {
+    status: 304, headers: { 'Cache-Control': legacyPolicy, ETag: '"checked"' },
+  });
+  const conditional = await worker.fetch(req(releaseUrl, { ...headers, 'If-None-Match': '"checked"' }), env, ctx);
+  assert.equal(conditional.status, 304);
+  assert.equal(conditional.headers.get('Cache-Control'), currentPolicy);
+  assert.equal(conditional.headers.get('ETag'), '"checked"');
+  assert.equal(await conditional.text(), '');
+}
 
 // Public detail navigations use the catalog status and the existing Pages shell.
 const websiteRequests = [];
