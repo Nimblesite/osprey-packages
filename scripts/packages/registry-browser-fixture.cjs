@@ -27,6 +27,13 @@ async function open(page, website, path, heading) {
   await page.getByRole('heading', {name:heading, exact:true}).waitFor();
 }
 
+// Open `path`, which the page itself redirects to `target`. The redirect can replace the document before
+// its load event, so the open waits only for the response and then for the redirect, never racing it.
+async function openRedirect(page, website, path, target) {
+  await page.goto(website + path, {waitUntil:'commit'});
+  await page.waitForURL(website + target);
+}
+
 // Click the `role` control called `name`, then wait until the `heading` shows.
 async function follow(page, role, name, heading) {
   await page.getByRole(role, {name, exact:true}).click();
@@ -102,4 +109,4 @@ function routePages(target, website) {
   });
 }
 
-module.exports = { withHostedPage, routePages, errorPage, open, follow, followTo, fill, clickAwaiting, browseFrom, linkCount, linksOf, downloadedJson, fitsViewport, overflowing, rendersWithin, versionOf };
+module.exports = { withHostedPage, routePages, errorPage, open, openRedirect, follow, followTo, fill, clickAwaiting, browseFrom, linkCount, linksOf, downloadedJson, fitsViewport, overflowing, rendersWithin, versionOf };

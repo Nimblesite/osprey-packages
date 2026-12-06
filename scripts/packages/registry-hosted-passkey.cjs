@@ -3,7 +3,7 @@
 // Chromium's virtual authenticator signs real WebAuthn assertions; the API is routed.
 const assert = require('node:assert/strict');
 const { generateKeyPairSync, randomBytes } = require('node:crypto');
-const { withHostedPage, linksOf, fitsViewport } = require('./registry-browser-fixture.cjs');
+const { withHostedPage, openRedirect, linksOf, fitsViewport } = require('./registry-browser-fixture.cjs');
 
 const checkHostedPasskey = browser => withHostedPage(browser, checkPasskeySignIn);
 const csrfToken = 'sha256:' + 'c'.repeat(64);
@@ -171,8 +171,7 @@ async function assertHierarchy(page) {
 // Signed out, a console page has no sign-in controls of its own: it sends the browser to /signin/
 // and remembers where it was.
 async function assertSentToSignIn(page, website, path) {
-  await page.goto(website + path);
-  await page.waitForURL(website + '/signin/');
+  await openRedirect(page, website, path, '/signin/');
   assert.equal(await page.evaluate(() => sessionStorage.getItem('registry-return')), path);
 }
 
