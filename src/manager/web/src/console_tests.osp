@@ -5,6 +5,7 @@ namespace registry_web;
 module ConsoleTests {
     let releaseControl = "data-console-action=\"release\""
     let mainBranch = "?branch=main"
+    let signButton = "Sign with your passkey"
     let unknownRef = "{\"code\":\"source.unknown-ref\"}"
     let publishRequired = "error\nYou need the publish-release permission for this package."
     let shortCommit = "{\"commit\":\"abc\"}"
@@ -162,7 +163,21 @@ module ConsoleTests {
         ])
     }
 
-    fn withInFlight(doc) = accountWith(replace(doc, boundTrue, boundTrue + ",\"inFlight\":{\"id\":\"${intent}\",\"version\":\"e2.r6\"}") ?: "", releasePath)
+    fn flightDoc(doc) = replace(doc, boundTrue, boundTrue + ",\"inFlight\":{\"id\":\"${intent}\",\"version\":\"e2.r6\"}") ?: ""
+    fn withInFlight(doc) = accountWith(flightDoc(doc), releasePath)
+
+    /// A sign link for a release already signed (by a passkey or GitHub Actions) never offers the passkey again:
+    /// the page follows it and sends the reviewer to the approvals dashboard. A different unsigned intent still signs.
+    fn signedLinks() = {
+        let again = accountWith(flightDoc(account), releasePath + "?intent=" + intent)
+        let other = accountWith(flightDoc(account), releasePath + "?intent=88888888-8888-4888-8888-888888888888")
+        checkAll("console: a sign link for a release already in flight follows it instead of signing again", [
+                hasAll(again, ["e2.r6 is signed and on its way.", "?release=${intent}\">Follow its progress</a>", "<a href=\"/approvals/\">Approvals</a>"]),
+                lacksAll(again, ["data-console-action=\"sign\"", signButton, releaseControl]),
+                hasAll(other, ["data-console-action=\"sign\"", "value=\"88888888-8888-4888-8888-888888888888\""]),
+                hasAll(withInFlight(account), ["<a href=\"/approvals/\">Approvals</a>"])
+        ])
+    }
 
     fn pages() = {
         let mine = okAccount("/publishers/mine/?publisher=atlas")
@@ -176,7 +191,7 @@ module ConsoleTests {
         checkAll("console: account pages and release defaults", [
                 hasAndLacks(paused, ["The source repository changed, so releases are paused until 2026-12-05T09:00:00Z UTC. Request this release after then."], [releaseControl, requestRelease]),
                 lacksAll(release, ["releases are paused", "is signed and on its way", ">Resolve<", "Release latest from", "disabled", "Resolve a source", "release-branches", "<select"]),
-                hasAll(flying, ["e2.r6 is signed and on its way. <a href=\"/packages/@acme/net/release/?release=${intent}\">Follow its progress</a>.", "Version <strong>e2.r7</strong>"]),
+                hasAll(flying, ["e2.r6 is signed and on its way. <a href=\"/packages/@acme/net/release/?release=${intent}\">Follow its progress</a>; the reviewer approves it on <a href=\"/approvals/\">Approvals</a>.", "Version <strong>e2.r7</strong>"]),
                 before(flying, "is signed and on its way", "data-console-action=\"release\""),
                 !contains(pausedFlying, requestRelease), !contains(replace(account, boundTrue, boundTrue + ",\"inFlight\":{\"id\":\"x\"}") ?: "", "on its way"),
                 hasAndLacks(multiline, ["<dt>Message</dt><dd>Fix &lt;release&gt;<br><br>**Checked** locally</dd>"], ["\r", "?<"]),
@@ -221,7 +236,7 @@ module ConsoleTests {
         let enrolled = Console::reply("enrolled", 200, "{\"id\":\"k\"}", signPath)
         checkAll("console: a requested release is signed with a passkey, enrolling one first when needed", [
                 startsAndHas(requested, "ok\nRelease requested. Confirm it with your passkey.\n\n",
-                    ["<form data-console-auto class=\"console-form\" data-console-action=\"sign\" data-console-target=\"resolved-source\"", "value=\"${intent}\"", "Sign with your passkey"]),
+                    ["<form data-console-auto class=\"console-form\" data-console-action=\"sign\" data-console-target=\"resolved-source\"", "value=\"${intent}\"", signButton]),
                 startsAndHas(enrolFirst, "ok\nEnrol a passkey to sign releases. It stays on your device.\n\n", ["data-console-action=\"enrol\" data-console-target=\"resolved-source\""]), !contains(enrolFirst, "data-console-auto"),
                 replyEq("sign", 200, "{\"publicKey\":{\"allowCredentials\":[{\"id\":\"k\",\"type\":\"public-key\"}],\"challenge\":\"abc\"}}", signPath,
                     "webauthn\nget\n{\"allowCredentials\":[{\"id\":\"k\",\"type\":\"public-key\"}],\"challenge\":\"abc\"}\nauthorize\n${intent}\nThe passkey step was cancelled or failed. Try again."),
@@ -265,7 +280,7 @@ module ConsoleTests {
         let resumedPanel = okAccount(resumePath)
         let queue = accountWith(reviewAccount, packagesMinePath)
         checkAll("console: the signed release's status and its reviewer approval", [
-                hasAndLacks(resumedPanel, ["Sign with your passkey", "value=\"${intent}\""], [releaseControl]),
+                hasAndLacks(resumedPanel, [signButton, "value=\"${intent}\""], [releaseControl]),
                 request("sign", resumePath, [intent]) == "POST\n/v1/releases/${intent}/challenges\n{}",
                 hasAndLacks(queue, ["Releases awaiting approval", "href=\"${statusPath}\">Review @acme/net e2.r7</a>"], ["Review @acme/net e2.r8"]),
                 !contains(okAccount(packagesMinePath), "Releases awaiting approval"),
@@ -498,6 +513,6 @@ module ConsoleTests {
             { name: "grants list", check: grantList }, { name: "invitations", check: invitationList }, { name: "sign-in passkey", check: signInPasskey },
             { name: "signing requests", check: signRequests }, { name: "signing replies", check: signReplies }, { name: "release status", check: releaseStatus },
             { name: "requests", check: requests }, { name: "malformed requests", check: malformed }, { name: "replies", check: replies },
-            { name: "pages", check: pages }, { name: "unchanged rebind", check: unchangedRebind }, { name: "link every unlinked package", check: linkEvery }
+            { name: "pages", check: pages }, { name: "signed sign links", check: signedLinks }, { name: "unchanged rebind", check: unchangedRebind }, { name: "link every unlinked package", check: linkEvery }
         ], fn(c) => test("console: " + c.name, c.check))
 }

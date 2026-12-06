@@ -49,5 +49,42 @@ module OneShotTests {
         ])
     }
 
-    export fn run() = test("one-shot job: guarded native session and bounded transport", jobs)
+    /// A step that answers `script` in order, counting its calls in `calls`; past the end it is idle.
+    fn scripted(calls: Channel<int>, script: List<Result<string, string>>) -> Result<string, string> = {
+        let n = recv(calls)
+        send(calls, n + 1)
+        listGet(script, n) ?: Success { value: OneShot::idle }
+    }
+
+    /// Drain `script` with `limit`, answering the result and how many steps ran.
+    fn drained(script, limit) = match Channel(1) {
+        Error { message } => [message]
+        Success { value: calls } => {
+            send(calls, 0)
+            let result = match OneShot::drain(fn() => scripted(calls, script), limit) {
+                Success { value } => "ok:" + value
+                Error { message } => "error:" + message
+            }
+            [result, toString(recv(calls))]
+        }
+    }
+
+    /// The collector freezes every waiting intent in one run instead of one per run, so a fresh release never
+    /// waits behind older intents for further scheduled runs [PLAN-PUBLISH-ON-APPROVAL] (#153).
+    fn drains() = {
+        let ok = fn(id) => Success { value: id }
+        checkAll("a job drains its queue until idle, a refusal or its step limit", [
+                structuralEquals(drained([ok("r7"), ok("r8"), ok("r9"), ok("r11")], 20), ["ok:idle", "5"]),
+                structuralEquals(drained([], 20), ["ok:idle", "1"]),
+                structuralEquals(drained([ok("r7"), Error { message: "forge.unavailable" }, ok("r9")], 20), ["error:forge.unavailable", "2"]),
+                structuralEquals(drained([ok("a"), ok("b"), ok("c"), ok("d")], 3), ["ok:c", "3"]),
+                structuralEquals(drained([ok("a")], 1), ["ok:a", "1"]),
+                structuralEquals(drained([ok("a")], 0), ["ok:a", "1"])
+        ])
+    }
+
+    export fn run() = {
+        test("one-shot job: guarded native session and bounded transport", jobs)
+        test("one-shot job: drains its queue in one run", drains)
+    }
 }
