@@ -191,6 +191,32 @@ module ReviewHttpTests {
 
     fn status(client, path, headers, body) = Fixture::posted(client, path, headers, body, fn(r) => httpResponseStatus(r), -1)
 
+    fn pair(id, hash) = "{\"id\":\"${id}\",\"digest\":\"${hash}\"}"
+    fn approvals(items) = "{\"approvals\":[${join(items, ",")}]}"
+    fn bulkReply(client, headers, body) = answer(client, HostedReview::bulkPath, headers, body)
+
+    /// Approve all: every pair is decided on its own, a summary names the approved and refused ids, and a
+    /// malformed, empty, oversized or wholly refused list is rejected [PLAN-REVIEW-NOTIFY] (#154).
+    fn bulk(value, origin, auth) = {
+        let good = pair(submission, digest)
+        let wrongDigest = pair(submission, "sha256:" + (repeat("c", 64) ?: ""))
+        let stranger = "22222222-2222-4222-8222-222222222222"
+        let tooMany = mapList(toList(range(0, HostedReview::bulkLimit + 1)), fn(i) => good)
+        checkAll("bulk approval needs a session, a well-formed list and at least one approval", [
+                status(value, HostedReview::bulkPath, origin, approvals([good])) == 401,
+                bulkReply(value, auth, approvals([good])) == "200|{\"approved\":[\"${submission}\"],\"refused\":[]}",
+                bulkReply(value, auth, approvals([good, pair(stranger, digest)])) ==
+                "200|{\"approved\":[\"${submission}\"],\"refused\":[\"${stranger}\"]}",
+                status(value, HostedReview::bulkPath, auth, approvals([wrongDigest])) == 403,
+                status(value, HostedReview::bulkPath, auth, approvals([])) == 400,
+                status(value, HostedReview::bulkPath, auth, approvals(tooMany)) == 400,
+                status(value, HostedReview::bulkPath, auth, approvals([good, pair("nope", digest)])) == 400,
+                status(value, HostedReview::bulkPath, auth, approvals([pair(submission, "latest")])) == 400,
+                status(value, HostedReview::bulkPath, auth, "data") == 400,
+                status(value, HostedReview::bulkPath, auth, "{}") == 400
+        ])
+    }
+
     export fn exercise(port, edge) = Fixture::withClient(port, "review listener", fn(value) => {
             let path = HostedReview::prefix + submission + "/" + digest + "/approve"
             let origin = edge + "\r\nOrigin: https://packages.example.test"
@@ -202,6 +228,7 @@ module ReviewHttpTests {
                     status(value, replace(path, digest, "latest") ?: "", auth, "") == 400,
                     status(value, replace(path, digest, "sha256:" + (repeat("c", 64) ?: "")) ?: "", auth, "") == 403
             ])
+            bulk(value, origin, auth)
             ListenerTests::receiptChecks(port, edge, cookie, submission)
             ListenerTests::accountChecks(port, edge, cookie, edge + "\r\nCookie: __Host-registry=" + token)
             ownership(value, origin, cookie, auth)

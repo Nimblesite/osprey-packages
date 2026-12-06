@@ -1,6 +1,9 @@
 namespace registry_api;
 import registry::Bytes
+import registry::Canonical
 import registry::Digests
+import registry::Json
+import registry::JsonRead
 
 /// The administrator confirms exactly the immutable submission and digest on screen.
 module HostedReview {
@@ -29,4 +32,44 @@ module HostedReview {
                 Error => Error { message: badRequest }
             } }
     }
+
+    /// `POST /v1/reviews/approve`: the approvals dashboard approves every version it shows at once (#154).
+    export let bulkPath = "/v1/reviews/approve"
+    export let bulkLimit = 50
+
+    /// One `{"id","digest"}` the reviewer saw, or nothing when either is malformed.
+    fn pairOf(item) = {
+        let id = JsonRead::textOf(item, "id")
+        let digest = JsonRead::textOf(item, "digest")
+        match Digests::parse(digest) {
+            Success => if Bytes::canonicalUuid(id) { [[id, digest]] } else { [] }
+            Error => []
+        }
+    }
+
+    fn pairs(body) = andThen(JsonRead::parsed(body, badRequest), fn(doc) => {
+            let items = JsonRead::items(JsonRead::field(doc, "approvals"))
+            let valid = foldList(items, [], fn(found, item) => listConcat(found, pairOf(item)))
+            if isEmpty(items) || length(items) > bulkLimit || length(valid) != length(items) { Error { message: badRequest } } else { Success { value: valid } }
+    })
+
+    fn outcome(token, approve, pair) = {
+        let id = listGet(pair, 0) ?: ""
+        match approve(token, id, listGet(pair, 1) ?: "") {
+            Success => [id, ""]
+            Error => ["", id]
+        }
+    }
+
+    fn ids(results, index) = mapList(filterList(mapList(results, fn(r) => listGet(r, index) ?: ""), fn(id) => id != ""), Json::str)
+
+    /// Approve each exact `(id, digest)` the reviewer was shown, in order; the reply lists which were approved
+    /// and which the registry refused (not a reviewer, not yet scanned, or a changed digest). Refused when none passes.
+    export fn routeAll(body, token: string, approve) -> Result<string, string> = andThen(pairs(body), fn(list) => {
+            let results = mapList(list, fn(pair) => outcome(token, approve, pair))
+            let approved = ids(results, 0)
+            if isEmpty(approved) { Error { message: denied } } else { Canonical::serialize(summary(approved, ids(results, 1))) }
+    })
+
+    fn summary(approved, refused) = Json::obj([Json::member("approved", Json::arr(approved)), Json::member("refused", Json::arr(refused))])
 }
