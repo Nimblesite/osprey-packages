@@ -99,8 +99,9 @@ resource "google_cloud_run_v2_job" "collect" {
     parallelism = 1
     template {
       service_account = google_service_account.publication["collector"].email
-      max_retries     = 0
-      timeout         = "280s"
+      # Retried at once, never left for the hourly run [PLAN-PUBLISH-ON-APPROVAL] (#153).
+      max_retries = 2
+      timeout     = "280s"
       containers {
         image   = var.image
         command = ["/usr/local/bin/registry-collect-once"]

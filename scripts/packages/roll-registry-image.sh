@@ -17,9 +17,11 @@ if present collect && ! present scan; then
   echo "The collector requires a configured scanner" >&2
   exit 1
 fi
+# A failed worker run is retried at once rather than waiting for the hourly schedule: both workers are
+# idempotent, and an approved release goes live without delay [PLAN-PUBLISH-ON-APPROVAL] (#153).
 for worker in scan collect; do
   if present "$worker"; then
-    gcloud run jobs update "$service-$worker" "${options[@]}"
+    gcloud run jobs update "$service-$worker" "${options[@]}" --max-retries=2
   fi
 done
 gcloud run services update "$service" "${options[@]}"
