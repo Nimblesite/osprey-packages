@@ -159,19 +159,27 @@ module PublishTests {
     let commitHash = "0123456789abcdef0123456789abcdef01234567"
     let intentId = "44444444-4444-4444-8444-444444444444"
 
-    /// `publish` against a manifest-only project: `command` answers each shell command, `replyTo` each POST path.
-    fn hostedWith(args, command, replyTo, webRoutes) = {
+    /// `publish` against `projectFiles`: `command` answers each shell command, `replyTo` each POST path.
+    fn hostedProject(args, projectFiles, command, replyTo, webRoutes) = {
         mut posted: List<string> = []
         mut commands: List<string> = []
+        let lookup = fn(path) => match listGet(filterList(projectFiles, fn(f) => "${project}/${f.relPath}" == path), 0) {
+            Success { value } => Success { value: value.content }
+            Error => Error { message: "enoent" }
+        }
         let files = handler registry_host::Host::Files {
-            read path => if path == "${project}/osprey.toml" { Success { value: manifestText() } } else { Error { message: "enoent" } }
-            exists path => path == "${project}/osprey.toml"
+            read path => lookup(path)
+            exists path => match lookup(path) {
+                Success => true
+                Error => false
+            }
             remove _path => Error { message: "unexpected" }
             write _path _text => Error { message: "unexpected" }
         }
         let tree = handler registry_host::Host::Tree {
             ensure _path => Error { message: "unexpected" }
-            walk _path => Error { message: "unexpected" }
+            walk path => if path == project { Success { value: registry_host::Host::Walk { regular: mapList(projectFiles, fn(f) => f.relPath), executable: [], special: [] } } }
+            else { Error { message: "unexpected" } }
         }
         let web = handler registry_host::Host::Web {
             get _base _path => if isEmpty(webRoutes) { Error { message: "404" } } else { Success { value: registry_host::Host::Reply { status: 200, etag: "", body: listGet(webRoutes, 0) ?: "" } } }
@@ -190,6 +198,8 @@ module PublishTests {
         let report = files(fn() => tree(fn() => web(fn() => process(fn() => auth(fn() => registry_cli::Publish::run(args))))))
         { report: report, posted: posted, commands: commands }
     }
+
+    fn hostedWith(args, command, replyTo, webRoutes) = hostedProject(args, files(), command, replyTo, webRoutes)
 
     /// A run's report lines joined by `|`, and its `i`th POST.
     fn linesOf(run) = join(run.report.lines, "|")
@@ -328,6 +338,39 @@ module PublishTests {
         })
     }
 
+    /// `publish --ci` validates the checked-out release tree and declared assets before touching OIDC, cosign or intents (#137).
+    fn ciPreflight() = {
+        let grantId = "55555555-5555-4555-8555-555555555555"
+        let signed = "{\"commit\":\"${commitHash}\",\"epoch\":2,\"intent\":\"${intentId}\",\"ordinal\":8,\"package\":\"@demo/one\"}"
+        let pae = Dsse::base64(Dsse::workflowIntentPae(signed))
+        let assetPath = "docs/intro.md"
+        let assetDigest = "sha256:edd3a863872a04239eb29ad4bc12fc892b3d4ae57cc7e786a3697816f8e141c2"
+        let badDigest = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        let withAsset = fn(size, digest, includeFile) => {
+            let mf = manifestText() + "\n[[assets]]\npath = \"${assetPath}\"\nkind = \"text\"\nrole = \"documentation\"\nbyte_length = ${size}\ndigest = \"${digest}\"\n"
+            let base = [Fixture::file("osprey.toml", mf), Fixture::file(mainPath, "fn main() = 0\n")]
+            if includeFile { listAppend(base, Fixture::file(assetPath, "é\n")) } else { base }
+        }
+        let runTree = fn(treeFiles) => hostedProject(["--ci", "--registry", apiOrigin, "--project", project], treeFiles, ciCommands(true, true, commitHash), fn(path) =>
+            if endsWith(path, "/intents") { registry_host::Host::Reply { status: 201, etag: "", body: "{\"grantId\":\"${grantId}\",\"intent\":\"${intentId}\",\"paeBase64\":\"${pae}\",\"payload\":${signed}}" } }
+            else { registry_host::Host::Reply { status: 200, etag: "", body: "{\"id\":\"${intentId}\",\"status\":\"authorized\"}" } }, [])
+        let ok = runTree(withAsset(3, assetDigest, true))
+        let badLength = runTree(withAsset(2, assetDigest, true))
+        let badHash = runTree(withAsset(3, badDigest, true))
+        let missing = runTree(withAsset(3, assetDigest, false))
+        let oversized = runTree(withAsset(26214401, assetDigest, true))
+        let badExtern = runTree([Fixture::file("osprey.toml", manifestText()), Fixture::file(mainPath, "extern fn puts(text: string) -> int\nfn main() = puts(\"x\")\n")])
+        let blockedEarly = fn(r, code) => refusedWith(r, code) && isEmpty(r.commands) && isEmpty(r.posted)
+        checkAll("publish --ci refuses stale assets, oversized assets and raw extern before requesting OIDC or creating an intent", [
+                ok.report.status == 0 && length(ok.posted) == 2,
+                blockedEarly(badLength, "source.asset-length ${assetPath}"),
+                blockedEarly(badHash, "source.asset-digest ${assetPath}"),
+                blockedEarly(missing, "source.asset-missing ${assetPath}"),
+                blockedEarly(oversized, "source.assets-too-large"),
+                blockedEarly(badExtern, "source.unclassified-builtin")
+        ])
+    }
+
     /// Every publish test.
     export fn run() = {
         test("publish: the next ordinal", nextOrdinal)
@@ -340,5 +383,6 @@ module PublishTests {
         test("publish: hosted refusals", hostedRefusals)
         test("publish: --ci OIDC + cosign workflow release", ciPublish)
         test("publish: --ci refusals", ciRefusals)
+        test("publish: --ci preflight validates assets and source before OIDC", ciPreflight)
     }
 }
