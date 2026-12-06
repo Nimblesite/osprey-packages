@@ -46,18 +46,29 @@ module ReleaseFiles {
         if code == "" { Success { value: treeDigest } } else { Error { message: code } }
     }
 
-    fn checkedAssets(entries, assets, treeDigest) = {
-        let bounds = Source::limitCode(0, 0, declaredAssetBytes(assets))
-        if bounds != "" { Error { message: bounds } } else { checkedAssetEntries(entries, assets, treeDigest) }
+    fn actualAssetBytes(files, assets) = {
+        let paths = foldList(assets, Map(), fn(index, asset) => mapSet(index, asset.path, true))
+        foldList(files, 0, fn(sum, file) =>
+            if mapGet(paths, file.relPath) ?: false { sum + byteLength(file.content) } else { sum })
+    }
+
+    fn digestFiles(files, assets) = {
+        let entries = mapList(files, fn(file: Release::File) => Source::entryOf(file.relPath, Bytes::ofString(file.content)))
+        andThen(Source::digest(entries), fn(treeDigest) =>
+            if isEmpty(assets) { Success { value: treeDigest } } else { checkedAssetEntries(entries, assets, treeDigest) })
+    }
+
+    fn boundedAssets(files, assets) = {
+        let declared = declaredAssetBytes(assets)
+        let actual = actualAssetBytes(files, assets)
+        let bounds = Source::limitCode(0, 0, if declared > actual { declared } else { actual })
+        if bounds == "" { digestFiles(files, assets) } else { Error { message: bounds } }
     }
 
     /// The pinned tree digest, with declared assets checked against the same hashed entries.
     /// Implements [PACKAGE-SOURCE-CANONICAL].
-    export fn digest(files) = {
-        let entries = mapList(files, fn(file: Release::File) => Source::entryOf(file.relPath, Bytes::ofString(file.content)))
-        andThen(Source::digest(entries), fn(treeDigest) => andThen(assetDeclarations(files), fn(assets) =>
-                if isEmpty(assets) { Success { value: treeDigest } } else { checkedAssets(entries, assets, treeDigest) }))
-    }
+    export fn digest(files) = andThen(assetDeclarations(files), fn(assets) =>
+        if isEmpty(assets) { digestFiles(files, assets) } else { boundedAssets(files, assets) })
 
     fn digested(id, files) = andThen(digest(files), fn(value) => Success { value: Release::Served { id: withDigest(id, value), files: sorted(files) } })
 

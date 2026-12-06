@@ -20,6 +20,8 @@ module BundleTests {
     // Produced with python3 (hashlib + struct) over the same file contents.
     let goldenDigest = "sha256:eb923c6c15785053cfc9aa81b62f2db361dcb8ddf3cd6c07ecc9fa9bac5d1540"
     let wrongDigest = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    let overAssetCeiling = 26214401
+    let assetCeilingCode = "source.assets-too-large"
     let mainPath = "src/main.osp"
     let mismatch = "bundle.digest-mismatch"
     let mainText = "fn main() = 0\\n"
@@ -101,15 +103,25 @@ module BundleTests {
     fn assetDeclarations() = {
         let digest = "sha256:edd3a863872a04239eb29ad4bc12fc892b3d4ae57cc7e786a3697816f8e141c2"
         let path = "docs/intro.md"
-        let tooLarge = "source.assets-too-large"
         checkAll("release assets must match their declared path, byte length, digest and byte ceiling", [
                 acceptsAssetAs(withAsset("é\n", 3, digest, path), ""),
                 acceptsAssetAs(withAsset("é\n", 2, digest, path), "source.asset-length ${path}"),
                 acceptsAssetAs(withAsset("é\n", 3, wrongDigest, path), "source.asset-digest ${path}"),
                 acceptsAssetAs(withAsset("é\n", 3, digest, "docs/moved.md"), "source.asset-missing ${path}"),
-                acceptsAssetAs(withAsset("é\n", 26214401, digest, path), tooLarge),
-                acceptsAssetAs(twoAssets(13107200, 13107201, digest), tooLarge),
+                acceptsAssetAs(withAsset("é\n", overAssetCeiling, digest, path), assetCeilingCode),
+                acceptsAssetAs(twoAssets(13107200, 13107201, digest), assetCeilingCode),
                 acceptsAssetAs([Release::File { relPath: "osprey.toml", content: "[project\n" }, Release::File { relPath: path, content: "é\n" }], "release.manifest-invalid")
+        ])
+    }
+
+    fn actualAssetByteCeiling() = {
+        let oversized = repeat("a", overAssetCeiling) ?: ""
+        let path = "docs/intro.md"
+        let files = withAsset(oversized, 1, wrongDigest, path)
+        checkAll("the source ceiling counts actual asset bytes even when its manifest underreports", [
+                byteLength(oversized) == overAssetCeiling,
+                assemblyCode(ledgerRelease, files) == assetCeilingCode,
+                codeOf(ReleaseFiles::digest(files)) == assetCeilingCode
         ])
     }
 
@@ -223,6 +235,7 @@ module BundleTests {
         test("release files: assemble sorts and hashes", assemblesGolden)
         test("release files: rejection codes", assembleRejections)
         test("release files: declared assets", assetDeclarations)
+        test("release files: actual asset byte ceiling", actualAssetByteCeiling)
         test("bundle: canonical encode", encodesCanonically)
         test("bundle: decode(encode(x)) round-trip", roundTrips)
         test("bundle: verify accepts", verifyAccepts)
