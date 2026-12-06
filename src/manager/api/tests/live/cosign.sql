@@ -1,8 +1,11 @@
 -- [PACKAGE-HOSTED-PUBLISH-CI-COSIGN] An @osprey workflow intent reaches the collector only with a second principal:
 -- a different, enrolled human publisher's consumed cosign challenge and passkey assertion. Other organizations'
 -- workflow intents need none. Included by review.sql inside its transaction, signed in as alice.
+-- The two-person rule runs only while `osprey-extra-security` is on [PACKAGE-HOSTED-PUBLISH-CI-EXTRA-SECURITY]:
+-- this file turns it on (rolled back with the savepoint) and checks the shipped off state in `flag_off`.
 SAVEPOINT cosign;
 RESET SESSION AUTHORIZATION;
+CREATE OR REPLACE FUNCTION registry.osprey_extra_security() RETURNS boolean LANGUAGE sql STABLE AS 'SELECT true';
 INSERT INTO registry.principals VALUES (md5('bob')::uuid,'human','active',1,now());
 CREATE TEMP TABLE cosign_case (handle text PRIMARY KEY, pkg uuid, wf uuid, intent uuid);
 DO $$
@@ -58,6 +61,33 @@ DO $$ BEGIN
 END $$;
 SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
 SELECT pg_temp.require_denied($q$INSERT INTO registry.publication_roster SELECT id,2,md5('bob')::uuid,now() FROM registry.organizations WHERE handle='osprey'$q$);
+-- With the flag off, the seated grantor's @osprey workflow intent reaches the collector with no cosignature and no
+-- cosign step; a grant signed by an unseated administrator still holds it back.
+SAVEPOINT flag_off;
+RESET SESSION AUTHORIZATION;
+CREATE OR REPLACE FUNCTION registry.osprey_extra_security() RETURNS boolean LANGUAGE sql STABLE AS 'SELECT false';
+SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
+DO $$
+DECLARE pending jsonb := registry.pending_release_intent()::jsonb;
+BEGIN
+  IF pending->>'id' IS DISTINCT FROM (SELECT intent::text FROM cosign_case WHERE handle='osprey') OR pending->>'cosignRequired' IS DISTINCT FROM 'false'
+    THEN RAISE EXCEPTION 'with osprey-extra-security off, the seated grantor''s @osprey intent was held or still required a cosignature: %',pending; END IF;
+END $$;
+SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
+DO $$ BEGIN
+  IF registry.cosign_eligible(md5('alice')::uuid,(SELECT intent FROM cosign_case WHERE handle='osprey'))
+    OR registry.release_signing_purpose((SELECT intent FROM cosign_case WHERE handle='osprey')) IS DISTINCT FROM ''
+    THEN RAISE EXCEPTION 'with osprey-extra-security off, the console still offers a cosign step'; END IF;
+END $$;
+RESET SESSION AUTHORIZATION;
+ALTER TABLE registry.workflow_publishers DISABLE TRIGGER USER; -- rolled back with the savepoint
+UPDATE registry.workflow_publishers SET granted_by=md5('bob')::uuid WHERE package_id=(SELECT pkg FROM cosign_case WHERE handle='osprey');
+SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
+DO $$ BEGIN
+  IF registry.pending_release_intent()::jsonb->>'id' IS NOT DISTINCT FROM (SELECT intent::text FROM cosign_case WHERE handle='osprey')
+    THEN RAISE EXCEPTION 'with osprey-extra-security off, a grant from an unseated administrator still reached the collector'; END IF;
+END $$;
+ROLLBACK TO flag_off;
 -- A grant signed by an unseated administrator gives the workflow no standing either.
 SAVEPOINT unseated_grantor;
 RESET SESSION AUTHORIZATION;

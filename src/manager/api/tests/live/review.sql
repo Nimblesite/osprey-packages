@@ -415,10 +415,17 @@ DO $$ BEGIN
     THEN RAISE EXCEPTION 'reviewer enrollment or retry failed'; END IF;
 END $$;
 SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
-DO $$ BEGIN
-  IF registry.account_listing()::jsonb->'readyReviews' IS DISTINCT FROM jsonb_build_array(
-      jsonb_build_object('id',md5('1')::uuid,'key','@team/one','epoch',1,'ordinal',1))
-    THEN RAISE EXCEPTION 'review queue must contain only the accepted pending package'; END IF;
+DO $$
+DECLARE queue jsonb := registry.account_listing()::jsonb->'readyReviews';
+BEGIN
+  IF jsonb_array_length(queue) IS DISTINCT FROM 1
+    OR (queue->0) - 'digest' - 'scannedAt' - 'signedBy' - 'run' IS DISTINCT FROM jsonb_build_object('id',md5('1')::uuid,'key','@team/one','epoch',1,'ordinal',1)
+    THEN RAISE EXCEPTION 'review queue must contain only the accepted pending package: %',queue; END IF;
+  -- The approvals dashboard shows what is approved, when it was scanned and how it was signed [PLAN-REVIEW-NOTIFY].
+  IF queue->0->>'digest' IS DISTINCT FROM (SELECT digest FROM registry.review_submissions WHERE id=md5('1')::uuid)
+    OR queue->0->>'scannedAt' !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
+    OR queue->0->>'signedBy' NOT IN ('passkey','workflow','') OR queue->0->'run' IS NULL
+    THEN RAISE EXCEPTION 'review queue lacks the digest, scan time or signing evidence: %',queue; END IF;
 END $$;
 -- Permission and browser identity are rechecked at the table on every approval.
 CREATE FUNCTION pg_temp.expect_closed_review() RETURNS void LANGUAGE plpgsql AS $$
