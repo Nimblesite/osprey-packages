@@ -17,6 +17,7 @@ import registry_api::Forge
 /// scanner cannot write a release the reviewer did not approve. Leaves no rows behind.
 module Publication {
     let accountListing = "registry.account_listing()"
+    let attribution = "Atlas attribution.\n"
     export let commit = "0123456789abcdef0123456789abcdef01234567"
     export let commit2 = "1111111111111111111111111111111111111111"
     export let manifest = "[project]\nname = \"net\"\nsource_roots = [\"src\"]\n[package]\nname = \"@atlas/net\"\nlicense = \"MIT\"\nsummary = \"HTTP tools\"\nkeywords = [\"http\", \"web\"]\n"
@@ -27,7 +28,7 @@ module Publication {
     ]
     export fn packageFiles(key, name, summary, keyword, notice, source) =
     bundleFiles("[project]\nname = \"${name}\"\nsource_roots = [\"src\"]\n[package]\nname = \"${key}\"\nlicense = \"MIT\"\nsummary = \"${summary}\"\nkeywords = [\"${keyword}\"]\n", notice, source)
-    fn filesFor(source) = bundleFiles(manifest, "Atlas attribution.\n", source)
+    fn filesFor(source) = bundleFiles(manifest, attribution, source)
     fn files() = filesFor("// scan fixture\nfn main() = 1\n")
     fn files2() = filesFor("// scan fixture v2\nfn main() = 2\n")
     fn frozen() = ReleaseFiles::assemble("@atlas/net/1.1", files())
@@ -36,7 +37,7 @@ module Publication {
     let nativeRepository = "5151"
     let nativeDirectory = "src/osprey/packages/native"
     let nativeKey = "@atlas/native"
-    fn nativeFiles() = packageFiles(nativeKey, "native", "Native hosts", "ui", "Atlas attribution.\n", "// scan fixture native\nfn main() = 3\n")
+    fn nativeFiles() = packageFiles(nativeKey, "native", "Native hosts", "ui", attribution, "// scan fixture native\nfn main() = 3\n")
     /// The bound subdirectory as GitHub holds it: the shipped files plus repository-only files outside
     /// `source_roots` (host bindings, build kit, tool caches) that the package never ships, so never freezes.
     fn nativeTree() = listConcat(nativeFiles(), mapList([
@@ -224,7 +225,15 @@ module Publication {
         let wrongKey = refusedSource(ada, eve, org, "mismatch", files(), invalidManifest)
         let projectOnly = [Release::File { relPath: "osprey.toml", content: "[project]\nname = \"local\"\nsource_roots = [\"src\"]\n" }]
         let notPackaged = refusedSource(ada, eve, org, "local", projectOnly, invalidManifest)
-        unsafe && missing && invalid && wrongKey && notPackaged
+        unsafe && missing && invalid && wrongKey && notPackaged && staleAssetRefused(ada, eve, org, invalidManifest)
+    }
+
+    fn staleAssetRefused(ada, eve, org, expected) = {
+        let declared = (replace(manifest, "@atlas/net", "@atlas/stale-asset") ?: "") +
+        "\n[[assets]]\npath = \"docs/summary.txt\"\nkind = \"text\"\nrole = \"documentation\"\nbyte_length = 1\ndigest = \"sha256:0000000000000000000000000000000000000000000000000000000000000000\"\n"
+        let source = listAppend(bundleFiles(declared, attribution, "fn main() = 0\n"),
+            Release::File { relPath: "docs/summary.txt", content: "hi" })
+        refusedSource(ada, eve, org, "stale-asset", source, expected)
     }
 
     /// `@atlas/native`, bound to repository 5151's `main` at `src/osprey/packages/native`, goes from bind to an `osprey-pkg` download.

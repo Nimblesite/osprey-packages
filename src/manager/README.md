@@ -96,7 +96,7 @@ The table links the implemented folder-registry checks to their tests. Runtime r
 | Request bounds: 1 MiB body, 32 KiB headers, 5 s | the Osprey runtime (`http_server_internal.h` in ospreylang) | recorded as S4; not a registry test |
 | 128 MiB bundle bound before parsing | `Bundle::sizeCode` | `bundle_tests` |
 | Strict JSON: depth 64, duplicate keys, surrogates, control bytes, UTF-8 | `core/src/json.osp` | `json_tests` |
-| Path grammar, kind gate, LFS pointers, 10 000 files / 50 MiB | `core/src/paths.osp`, `source.osp`, `release_files.osp` | `paths_tests`, `fixtures/folder/refusals.json`, `fixtures/malicious/` |
+| Path grammar, kind gate, LFS pointers, 10 000 files / 50 MiB | `core/src/paths.osp`, `source.osp`, `core/manifest/release_files.osp` | `paths_tests`, `fixtures/folder/refusals.json`, `fixtures/malicious/` |
 | Recomputed `SourceDigest` equals the claim and the request before any write | `Bundle::verify`, `Fetch` | `bundle_tests`, `cli/tests` fetch suite |
 | Install directory derived from the verified identity only | `Fetch::installDir` | `cli/tests` fetch suite |
 | Lock scopes, names and digests pass the name and digest grammars (`lock.shape`) | `Lockfile::keyOf`, `Lockfile::digestMember` | `tests/fixtures/lock/rejections.json` (traversal scope, bad name, traversal and short digests, non-sha256 manifest digest) |
