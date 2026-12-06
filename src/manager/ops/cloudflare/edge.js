@@ -7,18 +7,31 @@
 // never touches anything else in a shared zone.
 const TLS_FLOOR = new Set(["TLSv1.2", "TLSv1.3"]);
 
-function cacheKeyFor(request, env) {
+const RELEASE_CACHE_CONTROL = "public, max-age=0, s-maxage=300, must-revalidate";
+
+function cacheKeyFor(request, env, releaseRead) {
   const url = new URL(request.url);
   const origin = request.headers.get("Origin");
   const webOrigin = env.WEBSITE_ORIGIN && origin === env.WEBSITE_ORIGIN ? "1" : "0";
   url.searchParams.set("__cf_web_origin", webOrigin);
+  // [PACKAGE-HOSTED-EDGE] Rotate the release key while keeping digest-prefix purges usable.
+  if (releaseRead) url.searchParams.set("__cf_release_cache", "2");
   return new Request(url.toString(), { method: "GET" });
 }
 
-function isCacheableResponse(response) {
-  if (response.status !== 200 || response.headers.has("Set-Cookie")) return false;
+function isPublicResponse(response) {
+  if (response.headers.has("Set-Cookie")) return false;
   const cc = (response.headers.get("Cache-Control") ?? "").toLowerCase();
   return cc.includes("public") && !cc.includes("no-store") && !cc.includes("private");
+}
+
+function revalidateRelease(response) {
+  if (![200, 304].includes(response.status) || !isPublicResponse(response)) return response;
+  const headers = new Headers(response.headers);
+  headers.set("Cache-Control", RELEASE_CACHE_CONTROL);
+  return new Response(response.body, {
+    status: response.status, statusText: response.statusText, headers,
+  });
 }
 
 // The website must read a 429 to show its retry message, so only its own Origin gets CORS and Retry-After.
@@ -79,18 +92,20 @@ export default {
     const foreignOrigin = request.headers.has("Origin") && request.headers.get("Origin") !== env.WEBSITE_ORIGIN;
     const cacheableReq = request.method === "GET" && !hasCreds && !foreignOrigin;
     const cache = typeof caches !== "undefined" ? caches.default : null;
-    const cacheKey = cacheableReq && cache ? cacheKeyFor(request, env) : null;
+    const releaseRead = request.method === "GET" && url.pathname.startsWith("/v1/releases/");
+    const cacheKey = cacheableReq && cache ? cacheKeyFor(request, env, releaseRead) : null;
     if (cacheKey) {
       const hit = await cache.match(cacheKey);
-      if (hit) return hit;
+      if (hit && (!releaseRead || hit.headers.get("Cache-Control") === RELEASE_CACHE_CONTROL)) return hit;
     }
     if (!(await allowed(request, env)).success) return rateLimited(request, env);
     const headers = new Headers(request.headers);
     headers.set("X-Edge-Secret", env.EDGE_SECRET);
     headers.set("X-Edge-Host", url.hostname);
     url.hostname = env.RUN_HOST;
-    const response = await fetch(url, { method: request.method, headers, body: request.body, redirect: "manual" });
-    if (cacheKey && isCacheableResponse(response)) {
+    const origin = await fetch(url, { method: request.method, headers, body: request.body, redirect: "manual" });
+    const response = releaseRead ? revalidateRelease(origin) : origin;
+    if (cacheKey && response.status === 200 && isPublicResponse(response)) {
       const put = cache.put(cacheKey, response.clone());
       if (ctx?.waitUntil) ctx.waitUntil(put); else await put;
     }

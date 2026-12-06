@@ -237,6 +237,9 @@ async function checkPackageDocsLink(page, website, api, current) {
     '- First item',
     '- Second item',
     '',
+    '1. Start',
+    '2. Stop',
+    '',
     '```osprey',
     'fn main() = 0',
     '```',
@@ -274,11 +277,12 @@ async function checkPackageDocsLink(page, website, api, current) {
   assert.equal((await readme.locator('strong').first().textContent()).trim(), 'fast');
   assert.equal((await readme.locator('em').first().textContent()).trim(), 'safe');
   assert.deepEqual(await readme.locator('ul li').allTextContents(), ['First item', 'Second item']);
+  assert.deepEqual(await readme.locator('ol li').allTextContents(), ['Start', 'Stop']);
   assert.equal((await readme.locator('blockquote').textContent()).trim(), 'Tab quote');
   assert.equal((await readme.locator('pre code').textContent()).trim(), 'fn main() = 0');
-  assert.deepEqual(await readme.locator('a').evaluateAll(nodes => nodes.map(n => [n.textContent, n.getAttribute('href')])), [
-    ['package guide', '/docs/packages/'],
-    ['Osprey', 'https://www.ospreylang.dev/'],
+  assert.deepEqual(await readme.locator('a').evaluateAll(nodes => nodes.map(n => [n.textContent, n.getAttribute('href'), n.rel])), [
+    ['package guide', new URL('/docs/packages/', website).href, ''],
+    ['Osprey', 'https://www.ospreylang.dev/', 'noopener noreferrer'],
   ]);
   assert.equal(await readme.locator('script, img').count(), 0, 'raw HTML and remote images are never rendered');
   assert.equal(await page.evaluate(() => window.__readmeXss), undefined, 'README never executes script');
