@@ -43,6 +43,7 @@ module ReleaseHttpTests {
     fn noSession(_method, _token) = unavailable()
     let unknownRelease = "catalog.unknown-release"
     let notReady = "registry.not-ready"
+    let editedMain = "fn main() = 2"
     let settingsLabel = "hosted settings"
     let other = "fixture.other"
 
@@ -142,7 +143,7 @@ module ReleaseHttpTests {
     fn tamperedObjects(policy, served) = {
         let catalog = fn() => Success { value: projection(served) }
         let objects = [
-            altered(served, "fn main() = 1", "fn main() = 2"), altered(served, "MIT License", "GPL License"),
+            altered(served, "fn main() = 1", editedMain), altered(served, "MIT License", "GPL License"),
             altered(served, "\"key\":\"@team/one\"", "\"key\":\"@team/two\""),
             altered(served, "\"epoch\":1,", "\"epoch\":2,"), altered(served, "\"ordinal\":1}", "\"ordinal\":9}"),
             altered(served, "{\"path\":\"LICENSE\",\"text\":\"MIT License\\n\"},", ""),
@@ -150,11 +151,15 @@ module ReleaseHttpTests {
         ]
         let read = fn(object, suffix) => line(request(policy, catalog, fn(_digest) => Success { value: object }, HostedLogin::noPasskeys(), noSession,
                 ReviewHttpTests::operations(), "GET", HostedSource::prefix + pin(served) + suffix, "", ""))
-        let served200 = filterList(objects, fn(object) => listContains(mapList(["", HostedSource::attachmentSuffix, HostedSource::licenseSuffix, HostedSource::readmeSuffix], fn(suffix) => read(object, suffix)),
-                problemLine(503, notReady)) == false)
-        checkAll("an altered bucket object is never served: metadata, download and license all refuse", [
-                length(objects) == 11, isEmpty(served200),
-                isEmpty(filterList(objects, fn(object) => contains(read(object, HostedSource::attachmentSuffix), "fn main() = 2"))),
+        let suffixes = ["", HostedSource::attachmentSuffix, HostedSource::licenseSuffix, HostedSource::readmeSuffix]
+        let notRefused = filterList(objects, fn(object) => !isEmpty(filterList(suffixes, fn(suffix) => !startsWith(read(object, suffix), "422|"))))
+        let edited = altered(served, "fn main() = 1", editedMain)
+        checkAll("an altered bucket object is never served: metadata, download and license all refuse with a permanent code", [
+                length(objects) == 11, isEmpty(notRefused),
+                isEmpty(filterList(suffixes, fn(suffix) => read(edited, suffix) != problemLine(422, "bundle.digest-mismatch"))),
+                read(altered(served, "\"ordinal\":1}", "\"ordinal\":9}"), "") == problemLine(422, "release.identity-mismatch"),
+                read("not json", "") != problemLine(503, notReady),
+                isEmpty(filterList(objects, fn(object) => contains(read(object, HostedSource::attachmentSuffix), editedMain))),
                 read(Bundle::encode(served) ?: "", HostedSource::attachmentSuffix) == "200|${json}|" + (Bundle::encode(served) ?: "")
         ])
     }
