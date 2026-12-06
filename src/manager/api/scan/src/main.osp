@@ -3,6 +3,7 @@ import registry_scan::ReleaseDocs
 import registry_scan::ScanJob
 import registry::Bundle
 import registry::Digests
+import registry::ManifestModel
 import registry_host::Database
 
 fn frozen(id, digest) = {
@@ -10,7 +11,13 @@ fn frozen(id, digest) = {
     andThen(fileSize(path), fn(size) => if Bundle::sizeCode(size) == "" { readFile(path) } else { Error { message: "bundle.too-large" } })
 }
 
-fn publishDocs(digest, bytes) = match ReleaseDocs::generate("/usr/local/bin/osprey", digest, bytes) {
+/// The latest eligible release one docs dependency edge resolves to, read from the published-source mount.
+fn dependency(req: ManifestModel::Requirement) = andThen(Database::scan(Database::scanScript(Database::routine("dependency_release", ["", "", "bigint", "bigint"]),
+            [req.package.scope, req.package.name, toString(req.epoch), toString(req.minimumOrdinal)])), fn(found) =>
+    andThen(Digests::parse(trim(found)), fn(pin) => andThen(readFile("/run/registry-source/" + Digests::hexOf(pin) + ".json"), fn(bytes) =>
+        Success { value: ReleaseDocs::Dependency { digest: pin, bytes: bytes } })))
+
+fn publishDocs(digest, bytes) = match ReleaseDocs::generate("/usr/local/bin/osprey", digest, bytes, dependency) {
     Success { value } => CloudObjects::mountedDocs("/run/registry-source", digest, value)
     Error { message } => {
         print("docs: skipped " + digest + " (" + message + ")")

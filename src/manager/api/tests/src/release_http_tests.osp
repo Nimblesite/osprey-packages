@@ -193,8 +193,11 @@ module ReleaseHttpTests {
         let unlistedDocs = fetch(contentHost, absent, docsIndex, "")
         let readmeOnContent = fetch(contentHost, digest, HostedSource::readmeSuffix, "")
         let readmeWithCookie = fetch(contentHost, digest, HostedSource::readmeSuffix, opaqueCookie)
+        let analyticsCookie = fetch(contentHost, digest, docsIndex, "\r\nCookie: _ga=GA1.1.1; cf_clearance=x")
+        let withBearer = fetch(contentHost, digest, docsIndex, "\r\nAuthorization: Bearer x")
+        let cssWithCookie = fetch(contentHost, digest, "/docs/assets/theme.css", opaqueCookie)
         let servedOk = fn(r, mime, body) => r.status == 200 && r.contentType == mime && r.partialBody == body
-        checkAll("per-digest API docs serve on cookieless content origin with strict CSP and never on API origin (#104)", [
+        checkAll("per-digest API docs serve on the content origin to any browser, cookies ignored, with strict CSP and never on API origin (#104) (#161)", [
                 extracted.script == inlineScript,
                 contains(extracted.html, "<script src=\"../assets/reference.js\"></script>"),
                 !contains(extracted.html, inlineScript),
@@ -203,9 +206,12 @@ module ReleaseHttpTests {
                 servedOk(css, "text/css; charset=utf-8", "body{margin:0}"),
                 servedOk(js, "application/javascript; charset=utf-8", inlineScript),
                 servedOk(readmeOnContent, "text/plain; charset=utf-8", "# One\n\nSafe docs.\n") && contains(readmeOnContent.headers, immutable),
-                readmeWithCookie.status == 421,
+                servedOk(readmeWithCookie, "text/plain; charset=utf-8", "# One\n\nSafe docs.\n") && !contains(readmeWithCookie.headers, "Set-Cookie"),
+                servedOk(analyticsCookie, "text/html; charset=utf-8", extracted.html) && !contains(analyticsCookie.headers, "Set-Cookie") && contains(analyticsCookie.headers, HostedDocs::csp),
+                servedOk(cssWithCookie, "text/css; charset=utf-8", "body{margin:0}"),
+                withBearer.status == 421,
                 line(onApi) == problemLine(404, unknownRelease),
-                withCookie.status == 421,
+                servedOk(withCookie, "text/html; charset=utf-8", extracted.html) && !contains(withCookie.headers, "Set-Cookie"),
                 (traversal.status == 400 || traversal.status == 404) && Fixture::code(HostedDocs::parsePath(HostedSource::prefix + digest + "/docs/../secret.json")) == unknownRelease,
                 line(missing) == problemLine(404, HostedDocs::unavailable),
                 line(unlistedDocs) == problemLine(404, unknownRelease)
