@@ -42,7 +42,7 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
         throw error;
       }
       const isReadme = new URL(route.request().url()).pathname.endsWith('/readme');
-      assert.ok(upstream.status() === 200 || (isReadme && (upstream.status() === 404 || upstream.status() === 503)));
+      assert.ok(upstream.status() === 200 || (isReadme && (upstream.status() === 404 || upstream.status() === 422)));
       assert.equal(upstream.headers()['access-control-allow-origin'], website);
       await route.fulfill({response:upstream});
     });
@@ -109,7 +109,7 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
     assert.equal((await atContent(href.pathname, {Cookie:'__Host-registry=opaque'})).status(), 421);
     assert.equal((await atContent('/v1/packages')).status(), 421);
     const corrupted = new URL(await page.getByRole('link', {name:'Download e1.r2', exact:true}).getAttribute('href'));
-    assert.equal((await atContent(corrupted.pathname)).status(), 503);
+    assert.equal((await atContent(corrupted.pathname)).status(), 422);
     await page.getByText('Network access', {exact:true}).waitFor();
     await page.getByRole('link', {name:'Atlas Labs'}).waitFor();
     assert.equal(await linkCount(page, 'networking'), 0);
