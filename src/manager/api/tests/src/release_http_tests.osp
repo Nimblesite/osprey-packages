@@ -24,6 +24,7 @@ module ReleaseHttpTests {
     fn signedHeaders() = origin + "\r\nCookie: __Host-registry=${token}\r\nX-Csrf-Token: ${HostedLogin::csrfToken(token)}"
     /// A well-formed token whose session the store cannot verify.
     let revoked = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+    let opaqueCookie = "\r\nCookie: __Host-registry=opaque"
     let publisher = "11111111-1111-4111-8111-111111111111"
     let immutable = "Cache-Control: public, max-age=31536000, immutable\r\n"
     let attachment = "Content-Disposition: attachment; filename=\"osprey-source.json\"\r\n"
@@ -45,11 +46,12 @@ module ReleaseHttpTests {
     let settingsLabel = "hosted settings"
     let other = "fixture.other"
 
-    /// The fixture release `@team/one` 1.1: a manifest, one program and a license document.
+    /// The fixture release `@team/one` 1.1: a manifest, one program, a license document and a README.
     fn fixture() = ReleaseFiles::assemble("@team/one/1.1", [
             Release::File { relPath: "osprey.toml", content: manifest },
             Release::File { relPath: "src/main.osp", content: "fn main() = 1\n" },
-            Release::File { relPath: "LICENSE", content: "MIT License\n" }])
+            Release::File { relPath: "LICENSE", content: "MIT License\n" },
+            Release::File { relPath: "README.md", content: "# One\n\nSafe docs.\n" }])
 
     fn pin(served) = Release::digestOf(served)
 
@@ -96,14 +98,24 @@ module ReleaseHttpTests {
         let metadata = get("", "")
         let download = get("", HostedSource::attachmentSuffix)
         let license = get("", HostedSource::licenseSuffix)
+        let readme = get("", HostedSource::readmeSuffix)
+        let noReadme = match ReleaseFiles::assemble("@team/one/1.1", [
+                Release::File { relPath: "osprey.toml", content: manifest },
+                Release::File { relPath: "src/main.osp", content: "fn main() = 1\n" }]) {
+            Success { value: bare } => line(request(policy, fn() => Success { value: projection(bare) }, mounted(bare), HostedLogin::noPasskeys(),
+                    noSession, ReviewHttpTests::operations(), "GET", HostedSource::prefix + pin(bare) + HostedSource::readmeSuffix, "", ""))
+            Error => ""
+        }
         let etag = etagOf(Catalog::releaseJson(served) ?: "")
-        let private = get("\r\nCookie: __Host-registry=opaque", "")
+        let private = get(opaqueCookie, "")
         let notModified = get("\r\nIf-None-Match: " + etag, "")
-        checkAll("a listed release serves its metadata, source download and license immutably, and nothing else", [
+        checkAll("a listed release serves its metadata, source download, license and README immutably, and nothing else", [
                 line(metadata) == "200|${json}|" + (Catalog::releaseJson(served) ?: ""),
                 contains(metadata.headers, immutable) && contains(metadata.headers, "ETag: ${etag}\r\n"),
                 line(download) == "200|${json}|" + (Bundle::encode(served) ?: ""), contains(download.headers, attachment) && contains(download.headers, immutable),
                 line(license) == "200|text/plain; charset=utf-8|LICENSE\n\nMIT License\n", contains(license.headers, immutable),
+                line(readme) == "200|text/plain; charset=utf-8|# One\n\nSafe docs.\n", contains(readme.headers, immutable),
+                noReadme == problemLine(404, "release.readme-unavailable"),
                 line(get("", "/other")) == problemLine(404, unknownRelease),
                 line(notModified) == "304|${json}|" && contains(notModified.headers, immutable),
                 line(private) == "200|${json}|" + (Catalog::releaseJson(served) ?: ""), !contains(private.headers, "ETag:")
@@ -117,8 +129,8 @@ module ReleaseHttpTests {
         let listed = HostedSource::prefix + unlisted
         let malformed = HostedSource::prefix + "sha256:zz"
         checkAll("a listed release the mount cannot read is an outage; a malformed digest is unknown", [
-                isEmpty(filterList(["", HostedSource::attachmentSuffix, HostedSource::licenseSuffix], fn(suffix) => line(read(listed + suffix)) != problemLine(503, notReady))),
-                isEmpty(filterList(["", HostedSource::attachmentSuffix], fn(suffix) => line(read(malformed + suffix)) != problemLine(404, unknownRelease)))
+                isEmpty(filterList(["", HostedSource::attachmentSuffix, HostedSource::licenseSuffix, HostedSource::readmeSuffix], fn(suffix) => line(read(listed + suffix)) != problemLine(503, notReady))),
+                isEmpty(filterList(["", HostedSource::attachmentSuffix, HostedSource::readmeSuffix], fn(suffix) => line(read(malformed + suffix)) != problemLine(404, unknownRelease)))
         ])
     }
 
@@ -138,7 +150,7 @@ module ReleaseHttpTests {
         ]
         let read = fn(object, suffix) => line(request(policy, catalog, fn(_digest) => Success { value: object }, HostedLogin::noPasskeys(), noSession,
                 ReviewHttpTests::operations(), "GET", HostedSource::prefix + pin(served) + suffix, "", ""))
-        let served200 = filterList(objects, fn(object) => listContains(mapList(["", HostedSource::attachmentSuffix, HostedSource::licenseSuffix], fn(suffix) => read(object, suffix)),
+        let served200 = filterList(objects, fn(object) => listContains(mapList(["", HostedSource::attachmentSuffix, HostedSource::licenseSuffix, HostedSource::readmeSuffix], fn(suffix) => read(object, suffix)),
                 problemLine(503, notReady)) == false)
         checkAll("an altered bucket object is never served: metadata, download and license all refuse", [
                 length(objects) == 11, isEmpty(served200),
@@ -169,11 +181,13 @@ module ReleaseHttpTests {
         let css = fetch(contentHost, digest, "/docs/assets/theme.css", "")
         let js = fetch(contentHost, digest, "/docs/assets/reference.js", "")
         let onApi = fetch("api.example.test", digest, docsIndex, "")
-        let withCookie = fetch(contentHost, digest, docsIndex, "\r\nCookie: __Host-registry=opaque")
+        let withCookie = fetch(contentHost, digest, docsIndex, opaqueCookie)
         let traversal = fetch(contentHost, digest, "/docs/../secret.json", "")
         let missing = fetch(contentHost, digest, "/docs/api/missing.html", "")
         let absent = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
         let unlistedDocs = fetch(contentHost, absent, docsIndex, "")
+        let readmeOnContent = fetch(contentHost, digest, HostedSource::readmeSuffix, "")
+        let readmeWithCookie = fetch(contentHost, digest, HostedSource::readmeSuffix, opaqueCookie)
         let servedOk = fn(r, mime, body) => r.status == 200 && r.contentType == mime && r.partialBody == body
         checkAll("per-digest API docs serve on cookieless content origin with strict CSP and never on API origin (#104)", [
                 extracted.script == inlineScript,
@@ -183,6 +197,8 @@ module ReleaseHttpTests {
                 contains(html.headers, HostedDocs::csp) && contains(html.headers, immutable) && !contains(html.headers, "Set-Cookie"),
                 servedOk(css, "text/css; charset=utf-8", "body{margin:0}"),
                 servedOk(js, "application/javascript; charset=utf-8", inlineScript),
+                servedOk(readmeOnContent, "text/plain; charset=utf-8", "# One\n\nSafe docs.\n") && contains(readmeOnContent.headers, immutable),
+                readmeWithCookie.status == 421,
                 line(onApi) == problemLine(404, unknownRelease),
                 withCookie.status == 421,
                 (traversal.status == 400 || traversal.status == 404) && Fixture::code(HostedDocs::parsePath(HostedSource::prefix + digest + "/docs/../secret.json")) == unknownRelease,

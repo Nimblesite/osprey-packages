@@ -30,7 +30,7 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
   }
   if (livePort) {
     assert.match(livePort, /^[0-9]{4,5}$/);
-    await page.route(url => url.origin === api && (url.pathname.startsWith('/v1/packages') || url.pathname.startsWith('/v1/publishers/')), async route => {
+    await page.route(url => url.origin === api && (url.pathname.startsWith('/v1/packages') || url.pathname.startsWith('/v1/publishers/') || url.pathname.endsWith('/readme')), async route => {
       let upstream;
       try {
         upstream = await page.request.get('http://127.0.0.1:' + livePort + new URL(route.request().url()).pathname, {
@@ -41,7 +41,8 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
         if (page.isClosed()) return;
         throw error;
       }
-      assert.equal(upstream.status(), 200);
+      const isReadme = new URL(route.request().url()).pathname.endsWith('/readme');
+      assert.ok(upstream.status() === 200 || (isReadme && upstream.status() === 404));
       assert.equal(upstream.headers()['access-control-allow-origin'], website);
       await route.fulfill({response:upstream});
     });
@@ -198,6 +199,7 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
   entry.releases[1].notices[0].path = 'NOTICES.md';
   let payload = {packages:[entry]};
   await page.route(api + '/v1/packages', route => route.fulfill({headers,json:payload}));
+  await page.route(api + '/v1/releases/*/readme', route => route.fulfill({status:404, headers, contentType:'application/problem+json', body:'{"code":"release.readme-unavailable","status":404}'}));
   await page.goto(website + '/?q=http');
   const homePanel = await page.locator('.prose-intro').boundingBox();
   assert.equal(await page.locator('#results .prose-license').textContent(), 'MIT');
