@@ -564,6 +564,7 @@ canonical JSON:
   project or source; `--run` with flags is `build.usage` (#84).
 - Every command's status is its process exit status and its last stdout line
   (`status: N`), in plain and `--json` mode: a refusal never exits 0 (#85).
+  Compiler failures include diagnostics from stderr in the command report.
 - Format `0` locks are integrity-only. A client that has the trust plane
   rejects them for `build --release`; [PLAN-REGISTRY] replaces them with the
   `ReleaseLockfile`.
