@@ -24,7 +24,7 @@ module BuildTests {
     /// commands, each "" when none.
     type Attempt = { report: Reports::Report, derived: Fixture::ReadRoute, ensures: string, commands: string }
 
-    fn runWith(entry, reads, walks, args) = {
+    fn runObserved(entry, reads, walks, args, result: Host::Run) = {
         mut derived = Fixture::readRoute("", "")
         mut ensures = ""
         mut commands = ""
@@ -50,12 +50,14 @@ module BuildTests {
         let process = handler Host::Process {
             run command => {
                 commands = "${commands}${command}|"
-                Host::Run { status: 0, stdout: "built\n", stderr: "" }
+                result
             }
         }
         let report = RegistryFixture::over(process, files, tree, web, entry, args)
         Attempt { report: report, derived: derived, ensures: ensures, commands: commands }
     }
+
+    fn runWith(entry, reads, walks, args) = runObserved(entry, reads, walks, args, Host::Run { status: 0, stdout: "built\n", stderr: "" })
 
     fn runBuild(reads, walks, args) = runWith(Build::run, reads, walks, args)
 
@@ -228,6 +230,21 @@ module BuildTests {
         ])
     }
 
+    fn compilerDiagnostics() = {
+        let packages = standardPackages()
+        let reads = readsOf(matchingLock(mapList(packages, pkgOf)), packages)
+        let walks = walksOf(packages)
+        let reportFor = fn(result) => runObserved(Build::run, reads, walks, ["--project", project], result).report
+        let failed = reportFor(Host::Run { status: 7, stdout: "checking\n", stderr: "src/main.osp: error\n\n  expected int\n" })
+        let stderrOnly = reportFor(Host::Run { status: 1, stdout: "", stderr: "compiler could not start\n" })
+        let passed = reportFor(Host::Run { status: 0, stdout: "built\n", stderr: "compiler progress\n" })
+        checkAll("failed compiler reports retain diagnostics and the compiler exit status", [
+                failed.status == 7, structuralEquals(failed.lines, ["checking", "src/main.osp: error", "  expected int"]),
+                stderrOnly.status == 1, structuralEquals(stderrOnly.lines, ["compiler could not start"]),
+                passed.status == 0, structuralEquals(passed.lines, ["built"])
+        ])
+    }
+
     /// Bare `run` and `test` invoke the compiler without network, selecting the
     /// release lock when no override is active and the development lock when an
     /// overlay is active ([PACKAGE-LOCAL-OVERRIDE]).
@@ -263,5 +280,6 @@ module BuildTests {
         test("build: Python sources remain manifest-relative", relativePythonSources)
         test("build: a verify failure compiles nothing", verifyFailure)
         test("build: a rejected package manifest is build.manifest", buildManifestRejected)
+        test("build: preserves compiler diagnostics on failure", compilerDiagnostics)
     }
 }
