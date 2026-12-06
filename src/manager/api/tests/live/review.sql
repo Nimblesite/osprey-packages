@@ -427,6 +427,29 @@ BEGIN
     OR queue->0->>'signedBy' NOT IN ('passkey','workflow','') OR queue->0->'run' IS NULL
     THEN RAISE EXCEPTION 'review queue lacks the digest, scan time or signing evidence: %',queue; END IF;
 END $$;
+-- A version superseded by a newer published one leaves the approval queue: approving it would only
+-- publish an older release than the one already live (#154).
+SAVEPOINT superseded;
+RESET SESSION AUTHORIZATION;
+-- Only the queue is under test: the newer submission and release stand in for a published one, foreign keys off
+-- for this rolled-back fixture alone.
+SET LOCAL session_replication_role = replica;
+CREATE TEMP TABLE newer_submission AS SELECT * FROM registry.review_submissions WHERE id = md5('1')::uuid;
+UPDATE newer_submission SET id = md5('newer')::uuid, ordinal = ordinal + 1, digest = 'sha256:'||repeat('e',64);
+INSERT INTO registry.review_submissions SELECT * FROM newer_submission;
+INSERT INTO registry.releases (id, organization_id, package_id, epoch, ordinal, digest, publisher_principal_id, publisher_name,
+  license_expression, summary, keywords, warnings, notices, state, published_at)
+SELECT j.id, p.organization_id, j.package_id, j.epoch, j.ordinal, j.digest, j.publisher_id,
+  'Alice', 'MIT', 'Newer', '[]', '[]', '[]', 'eligible', statement_timestamp()
+FROM newer_submission j JOIN registry.packages p ON p.id = j.package_id;
+SET LOCAL session_replication_role = origin;
+SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
+DO $$ BEGIN
+  IF registry.account_listing()::jsonb->'readyReviews' IS DISTINCT FROM '[]'::jsonb
+    THEN RAISE EXCEPTION 'superseded version still offered for approval: %', registry.account_listing()::jsonb->'readyReviews'; END IF;
+END $$;
+ROLLBACK TO superseded;
+RELEASE SAVEPOINT superseded;
 -- Permission and browser identity are rechecked at the table on every approval.
 CREATE FUNCTION pg_temp.expect_closed_review() RETURNS void LANGUAGE plpgsql AS $$
 BEGIN
