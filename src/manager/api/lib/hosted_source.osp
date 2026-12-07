@@ -1,7 +1,9 @@
 namespace registry_api;
 import registry::Bundle
 import registry::Bytes
+import registry::Catalog
 import registry::Digests
+import registry::Identity
 import registry::Json
 import registry::JsonRead
 import registry::Names
@@ -17,18 +19,26 @@ module HostedSource {
     export let licenseSuffix = "/license"
     export let readmeSuffix = "/readme"
 
-    export fn licenseText(release: Release::Served) = {
+    fn licenseText(release: Release::Served) = {
         let files = filterList(release.files, fn(file) => Paths::licenseDocument(file.relPath))
         if isEmpty(files) { "" } else { join(mapList(files, fn(file) => "${file.relPath}\n\n${file.content}"), "\n\n") }
     }
 
-    export fn readmeText(release: Release::Served) = match listGet(filterList(release.files, fn(file) => Paths::readmeDocument(file.relPath)), 0) {
+    fn readmeText(release: Release::Served) = match listGet(filterList(release.files, fn(file) => Paths::readmeDocument(file.relPath)), 0) {
         Success { value } => if byteLength(value.content) <= 65536 { value.content } else { "" }
         Error => ""
     }
 
-    export type Verified = { release: Release::Served, download: bool }
+    /// What one verified release answers, derived once per digest: its canonical download, license, README and metadata.
+    export type Prepared = { id: Identity::ReleaseId, body: string, license: string, readme: string, summary: string }
+    /// A listed release's prepared answers, and whether the request downloads it.
+    export type Verified = { prepared: Prepared, download: bool }
+    /// Digest-addressed object reads, and the memo that answers a digest's prepared release or calls `load` (#146).
+    export type Source = { read: fn(string) -> Result<string, string>, prepared: fn(string, fn() -> Result<Prepared, string>) -> Result<Prepared, string> }
     type Listed = { key: string, entry: Json::Value }
+
+    /// `read` with no memo: every request verifies the stored bundle again.
+    export fn direct(read) = Source { read: read, prepared: fn(_digest, load) => load() }
 
     fn field(value, label) = JsonRead::field(value, label)
     fn text(value, label) = JsonRead::text(field(value, label))
@@ -41,42 +51,47 @@ module HostedSource {
     /// Whether `digest` appears exactly once in the fresh public catalog projection.
     export fn isListed(doc, digest) = length(declared(doc, digest)) == 1
 
-    fn matches(value: Release::Served, key, entry) = Names::display(value.id.key) == key
-    && value.id.epoch == JsonRead::number(field(entry, "epoch"))
-    && value.id.ordinal == JsonRead::number(field(entry, "ordinal"))
+    fn matches(id: Identity::ReleaseId, listed: Listed) = Names::display(id.key) == listed.key
+    && id.epoch == JsonRead::numberOf(listed.entry, "epoch") && id.ordinal == JsonRead::numberOf(listed.entry, "ordinal")
 
     /// Prefix of a permanent refusal: the stored bundle fails verification the same way on every read.
     export let refused = "refused "
 
-    fn verified(bytes, digest, key, entry, download) = match Bundle::verify(bytes, digest) {
-        Success { value } => if matches(value, key, entry) { Success { value: Verified { release: value, download: download } } }
-        else { Error { message: refused + "release.identity-mismatch" } }
-        Error { message } => Error { message: refused + message }
-    }
+    /// The answers a verified `release` gives.
+    export fn prepare(release: Release::Served) = andThen(Bundle::encode(release), fn(body) => andThen(Catalog::releaseJson(release), fn(summary) =>
+        Success { value: Prepared { id: release.id, body: body, license: licenseText(release), readme: readmeText(release), summary: summary } }))
 
-    fn fetch(matches, digest, download, read) = match listGet(matches, 0) {
-        Error => Error { message: unknownRelease }
-        Success { value } => readListed(value, digest, download, read)
-    }
-
-    fn readListed(listed: Listed, digest, download, read) = match read(digest) {
-        Success { value } => verified(value, digest, listed.key, listed.entry, download)
+    fn loaded(read, digest) = match read(digest) {
         Error => Error { message: unavailableCode }
+        Success { value } => match Bundle::verify(value, digest) {
+            Success { value: release } => prepare(release)
+            Error { message } => Error { message: refused + message }
+        }
     }
 
-    fn resolve(doc, digest, download, read) = {
+    /// Every hit is checked against the listing again: the catalog, not the memo, names the release.
+    fn readListed(listed: Listed, digest, download, source: Source) = andThen(source.prepared(digest, fn() => loaded(source.read, digest)),
+        fn(prepared) => if matches(prepared.id, listed) { Success { value: Verified { prepared: prepared, download: download } } }
+            else { Error { message: refused + "release.identity-mismatch" } })
+
+    fn fetch(matches, digest, download, source) = match listGet(matches, 0) {
+        Error => Error { message: unknownRelease }
+        Success { value } => readListed(value, digest, download, source)
+    }
+
+    fn resolve(doc, digest, download, source) = {
         let matches = declared(doc, digest)
         if length(matches) > 1 { Error { message: unavailableCode } }
-        else { fetch(matches, digest, download, read) }
+        else { fetch(matches, digest, download, source) }
     }
 
-    export fn request(doc, path, read) = {
+    export fn request(doc, path, source) = {
         let suffix = drop(path, byteLength(prefix))
         let digest = Bytes::before(suffix, "/")
         let download = suffix == digest + attachmentSuffix
         match Digests::parse(digest) {
             Error => Error { message: unknownRelease }
-            Success => if suffix == digest || download || suffix == digest + licenseSuffix || suffix == digest + readmeSuffix { resolve(doc, digest, download, read) } else { Error { message: unknownRelease } }
+            Success => if suffix == digest || download || suffix == digest + licenseSuffix || suffix == digest + readmeSuffix { resolve(doc, digest, download, source) } else { Error { message: unknownRelease } }
         }
     }
 

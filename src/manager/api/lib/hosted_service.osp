@@ -2,8 +2,6 @@ namespace registry_api;
 import registry_host::Database
 import registry_host::Host
 import registry::Bytes
-import registry::Bundle
-import registry::Catalog
 import registry::Digests
 import registry::Json
 import registry::Canonical
@@ -352,7 +350,7 @@ module HostedService {
 
     fn docsReply(headers, doc, path, source, contentHost) = if contentHost != "" && (HostedRequest::publicHost(headers) ?: "") != contentHost {
         problem(404, HostedSource::unknownRelease)
-    } else { match HostedDocs::request(doc, path, source) {
+    } else { match HostedDocs::request(doc, path, source.read) {
             Error { message } => problem(404, if message == HostedSource::unknownRelease { message } else { HostedDocs::unavailable })
             Success { value } => cachedReply(headers, value.contentType, value.body, immutableCache, HostedDocs::csp)
         } }
@@ -379,14 +377,10 @@ module HostedService {
         Error { message } => if message == HostedSource::unknownRelease { problemWith(404, "catalog.unknown-release", cors) }
         else if startsWith(message, HostedSource::refused) { problemWith(422, drop(message, byteLength(HostedSource::refused)), cors) }
         else { unavailable(cors) }
-        Success { value } => if endsWith(path, HostedSource::licenseSuffix) { releaseText(headers, HostedSource::licenseText(value.release), "release.license-unavailable", cors) }
-        else if endsWith(path, HostedSource::readmeSuffix) { releaseText(headers, HostedSource::readmeText(value.release), "release.readme-unavailable", cors) }
-        else if value.download {
-            match Bundle::encode(value.release) {
-                Success { value } => cachedReply(headers, jsonType, value, immutableCache, cors + "Content-Disposition: attachment; filename=\"osprey-source.json\"\r\n")
-                Error => unavailable(cors)
-            }
-        } else { cachedSerialized(headers, Catalog::releaseJson(value.release), immutableCache, cors) }
+        Success { value } => if endsWith(path, HostedSource::licenseSuffix) { releaseText(headers, value.prepared.license, "release.license-unavailable", cors) }
+        else if endsWith(path, HostedSource::readmeSuffix) { releaseText(headers, value.prepared.readme, "release.readme-unavailable", cors) }
+        else if value.download { cachedReply(headers, jsonType, value.prepared.body, immutableCache, cors + "Content-Disposition: attachment; filename=\"osprey-source.json\"\r\n") }
+        else { cachedReply(headers, jsonType, value.prepared.summary, immutableCache, cors) }
     }
 
     fn credited(item, id) = filterList(JsonRead::items(JsonRead::field(item, "releases")), fn(release) => AuthText::field(release, "publisherId") == id)
@@ -489,11 +483,13 @@ module HostedService {
         })
     }
 
-    /// Production: catalog reads go through one in-process memo of the verified row [PLAN-ROLLOUT-EDGE].
+    /// Production: catalog reads go through one in-process memo of the verified row [PLAN-ROLLOUT-EDGE], and release
+    /// reads through one of verified releases (#146).
     export fn serve(policy, contentHost, login, callback, session, passkeys, reviews) = {
         warmed()
-        andThen(CatalogMemo::create(), fn(memo) => withListeners(policy, contentHost, "0.0.0.0", 8080, 8081,
+        andThen(CatalogMemo::create(), fn(memo) => andThen(SourceMemo::create(), fn(releases) => withListeners(policy, contentHost, "0.0.0.0", 8080, 8081,
                 fn() => CatalogMemo::read(memo, Database::timedPublicCatalog, Database::refreshPublicCatalog, Host::utcSeconds),
-                fn(digest) => HostedSource::mounted("/run/registry-source", digest), login, callback, session, passkeys, reviews, waitForRequests))
+                SourceMemo::source(releases, SourceMemo::budgetBytes, fn(digest) => HostedSource::mounted("/run/registry-source", digest)),
+                login, callback, session, passkeys, reviews, waitForRequests)))
     }
 }
