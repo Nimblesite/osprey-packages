@@ -114,8 +114,11 @@ async function checkSpinners({ page, website, api, failures }) {
     const nav = page.goto(website + path, { waitUntil: 'domcontentloaded' });
     await assertVisibleSpinner(page.locator('#catalog-status'), `catalog ${path} ${reply.status}`);
     assert.equal(await page.locator('#catalog-status').getAttribute('aria-busy'), 'true');
-    // #70: an index page's hero is in the static HTML, so it shows before the catalog answers.
-    if (hero) assert.equal(await page.getByRole('heading', { level: 1, name: hero, exact: true }).isVisible(), true, `${path}: hero on first paint`);
+    // #70: an index page's hero is in the static HTML, so it shows before the catalog answers without a duplicate cover.
+    if (hero) {
+      assert.equal(await page.getByRole('heading', { level: 1, name: hero, exact: true }).isVisible(), true, `${path}: hero on first paint`);
+      assert.equal(await page.locator('.prose-cover').count(), 1, `${path}: single hero cover while loading (#70)`);
+    }
     await steadyFrame(page, `catalog ${path} while loading`);
     catalogGate.release();
     await nav;
@@ -174,6 +177,7 @@ async function checkSpinners({ page, website, api, failures }) {
   const logoutGate = await routeGated(api + '/v1/auth/logout', () => ({ status: 503, json: { code: 'registry.not-ready', status: 503 } }));
   const packagesNav = page.goto(website + '/packages/mine/', { waitUntil: 'domcontentloaded' });
   await assertVisibleSpinner(page.locator('#console-root'), '/packages/mine/ account load (#42)');
+  assert.equal(await page.getByRole('heading', { level: 1, name: 'Your packages', exact: true }).isVisible(), true, '/packages/mine/: hero visible while account loads (#70)');
   await page.locator('#console-root [role="status"]').waitFor({ state: 'visible' });
   await steadyFrame(page, '/packages/mine/ while the account loads');
   const loadingBox = await page.locator('#console-root').boundingBox();
@@ -188,6 +192,7 @@ async function checkSpinners({ page, website, api, failures }) {
   accountGate = gate();
   await page.goto(website + '/publishers/mine/');
   await assertVisibleSpinner(page.locator('#console-root'), 'account load');
+  assert.equal(await page.getByRole('heading', { level: 1, name: 'Your publishers', exact: true }).isVisible(), true, '/publishers/mine/: hero visible while account loads (#70)');
   await steadyFrame(page, '/publishers/mine/ while the account loads');
   accountGate.release();
   await assertVisibleSpinner(page.locator('#invitation-list'), 'invitations load');

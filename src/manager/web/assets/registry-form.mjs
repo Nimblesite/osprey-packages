@@ -224,7 +224,9 @@ function bindConsole(parts) {
     note.setAttribute('role', 'status');
     note.append(spinner(), document.createTextNode(label));
     target.setAttribute('aria-busy', 'true');
-    target.replaceChildren(note);
+    // Keep the static console heading on screen while the account request loads (#70).
+    const hero = action === 'account' ? target.querySelector(':scope > .console-cover') : null;
+    target.replaceChildren(...(hero ? [hero, note] : [note]));
     return () => { target.removeAttribute('aria-busy'); };
   }
   function showError(element, message) {
