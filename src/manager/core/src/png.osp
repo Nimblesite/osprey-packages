@@ -15,43 +15,51 @@ module Png {
     let chunkOverhead = 12
     let firstChunk = 8
 
-    fn byteAt(bytes, i) = listGet(bytes, i) ?: 0
+    /// The chunk walk so far: the next chunk's offset, whether an IDAT went
+    /// by, and the verdict once IEND, a refusal or the end of the file stops it.
+    type Walk = { at: int, idat: bool, code: string, done: bool }
 
-    fn u32(bytes, i) = ((byteAt(bytes, i) * 256 + byteAt(bytes, i + 1)) * 256 + byteAt(bytes, i + 2)) * 256 + byteAt(bytes, i + 3)
+    fn tag(name) = Bytes::tagOf(name)
 
-    fn hexAt(bytes, from, to) = Bytes::hex(range(from, to) |> map(fn(i) => byteAt(bytes, i)) |> toList)
+    fn allowed(kind) = Order::anyString(["IHDR", "PLTE", "tRNS", "IDAT", "IEND"], fn(name) => kind == tag(name))
 
-    fn kindAt(bytes, at) = hexAt(bytes, at + 4, at + 8)
-
-    fn kindHex(name) = Bytes::hex(Bytes::ofString(name))
-
-    fn allowed(kind) = Order::anyString(["IHDR", "PLTE", "tRNS", "IDAT", "IEND"], fn(name) => kind == kindHex(name))
-
-    fn dimensionCode(width, height) = if width == 0 || height == 0 || width > maxSide || height > maxSide { "asset.png-dimensions" }
-    else if width * height > maxPixels { "asset.png-pixels" }
+    /// The dimension verdict of a `kind` raster: each side 1 to `side`, and
+    /// at most 16 million pixels; read from its header before any decoding.
+    export fn rasterCode(kind, width, height, side) = if width <= 0 || height <= 0 || width > side || height > side { "asset.${kind}-dimensions" }
+    else if width * height > maxPixels { "asset.${kind}-pixels" }
     else { "" }
 
     fn endCode(bytes, next, idat) = if next != length(bytes) { "asset.png-trailing" }
     else if !idat { "asset.png-idat" }
     else { "" }
 
-    /// One chunk at `at`: its length field must fit the file before it is used.
-    fn walk(bytes, at, idat) = {
-        let next = at + chunkOverhead + u32(bytes, at)
-        let kind = kindAt(bytes, at)
-        if at + chunkOverhead > length(bytes) || next > length(bytes) { "asset.png-truncated" }
-        else if !allowed(kind) { "asset.png-chunk" }
-        else if kind == kindHex("IEND") { endCode(bytes, next, idat) }
-        else { walk(bytes, next, idat || kind == kindHex("IDAT")) }
+    fn stopped(w: Walk, code) = w { code: code, done: true }
+
+    /// One chunk at `w.at`: its length field must fit the file before it is used.
+    fn chunk(bytes, w: Walk) = {
+        let next = w.at + chunkOverhead + Bytes::u32At(bytes, w.at)
+        let kind = Bytes::tagAt(bytes, w.at + 4)
+        if w.at + chunkOverhead > length(bytes) || next > length(bytes) { stopped(w, "asset.png-truncated") }
+        else if !allowed(kind) { stopped(w, "asset.png-chunk") }
+        else if kind == tag("IEND") { stopped(w, endCode(bytes, next, w.idat)) }
+        else { w { at: next, idat: w.idat || kind == tag("IDAT") } }
     }
 
-    fn headerCode(bytes) = if hexAt(bytes, 0, firstChunk) != "89504e470d0a1a0a" { "asset.png-signature" }
-    else if u32(bytes, firstChunk) != ihdrLength || kindAt(bytes, firstChunk) != kindHex("IHDR") { "asset.png-ihdr" }
-    else { dimensionCode(u32(bytes, 16), u32(bytes, 20)) }
+    /// Every chunk is at least 12 bytes, so the walk has a step for each
+    /// chunk the file can hold and never recurses ([PACKAGE-HARDENING]).
+    fn walk(bytes) = {
+        let start = Walk { at: firstChunk, idat: false, code: "", done: false }
+        let last = Checked::walk(intDiv(length(bytes), chunkOverhead) + 1, start, fn(w: Walk) => w.done, fn(w, _i) => chunk(bytes, w))
+        if last.done { last.code } else { "asset.png-truncated" }
+    }
+
+    fn headerCode(bytes) = if Bytes::hex(Bytes::slice(bytes, 0, firstChunk)) != "89504e470d0a1a0a" { "asset.png-signature" }
+    else if Bytes::u32At(bytes, firstChunk) != ihdrLength || Bytes::tagAt(bytes, firstChunk + 4) != tag("IHDR") { "asset.png-ihdr" }
+    else { rasterCode("png", Bytes::u32At(bytes, 16), Bytes::u32At(bytes, 20), maxSide) }
 
     /// "" for a structurally valid PNG, else the first refusal code.
     export fn structureCode(bytes) = {
         let header = if length(bytes) > maxBytes { "asset.png-too-large" } else { headerCode(bytes) }
-        if header != "" { header } else { walk(bytes, firstChunk, false) }
+        if header != "" { header } else { walk(bytes) }
     }
 }

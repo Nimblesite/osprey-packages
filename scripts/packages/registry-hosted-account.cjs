@@ -19,9 +19,9 @@ const checkHostedAccount = async (browser, livePort) => {
 async function checkPackagedAccount({page, website, api, failures}, livePort) {
   await page.route('https://www.ospreylang.dev/**', route => route.abort('blockedbyclient'));
   const headers = {'access-control-allow-origin':website,'access-control-allow-credentials':'true'};
-  async function waitForFirstRelease() {
-    await page.getByRole('heading', {name:'e1.r1'}).waitFor();
-    await page.locator('[id="e1.r1"] .prose-license').first().waitFor();
+  // A release's card (package page) or row (/versions/) with its license rendered.
+  async function waitForRelease(label) {
+    await page.locator(`[id="${label}"] .prose-license`).first().waitFor();
   }
   async function assertPublicCatalogUnavailable() {
     await page.goto(website);
@@ -64,10 +64,15 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
     assert.equal(await linkCount(page, 'Atlas Engineering'), 1);
     await page.goto(website + '/?q=http');
     await page.getByRole('link', {name:'@atlas/net'}).click();
-    await waitForFirstRelease();
-    await page.getByText("NOTICE.md", {exact:true}).first().click();
-    await page.getByText("Adapted from Atlas upstream.", {exact:false}).waitFor();
+    await page.getByRole('heading', {name:'e1.r2'}).waitFor();
+    await waitForRelease('e1.r2');
+    assert.equal(await page.getByRole('heading', {name:'e1.r1'}).count(), 0);
+    // #160: package page shows only the latest release card (e1.r2); earlier releases live on /versions/.
+    assert.equal(await page.locator('.prose-release').count(), 1);
     assert.equal(await page.locator('[id="e1.r2"] .prose-license').textContent(), "Apache-2.0");
+    await page.getByText('Network access', {exact:true}).waitFor();
+    await page.getByRole('link', {name:'Atlas Labs'}).waitFor();
+    assert.equal(await linkCount(page, 'networking'), 0);
     const content = 'https://content.example.test';
     async function atContent(path, credential) {
       return page.request.get('http://127.0.0.1:' + livePort + path, {
@@ -78,6 +83,13 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
     await page.route(content + '/**', async route => {
       await route.fulfill({response:await atContent(new URL(route.request().url()).pathname)});
     });
+    const corrupted = new URL(await page.getByRole('link', {name:'Download e1.r2', exact:true}).getAttribute('href'));
+    assert.equal((await atContent(corrupted.pathname)).status(), 422);
+    await page.getByRole('link', {name:'All 2 versions', exact:true}).click();
+    await page.locator('.prose-version-list').waitFor();
+    assert.equal(new URL(page.url()).pathname, '/packages/@atlas/net/versions/');
+    await page.getByText("NOTICE.md", {exact:true}).first().click();
+    await page.getByText("Adapted from Atlas upstream.", {exact:false}).waitFor();
     const licenseBadge = page.locator('[id="e1.r1"] a.prose-license');
     assert.equal(await licenseBadge.count(), 1);
     const licenseUrl = new URL(await licenseBadge.getAttribute('href'));
@@ -118,19 +130,15 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
     assert.equal(JSON.parse(await sourceWithCookie.text()).key, '@atlas/net');
     assert.equal((await atContent(href.pathname, {Authorization:'Bearer opaque'})).status(), 421);
     assert.equal((await atContent('/v1/packages')).status(), 421);
-    const corrupted = new URL(await page.getByRole('link', {name:'Download e1.r2', exact:true}).getAttribute('href'));
-    assert.equal((await atContent(corrupted.pathname)).status(), 422);
-    await page.getByText('Network access', {exact:true}).waitFor();
-    await page.getByRole('link', {name:'Atlas Labs'}).waitFor();
-    assert.equal(await linkCount(page, 'networking'), 0);
 
     await page.getByRole('link', {name:'Atlas Engineering'}).click();
     await page.getByRole('heading', {name:'Atlas Engineering'}).waitFor();
     assert.equal(await page.getByRole('link', {name:'@atlas/net e1.r2'}).count(), 0);
     await page.getByText('Network access', {exact:true}).waitFor();
     await page.getByRole('link', {name:'@atlas/net e1.r1'}).click();
+    assert.equal(new URL(page.url()).pathname, '/packages/@atlas/net/versions/');
     assert.equal(new URL(page.url()).hash, '#e1.r1');
-    await waitForFirstRelease();
+    await waitForRelease('e1.r1');
     await page.getByText("NOTICE.md", {exact:true}).first().waitFor();
     assert.deepEqual(failures.filter(failure => !(failure.url === href.href && failure.error === "net::ERR_ABORTED")), []);
     await page.close();

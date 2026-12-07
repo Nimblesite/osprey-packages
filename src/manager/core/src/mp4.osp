@@ -1,0 +1,68 @@
+namespace registry;
+
+/// The structural gate of the `Mp4` asset kind: an ISO base media file whose
+/// top-level boxes exactly tile the file, starting with `ftyp`, holding one
+/// `moov` and at least one `mdat`, and otherwise only `free` or `skip`
+/// padding; at most 64 top-level boxes and 16 MiB. A box size, including a
+/// 64-bit `largesize`, must fit the file before it is used; a box that runs to
+/// the end of the file is size 0. Track and sample tables belong to the
+/// decoder. Implements the `Mp4` limits of [PACKAGE-PUBLISH].
+module Mp4 {
+    let maxBytes = 16777216
+    let maxBoxes = 64
+    let header = 8
+    let largeHeader = 16
+
+    /// The walk so far: the next box's offset, the `moov` and `mdat` counts,
+    /// and the verdict once the boxes reach the end or one is refused.
+    type Walk = { at: int, moov: int, mdat: int, code: string, done: bool }
+
+    fn tag(name) = Bytes::tagOf(name)
+
+    fn padding(kind) = kind == tag("free") || kind == tag("skip")
+
+    /// A `largesize` above 32 bits cannot fit a 16 MiB file, so it is refused
+    /// before any arithmetic could overflow.
+    fn sizeAt(bytes, at) = {
+        let size = Bytes::u32At(bytes, at)
+        if size == 0 { length(bytes) - at }
+        else if size != 1 { size }
+        else if Bytes::u32At(bytes, at + 8) != 0 { -1 }
+        else { Bytes::u32At(bytes, at + 12) }
+    }
+
+    fn headerAt(bytes, at) = if Bytes::u32At(bytes, at) == 1 { largeHeader } else { header }
+
+    fn kindCode(kind, size, index) = if index == 0 { if kind == tag("ftyp") && size >= largeHeader { "" } else { "asset.mp4-ftyp" } }
+    else if kind == tag("moov") || kind == tag("mdat") || padding(kind) { "" }
+    else { "asset.mp4-box" }
+
+    fn counted(w: Walk, kind, next) = w {
+        at: next,
+        moov: w.moov + (if kind == tag("moov") { 1 } else { 0 }),
+        mdat: w.mdat + (if kind == tag("mdat") { 1 } else { 0 })
+    }
+
+    fn endCode(w: Walk) = if w.moov != 1 { "asset.mp4-moov" } else if w.mdat == 0 { "asset.mp4-mdat" } else { "" }
+
+    fn box(bytes, w: Walk, index) = {
+        let size = sizeAt(bytes, w.at)
+        let kind = Bytes::tagAt(bytes, w.at + 4)
+        let code = if w.at + header > length(bytes) || size < headerAt(bytes, w.at) || w.at + size > length(bytes) { "asset.mp4-truncated" } else { kindCode(kind, size, index) }
+        if code != "" { w { code: code, done: true } } else { counted(w, kind, w.at + size) }
+    }
+
+    fn step(bytes, w: Walk, index) = if w.at == length(bytes) { w { code: endCode(w), done: true } }
+    else { box(bytes, w, index) }
+
+    fn walk(bytes) = {
+        let start = Walk { at: 0, moov: 0, mdat: 0, code: "", done: false }
+        let last = Checked::walk(maxBoxes + 1, start, fn(w: Walk) => w.done, fn(w, index) => step(bytes, w, index))
+        if last.done { last.code } else { "asset.mp4-boxes" }
+    }
+
+    /// "" for a structurally valid MP4, else the first refusal code.
+    export fn structureCode(bytes) = if length(bytes) > maxBytes { "asset.mp4-too-large" }
+    else if length(bytes) < largeHeader { "asset.mp4-truncated" }
+    else { walk(bytes) }
+}

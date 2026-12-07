@@ -41,6 +41,7 @@ const env = {
   WEBSITE_ALIAS: 'package.ospreylang.dev',
   RUN_HOST: 'api.run.app',
   WEBSITE_ORIGIN: 'https://packages.ospreylang.dev',
+  CONTENT_HOST: 'packages-content.ospreylang.dev',
   EDGE_SECRET: 's'.repeat(64),
   LIMITER: { async limit() { return { success: allowLimit }; } },
 };
@@ -102,9 +103,11 @@ allowLimit = true;
 const corsHit = await websiteRead('/v1/packages');
 assert.equal(originHits, 2);
 
-// 4. Requests with Cookie or Authorization never read from or write to cache
+// 4. Requests with Cookie or Authorization on the API host never read from or write to cache, and forward Cookie to origin
 await worker.fetch(req('https://packages-api.ospreylang.dev/v1/packages', { Cookie: '__Host-registry=abc' }), env, ctx);
+assert.equal(lastOriginHeaders.get('Cookie'), '__Host-registry=abc', 'API host must keep forwarding Cookie');
 await worker.fetch(req('https://packages-api.ospreylang.dev/v1/packages', { Authorization: 'Bearer tok' }), env, ctx);
+assert.equal(lastOriginHeaders.get('Authorization'), 'Bearer tok');
 assert.equal(originHits, 4);
 
 // 5. Responses with Set-Cookie or no-store are never stored in cache
@@ -132,23 +135,40 @@ assert.deepEqual(await probe.json(), { authenticated: false });
 assert.equal(originHits, before + 1);
 assert.equal(store.size, 2, 'a signed-out session probe must never enter cache');
 
-// 7. Content-origin per-digest API documentation is cached when anonymous and never shares with Cookie (#104).
+// 7. Content-origin reads strip Cookie before the origin and serve cookied GETs from the edge cache (#104, #162);
+// Authorization still bypasses cache and reaches the origin so it can be refused.
 const docsUrl = `https://packages-content.ospreylang.dev/v1/releases/sha256:${'a'.repeat(64)}/docs/api/index.html`;
 const docsCsp = "default-src 'none'; style-src 'self'; script-src 'self'";
 nextOriginResponse = () => new Response('<html><body>docs</body></html>', {
   status: 200,
   headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'public, max-age=31536000, immutable', 'Content-Security-Policy': docsCsp },
 });
-const docsMiss = await worker.fetch(req(docsUrl, { 'X-Edge-Host': 'evil.example' }), env, ctx);
+const docsMiss = await worker.fetch(req(docsUrl, { 'X-Edge-Host': 'evil.example', Cookie: '__Host-registry=abc; theme=dark' }), env, ctx);
 assert.equal(docsMiss.status, 200);
 assert.equal(lastOriginHeaders.get('X-Edge-Host'), 'packages-content.ospreylang.dev');
+assert.equal(lastOriginHeaders.get('Cookie'), null, 'edge must strip Cookie before content origin (#162)');
 assert.equal(docsMiss.headers.get('content-security-policy'), docsCsp);
 const docsHitsBeforeCache = originHits;
+allowLimit = false;
 const docsHit = await worker.fetch(req(docsUrl), env, ctx);
 assert.equal(docsHit.status, 200);
 assert.equal(originHits, docsHitsBeforeCache, 'cached content-origin docs must not hit origin');
-await worker.fetch(req(docsUrl, { Cookie: '__Host-registry=abc' }), env, ctx);
-assert.equal(originHits, docsHitsBeforeCache + 1, 'credentialed request to content-origin docs must bypass cache');
+const docsCookieHit = await worker.fetch(req(docsUrl, { Cookie: '__Host-registry=other' }), env, ctx);
+assert.equal(docsCookieHit.status, 200);
+assert.equal(originHits, docsHitsBeforeCache, 'cookied GET on content host must hit edge cache (#162)');
+allowLimit = true;
+await worker.fetch(req(docsUrl, { Authorization: 'Bearer tok', Cookie: '__Host-registry=abc' }), env, ctx);
+assert.equal(originHits, docsHitsBeforeCache + 1, 'Authorization on content host must bypass cache');
+assert.equal(lastOriginHeaders.get('Authorization'), 'Bearer tok');
+assert.equal(lastOriginHeaders.get('Cookie'), null, 'edge must strip Cookie even when Authorization is present (#162)');
+for (const [suffix, method] of [['/source', 'GET'], ['/license', 'GET'], ['/readme', 'GET'], ['/docs/api/index.html', 'HEAD']]) {
+  const contentUrl = `https://packages-content.ospreylang.dev/v1/releases/sha256:${'c'.repeat(64)}${suffix}`;
+  const contentReq = Object.assign(new Request(contentUrl, { method, headers: { Cookie: 'cf_clearance=xyz; __Host-registry=abc' } }), {
+    cf: { tlsVersion: 'TLSv1.3' },
+  });
+  await worker.fetch(contentReq, env, ctx);
+  assert.equal(lastOriginHeaders.get('Cookie'), null, `edge must strip Cookie on content ${method} ${suffix}`);
+}
 
 // [PACKAGE-HOSTED-EDGE] #141: old cache entries are isolated and new release hits expire before origin refusal.
 const releaseUrl = `https://packages-api.ospreylang.dev/v1/releases/sha256:${'b'.repeat(64)}/source`;
@@ -199,9 +219,15 @@ globalThis.fetch = async (input, init) => {
   return pagesReply();
 };
 env.API_HOST = 'packages-api.ospreylang.dev';
-for (const [path, method, expected] of [
-  ['/packages/@demo/one/', 'GET', 200], ['/packages/@demo/one/', 'HEAD', 200],
-  ['/packages/@demo/absent/', 'GET', 404], ['/packages/@demo/busy/', 'GET', 503],
+for (const [path, method, expected, lookupPath] of [
+  ['/packages/@demo/one/', 'GET', 200, '/v1/packages/@demo/one'],
+  ['/packages/@demo/one/', 'HEAD', 200, '/v1/packages/@demo/one'],
+  ['/packages/@demo/one/versions/', 'GET', 200, '/v1/packages/@demo/one'],
+  ['/packages/@demo/one/versions/', 'HEAD', 200, '/v1/packages/@demo/one'],
+  ['/packages/@demo/absent/', 'GET', 404, '/v1/packages/@demo/absent'],
+  ['/packages/@demo/absent/versions/', 'GET', 404, '/v1/packages/@demo/absent'],
+  ['/packages/@demo/busy/', 'GET', 503, '/v1/packages/@demo/busy'],
+  ['/packages/@demo/busy/versions/', 'GET', 503, '/v1/packages/@demo/busy'],
 ]) {
   const request = Object.assign(new Request(env.WEBSITE_ORIGIN + path, { method, headers: { Cookie: 'website-only' } }), {
     cf: { tlsVersion: 'TLSv1.3' },
@@ -209,7 +235,7 @@ for (const [path, method, expected] of [
   const response = await worker.fetch(request, env, ctx);
   assert.equal(response.status, expected);
   const [lookup, shell] = websiteRequests.splice(0);
-  assert.equal(lookup.url.pathname, '/v1' + path.slice(0, -1));
+  assert.equal(lookup.url.pathname, lookupPath);
   assert.equal(lookup.headers.get('X-Edge-Host'), env.API_HOST);
   assert.equal(lookup.headers.get('Cookie'), null);
   assert.equal(shell.url.pathname, '/404.html');

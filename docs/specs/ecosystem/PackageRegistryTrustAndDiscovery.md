@@ -126,16 +126,37 @@ assembly. Accepted roles are Osprey source (`.osp`, `.ospml`, and `.py` files
 whose first line is the Python-flavor marker `# osprey: flavor=python`; any
 other `.py` file refuses the release with `source.python-flavor-header`),
 `osprey.toml`, UTF-8 Markdown/plain documentation, SPDX license text,
-typeDiagram source, and manifest-declared data. Format v1 has three closed asset kinds: `Utf8Text` (`.txt`, `.md`, `.csv`,
-or `.tsv`, valid UTF-8 without NUL, at most 1 MiB); `Json` (`.json`, strict RFC
-8259 without duplicate keys, depth at most 64, at most 1 MiB); and `Png` (`.png`,
-valid CRCs, only IHDR/PLTE/tRNS/IDAT/IEND chunks, at most 4,096 by 4,096 and 16
-million decoded pixels, at most 8 MiB). Each declaration fixes path, use, kind,
-byte length, digest, and any `asset.read` capability.
+typeDiagram source, and manifest-declared data. Asset kinds form a closed set,
+each with its `osprey.toml` `kind`, extensions, gate and bound; every gate reads
+headers and lengths before trusting them and never inflates or decodes content
+(widened so the Osprey proof workbench ships as a registry package):
+
+| `kind` | Extensions | Gate | Bound |
+|---|---|---|---|
+| `text` (`Utf8Text`) | `.txt`, `.md`, `.csv`, `.tsv` | UTF-8 without NUL | 1 MiB |
+| `json` (`Json`) | `.json` | strict RFC 8259, no duplicate keys, depth at most 64 | 1 MiB |
+| `ndjson` (`Ndjson`) | `.ndjson` | every line one strict JSON value as `json`, optional final newline | 8 MiB |
+| `svg` (`Svg`) | `.svg` | one `<svg>` document; no script, event handler, `foreignObject`, DOCTYPE or ENTITY, `iframe`/`embed`/`object`/`image`, `animate`/`set`, `style` element, stylesheet instruction or `javascript:`; every `href` and `url()` a `#` fragment | 1 MiB |
+| `css` (`Css`) | `.css` | no escapes, `<`, `expression(`, `javascript:`, `-moz-binding`, `behavior` or `image-set(`; `@import` only of a `url()`; every `url()` a relative path of `[a-z0-9._/-]` without `..` | 1 MiB |
+| `vtt` (`Vtt`) | `.vtt` | starts with `WEBVTT` then a blank or the end | 1 MiB |
+| `png` (`Png`) | `.png` | signature, 13-byte IHDR first, only IHDR/PLTE/tRNS/IDAT/IEND, an IDAT, nothing after IEND, at most 4,096 by 4,096 and 16 million pixels | 8 MiB |
+| `jpeg` (`Jpeg`) | `.jpg`, `.jpeg` | SOI; only APPn, COM, DQT, DHT, DRI, one SOF0/1/2 frame and its scans; EOI ends the file; at most 8,192 by 8,192 and 16 million pixels | 8 MiB |
+| `woff2` (`Woff2`) | `.woff2` | `wOF2` with a TrueType or CFF flavor, length equal to the file, 1 to 64 tables, zero reserved field, compressed data inside the file, no metadata or private block, decoded size at most 16 MiB | 4 MiB |
+| `ttf` (`Ttf`) | `.ttf` | TrueType sfnt version, 1 to 64 tables in strictly ascending printable tags, each 4-byte aligned after the directory and inside the file, `head`, `maxp` and `cmap` present | 4 MiB |
+| `mp4` (`Mp4`) | `.mp4` | top-level boxes tile the file: `ftyp` first, one `moov`, at least one `mdat`, otherwise `free`/`skip`; at most 64 boxes; a 64-bit size above 32 bits refused | 16 MiB |
+
+Binary kinds (`png`, `jpeg`, `woff2`, `ttf`, `mp4`) travel as the standard
+RFC 4648 base64 of their bytes wherever a release file is text (the source
+bundle's `base64` member, `Host::Files`) and are hashed, gated and installed
+as those bytes. Declared assets total at most 25 MiB. Each declaration fixes
+path, use, kind, byte length, digest, and any `asset.read` capability. A refused
+asset names its code and path (`asset.<kind>-<reason> <path>`).
 Media type is derived, never publisher text: `.txt` is `text/plain;charset=utf-8`,
 `.md` `text/markdown;charset=utf-8`, `.csv` `text/csv;charset=utf-8`, `.tsv`
-`text/tab-separated-values;charset=utf-8`, `.json` `application/json`, and `.png`
-`image/png`.
+`text/tab-separated-values;charset=utf-8`, `.json` `application/json`, `.ndjson`
+`application/x-ndjson`, `.svg` `image/svg+xml`, `.css` `text/css;charset=utf-8`,
+`.vtt` `text/vtt;charset=utf-8`, `.png` `image/png`, `.jpg`/`.jpeg` `image/jpeg`,
+`.woff2` `font/woff2`, `.ttf` `font/ttf`, and `.mp4` `video/mp4`.
 
 Role mapping is closed: `.osp`/`.ospml` must parse beneath a manifest source or
 test root; exactly one root `osprey.toml` must parse; root `README`, `CHANGELOG`,
@@ -144,7 +165,7 @@ test root; exactly one root `osprey.toml` must parse; root `README`, `CHANGELOG`
 or `COPYING` is license text; and `.td` below `types/` must parse as typeDiagram.
 Every other file needs a valid asset declaration or rejects the submission.
 
-HTML, CSS, SVG, XML, PDF, JPEG, WebP, fonts, audio, video, archives, databases,
+HTML, other XML, PDF, GIF, WebP, OTF and WOFF 1.0 fonts, audio, other video, archives, databases,
 generic octet streams, native/WebAssembly source or binaries, objects,
 libraries, package-manager files, and build/generator scripts are rejected.
 Assets remain hostile runtime input, use bounded platform parsers, and are served

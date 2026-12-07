@@ -180,7 +180,7 @@ type ReleaseStatus { release: ReleaseId sequence: Int state: ActivationState eff
 type DependencyRequirement { package: PackageKey epoch: CompatibilityEpoch minimumOrdinal: ReleaseOrdinal }
 type DependencyGrant { package: PackageKey capabilities: List<String> }
 type SystemRequirement { capability: String minimumRevision: Int }
-union PackageAssetKind { Utf8Text {} Json {} Png {} }
+union PackageAssetKind { Utf8Text {} Json {} Ndjson {} Svg {} Css {} Vtt {} Png {} Jpeg {} Woff2 {} Ttf {} Mp4 {} }
 union PackageAssetRole { Documentation { kind: PackageAssetKind } RuntimeData { kind: PackageAssetKind requiredCapability: String } }
 type PackageAsset { path: RelativePath byteLength: Int digest: Digest role: PackageAssetRole }
 union DependencyEdge { Runtime { requirement: DependencyRequirement } Build { requirement: DependencyRequirement } Test { requirement: DependencyRequirement } }

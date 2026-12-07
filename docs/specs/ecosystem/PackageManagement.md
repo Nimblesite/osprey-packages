@@ -495,16 +495,15 @@ The download format is one canonical JSON document:
 {"digest":"<SourceDigest hex>","epoch":1,"files":[{"path":"osprey.toml","text":"..."}],"key":"@scope/name","ordinal":3}
 ```
 
-`files` is sorted by unsigned path bytes and holds every file of the release
-as UTF-8 text. The client MUST recompute `SourceDigest` from `files` and
-reject the bundle unless it equals both `digest` and the digest it requested.
-Transport is therefore untrusted: a proxy or mirror can serve the bytes
-without being believed.
-
-A bundle carries text only because the runtime cannot yet send or read bytes
-containing NUL (`files.binary-read` in the registry blockers). Binary declared
-assets are served once that blocker is resolved; until then a release that
-declares one is invalid in a folder registry.
+`files` is sorted by unsigned path bytes and holds every file of the release:
+UTF-8 text as `{"path","text"}`, and a binary asset (`png`, `jpeg`, `woff2`,
+`ttf`, `mp4`) as `{"path","base64"}` holding the standard RFC 4648 base64 of
+its bytes; any other member for a path is a shape error. The client MUST
+recompute `SourceDigest` from the decoded bytes of `files` and reject the
+bundle unless it equals both `digest` and the digest it requested. Transport
+is therefore untrusted: a proxy or mirror can serve the bytes without being
+believed. The client writes a binary asset's decoded bytes, so the installed
+file is byte-identical to the publisher's.
 
 ### Client
 

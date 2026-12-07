@@ -15,8 +15,8 @@ module ManifestModel {
     export type Grant = { package: Names::Key, capabilities: List<string> }
     /// One `[system.*]` entry: a host capability and the lowest revision it must have.
     export type SystemRequirement = { capability: string, minimumRevision: int }
-    /// The three file formats an asset may be.
-    export type AssetKind = Utf8Text | Json | Png
+    /// The closed set of file formats an asset may be ([PACKAGE-PUBLISH]): UTF-8 text kinds, then binary kinds.
+    export type AssetKind = Utf8Text | Json | Ndjson | Svg | Css | Vtt | Png | Jpeg | Woff2 | Ttf | Mp4
     /// What an asset is for: documentation, or runtime data read only under the named capability.
     export type AssetRole = Documentation { kind: AssetKind } | RuntimeData { kind: AssetKind, requiredCapability: string }
     /// One declared non-source file: its path, size in bytes, digest and role.
@@ -129,7 +129,15 @@ module ManifestModel {
     export fn kindName(kind) = match kind {
         Utf8Text => "Utf8Text"
         Json => "Json"
+        Ndjson => "Ndjson"
+        Svg => "Svg"
+        Css => "Css"
+        Vtt => "Vtt"
         Png => "Png"
+        Jpeg => "Jpeg"
+        Woff2 => "Woff2"
+        Ttf => "Ttf"
+        Mp4 => "Mp4"
     }
 
     /// The variant name of a source flavor, for the JSON projection.
@@ -142,7 +150,15 @@ module ManifestModel {
     export fn kindOf(text) = match text {
         "text" => Success { value: Utf8Text }
         "json" => Success { value: Json }
+        "ndjson" => Success { value: Ndjson }
+        "svg" => Success { value: Svg }
+        "css" => Success { value: Css }
+        "vtt" => Success { value: Vtt }
         "png" => Success { value: Png }
+        "jpeg" => Success { value: Jpeg }
+        "woff2" => Success { value: Woff2 }
+        "ttf" => Success { value: Ttf }
+        "mp4" => Success { value: Mp4 }
         _ => Error { message: "manifest.asset.kind" }
     }
 
@@ -153,13 +169,32 @@ module ManifestModel {
         _ => Error { message: "manifest.project.flavor" }
     }
 
-    /// The file extensions the UTF-8 text asset kind accepts.
-    let textExtensions = [".txt", ".md", ".csv", ".tsv"]
-
-    /// The file extension each asset kind accepts, per [PACKAGE-PUBLISH].
-    export fn kindAccepts(kind, path) = match kind {
-        Utf8Text => Order::anyString(textExtensions, fn(ext) => endsWith(path, ext))
-        Json => endsWith(path, ".json")
-        Png => endsWith(path, ".png")
+    /// The file extensions each asset kind accepts, per [PACKAGE-PUBLISH].
+    fn extensionsOf(kind) = match kind {
+        Utf8Text => [".txt", ".md", ".csv", ".tsv"]
+        Json => [".json"]
+        Ndjson => [".ndjson"]
+        Svg => [".svg"]
+        Css => [".css"]
+        Vtt => [".vtt"]
+        Png => [".png"]
+        Jpeg => [".jpg", ".jpeg"]
+        Woff2 => [".woff2"]
+        Ttf => [".ttf"]
+        Mp4 => [".mp4"]
     }
+
+    /// True when `path` carries an extension `kind` accepts.
+    export fn kindAccepts(kind, path) = Order::anyString(extensionsOf(kind), fn(ext) => endsWith(path, ext))
+
+    /// The kinds whose files are bytes rather than UTF-8 text.
+    fn binaryKinds() = [Png, Jpeg, Woff2, Ttf, Mp4]
+
+    /// True for a path some asset kind accepts.
+    export fn assetPath(path) = foldList(listConcat([Utf8Text, Json, Ndjson, Svg, Css, Vtt], binaryKinds()), false, fn(found, kind) => found || kindAccepts(kind, path))
+
+    /// True for a path whose file is bytes: everywhere a release file is text
+    /// (`Release::File`, the source bundle, `Host::Files`) it travels as
+    /// standard RFC 4648 base64 of those bytes ([PACKAGE-PUBLISH]).
+    export fn binaryPath(path) = foldList(binaryKinds(), false, fn(found, kind) => found || kindAccepts(kind, path))
 }

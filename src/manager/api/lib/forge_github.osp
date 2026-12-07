@@ -4,6 +4,7 @@ import registry::Checked
 import registry::Dsse
 import registry::Json
 import registry::JsonRead
+import registry::ManifestModel
 import registry::Names
 import registry::Release
 import registry::Source
@@ -172,12 +173,24 @@ module ForgeGithub {
         || !Forge::commitOk(AuthText::field(entry, "sha")) { -1 } else { total + size }
     }
 
+    /// A blob's text as the raw media type returns it.
+    fn rawBlob(token, path) = answered(fetch(token, raw, path), 200)
+
+    /// A binary blob as GitHub's JSON form carries it: base64 wrapped every
+    /// 60 characters, unwrapped here into the one canonical line a release
+    /// file holds ([PACKAGE-PUBLISH]).
+    fn base64Blob(token, path) = andThen(get(token, path), fn(doc) =>
+        if AuthText::field(doc, "encoding") != "base64" { unusable("blob-encoding") }
+        else { Success { value: replace(AuthText::field(doc, "content"), "\n", "") ?: "" } })
+
     fn blob(token, repository, entry) = {
-        let sha = AuthText::field(entry, "sha")
+        let path = AuthText::field(entry, "path")
         let size = JsonRead::number(JsonRead::field(entry, "size"))
-        andThen(answered(fetch(token, raw, "/repositories/${repository}/git/blobs/${sha}"), 200), fn(content) =>
-            if byteLength(content) == size { Success { value: Release::File { relPath: AuthText::field(entry, "path"), content: content } } }
-            else { Error { message: refused } })
+        let url = "/repositories/${repository}/git/blobs/${AuthText::field(entry, "sha")}"
+        andThen(if ManifestModel::binaryPath(path) { base64Blob(token, url) } else { rawBlob(token, url) }, fn(content) => {
+                let file = Release::File { relPath: path, content: content }
+                if Release::sizeOf(file) == size { Success { value: file } } else { Error { message: refused } }
+        })
     }
 
     /// Every entry that is not a directory must be a plain file: a symlink, submodule or executable refuses the tree.
