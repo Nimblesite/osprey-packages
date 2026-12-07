@@ -2,8 +2,7 @@ namespace registry_cli;
 import registry::Checked
 import registry_host::Host
 import registry::Manifest
-import registry::ManifestModel
-import registry::Maybe
+import registry::DerivedProject
 import registry::Names
 
 /// `osprey-pkg build [--run] [--release] [--compiler <path>] [--project <dir>] [-- <compiler flags>]`:
@@ -30,12 +29,9 @@ module Build {
     let runFlag = "--run"
     let releaseFlag = "--release"
     let compilerFlag = "--compiler"
-    let buildDir = ".osprey/build"
-    let buildManifest = ".osprey/build/osprey.toml"
+    let buildDir = DerivedProject::dir
 
     type CommandLine = { run: bool, test: bool, release: bool, compiler: string, project: string, docsDir: string, compilerArgs: List<string> }
-    /// One locked package's tree and its accepted manifest.
-    type PackageManifest = { dir: string, manifest: ManifestModel::Manifest }
 
     let usageText = ["usage: osprey-pkg build [--run] [--release] [--compiler <path>] [--project <dir>] [-- <compiler flags>]"]
     let separator = "--"
@@ -53,19 +49,7 @@ module Build {
 
     fn commandLine(parsed) = commandLineFor(parsed, Flags::has(parsed, runFlag), false)
 
-    fn escaped(text) = replace(text, "\\", "\\\\") ?: text
-
-    /// A TOML basic string: backslashes and quotes escaped, so no manifest
-    /// value can break out of the derived document ([PACKAGE-HARDENING] C6).
-    fn quote(text) = "\"" + (replace(escaped(text), "\"", "\\\"") ?: escaped(text)) + "\""
-
-    /// The derived manifest lives two directories below the selected project.
-    /// Python source paths must remain manifest-relative, even for an absolute project.
-    fn rootPath(root) = "../../${root}"
-
     // Shared field names need typed receivers (issue #273).
-    fn dirOf(pm: PackageManifest) = pm.dir
-    fn manifestOf(pm: PackageManifest) = pm.manifest
     fn keyText(p) = Names::display(Lockfile::keyOf(p))
 
     /// `build.manifest @scope/name <code at line:column>`: the one failure
@@ -75,7 +59,7 @@ module Build {
     /// A package's manifest, or `manifestFailure` for its rejection.
     fn packageManifestAt(dir, p, text) = match Manifest::accepted(Manifest::parse(text)) {
         Error { message } => manifestFailure(p, message)
-        Success { value } => Success { value: PackageManifest { dir: dir, manifest: value } }
+        Success { value } => Success { value: DerivedProject::Tree { dir: dir, manifest: value } }
     }
 
     fn packageManifestIn(project, lock, p) = {
@@ -89,49 +73,8 @@ module Build {
     /// Every locked package's manifest in lock order; the first rejection stops the build.
     fn packageManifests(project, lock) = Checked::collectAll(Lockfile::packagesOf(lock), fn(p) => packageManifestIn(project, lock, p))
 
-    /// Each package's own `listed` entries, in lock order, each entry of a
-    /// package tree rebased like the roots.
-    fn packageSources(pms, listed) = Folds::flatMap(pms, fn(pm) => mapList(listed(manifestOf(pm)), fn(p) => rootPath("${dirOf(pm)}/${p}")))
-
-    /// A list the derived manifest takes from the root and every package:
-    /// the root's own entries, then each package's.
-    fn flavorSources(manifest, pms, listed) = listConcat(mapList(listed(manifest), rootPath), packageSources(pms, listed))
-
-    /// The source roots of the root and of every locked package, in lock order.
-    fn derivedRoots(manifest, pms) = flavorSources(manifest, pms, sourceRootsOf)
-
-    fn sourceRootsOf(m: ManifestModel::Manifest) = m.sourceRoots
-    fn pythonOf(m: ManifestModel::Manifest) = m.pythonSources
-    fn typescriptOf(m: ManifestModel::Manifest) = m.typescriptSources
-
-    fn sourcesLine(key, sources) = "${key} = [${join(mapList(sources, quote), ", ")}]"
-
-    fn rootsLine(roots) = sourcesLine("source_roots", roots)
-
-    /// The `key = "<value>"` line of an optional `[project]` member, none
-    /// when the member is absent.
-    fn optionLine(member, key, render) = Maybe::fold(member, [], fn(value) => ["${key} = ${quote(render(value))}"])
-
-    fn flavorText(flavor) = toLowerCase(ManifestModel::flavorName(flavor))
-
-    /// The optional `[project]` members the root may carry, in this order:
-    /// namespace, entry and flavor.
-    fn optionLines(manifest) = listConcat(
-        optionLine(manifest.defaultNamespace, "default_namespace", fn(ns) => ns),
-        listConcat(optionLine(manifest.entry, "entry", rootPath), optionLine(manifest.flavor, "flavor", flavorText)))
-
-    fn boolText(flag) = if flag { "true" } else { "false" }
-
-    fn projectLines(manifest, pms) = {
-        let header = ["[project]", "name = ${quote(manifest.projectName)}", rootsLine(derivedRoots(manifest, pms)), sourcesLine("python_sources", flavorSources(manifest, pms, pythonOf)), sourcesLine("typescript_sources", flavorSources(manifest, pms, typescriptOf))]
-        let modules = ["[modules]", "allow_wildcard_imports = ${boolText(manifest.allowWildcardImports)}"]
-        listConcat(listConcat(header, optionLines(manifest)), modules)
-    }
-
-    fn derivedText(manifest, pms) = join(projectLines(manifest, pms), "\n")
-
-    fn writeDerived(cmd: CommandLine, manifest, pms) = andThen(perform Host::Tree.ensure(Project::pathAt(cmd.project, buildDir)),
-        fn(_dir) => andThen(perform Host::Files.write(Project::pathAt(cmd.project, buildManifest), derivedText(manifest, pms)), fn(_written) => Success { value: 0 }))
+    fn writeDerived(cmd: CommandLine, manifest, pms) = andThen(perform Host::Tree.ensure(Project::pathAt(cmd.project, DerivedProject::dir)),
+        fn(_dir) => andThen(perform Host::Files.write(Project::pathAt(cmd.project, DerivedProject::path), DerivedProject::text(manifest, pms)), fn(_written) => Success { value: 0 }))
 
     /// The compiler and the derived project, each one shell-quoted word ([PACKAGE-HARDENING] C6).
     fn compilerWord(cmd: CommandLine) = Host::shellWord(cmd.compiler)

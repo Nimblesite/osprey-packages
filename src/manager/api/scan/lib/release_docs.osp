@@ -1,15 +1,27 @@
 namespace registry_scan;
 import registry::Bundle
+import registry::DerivedProject
 import registry::Digests
+import registry::Manifest
+import registry::ManifestModel
+import registry::Names
 import registry::Paths
 import registry::Release
 import registry_api::HostedDocs
 import registry_host::Host
 
 /// Generate a per-digest API documentation bundle from a verified frozen release using the pinned
-/// released Osprey compiler [PACKAGE-HOSTED-ROUTES-CATALOG] [PACKAGE-RELEASED-OSPREY] (#104).
+/// released Osprey compiler [PACKAGE-HOSTED-ROUTES-CATALOG] [PACKAGE-RELEASED-OSPREY] (#104). The release compiles
+/// against its published dependency closure, laid out as `osprey-pkg docs` lays it out [PACKAGE-HOSTED-API-DOCS] (#161).
 module ReleaseDocs {
     let failed = "docs.generate-failed"
+    let unresolved = "docs.dependency-unresolved"
+
+    /// One published dependency release: its digest and frozen bytes, verified here before use.
+    export type Dependency = { digest: string, bytes: string }
+
+    /// The most packages one closure may hold; a deeper graph is refused, never truncated.
+    let maxPackages = 64
 
     fn parentOf(path) = {
         let parts = split(path, "/") ?: []
@@ -68,7 +80,18 @@ module ReleaseDocs {
         let out = Host::shellWord(outDir)
         let cmd = "timeout ${toString(compilerSeconds)} ${Host::shellWord(compiler)} --docs ${Host::shellWord(srcDir)} --docs-dir ${out} --docs-format html --docs-no-builtins && test \"$(du -sk ${out} | cut -f1)\" -le ${limitKb}"
         let run = perform Host::Process.run(cmd)
-        if run.status == 0 { bundleFromDir(outDir) } else { Error { message: failed } }
+        if run.status == 0 { bundleFromDir(outDir) } else { Error { message: diagnosed(run.stderr) } }
+    }
+
+    fn firstLines(lines) = match lines {
+        [a, b, c, ..._rest] => [a, b, c]
+        _ => lines
+    }
+
+    /// `docs.generate-failed` with the compiler's first diagnostic lines, so a skipped release says why.
+    fn diagnosed(stderr) = {
+        let lines = filterList(split(stderr, "\n") ?: [], fn(line) => trim(line) != "")
+        if isEmpty(lines) { failed } else { failed + ": " + join(firstLines(lines), " | ") }
     }
 
     fn cleanup(tmpDir) = {
@@ -76,16 +99,56 @@ module ReleaseDocs {
         0
     }
 
-    fn generateIn(compiler, tmpDir, release: Release::Served) = {
-        let srcDir = tmpDir + "/src"
-        let outDir = tmpDir + "/out"
-        let result = andThen(perform Host::Tree.ensure(srcDir), fn(_) =>
-            andThen(writeAll(srcDir, release.files), fn(_) => runCompiler(compiler, srcDir, outDir)))
+    fn manifestOf(release: Release::Served) = match listGet(filterList(release.files, fn(f: Release::File) => f.relPath == "osprey.toml"), 0) {
+        Error => Error { message: failed }
+        Success { value } => Manifest::accepted(Manifest::parse(value.content))
+    }
+
+    /// Runtime and build edges: what the release's sources import. Test edges never reach its docs.
+    fn imported(m: ManifestModel::Manifest) = mapList(filterList(m.dependencies, fn(e) => ManifestModel::edgeRank(e) < 2), ManifestModel::requirementOf)
+
+    type Closure = { seen: List<string>, trees: List<DerivedProject::Tree> }
+
+    /// The fetched release must be the package and epoch the edge names, at or above its floor.
+    fn answers(release: Release::Served, req) = ManifestModel::satisfiedBy(req, release.id)
+
+    fn placed(projectDir, release: Release::Served, req, pending, found: Closure, fetch) = {
+        let dir = ".osprey/packages/" + Digests::hexOf(release.id.digest)
+        if !answers(release, req) { Error { message: unresolved } }
+        else { andThen(manifestOf(release), fn(m) => andThen(writeAll(projectDir + "/" + dir, release.files), fn(_) =>
+                    closed(projectDir, listConcat(pending, imported(m)), Closure { seen: listConcat(found.seen, [Names::display(req.package)]),
+                            trees: listConcat(found.trees, [DerivedProject::Tree { dir: dir, manifest: m }]) }, fetch))) }
+    }
+
+    fn fetched(projectDir, req: ManifestModel::Requirement, pending, found: Closure, fetch) = if length(found.trees) >= maxPackages { Error { message: unresolved } }
+    else { andThen(fetch(req), fn(dep: Dependency) => andThen(Bundle::verify(dep.bytes, dep.digest), fn(release) =>
+                placed(projectDir, release, req, pending, found, fetch))) }
+
+    /// Each edge's latest eligible release, breadth first, every package once.
+    fn closed(projectDir, pending, found: Closure, fetch) = match pending {
+        [next, ...rest] => if listContains(found.seen, Names::display(ManifestModel::packageOf(next))) { closed(projectDir, rest, found, fetch) }
+        else { fetched(projectDir, next, rest, found, fetch) }
+        _ => Success { value: found.trees }
+    }
+
+    fn derived(projectDir, m, trees) = andThen(perform Host::Tree.ensure(projectDir + "/" + DerivedProject::dir), fn(_) =>
+        perform Host::Files.write(projectDir + "/" + DerivedProject::path, DerivedProject::text(m, trees)))
+
+    fn sandboxed(compiler, tmpDir, release: Release::Served, fetch) = {
+        let projectDir = tmpDir + "/pkg"
+        andThen(writeAll(projectDir, release.files), fn(_) => andThen(manifestOf(release), fn(m) =>
+                andThen(closed(projectDir, imported(m), Closure { seen: [Names::display(release.id.key)], trees: [] }, fetch), fn(trees) =>
+                    andThen(derived(projectDir, m, trees), fn(_) => runCompiler(compiler, projectDir + "/" + DerivedProject::dir, tmpDir + "/out")))))
+    }
+
+    fn generateIn(compiler, tmpDir, release: Release::Served, fetch) = {
+        let result = andThen(perform Host::Tree.ensure(tmpDir), fn(_) => sandboxed(compiler, tmpDir, release, fetch))
         let _ = cleanup(tmpDir)
         result
     }
 
-    /// Generate the canonical per-digest `.docs.json` bundle from verified frozen `bytes`.
-    export fn generate(compiler, digest, bytes) = andThen(Bundle::verify(bytes, digest), fn(release) =>
-        generateIn(compiler, "/tmp/osprey-docs-" + Digests::hexOf(digest), release))
+    /// Generate the canonical per-digest `.docs.json` bundle from verified frozen `bytes`, `fetch` naming each
+    /// dependency edge's published release.
+    export fn generate(compiler, digest, bytes, fetch) = andThen(Bundle::verify(bytes, digest), fn(release) =>
+        generateIn(compiler, "/tmp/osprey-docs-" + Digests::hexOf(digest), release, fetch))
 }
