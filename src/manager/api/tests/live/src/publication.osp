@@ -179,12 +179,13 @@ module Publication {
         let listed = CatalogWriter::refreshed() && catalogLists(digest, adaId)
         let landed = !contains(Ownership::asSession(ada, accountListing), "\"inFlight\" : {")
         let downloaded = consumed(digest)
+        let unchanged = unchangedRefused(ada, eve, pkg)
         let rejected = rejectedBeforeValid(ada, eve, org)
         let secondRepository = nativeRelease(ada, rex, org) && refusalNamed()
         let clean = cleaned()
         checkAll("an approved version reaches the public catalog", [ada.digest != "", rex.digest != "", eve.digest != "", reviewer, unbound, strangerBinds, bound, noOpRebind, rebindInitial, rebound,
                 strangerRequests, registry::Bytes::canonicalUuid(job), duplicate, notFlying, flying, landed, lostForgeAuthority, forgeOffline, stillPending, submitted, accounted, private, scanned,
-                early, strangerDenied, substituted, approved, waitsForForge, verified, forged, published, replayed, listed, downloaded, rejected, secondRepository, clean])
+                early, strangerDenied, substituted, approved, waitsForForge, verified, forged, published, replayed, listed, downloaded, unchanged, rejected, secondRepository, clean])
     }
 
     fn boundRoot(ada, org, name) = {
@@ -199,8 +200,22 @@ module Publication {
 
     fn refusedSource(ada, eve, org, name, source, expected) = {
         let rejected = boundRoot(ada, org, name)
+        refusedRelease(ada, eve, rejected, signedJob(ada, rejected, "@atlas/${name}"), source, expected)
+    }
+
+    /// A release of a commit whose package source is byte-identical to published e1.r1 can never publish (the digest
+    /// is unique), so it retires as `release.unchanged` before quarantine instead of jamming the approved queue (#132).
+    fn unchangedRefused(ada, eve, pkg) = {
+        let job = Ownership::asSession(ada, "registry.request_release('${pkg}','${commit}',1,2)")
+        let signed = Passkeys::signAgain(ada, job, "@atlas/net")
+        let refused = signed && refusedRelease(ada, eve, pkg, job, files(), "release.unchanged")
+        eachStep("an unchanged source retires as release.unchanged and nothing else is frozen (#132)", [signed, refused,
+                Ownership::answers("SELECT count(*) FROM registry.review_submissions WHERE id='${job}'", "0"),
+                Ownership::answers("SELECT count(*) FROM registry.releases WHERE package_id='${pkg}'", "1")])
+    }
+
+    fn refusedRelease(ada, eve, rejected, job, source, expected) = {
         let bound = registry::Bytes::canonicalUuid(rejected)
-        let job = signedJob(ada, rejected, "@atlas/${name}")
         let signed = registry::Bytes::canonicalUuid(job)
         let transient = blockedCollection("", "", Success { value: true }, "fixture.unexpected-source-read")
         let unexpected = Ownership::collector("registry.reject_collection('${job}','forge.unavailable')") == "error"
