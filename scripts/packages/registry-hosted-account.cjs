@@ -19,9 +19,9 @@ const checkHostedAccount = async (browser, livePort) => {
 async function checkPackagedAccount({page, website, api, failures}, livePort) {
   await page.route('https://www.ospreylang.dev/**', route => route.abort('blockedbyclient'));
   const headers = {'access-control-allow-origin':website,'access-control-allow-credentials':'true'};
-  async function waitForFirstRelease() {
-    await page.getByRole('heading', {name:'e1.r1'}).waitFor();
-    await page.locator('[id="e1.r1"] .prose-license').first().waitFor();
+  // A release's card (package page) or row (/versions/) with its license rendered.
+  async function waitForRelease(label) {
+    await page.locator(`[id="${label}"] .prose-license`).first().waitFor();
   }
   async function assertPublicCatalogUnavailable() {
     await page.goto(website);
@@ -64,7 +64,9 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
     assert.equal(await linkCount(page, 'Atlas Engineering'), 1);
     await page.goto(website + '/?q=http');
     await page.getByRole('link', {name:'@atlas/net'}).click();
-    await waitForFirstRelease();
+    await page.getByRole('heading', {name:'e1.r2'}).waitFor();
+    await waitForRelease('e1.r2');
+    assert.equal(await page.getByRole('heading', {name:'e1.r1'}).count(), 0);
     // #160: package page shows only the latest release card (e1.r2); earlier releases live on /versions/.
     assert.equal(await page.locator('.prose-release').count(), 1);
     assert.equal(await page.locator('[id="e1.r2"] .prose-license').textContent(), "Apache-2.0");
@@ -134,8 +136,9 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
     assert.equal(await page.getByRole('link', {name:'@atlas/net e1.r2'}).count(), 0);
     await page.getByText('Network access', {exact:true}).waitFor();
     await page.getByRole('link', {name:'@atlas/net e1.r1'}).click();
+    assert.equal(new URL(page.url()).pathname, '/packages/@atlas/net/versions/');
     assert.equal(new URL(page.url()).hash, '#e1.r1');
-    await waitForFirstRelease();
+    await waitForRelease('e1.r1');
     await page.getByText("NOTICE.md", {exact:true}).first().waitFor();
     assert.deepEqual(failures.filter(failure => !(failure.url === href.href && failure.error === "net::ERR_ABORTED")), []);
     await page.close();
