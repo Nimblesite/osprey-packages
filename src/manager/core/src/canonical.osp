@@ -48,7 +48,21 @@ module Canonical {
     }
 
     /// Join once instead of recursing and repeatedly copying a growing prefix.
-    fn renderString(s) = "\"" + join(range(0, byteLength(s)) |> map(fn(i) => renderByte(s, i)) |> toList, "") + "\""
+    fn byteByByte(s) = join(range(0, byteLength(s)) |> map(fn(i) => renderByte(s, i)) |> toList, "")
+
+    /// Strings this long escape by native `replace`: a string per byte made a 24 MB bundle take half a minute (#146).
+    let bulkLimit = 64
+
+    /// `out` with every `cp` byte escaped; returned as it is, uncopied, when it holds none.
+    fn escapeAll(out, cp) = match fromCodePoint(cp) {
+        Success { value } => if contains(out, value) { replace(out, value, escapeCodePoint(cp)) ?: out } else { out }
+        Error => out
+    }
+
+    /// The backslash goes first, so the backslashes the later escapes add are not escaped again.
+    fn inBulk(s) = fold(range(1, controlLimit), escapeAll(escapeAll(s, backslashCp), dquote), escapeAll)
+
+    fn renderString(s) = "\"" + (if byteLength(s) < bulkLimit { byteByByte(s) } else { inBulk(s) }) + "\""
 
     /// Infallible rendering; `serialize` proves the tree has no duplicate keys.
     fn render(value) = match value {

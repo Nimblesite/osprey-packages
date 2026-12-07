@@ -297,7 +297,36 @@ async function manifestPreview(page, state, website) {
   assert.equal(await page.getByLabel('Subdirectory', {exact:true}).inputValue(), 'packages/net', 'saved subdirectory kept');
   assert.equal(await page.getByText('Choose a repository from the list.').count(), 0);
   await page.getByRole('button', {name:'Change source repository', exact:true}).waitFor();
+  await staleBranchesIgnored(page, website);
   await checkControls(page);
+}
+
+// A superseded branch fetch finishing late must never overwrite the newer branch list or reset the user's choice.
+async function staleBranchesIgnored(page, website) {
+  let holdFirst, releaseFirst, count = 0;
+  const firstHeld = new Promise(resolve => { holdFirst = resolve; });
+  const firstReleased = new Promise(resolve => { releaseFirst = resolve; });
+  const route = '**/repository-candidates/4242/branches';
+  await page.route(route, async intercepted => {
+    if (++count !== 1) return intercepted.fallback();
+    holdFirst();
+    await firstReleased;
+    return reply(intercepted, website, 200, {defaultBranch:'main', branches:['stale', 'main']});
+  });
+  const repository = page.getByLabel('Repository', {exact:true});
+  await repository.selectOption('4242');
+  await firstHeld;
+  await repository.selectOption('4242');
+  const branch = page.getByLabel('Release branch', {exact:true});
+  await branch.waitFor();
+  await branch.selectOption('develop');
+  const late = page.waitForResponse(response => response.url().endsWith('/repository-candidates/4242/branches'));
+  releaseFirst();
+  await late;
+  await page.waitForTimeout(200);
+  await page.unroute(route);
+  assert.equal(await branch.inputValue(), 'develop', 'a late superseded branch reply must not reset the chosen branch');
+  assert.equal(await branch.locator('option[value="stale"]').count(), 0, 'a late superseded branch reply must not replace the branch list');
 }
 
 // [PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE-MODAL]: another commit, tag or branch is named and resolved only in the modal.

@@ -190,7 +190,7 @@ function bindConsole(parts) {
   const workspace = document.querySelector('[data-console-workspace]');
   const script = document.querySelector('script[data-guest]');
   if (!workspace || !script) return {open() {}, close() {}};
-  const state = {account: '', packages: [], generation: 0, active: false};
+  const state = {account: '', packages: [], generation: 0, active: false, targetSeq: new WeakMap()};
   const loaded = loadGuest(script.dataset.guest, script.dataset.host);
   loaded.catch(() => {});
   async function guest(lines) {
@@ -244,14 +244,14 @@ function bindConsole(parts) {
     try { return JSON.parse(body).code === 'repository.verification-pending'; }
     catch { return false; }
   }
-  async function replyTo(request, action, generation) {
+  async function replyTo(request, action, current) {
     const [method, path, payload = ''] = request;
     let result = ['0', ''];
     // A new binding waits on the collector's independent GitHub check, which can include a cold start: keep asking
     // for about 90 s before showing the pending message [PACKAGE-HOSTED-PUBLISH-FLOW].
     for (const wait of [0, 750, 1500, 3000, 6000, 10000, 15000, 20000, 30000]) {
       if (wait) await new Promise(resolve => setTimeout(resolve, wait));
-      if (generation !== state.generation) return ['0', ''];
+      if (!current()) return ['0', ''];
       const response = await send(path, payload, method);
       const body = oneLine(await response.text());
       result = [String(response.status), body];
@@ -261,18 +261,23 @@ function bindConsole(parts) {
   }
   async function call(element, action, given) {
     const generation = state.generation;
+    const target = targetOf(element);
+    const seq = (state.targetSeq.get(target) ?? 0) + 1;
+    state.targetSeq.set(target, seq);
+    const current = () => generation === state.generation && state.targetSeq.get(target) === seq;
     const {values: read, named} = readFields(element);
     const values = given ?? read;
     const done = showLoading(element, action);
     let keepBusy = false;
     try {
       const request = (await guest(['console-request', action, location.pathname + location.search, state.account, values.join('\t')])).split('\n');
+      if (!current()) return;
       if (request[0] === 'invalid') { showError(element, request[1]); return; }
       let code = '0', body = '';
       try {
-        [code, body] = await replyTo(request, action, generation);
+        [code, body] = await replyTo(request, action, current);
       } catch { /* the guest words an uncompleted request */ }
-      if (generation !== state.generation) return;
+      if (!current()) return;
       if (code === '401') {
         const intent = named.find(control => control.name === 'intent')?.value;
         const destination = intent ? location.pathname + '?' + new URLSearchParams({intent}) : location.pathname + location.search;
@@ -281,9 +286,9 @@ function bindConsole(parts) {
       }
       if (action === 'account' && code === '200') rememberAccount(body);
       const reply = await guest(['console-reply', action, code, body, contextPath(state, named)]);
-      if (generation === state.generation) keepBusy = applyReply(element, action, reply, done);
+      if (current()) keepBusy = applyReply(element, action, reply, done);
     } finally {
-      if (!keepBusy) done();
+      if (!keepBusy && current()) done();
     }
   }
   function rememberAccount(body) {
@@ -344,9 +349,13 @@ function bindConsole(parts) {
       if (!loader.dataset.loading) {
         loader.dataset.loading = 'true';
         const load = () => call(loader, loader.dataset.consoleLoad).catch(error => showError(loader, error.message));
-        // A delayed loader re-checks a moving state in place, and stops once its page or fragment is gone.
+        // A delayed loader re-checks a moving state in place, and stops once its page or fragment is gone
+        // or an interactive action on its target is already in flight.
         const delay = Number(loader.dataset.consoleDelay ?? 0) * 1000;
-        if (delay > 0) setTimeout(() => { if (loader.isConnected && state.active) load(); }, delay);
+        if (delay > 0) setTimeout(() => {
+          const target = targetOf(loader);
+          if (loader.isConnected && state.active && target.getAttribute('aria-busy') !== 'true' && !target.querySelector('[aria-busy="true"]')) load();
+        }, delay);
         else load();
       }
     }

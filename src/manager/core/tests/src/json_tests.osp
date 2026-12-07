@@ -170,9 +170,11 @@ module JsonTests {
 
     fn repeated(text) = repeat(text, longRun) ?: ""
 
-    fn parsedLength(text) = match Json::parse(text) {
+    fn parsedSize(text) = match Json::parse(text) {
         Success { value } => match value {
             Json::Str { text } => byteLength(text)
+            Json::Arr { items } => length(items)
+            Json::Obj { members } => length(members)
             _ => -1
         }
         Error => -1
@@ -180,22 +182,33 @@ module JsonTests {
 
     fn canonicalLength(text) = byteLength(Canonical::serialize(Json::Str { text: text }) ?: "")
 
-    /// Strings and whitespace far longer than one stack frame per byte
-    /// allows: a scanner that recursed per byte overflowed near 6,000 bytes.
-    fn longInputs() = checkAll("long strings parse and render", [
-            structuralEquals([parsedLength(quoted(longText())), parsedLength(quoted(repeated("\\n")))], [longRun, longRun]),
-            parsedLength(repeated(" ") + quoted("x") + repeated("\n")) == 1,
-            parsedLength(quoted(longText() + "\\n" + longText())) == 2 * longRun + 1,
-            parsedLength(quoted(repeated("é"))) == 2 * longRun,
-            problem(quoted(repeated("\\n") + "\\q")) == "json.bad-escape@${2 * longRun + 1}",
-            problem(quoted(longText() + cp(1))) == "json.control-character@${longRun + 1}",
-            problem(quoted(longText() + "\\uDC00")) == "json.bad-surrogate@${longRun + 1}",
-            problem(quoted(repeated("\\n") + (substring("é", 1, 2) ?: ""))) == "json.utf8@${2 * longRun + 1}",
-            problem("\"" + longText()) == "json.unexpected-end@${longRun + 1}",
-            canonicalLength(longText()) == longRun + 2,
-            structuralEquals([canonicalLength(repeated("\n")), canonicalLength(repeated("é"))], [2 * longRun + 2, 2 * longRun + 2]),
-            canonicalLength(longText() + "\n" + longText()) == 2 * longRun + 4
-    ])
+    fn largeObjectEntries(count) = join(range(0, count) |> map(fn(i) => "\"k${i}\":${i}") |> toList, ",")
+
+    /// Strings, whitespace, flat arrays, flat objects and long digit runs far longer
+    /// than one stack frame per byte/element allows.
+    fn longInputs() = {
+        let wideArray = "[" + (repeat("1,", 9999) ?: "") + "1]"
+        let wideEntries = largeObjectEntries(5000)
+        let wideObj = "{" + wideEntries + "}"
+        let dupTail = "{" + wideEntries + ",\"k0\":1}"
+        checkAll("long strings, containers and digit runs parse without exhausting the stack", [
+                structuralEquals([parsedSize(quoted(longText())), parsedSize(quoted(repeated("\\n")))], [longRun, longRun]),
+                parsedSize(repeated(" ") + quoted("x") + repeated("\n")) == 1,
+                parsedSize(quoted(longText() + "\\n" + longText())) == 2 * longRun + 1,
+                parsedSize(quoted(repeated("é"))) == 2 * longRun,
+                problem(quoted(repeated("\\n") + "\\q")) == "json.bad-escape@${2 * longRun + 1}",
+                problem(quoted(longText() + cp(1))) == "json.control-character@${longRun + 1}",
+                problem(quoted(longText() + "\\uDC00")) == "json.bad-surrogate@${longRun + 1}",
+                problem(quoted(repeated("\\n") + (substring("é", 1, 2) ?: ""))) == "json.utf8@${2 * longRun + 1}",
+                problem("\"" + longText()) == "json.unexpected-end@${longRun + 1}",
+                structuralEquals([parsedSize(wideArray), parsedSize(wideObj), parsedSize("1"), parsedSize("[")], [10000, 5000, -1, -1]),
+                problem(dupTail) == "json.duplicate-key@${byteLength(wideEntries) + 2}",
+                problem(repeat("9", 10000) ?: "") == "json.integer-range@0",
+                canonicalLength(longText()) == longRun + 2,
+                structuralEquals([canonicalLength(repeated("\n")), canonicalLength(repeated("é"))], [2 * longRun + 2, 2 * longRun + 2]),
+                canonicalLength(longText() + "\n" + longText()) == 2 * longRun + 4
+        ])
+    }
 
     /// Builds a parser test suite from its registered cases.
     export fn suite(cases) = testCases(cases)

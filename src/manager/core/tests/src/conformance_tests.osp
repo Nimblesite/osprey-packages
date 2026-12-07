@@ -1,6 +1,10 @@
 namespace registry_tests;
+import registry::Bytes
+import registry::Canonical
 import registry::Conformance
 import registry::Capabilities
+import registry::Json
+import registry::Sha256
 import registry::Paths
 import registry_host::Host
 import registry_host::Native
@@ -85,6 +89,35 @@ module ConformanceTests {
             }
     ])
 
+    let largeRoot = "target/native-large"
+
+    /// 512 KiB of quotes, backslashes, tabs, two-byte UTF-8 and newlines, so every walker takes its escape branches.
+    fn largeText() = repeat("row \"q\" \\ \t é.\n", 32768) ?: ""
+
+    fn readBack(path, text) = Native::files()(fn() => andThen(perform Host::Files.write(path, text), fn(_wrote) => perform Host::Files.read(path)))
+
+    fn catted(path) = Native::process()(fn() => perform Host::Process.run("cat " + path))
+
+    /// Text read back from a file or a process walks in linear time (#146): the runtime re-measures a read string on
+    /// every `byteAt`, `substring` and `byteLength`, so the host must hand back owned copies, or these walks take minutes.
+    fn nativeLargeReads() = {
+        let text = largeText()
+        let doc = Canonical::serialize(Json::arr([Json::str(text), Json::obj([Json::strMember("k", text)])])) ?: ""
+        let rooted = ensure(largeRoot) ?: -1
+        let read = readBack(largeRoot + "/large.txt", text) ?: ""
+        let piped = catted(largeRoot + "/large.txt")
+        let parsed = readBack(largeRoot + "/large.json", doc) ?: ""
+        let digest = Sha256::ofString(text)
+        checkAll("large file and process reads walk in linear time", [
+                rooted == 0, byteLength(text) == 524288, byteLength(read) == byteLength(text), read == text,
+                piped.status == 0, piped.stdout == text, piped.stderr == "",
+                Bytes::everyByte(read, fn(b) => b != 0), Bytes::everyByte(piped.stdout, fn(b) => b != 0),
+                Sha256::ofString(read) == digest, Sha256::ofString(piped.stdout) == digest,
+                (Canonical::serialize(Json::str(read)) ?: "") == (Canonical::serialize(Json::str(text)) ?: "-"),
+                parsed == doc, byteLength(doc) > 2 * byteLength(text), (Canonical::canonicalize(parsed) ?: "") == doc
+        ])
+    }
+
     /// The language gate: classification by extension, the doctor inventory
     /// of word builtins, and a live walk of the checked-in package system.
     export fn run() = {
@@ -93,5 +126,6 @@ module ConformanceTests {
         test("conformance: checked-in tree", fn() => Native::process()(checkedInTree))
         test("native host: ensure creates directories without a shell", nativeEnsure)
         test("native host: unanswered GETs end in http.transport", nativeRetries)
+        test("native host: large reads walk in linear time (#146)", nativeLargeReads)
     }
 }

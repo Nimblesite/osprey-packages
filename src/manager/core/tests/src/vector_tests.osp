@@ -50,10 +50,41 @@ module VectorTests {
         Success => false
     }
 
+    /// Every escapable byte: the C0 controls 1..31, the quote and the backslash (33 bytes).
+    fn escapables() = join(mapList(range(1, 32) |> toList, fn(cp) => fromCodePoint(cp) ?: ""), "") + "\"\\"
+
+    let escapedGolden = "\\u0001\\u0002\\u0003\\u0004\\u0005\\u0006\\u0007\\b\\t\\n\\u000b\\f\\r\\u000e\\u000f\\u0010\\u0011\\u0012\\u0013\\u0014\\u0015\\u0016\\u0017\\u0018\\u0019\\u001a\\u001b\\u001c\\u001d\\u001e\\u001f\\\"\\\\"
+
+    /// The canonical string of `text` without its surrounding quotes.
+    fn inner(text) = {
+        let doc = Canonical::serialize(Json::str(text)) ?: ""
+        substring(doc, 1, byteLength(doc) - 1) ?: ""
+    }
+
+    fn parsedBack(text) = match Json::parse(Canonical::serialize(Json::str(text)) ?: "") {
+        Success { value } => JsonRead::text(value)
+        Error => ""
+    }
+
+    /// Long strings escape exactly as short ones do (#146), at every length around the bulk threshold.
+    fn longEscapes() = {
+        let unit = escapables()
+        let twice = unit + unit
+        let long = repeat(unit + "é plain text ", 400) ?: ""
+        let plain = repeat("QUJDRA+/", 4000) ?: ""
+        checkAll("long strings escape like short ones", [
+                byteLength(unit) == 33, inner(unit) == escapedGolden, inner(twice) == escapedGolden + escapedGolden,
+                inner(long) == (repeat(escapedGolden + "é plain text ", 400) ?: "-"), parsedBack(long) == long,
+                inner(plain) == plain, parsedBack(plain) == plain, inner("") == "", inner("é") == "é",
+                foldList(range(60, 67) |> toList, true, fn(ok, n) => ok && inner(take(twice, n)) == inner(take(twice, n - 1)) + inner(substring(twice, n - 1, n) ?: "-"))
+        ])
+    }
+
     fn canonCases() = {
         let fx = Fixtures::load("vectors/rfc8785.json")
         FixtureTests::reportCases(fx, "rfc8785 canonical form", "cases", canonOk)
         FixtureTests::reportCases(fx, "rfc8785 rejected inputs", "rejected", canonRejected)
+        longEscapes()
     }
 
     fn paeMatches(c, typeKey, payloadKey, decode) = Bytes::hex(Dsse::pae(Fixtures::textOf(c, typeKey), decode(Fixtures::textOf(c, payloadKey)))) == Fixtures::textOf(c, "paeHex")

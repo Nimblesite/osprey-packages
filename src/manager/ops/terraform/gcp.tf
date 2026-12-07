@@ -107,8 +107,9 @@ resource "google_cloud_run_v2_service" "api" {
     }
   }
   template {
+    # Request timeout: A 24 MB release takes about a minute of one vCPU to verify before it is served (#146); the edge waits 100 s.
     service_account                  = google_service_account.runtime.email
-    timeout                          = "30s"
+    timeout                          = "90s"
     max_instance_request_concurrency = 16
     scaling {
       min_instance_count = 0
