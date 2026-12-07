@@ -376,12 +376,13 @@ done
   }
 })
 
-test('the release action defaults to a client that can release a 24 MB package (#146) [PACKAGE-HOSTED-PUBLISH-CI]', () => {
+test('the release action defaults to a client that can release a 24 MB package (#146) and JSON assets with fractions (#176) [PACKAGE-HOSTED-PUBLISH-CI]', () => {
   const action = readFileSync('.github/actions/release/action.yml', 'utf8')
   const tag = action.match(/  osprey-pkg-version:\n[\s\S]*?    default: (\S+)\n/)?.[1]
   assert.match(tag ?? '', /^v\d+\.\d+\.\d+$/, 'a plain release tag')
-  const [major, minor] = tag.slice(1).split('.').map(Number)
-  assert.ok(major > 0 || minor >= 9, `${tag} predates v0.9.0, whose host reads stay linear on large packages`)
+  const [major, minor, patch] = tag.slice(1).split('.').map(Number)
+  // v0.9.0 reads large packages linearly but its own asset gate refuses RFC 8259 fractions and exponents (#176).
+  assert.ok(major > 0 || minor > 9 || (minor === 9 && patch >= 1), `${tag} predates v0.9.1: linear host reads and RFC 8259 JSON assets`)
   assert.ok(action.includes(`osprey-pkg-version must be a release tag such as ${tag}`), 'the refusal names the default tag')
 })
 
