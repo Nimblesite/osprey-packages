@@ -26,7 +26,7 @@ image="region-docker.pkg.dev/project/registry/api@sha256:$(printf '%064d' 1)"
 roll() { : > "$ROLLOUT_LOG"; SCANNER_STATUS="$1" bash "$root/scripts/packages/roll-registry-image.sh" registry region project "$2"; }
 inventory="run jobs list --region=region --project=project --format=value(metadata.name)"
 update="--region=region --project=project --image=$image --quiet"
-service="run services update registry $update"
+service="run services update registry $update --timeout=90"
 scan="run jobs update registry-scan $update --max-retries=2"
 collect="run jobs update registry-collect $update --max-retries=2"
 expect_calls() { printf '%s\n' "$@" | diff - "$ROLLOUT_LOG"; }
