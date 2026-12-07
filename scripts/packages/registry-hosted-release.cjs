@@ -449,14 +449,19 @@ async function grantPublish(page, panel, member) {
   await page.getByText('Publish-release permission granted.', {exact:true}).waitFor();
 }
 
+async function assertOverrideRefusal(page, state, container, buttonName, status, code, message) {
+  state.override = {status, body:{code}};
+  await container.getByRole('button', {name:buttonName}).click();
+  await page.getByText(message, {exact:true}).waitFor();
+  state.override = null;
+}
+
 async function permissionControls(page, state) {
   const panel = page.locator('.console-card').filter({has:page.getByRole('heading', {name:'@acme/net', exact:true})});
   await grantPublish(page, panel, 'octocat');
   lastCall(state, 'POST', `${scope}/permissions`, `{"expiresAt":"2027-01-02T23:59:59Z","membershipId":"${otherMember}","permission":"publish-release"}`);
-  state.override = {status:403, body:{code:'package.not-administrator'}};
-  await panel.getByRole('button', {name:'Grant publish-release'}).click();
-  await page.getByText('Only the package administrator can manage package permissions.', {exact:true}).waitFor();
-  state.override = null;
+  await assertOverrideRefusal(page, state, panel, 'Grant publish-release', 403, 'package.not-administrator',
+    'Only the package administrator can manage package permissions.');
   state.grants = [{id:grant, githubLogin:'octocat', permission:'publish-release', state:'active', expiresAt:'2027-01-02'}];
   await page.reload();
   const revoked = page.locator('.console-grant').filter({hasText:'octocat'});
@@ -464,9 +469,8 @@ async function permissionControls(page, state) {
   await revoked.getByRole('button', {name:'Renew publish-release'}).click();
   await page.getByText('Publish-release permission renewed.', {exact:true}).waitFor();
   lastCall(state, 'POST', `${scope}/permissions/${grant}/renew`, '{"expiresAt":"2028-03-04T23:59:59Z"}');
-  state.override = {status:409, body:{code:'publisher.conflict'}};
-  await revoked.getByRole('button', {name:'Renew publish-release'}).click();
-  await page.getByText('Choose an expiry date after today.', {exact:true}).waitFor();
+  await assertOverrideRefusal(page, state, revoked, 'Renew publish-release', 409, 'publisher.conflict',
+    'Choose an expiry date after today.');
   await revoked.getByRole('button', {name:'Revoke publish-release'}).click();
   await page.getByText('Publish-release permission revoked.', {exact:true}).waitFor();
   lastCall(state, 'POST', `${scope}/permissions/${grant}/revoke`);
