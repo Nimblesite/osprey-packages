@@ -134,7 +134,7 @@ headers and lengths before trusting them and never inflates or decodes content
 | `kind` | Extensions | Gate | Bound |
 |---|---|---|---|
 | `text` (`Utf8Text`) | `.txt`, `.md`, `.csv`, `.tsv` | UTF-8 without NUL | 1 MiB |
-| `json` (`Json`) | `.json` | strict RFC 8259, no duplicate keys, depth at most 64 | 1 MiB |
+| `json` (`Json`) | `.json` | strict RFC 8259 (every RFC number, fractions and exponents included; only signed registry JSON is integer-only), no duplicate keys, depth at most 64 | 1 MiB |
 | `ndjson` (`Ndjson`) | `.ndjson` | every line one strict JSON value as `json`, optional final newline | 8 MiB |
 | `svg` (`Svg`) | `.svg` | one `<svg>` document; no script, event handler, `foreignObject`, DOCTYPE or ENTITY, `iframe`/`embed`/`object`/`image`, `animate`/`set`, `style` element, stylesheet instruction or `javascript:`; every `href` and `url()` a `#` fragment | 1 MiB |
 | `css` (`Css`) | `.css` | no escapes, `<`, `expression(`, `javascript:`, `-moz-binding`, `behavior` or `image-set(`; `@import` only of a `url()`; every `url()` a relative path of `[a-z0-9._/-]` without `..` | 1 MiB |
