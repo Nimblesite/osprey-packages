@@ -87,11 +87,12 @@ module ReleaseDocs {
     }
 
     /// Docs that take too long are skipped, so a large package publishes without docs instead of timing out unpublished.
-    fn runCompiler(compiler, srcDir, outDir) = {
+    fn runCompiler(compiler, projectDir, outDir) = {
+        let srcDir = projectDir + "/" + DerivedProject::dir
         let run = perform Host::Process.run("timeout ${toString(compilerSeconds)} ${Host::shellWord(compiler)} --docs ${Host::shellWord(srcDir)} --docs-dir ${Host::shellWord(outDir)} --docs-format html --docs-no-builtins")
         if run.status == 0 { measured(outDir) }
         else if run.status == timedOut { Error { message: "docs.timeout: the compiler ran past ${toString(compilerSeconds)} s" } }
-        else { Error { message: diagnosed(run.stderr) } }
+        else { Error { message: diagnosed(projectDir, run.stderr) } }
     }
 
     fn firstLines(lines) = match lines {
@@ -99,10 +100,16 @@ module ReleaseDocs {
         _ => lines
     }
 
+    /// A compiler line naming files as the package does: the sandbox root, and the derived build's `../../`, dropped.
+    fn unsandboxed(projectDir, line) = {
+        let built = replace(line, projectDir + "/" + DerivedProject::dir + "/../../", "") ?: line
+        replace(built, projectDir + "/", "") ?: built
+    }
+
     /// `docs.generate-failed` with the compiler's first diagnostic lines, so a skipped release says why.
-    fn diagnosed(stderr) = {
+    fn diagnosed(projectDir, stderr) = {
         let lines = filterList(split(stderr, "\n") ?: [], fn(line) => trim(line) != "")
-        if isEmpty(lines) { failed } else { failed + ": " + join(firstLines(lines), " | ") }
+        if isEmpty(lines) { failed } else { failed + ": " + join(mapList(firstLines(lines), fn(line) => unsandboxed(projectDir, line)), " | ") }
     }
 
     fn cleanup(tmpDir) = {
@@ -149,7 +156,7 @@ module ReleaseDocs {
         let projectDir = tmpDir + "/pkg"
         andThen(writeAll(projectDir, release.files), fn(_) => andThen(manifestOf(release), fn(m) =>
                 andThen(closed(projectDir, imported(m), Closure { seen: [Names::display(release.id.key)], trees: [] }, fetch), fn(trees) =>
-                    andThen(derived(projectDir, m, trees), fn(_) => runCompiler(compiler, projectDir + "/" + DerivedProject::dir, tmpDir + "/out")))))
+                    andThen(derived(projectDir, m, trees), fn(_) => runCompiler(compiler, projectDir, tmpDir + "/out")))))
     }
 
     fn generateIn(compiler, tmpDir, release: Release::Served, fetch) = {

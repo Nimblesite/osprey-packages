@@ -160,6 +160,8 @@ module ScanTests {
         let tampered = Fixture::code(runWith(0, [apiIndex], replace(bytes, reviewMarker, "CHANGED") ?: ""))
         let diagnosed = Fixture::code(runFull(1, "app.osp: unknown symbol path `Messages::ignoring`\n\napp.osp: unknown symbol path `Messages::dispatch`\nthree\nfour\n", [apiIndex], release.id.digest, bytes, none, ""))
         let sized = fn(kb) => Fixture::code(runSized(0, "", [apiIndex, themeCss], release.id.digest, bytes, none, "", kb))
+        let sandbox = "/tmp/osprey-docs-" + drop(release.id.digest, 7) + "/pkg"
+        let located = fn(stderr) => Fixture::code(runFull(1, stderr, [apiIndex], release.id.digest, bytes, none, ""))
         checkAll("ReleaseDocs::generate extracts verified source, strips inline scripts and rejects broken output (#104)", [
                 (HostedDocs::lookup(generated, "assets/reference.js") ?: "") == "initDocs();",
                 contains(HostedDocs::lookup(generated, apiIndex) ?: "", "<script src=\"../assets/reference.js\"></script>"),
@@ -179,6 +181,15 @@ module ScanTests {
                 sized("") == docsFailed, sized("lots") == docsFailed, sized("-1") == docsFailed,
                 Fixture::code(runFull(124, "", [apiIndex], release.id.digest, bytes, none, "")) == "docs.timeout: the compiler ran past 120 s",
                 Fixture::code(runFull(124, "partial\n", [apiIndex], release.id.digest, bytes, none, "")) == "docs.timeout: the compiler ran past 120 s"
+        ])
+        // A reason names files as the package does, never the scanner's sandbox: its own sources and a dependency's tree.
+        checkAll("ReleaseDocs::generate reasons name package paths, not the sandbox (#161)", [
+                located("osprey --docs: ${sandbox}/.osprey/build/../../src/app.ospml: declaration `ui::Messages::route` is private\n")
+                == docsFailed + ": osprey --docs: src/app.ospml: declaration `ui::Messages::route` is private",
+                located("${sandbox}/.osprey/build/../../.osprey/packages/ab12/src/ui.osp: unknown type\n${sandbox}/.osprey/build/../../src/a.osp: x\n")
+                == docsFailed + ": .osprey/packages/ab12/src/ui.osp: unknown type | src/a.osp: x",
+                located("${sandbox}/.osprey/build/osprey.toml: bad root\n") == docsFailed + ": .osprey/build/osprey.toml: bad root",
+                located("/tmp/other/src/app.ospml: kept\n") == docsFailed + ": /tmp/other/src/app.ospml: kept"
         ])
         match assemble(manifest + usesDep) {
             Success { value } => {
