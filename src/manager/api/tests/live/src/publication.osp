@@ -293,8 +293,9 @@ module Publication {
     }
     fn twinFrozen(ordinal) = ReleaseFiles::assemble("${twinKey}/1.${ordinal}", twinFiles())
 
-    /// Two versions of one unchanged source, both frozen and approved before either publishes: the first publishes,
-    /// and the second, whose digest is now taken and so can never publish, leaves the approved queue (#132).
+    /// Two versions of one unchanged source, both frozen and approved before either publishes: an object-store outage
+    /// fails the first publish run and leaves it queued, the retry publishes it (#153), and the second, whose digest is
+    /// now taken and so can never publish, leaves the approved queue (#132).
     fn twinApproved(ada, rex, org) = match twinFrozen(1) {
         Error => false
         Success { value: first } => {
@@ -308,12 +309,13 @@ module Publication {
             let twin = Ownership::asSession(ada, "registry.request_release('${pkg}','${commit}',1,2)")
             let steps = [bound, frozenFirst, Passkeys::signAgain(ada, twin, twinKey), collect(digest, later) == twin,
                 scannedAs(job, digest, bytes), scannedAs(twin, digest, later), approval(rex, job, digest) == job, approval(rex, twin, digest) == twin,
-                collect(digest, bytes) == job, collect(digest, later) == twin, publishing(job, digest, bytes) == job,
+                collect(digest, bytes) == job, collect(digest, later) == twin, storeOutage(job, digest, bytes), queuedFirst(job),
+                Ownership::answers("SELECT count(*) FROM registry.releases WHERE package_id='${pkg}'", "0"), publishing(job, digest, bytes) == job,
                 scanner("registry.approved_release_job()") == "", publishing(twin, digest, later) == "idle",
                 Ownership::textAt(Ownership::asSession(ada, "registry.publication_receipt('${twin}')"), "status") == "unchanged",
                 Ownership::textAt(Ownership::asSession(ada, "registry.publication_receipt('${job}')"), "status") == "approved",
                 Ownership::answers("SELECT count(*) FROM registry.releases WHERE package_id='${pkg}'", "1")]
-            eachStep("an approved twin of a published digest leaves the approved queue (#132)", steps)
+            eachStep("an object-store outage leaves the approved version queued for its retry (#153); its approved twin leaves the queue (#132)", steps)
         }
     }
     /// A refused tree's log line names the bound subdirectory, the file count and the files the scan cannot classify.
@@ -348,6 +350,13 @@ module Publication {
     fn approval(who, job, digest) = Ownership::asSession(who, "registry.approve_submission('${job}','${digest}')")
     fn scannedAs(job, digest, bytes) = (worker(job, digest, bytes, fn() => ScanWorkerTests::agent("accepted")(fn() => ScanJob::run(job))) ?: "") == job
     fn publishing(job, digest, bytes) = worker(job, digest, bytes, ScanJob::publish) ?: ""
+    /// The publish run fails on an object-store outage and says so, so the job retries at once rather than waiting for the hourly run (#153).
+    fn storeOutage(job, digest, bytes) = match ScanWorkerTests::storeDown(job, digest, bytes)(ScanJob::publish) {
+        Error { message } => message == ScanWorkerTests::storeOutage
+        Success => false
+    }
+    /// `job` is still the next approved version to publish: an outage never retires it or needs a new source recheck.
+    fn queuedFirst(job) = contains(scanner("registry.approved_release_job()"), job)
     fn consumedVersion(version, digest) = Consume::fromPublished(fn() => Success { value: CatalogWriter::readerBody() }, "@atlas/net", version, digest, unknownDigest())
     fn consumed(digest) = consumedVersion("e1.r1", digest)
 
