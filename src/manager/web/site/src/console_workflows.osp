@@ -77,9 +77,13 @@ module ConsoleWorkflows {
                     Json::strMember(pathKey, ConsoleData::field(fields, 0))
     ])))
 
+    let missingCredential = "Your passkey returned no credential. Try again."
+
+    fn signedWith(credential, key, payload) = andThen(Json::parse(credential), fn(c) =>
+        Canonical::serialize(Json::obj([Json::member("credential", c), Json::member(key, payload)])))
+
     /// The grant beside the passkey credential that signed its challenge.
-    fn signed(grant, credential) = andThen(Json::parse(grant), fn(g) => andThen(Json::parse(credential), fn(c) =>
-            Canonical::serialize(Json::obj([Json::member("credential", c), Json::member("grant", g)]))))
+    fn signed(grant, credential) = andThen(Json::parse(grant), fn(g) => signedWith(credential, "grant", g))
 
     fn clearRequest(fields) = {
         let reason = trim(ConsoleData::field(fields, 0))
@@ -87,8 +91,7 @@ module ConsoleWorkflows {
         else { Error { message: badReason } }
     }
 
-    fn signedClear(reason, credential) = andThen(Json::parse(credential), fn(c) =>
-        Canonical::serialize(Json::obj([Json::member("credential", c), Json::strMember("reason", reason)])))
+    fn signedClear(reason, credential) = signedWith(credential, "reason", Json::str(reason))
 
     fn postAt(pkg, base, rest, body) = "POST\n/v1/packages/${ConsoleData::text(pkg, "id")}${base}${rest}\n${body}"
     fn post(pkg, rest, body) = postAt(pkg, suffix, rest, body)
@@ -99,14 +102,15 @@ module ConsoleWorkflows {
     }
 
     fn sent(result, pkg, rest, refusal) = sentAt(result, pkg, suffix, rest, refusal)
+    fn sentSigned(result, pkg, base) = sentAt(result, pkg, base, "", missingCredential)
 
     fn revoke(pkg, id) = if ConsoleData::uuid(id) { post(pkg, "/${id}/revoke", "") } else { ConsoleMessage::invalid("Choose a grant to revoke.") }
 
     fn forPackage(pkg, action, fields, account) = if action == listAction { "GET\n/v1/packages/${ConsoleData::text(pkg, "id")}${suffix}\n" }
     else if action == grantAction { sent(grantOf(pkg, fields, account), pkg, "/challenges", badGrant) }
-    else if action == grantedAction { sent(signed(ConsoleData::field(fields, 0), ConsoleData::field(fields, 1)), pkg, "", "Your passkey returned no credential. Try again.") }
+    else if action == grantedAction { sentSigned(signed(ConsoleData::field(fields, 0), ConsoleData::field(fields, 1)), pkg, suffix) }
     else if action == clearAction { sentAt(clearRequest(fields), pkg, clearSuffix, "/challenges", badReason) }
-    else if action == clearedAction { sentAt(signedClear(ConsoleData::field(fields, 0), ConsoleData::field(fields, 1)), pkg, clearSuffix, "", "Your passkey returned no credential. Try again.") }
+    else if action == clearedAction { sentSigned(signedClear(ConsoleData::field(fields, 0), ConsoleData::field(fields, 1)), pkg, clearSuffix) }
     else { revoke(pkg, ConsoleData::field(fields, 0)) }
 
     /// `METHOD\npath\nbody` for one workflow grant action on the page's package.
@@ -137,13 +141,15 @@ module ConsoleWorkflows {
             ConsoleMessage::error("Enrol a passkey first: release this package once from its release page, which enrols one.")
         } else { runCeremony(value, next, fieldName, asText) })
 
+    fn okSettings(message, path) = ConsoleMessage::ok(message, settingsPath(path), "")
+
     export fn reply(action, code, body, path) = if code == 401 { ConsoleMessage::sessionEnded }
     else if action == listAction && code == 200 { listed(body) }
     else if action == grantAction && code == 200 { challenged(body, grantedAction, "grant", false) }
     else if action == clearAction && code == 200 { challenged(body, clearedAction, "quarantineClear", true) }
-    else if action == grantedAction && code == 201 { ConsoleMessage::ok("Workflow granted. It can release from the named ref.", settingsPath(path), "") }
+    else if action == grantedAction && code == 201 { okSettings("Workflow granted. It can release from the named ref.", path) }
     else if action == clearedAction && code == 200 { ConsoleMessage::ok("Quarantine cleared and recorded in the audit log.", "/packages/${ConsoleData::packageKey(path)}/release/", "") }
-    else if action == revokeAction && code == 200 { ConsoleMessage::ok("Workflow grant revoked.", settingsPath(path), "") }
+    else if action == revokeAction && code == 200 { okSettings("Workflow grant revoked.", path) }
     else if code == 400 { ConsoleMessage::error(if action == clearAction || action == clearedAction { badReason } else { badGrant }) }
     else if code == 404 { ConsoleMessage::error("The registry's GitHub App cannot read the bound repository, so it cannot name it in the grant. Give the App access to that repository, then grant again.") }
     else if code == 403 { ConsoleMessage::error("Only the package administrator can grant a workflow, only for the bound repository, and only with their enrolled passkey.") }

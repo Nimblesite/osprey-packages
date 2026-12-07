@@ -50,3 +50,24 @@ resource "google_monitoring_alert_policy" "api_latency_p95" {
     }
   }
 }
+
+# Implements [PACKAGE-HOSTED-API-DOCS] (#161): alert on any docs generation failure for a published release.
+resource "google_monitoring_alert_policy" "docs_generation_failed" {
+  count        = length(google_cloud_run_v2_job.scan)
+  display_name = "${local.name}: release API docs failed"
+  combiner     = "OR"
+  depends_on   = [google_project_service.required]
+
+  conditions {
+    display_name = "Scanner logged a release API docs failure"
+    condition_matched_log {
+      filter = "resource.type = \"cloud_run_job\" AND resource.labels.job_name = \"${google_cloud_run_v2_job.scan[0].name}\" AND textPayload =~ \"^docs: failed \""
+    }
+  }
+
+  alert_strategy {
+    notification_rate_limit {
+      period = "300s"
+    }
+  }
+}

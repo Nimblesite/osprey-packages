@@ -17,10 +17,10 @@ variables {
 
 run "closed" {
   command = plan
-  plan_options { target = [google_cloud_scheduler_job.collect] }
+  plan_options { target = [google_cloud_scheduler_job.collect, google_monitoring_alert_policy.docs_generation_failed] }
   assert {
-    condition     = length(google_cloud_scheduler_job.collect) == 0 && length(google_cloud_run_v2_job.collect) == 0 && length(google_service_account.collector_trigger) == 0
-    error_message = "Without the GitHub App and scanner the collector, its trigger and its schedule stay absent."
+    condition     = length(google_cloud_scheduler_job.collect) == 0 && length(google_cloud_run_v2_job.collect) == 0 && length(google_service_account.collector_trigger) == 0 && length(google_monitoring_alert_policy.docs_generation_failed) == 0
+    error_message = "Without the GitHub App and scanner the collector, its trigger, its schedule and the scanner docs alert stay absent."
   }
 }
 
@@ -39,7 +39,7 @@ run "app_without_scanner" {
 
 run "open" {
   command = plan
-  plan_options { target = [google_cloud_scheduler_job.collect, google_cloud_run_v2_job_iam_member.deploy_collector, google_service_account_iam_member.deploy_collector, google_storage_bucket_iam_member.quarantine] }
+  plan_options { target = [google_cloud_scheduler_job.collect, google_cloud_run_v2_job_iam_member.deploy_collector, google_service_account_iam_member.deploy_collector, google_storage_bucket_iam_member.quarantine, google_monitoring_alert_policy.docs_generation_failed] }
   variables {
     forge_app_id              = "12"
     forge_key_version         = "1"
@@ -69,6 +69,10 @@ run "open" {
       scanner            = "roles/storage.objectViewer"
     }
     error_message = "The collector creates and reads back quarantine objects through its mount; the scanner only reads. No identity may delete or replace one."
+  }
+  assert {
+    condition     = length(google_monitoring_alert_policy.docs_generation_failed) == 1 && strcontains(google_monitoring_alert_policy.docs_generation_failed[0].conditions[0].condition_matched_log[0].filter, "^docs: failed ") && strcontains(google_monitoring_alert_policy.docs_generation_failed[0].conditions[0].condition_matched_log[0].filter, google_cloud_run_v2_job.scan[0].name)
+    error_message = "The scanner docs-failure alert must match '^docs: failed ' logs from the Cloud Run scan job [PACKAGE-HOSTED-API-DOCS] (#161)."
   }
 }
 
