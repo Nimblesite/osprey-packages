@@ -100,21 +100,32 @@ module Publication {
     fn scanner(call) = Ownership::selectAs("registry_scan_worker", call)
     let cleanup = "DELETE FROM registry.public_catalog; DELETE FROM registry.release_docs; DELETE FROM registry.releases; DELETE FROM registry.release_approvals; DELETE FROM registry.release_reviewers; DELETE FROM registry.review_scans; DELETE FROM registry.scan_claims; DELETE FROM registry.review_submissions; DELETE FROM registry.publication_source_authorities; DELETE FROM registry.release_intents; DELETE FROM registry.repository_binding_events; DELETE FROM registry.package_repositories; DELETE FROM registry.repository_binding_checks; DELETE FROM registry.package_permissions; DELETE FROM registry.packages; DELETE FROM registry.invitations; DELETE FROM registry.memberships; DELETE FROM registry.organizations; DELETE FROM registry.browser_sessions; DELETE FROM registry.auth_bindings WHERE provider_subject IN ('7201','7202','7203'); DELETE FROM registry.principals p WHERE NOT EXISTS (SELECT FROM registry.auth_bindings b WHERE b.principal_id=p.id);"
 
-    fn listedEntry(entry, digest, adaId) = CatalogReleases::atlasNet(entry, "HTTP tools", "http,web") && match PublicCatalog::field(entry, "releases") {
+    fn listedEntry(entry, digest, adaId, docs) = CatalogReleases::atlasNet(entry, "HTTP tools", "http,web") && match PublicCatalog::field(entry, "releases") {
         Json::Arr { items } => length(items) == 1 && match listGet(items, 0) {
             Success { value } => PublicCatalog::text(value, "digest") == digest && PublicCatalog::text(value, "publisherId") == adaId
             && PublicCatalog::text(value, "publisherName") == "Atlas Engineering" && PublicCatalog::text(value, "licenseExpression") == "MIT"
-            && length(PublicCatalog::notices(value)) == 1
+            && length(PublicCatalog::notices(value)) == 1 && "${PublicCatalog::docsState(value)} ${PublicCatalog::docsReason(value)}" == docs
             Error => false
         }
         _ => false
     }
-    fn catalogLists(digest, adaId) = match PublicCatalog::decode(CatalogWriter::readerBody()) {
+    /// The public catalog lists exactly `digest`, carrying its docs outcome as `docs` ("<state> <reason>") (#161).
+    fn catalogLists(digest, adaId, docs) = match PublicCatalog::decode(CatalogWriter::readerBody()) {
         Success { value } => length(value) == 1 && match listGet(value, 0) {
-            Success { value } => listedEntry(value, digest, adaId)
+            Success { value } => listedEntry(value, digest, adaId, docs)
             Error => false
         }
         Error => false
+    }
+    fn catalogDirty() = Ownership::answers("SELECT count(*) FROM registry.catalog_dirty", "1")
+
+    /// Recording a docs outcome marks the catalog for rebuild, and the rebuilt catalog carries it, so a package page
+    /// follows its docs from a failure to a generated reference without waiting for the hourly rebuild (#161).
+    fn docsListed(job, digest, adaId) = {
+        let failed = CatalogWriter::refreshed() && catalogLists(digest, adaId, "Failed fixture.docs-unavailable")
+        let regenerated = scanner("registry.record_release_docs('${digest}','generated','')") == job && catalogDirty()
+        eachStep("the public catalog carries each release's docs outcome (#161)",
+            [failed, regenerated, CatalogWriter::refreshed(), catalogLists(digest, adaId, "Generated ")])
     }
 
     fn chain(digest, bytes) = {
@@ -181,7 +192,7 @@ module Publication {
         checkAll("a release's docs outcome is recorded, and the scanner backfills a release with none [PACKAGE-HOSTED-API-DOCS] (#161)", [
                 docsRecorded, nothingUndocumented, forgotten, backfilled, forgedDocs, Ownership::answers(docsRow, docsFailed)])
         let replayed = unpublishable(job, digest, bytes, "Other")
-        let listed = CatalogWriter::refreshed() && catalogLists(digest, adaId)
+        let listed = docsListed(job, digest, adaId)
         let landed = !contains(Ownership::asSession(ada, accountListing), "\"inFlight\" : {")
         let downloaded = consumed(digest)
         let unchanged = unchangedRefused(ada, eve, pkg)
