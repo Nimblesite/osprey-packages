@@ -251,6 +251,8 @@ async function checkPackageDocsLink(page, website, api, current) {
     contentType: 'text/plain; charset=utf-8',
     body: readmeStatus === 200 ? readmeBody : '{"code":"release.readme-unavailable","status":404}',
   }));
+  const olderDigest = 'sha256:' + 'b'.repeat(64);
+  const oldestDigest = 'sha256:' + 'c'.repeat(64);
   current.reply = {
     status: 200,
     body: JSON.stringify({
@@ -259,15 +261,24 @@ async function checkPackageDocsLink(page, website, api, current) {
         summary: 'Demo package',
         keywords: [],
         warnings: [],
-        releases: [{ digest, epoch: 1, ordinal: 1, licenseExpression: 'MIT', notices: [], publisherId: '11111111-1111-4111-8111-111111111111', publisherName: 'Demo' }],
+        releases: [
+          { digest: oldestDigest, epoch: 1, ordinal: 1, licenseExpression: 'MIT', notices: [], publisherId: '11111111-1111-4111-8111-111111111111', publisherName: 'Demo' },
+          { digest, epoch: 1, ordinal: 3, licenseExpression: 'MIT', notices: [], publisherId: '11111111-1111-4111-8111-111111111111', publisherName: 'Demo' },
+          { digest: olderDigest, epoch: 1, ordinal: 2, licenseExpression: 'Apache-2.0', notices: [], publisherId: '11111111-1111-4111-8111-111111111111', publisherName: 'Demo' },
+        ],
       }],
     }),
   };
   await page.goto(website + '/packages/@demo/one/');
   const docsLink = page.locator('.prose-release a.prose-docs-link');
   await docsLink.waitFor();
+  // #160: package page renders only the latest release card, linking earlier versions on /versions/.
+  assert.equal(await page.locator('.prose-release').count(), 1, 'package page renders only the latest release card (#160)');
+  assert.equal((await page.locator('.prose-release h3').textContent()).trim(), 'e1.r3');
   assert.equal((await docsLink.textContent()).trim(), 'API documentation');
   assert.equal(await docsLink.getAttribute('href'), `https://content.example.test/v1/releases/${digest}/docs/api/index.html`);
+  const allVersionsLink = page.getByRole('link', { name: 'All 3 versions', exact: true });
+  assert.equal(await allVersionsLink.getAttribute('href'), '/packages/@demo/one/versions/');
   // README renders safe markdown prose and neutralizes raw HTML, images, and unsafe link schemes.
   const readme = page.locator('.prose-readme');
   await readme.waitFor({ state: 'visible' });
@@ -291,6 +302,14 @@ async function checkPackageDocsLink(page, website, api, current) {
   await page.goto(website + '/packages/@demo/one/');
   await docsLink.waitFor();
   assert.equal(await readme.isVisible(), false, 'missing README hides the README section');
+  // Navigating to /versions/ shows all versions newest-first in a compact list (#160).
+  await page.getByRole('link', { name: 'All 3 versions', exact: true }).click();
+  await page.locator('.prose-version-list').waitFor();
+  assert.equal(new URL(page.url()).pathname, '/packages/@demo/one/versions/');
+  assert.deepEqual(await page.locator('.prose-version-row .prose-version-head strong').allTextContents(), ['e1.r3', 'e1.r2', 'e1.r1']);
+  assert.equal(await page.locator('.prose-version-row .prose-version-latest').count(), 1);
+  assert.equal(await page.locator('[id="e1.r1"] a.prose-version-download').getAttribute('href'), `https://content.example.test/v1/releases/${oldestDigest}/source`);
+  assert.equal(await page.locator('[id="e1.r2"] a.prose-docs-link').getAttribute('href'), `https://content.example.test/v1/releases/${olderDigest}/docs/api/index.html`);
   await page.unroute(readmeUrl);
 }
 

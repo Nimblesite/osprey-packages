@@ -65,9 +65,12 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
     await page.goto(website + '/?q=http');
     await page.getByRole('link', {name:'@atlas/net'}).click();
     await waitForFirstRelease();
-    await page.getByText("NOTICE.md", {exact:true}).first().click();
-    await page.getByText("Adapted from Atlas upstream.", {exact:false}).waitFor();
+    // #160: package page shows only the latest release card (e1.r2); earlier releases live on /versions/.
+    assert.equal(await page.locator('.prose-release').count(), 1);
     assert.equal(await page.locator('[id="e1.r2"] .prose-license').textContent(), "Apache-2.0");
+    await page.getByText('Network access', {exact:true}).waitFor();
+    await page.getByRole('link', {name:'Atlas Labs'}).waitFor();
+    assert.equal(await linkCount(page, 'networking'), 0);
     const content = 'https://content.example.test';
     async function atContent(path, credential) {
       return page.request.get('http://127.0.0.1:' + livePort + path, {
@@ -78,6 +81,13 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
     await page.route(content + '/**', async route => {
       await route.fulfill({response:await atContent(new URL(route.request().url()).pathname)});
     });
+    const corrupted = new URL(await page.getByRole('link', {name:'Download e1.r2', exact:true}).getAttribute('href'));
+    assert.equal((await atContent(corrupted.pathname)).status(), 422);
+    await page.getByRole('link', {name:'All 2 versions', exact:true}).click();
+    await page.locator('.prose-version-list').waitFor();
+    assert.equal(new URL(page.url()).pathname, '/packages/@atlas/net/versions/');
+    await page.getByText("NOTICE.md", {exact:true}).first().click();
+    await page.getByText("Adapted from Atlas upstream.", {exact:false}).waitFor();
     const licenseBadge = page.locator('[id="e1.r1"] a.prose-license');
     assert.equal(await licenseBadge.count(), 1);
     const licenseUrl = new URL(await licenseBadge.getAttribute('href'));
@@ -118,11 +128,6 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
     assert.equal(JSON.parse(await sourceWithCookie.text()).key, '@atlas/net');
     assert.equal((await atContent(href.pathname, {Authorization:'Bearer opaque'})).status(), 421);
     assert.equal((await atContent('/v1/packages')).status(), 421);
-    const corrupted = new URL(await page.getByRole('link', {name:'Download e1.r2', exact:true}).getAttribute('href'));
-    assert.equal((await atContent(corrupted.pathname)).status(), 422);
-    await page.getByText('Network access', {exact:true}).waitFor();
-    await page.getByRole('link', {name:'Atlas Labs'}).waitFor();
-    assert.equal(await linkCount(page, 'networking'), 0);
 
     await page.getByRole('link', {name:'Atlas Engineering'}).click();
     await page.getByRole('heading', {name:'Atlas Engineering'}).waitFor();

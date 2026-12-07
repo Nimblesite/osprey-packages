@@ -219,9 +219,15 @@ globalThis.fetch = async (input, init) => {
   return pagesReply();
 };
 env.API_HOST = 'packages-api.ospreylang.dev';
-for (const [path, method, expected] of [
-  ['/packages/@demo/one/', 'GET', 200], ['/packages/@demo/one/', 'HEAD', 200],
-  ['/packages/@demo/absent/', 'GET', 404], ['/packages/@demo/busy/', 'GET', 503],
+for (const [path, method, expected, lookupPath] of [
+  ['/packages/@demo/one/', 'GET', 200, '/v1/packages/@demo/one'],
+  ['/packages/@demo/one/', 'HEAD', 200, '/v1/packages/@demo/one'],
+  ['/packages/@demo/one/versions/', 'GET', 200, '/v1/packages/@demo/one'],
+  ['/packages/@demo/one/versions/', 'HEAD', 200, '/v1/packages/@demo/one'],
+  ['/packages/@demo/absent/', 'GET', 404, '/v1/packages/@demo/absent'],
+  ['/packages/@demo/absent/versions/', 'GET', 404, '/v1/packages/@demo/absent'],
+  ['/packages/@demo/busy/', 'GET', 503, '/v1/packages/@demo/busy'],
+  ['/packages/@demo/busy/versions/', 'GET', 503, '/v1/packages/@demo/busy'],
 ]) {
   const request = Object.assign(new Request(env.WEBSITE_ORIGIN + path, { method, headers: { Cookie: 'website-only' } }), {
     cf: { tlsVersion: 'TLSv1.3' },
@@ -229,7 +235,7 @@ for (const [path, method, expected] of [
   const response = await worker.fetch(request, env, ctx);
   assert.equal(response.status, expected);
   const [lookup, shell] = websiteRequests.splice(0);
-  assert.equal(lookup.url.pathname, '/v1' + path.slice(0, -1));
+  assert.equal(lookup.url.pathname, lookupPath);
   assert.equal(lookup.headers.get('X-Edge-Host'), env.API_HOST);
   assert.equal(lookup.headers.get('Cookie'), null);
   assert.equal(shell.url.pathname, '/404.html');

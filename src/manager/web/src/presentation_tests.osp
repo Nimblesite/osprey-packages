@@ -156,35 +156,57 @@ module PresentationTests {
         let publishing = Guides::publishers()
         let none = directoryOf("{\"packages\":[]}", "")
         let one = directoryOf(catalogOf("Atlas <Eng>"), "")
-        let pkgWithContent = HostedCatalog::render("/packages/@atlas/net/", "", catalogOf("Atlas"), "https://content.example.test")
-        let pkgNoContent = HostedCatalog::render("/packages/@atlas/net/", "", catalogOf("Atlas"), "")
+        let pkgWithContent = renderPkg(atlasPath(), catalogOf("Atlas"))
+        let pkgNoContent = HostedCatalog::render(atlasPath(), "", catalogOf("Atlas"), "")
         let digest = "sha256:${repeat("a", 64) ?: ""}"
         checkAll("web: guides live under one Docs section (#72, #77); the publishers directory lists publishers or says nobody has released yet (#75); hosted releases link API docs (#104)", [
-                contains(none, "<p>No publisher has released a package yet.</p>"), contains(none, "<a href=\"/docs/publishing/\">publishing guide</a>"), !contains(none, "prose-credits"),
+                hasAll(none, ["<p>No publisher has released a package yet.</p>", "<a href=\"/docs/publishing/\">publishing guide</a>"]), !contains(none, "prose-credits"),
                 contains(one, "<ul class=\"prose-credits\"><li><a href=\"/publishers/11111111-1111-4111-8111-111111111111/\">Atlas &lt;Eng&gt;</a></li></ul>"),
                 !contains(one, "No publisher has released"), directoryOf("not json", "") == "", !contains(none + one, "<h1>"), startsWith(none, "<section>"),
                 HostedCatalog::hero("Tags") == "<header class=\"prose-cover\"><a href=\"/\">← Packages</a><h1>Tags</h1></header>",
                 startsWith(HostedCatalog::render("/tags/", "", "{\"packages\":[]}", ""), "<section><p>No tags have five packages yet.</p>"),
-                contains(pkgWithContent, "<a class=\"prose-docs-link\" href=\"https://content.example.test/v1/releases/${digest}/docs/api/index.html\">API documentation</a>"),
-                contains(pkgWithContent, "data-readme-path=\"/v1/releases/${digest}/readme\""),
-                !contains(pkgNoContent, "API documentation"),
-                !contains(pkgNoContent, "data-readme-path"),
+                hasAll(pkgWithContent, ["<a class=\"prose-docs-link\" href=\"${contentOrigin()}/v1/releases/${digest}/docs/api/index.html\">API documentation</a>", "data-readme-path=\"/v1/releases/${digest}/readme\""]),
+                lacksAll(pkgNoContent, ["API documentation", "data-readme-path"]),
                 isEmpty(filterList(pages, fn(page) => !marked(page))),
-                isEmpty(filterList(wanted, fn(needle) => !contains(index + reference, needle))),
+                hasAll(index + reference, wanted),
                 // The publishing guide starts each step on its own page, and the Actions grant never asks for the repository.
-                contains(publishing, "<li><a href=\"/publishers/new/?next=package\">Create a publisher and its package</a>"),
-                contains(publishing, "Open it from <a href=\"/packages/mine/\">Your packages</a>"), !contains(publishing, ">Release a package</a> while signed in"),
-                !contains(publishing, "the bound repository (<code>owner/name</code>)"),
+                hasAll(publishing, ["<li><a href=\"/publishers/new/?next=package\">Create a publisher and its package</a>", "Open it from <a href=\"/packages/mine/\">Your packages</a>", "id=\"github-actions\"", "environment: registry-release", "passkey cosignature"]),
+                lacksAll(publishing, [">Release a package</a> while signed in", "the bound repository (<code>owner/name</code>)"]),
                 length(filterList(pages, fn(page) => contains(listGet(page, 0) ?: "", "aria-current=\"page\">Publishing guide"))) == 1,
-                !contains(reference, "<path>"), contains(Guides::publishers(), "id=\"github-actions\""),
-                contains(Guides::publishers(), "environment: registry-release"), contains(Guides::publishers(), "passkey cosignature"),
+                !contains(reference, "<path>"),
                 startsWith(Shell::yourWork(), "<section class=\"prose-your-work\" data-session=\"in\" hidden><h2>Your work</h2>"),
-                isEmpty(filterList(["/packages/mine/", "/publishers/mine/", "/docs/publishing/"], fn(href) => !contains(Shell::yourWork(), "<a href=\"${href}\">")))
+                hasAll(Shell::yourWork(), ["<a href=\"/packages/mine/\">", "<a href=\"/publishers/mine/\">", "<a href=\"/docs/publishing/\">"])
         ])
     }
 
-    fn release(name) = "{\"digest\":\"sha256:${repeat("a", 64) ?: ""}\",\"epoch\":1,\"licenseExpression\":\"MIT\",\"notices\":[],\"ordinal\":1,\"publisherId\":\"11111111-1111-4111-8111-111111111111\",\"publisherName\":\"${name}\"}"
+    fn atlasPath() = "/packages/@atlas/net/"
+    fn contentOrigin() = "https://content.example.test"
+    fn renderPkg(path, body) = HostedCatalog::render(path, "", body, contentOrigin())
+    fn hasAll(text, needles) = isEmpty(filterList(needles, fn(needle) => !contains(text, needle)))
+    fn lacksAll(text, needles) = isEmpty(filterList(needles, fn(needle) => contains(text, needle)))
+    fn releaseAt(name, epoch, ordinal, hex) = "{\"digest\":\"sha256:${repeat(hex, 64) ?: ""}\",\"epoch\":${epoch},\"licenseExpression\":\"MIT\",\"notices\":[],\"ordinal\":${ordinal},\"publisherId\":\"11111111-1111-4111-8111-111111111111\",\"publisherName\":\"${name}\"}"
+    fn release(name) = releaseAt(name, 1, 1, "a")
     fn catalogOf(name) = "{\"packages\":[{\"key\":\"@atlas/net\",\"keywords\":[],\"releases\":[${release(name)}],\"summary\":\"Nets\",\"warnings\":[]}]}"
+    fn multiCatalog() = "{\"packages\":[{\"key\":\"@atlas/net\",\"keywords\":[],\"releases\":[${releaseAt("Atlas", 1, 1, "a")},${releaseAt("Atlas", 2, 1, "c")},${releaseAt("Atlas", 1, 4, "b")}],\"summary\":\"Nets\",\"warnings\":[]}]}"
+
+    fn versionsScaling() = {
+        let single = renderPkg(atlasPath(), catalogOf("Atlas"))
+        let multi = renderPkg(atlasPath(), multiCatalog())
+        let versions = renderPkg("${atlasPath()}versions/", multiCatalog())
+        let missing = renderPkg("/packages/@atlas/missing/versions/", multiCatalog())
+        let profile = renderPkg("/publishers/11111111-1111-4111-8111-111111111111/", multiCatalog())
+        let pos = fn(label) => indexOf(versions, "id=\"${label}\"") ?: 999999
+        checkAll("web: package page renders only the latest release card and links all versions (#160)", [
+                contains(single, "id=\"e1.r1\""), !contains(single, "/versions/"),
+                hasAll(multi, ["<h2>Latest release</h2>", "id=\"e2.r1\"", "<a href=\"${atlasPath()}versions/\">All 3 versions</a>"]),
+                lacksAll(multi, ["id=\"e1.r4\"", "id=\"e1.r1\""]),
+                hasAll(versions, ["<h1>@atlas/net versions</h1>", "<h2>All versions (3)</h2>", "href=\"${atlasPath()}\"", "<strong>e2.r1</strong> <span class=\"prose-version-latest\">Latest</span>", "Download e1.r1", "/v1/releases/sha256:${repeat("a", 64) ?: ""}/docs/api/index.html"]),
+                !contains(versions, "<strong>e1.r4</strong> <span class=\"prose-version-latest\">"),
+                pos("e2.r1") < pos("e1.r4") && pos("e1.r4") < pos("e1.r1"),
+                contains(missing, HostedCatalog::absentMarker),
+                hasAll(profile, ["href=\"${atlasPath()}#e2.r1\"", "href=\"${atlasPath()}versions/#e1.r4\"", "href=\"${atlasPath()}versions/#e1.r1\""])
+        ])
+    }
 
     fn directoryOf(body, content) = HostedCatalog::render("/publishers/", "", body, content)
 
@@ -197,6 +219,9 @@ module PresentationTests {
         test("web: shell notices", noticesSection)
         test("web: shell fragments", fragments)
         test("web: shell page", page)
-        test("web: docs section [PACKAGE-HOSTED-ROUTES-CONSOLE-DOCS]", docs)
+        test("web: docs and versions scaling [PACKAGE-HOSTED-ROUTES-CONSOLE-DOCS] (#160)", fn() => {
+                docs()
+                versionsScaling()
+        })
     }
 }

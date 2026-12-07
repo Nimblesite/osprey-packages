@@ -65,25 +65,58 @@ module HostedCatalog {
         "<p><a class=\"prose-docs-link\" href=\"${content}/v1/releases/${digest}/docs/api/index.html\">API documentation</a></p>"
     }
 
-    fn release(item, content) = {
+    fn licenseControl(item, content) = if content == "" { licenseBadge(item) } else {
+        Shell::licenseLink(PublicCatalog::text(item, "licenseExpression"), "${content}/v1/releases/${PublicCatalog::text(item, "digest")}/license")
+    }
+
+    fn insertNewest(sorted, item) = {
+        let before = filterList(sorted, fn(other) => newer(other, item))
+        let after = filterList(sorted, fn(other) => !newer(other, item))
+        listConcat(before, listPrepend(after, item))
+    }
+
+    fn newestFirst(releases) = foldList(releases, [], insertNewest)
+
+    fn withRelease(item, content, render) = {
         let digest = PublicCatalog::text(item, "digest")
         let label = version(item)
-        let action = download(content, digest, label)
-        let docs = apiDocs(content, digest)
-        let license = if content == "" { licenseBadge(item) } else {
-            Shell::licenseLink(PublicCatalog::text(item, "licenseExpression"), "${content}/v1/releases/${digest}/license")
-        }
-        "<article class=\"prose-release\" id=\"${label}\"><h3>${label}</h3>${action}${docs}<p>${license}</p><p>Published by ${publisherLink(item)}</p><code>${digest}</code>${Shell::notices(label, PublicCatalog::notices(item))}</article>"
+        render(digest, label, licenseControl(item, content), publisherLink(item), Shell::notices(label, PublicCatalog::notices(item)))
     }
+
+    fn release(item, content) = withRelease(item, content, fn(digest, label, license, publisher, notices) =>
+        "<article class=\"prose-release\" id=\"${label}\"><h3>${label}</h3>${download(content, digest, label)}${apiDocs(content, digest)}<p>${license}</p><p>Published by ${publisher}</p><code>${digest}</code>${notices}</article>")
+
+    fn versionsLink(key, releases) = if length(releases) <= 1 { "" } else {
+        "<p class=\"prose-versions-link\"><a href=\"/packages/${key}/versions/\">All ${length(releases)} versions</a></p>"
+    }
+
+    fn versionActions(content, digest, label) = if content == "" { "" } else {
+        "<span class=\"prose-version-actions\"><a class=\"prose-version-download\" href=\"${content}/v1/releases/${digest}/source\">Download ${label}</a><a class=\"prose-docs-link\" href=\"${content}/v1/releases/${digest}/docs/api/index.html\">API documentation</a></span>"
+    }
+
+    fn versionRow(item, content, latestLabel) = withRelease(item, content, fn(digest, label, license, publisher, notices) => {
+            let tag = if label == latestLabel { " <span class=\"prose-version-latest\">Latest</span>" } else { "" }
+            "<li class=\"prose-version-row\" id=\"${label}\"><div class=\"prose-version-head\"><strong>${label}</strong>${tag}${versionActions(content, digest, label)}</div><div class=\"prose-version-meta\">${license}<span>Published by ${publisher}</span><code>${digest}</code></div>${notices}</li>"
+    })
+
+    fn versionsPage(item, content) = {
+        let key = keyOf(item)
+        let ordered = newestFirst(PublicCatalog::items(item, "releases"))
+        let latestLabel = if isEmpty(ordered) { "" } else { version(listGet(ordered, 0) ?: Json::Null) }
+        let rows = join(mapList(ordered, fn(entry) => versionRow(entry, content, latestLabel)), "")
+        "<header class=\"prose-cover\"><a href=\"/packages/${key}/\">← ${key}</a><h1>${key} versions</h1>${summaryOf(item)}</header><section class=\"prose-versions\"><h2>All versions (${length(ordered)})</h2><ol class=\"prose-version-list\">${rows}</ol></section>"
+    }
+
     fn readmeSection(content, latest) = if content == "" { "" } else {
         "<section class=\"prose-readme\" data-readme-path=\"/v1/releases/${PublicCatalog::text(latest, "digest")}/readme\" hidden></section>"
     }
 
     fn detail(item, content, popularTags) = {
+        let all = PublicCatalog::items(item, "releases")
         let latest = latestRelease(item)
-        let releases = join(mapList(PublicCatalog::items(item, "releases"), fn(item) => release(item, content)), "")
+        let current = if isEmpty(all) { "" } else { release(latest, content) + versionsLink(keyOf(item), all) }
         let tags = filterList(PublicCatalog::keywords(item), fn(tag) => listContains(popularTags, tag))
-        "<header class=\"prose-cover\"><a href=\"/\">← Packages</a><h1>${keyOf(item)}</h1>${summaryOf(item)}</header><div class=\"prose-columns\"><div class=\"prose-primary\">${readmeSection(content, latest)}<section class=\"prose-releases\"><h2>Releases</h2>${releases}</section></div><aside class=\"prose-facts\"><h2>Package details</h2>" + metadata(latest) + "<h2>Security warnings</h2>" + warningList(item) + "<h2>Tags</h2>" + Shell::keywordChips(tags) + "</aside></div>"
+        "<header class=\"prose-cover\"><a href=\"/\">← Packages</a><h1>${keyOf(item)}</h1>${summaryOf(item)}</header><div class=\"prose-columns\"><div class=\"prose-primary\">${readmeSection(content, latest)}<section class=\"prose-releases\"><h2>Latest release</h2>${current}</section></div><aside class=\"prose-facts\"><h2>Package details</h2>" + metadata(latest) + "<h2>Security warnings</h2>" + warningList(item) + "<h2>Tags</h2>" + Shell::keywordChips(tags) + "</aside></div>"
     }
     fn metadata(latest) = {
         let license = licenseBadge(latest)
@@ -93,9 +126,10 @@ module HostedCatalog {
         "<dl>" + Shell::metadataField("License", license) + notices + "</dl>"
     }
 
-    fn credit(key, release) = {
+    fn credit(key, release, latestLabel) = {
         let label = version(release)
-        "<li><a href=\"/packages/${key}/#${label}\">${key} ${label}</a></li>"
+        let base = if label == latestLabel { "/packages/${key}/" } else { "/packages/${key}/versions/" }
+        "<li><a href=\"${base}#${label}\">${key} ${label}</a></li>"
     }
 
     fn publisher(items, path) = {
@@ -106,10 +140,14 @@ module HostedCatalog {
         else { publisherProfile(items, PublicCatalog::text(release, "publisherName")) }
     }
 
+    fn publisherCredits(item) = {
+        let latestLabel = version(latestRelease(item))
+        card(item) + "<ul class=\"prose-credits\">" + join(mapList(PublicCatalog::items(item, "releases"), fn(release) => credit(keyOf(item), release, latestLabel)), "") + "</ul>"
+    }
+
     fn publisherProfile(items, name) = {
         let display = Shell::escape(name)
-        let packages = join(mapList(items, fn(item) =>
-                card(item) + "<ul class=\"prose-credits\">" + join(mapList(PublicCatalog::items(item, "releases"), fn(release) => credit(keyOf(item), release)), "") + "</ul>"), "")
+        let packages = join(mapList(items, publisherCredits), "")
         "<header class=\"prose-publisher\"><a href=\"/\">← Packages</a><h1>${display}</h1></header><section><h2>Published releases</h2>${packages}</section>"
     }
 
@@ -162,10 +200,17 @@ module HostedCatalog {
     fn browseDirectory(items, path) = if startsWith(path, "/tags/") { tagBrowse(items, path) }
     else if path == "/publishers/" { publisherDirectory(items) } else { publisher(items, path) }
 
-    fn packagePage(items, path, content) = match listGet(filterList(items,
-            fn(item) => path == "/packages/" + PublicCatalog::text(item, "key") + "/"), 0) {
-        Success { value } => detail(value, content, popularTags(items))
+    fn findPackage(items, path, suffix) = listGet(filterList(items,
+            fn(item) => path == "/packages/${keyOf(item)}${suffix}"), 0)
+
+    fn versionsFor(items, path, content) = match findPackage(items, path, "/versions/") {
+        Success { value } => versionsPage(value, content)
         Error => absent("Package not found")
+    }
+
+    fn packagePage(items, path, content) = match findPackage(items, path, "/") {
+        Success { value } => detail(value, content, popularTags(items))
+        Error => versionsFor(items, path, content)
     }
 
     export fn render(path, query, body, content) = match PublicCatalog::decode(body) {

@@ -71,7 +71,7 @@ function allowed(request, env) {
 // [PACKAGE-HOSTED-ROUTES-CATALOG] Keep the Pages shell and take the navigation status
 // from the public package lookup. The lookup carries only the Worker-issued origin headers.
 async function websitePackage(request, url, env) {
-  const match = /^\/packages\/(@[a-z0-9-]{1,39}\/[a-z0-9-]{1,63})\/?$/.exec(url.pathname);
+  const match = /^\/packages\/(@[a-z0-9-]{1,39}\/[a-z0-9-]{1,63})(?:\/versions)?\/?$/.exec(url.pathname);
   if (!match || !["GET", "HEAD"].includes(request.method)) return fetch(request);
 
   if (!(await allowed(request, env)).success) return rateLimited(request, env);
