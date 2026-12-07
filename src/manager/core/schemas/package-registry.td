@@ -34,7 +34,9 @@ type HostedLoginSettings { oauth: HostedOAuthConfig key: String sessionKey: Stri
 type HostedLoginRedirect { location: String cookie: String }
 type EdgeSecretOverlap { secret: String expiresAtUnixSeconds: Int }
 type PublicCatalogNotice { path: RelativePath text: String }
-type PublicCatalogRelease { epoch: CompatibilityEpoch ordinal: ReleaseOrdinal digest: Digest publisherId: String publisherName: String licenseExpression: String notices: List<PublicCatalogNotice> }
+union ReleaseDocsState { Generated {} Failed {} }
+type PublicCatalogDocs { state: ReleaseDocsState reason: String }
+type PublicCatalogRelease { epoch: CompatibilityEpoch ordinal: ReleaseOrdinal digest: Digest publisherId: String publisherName: String licenseExpression: String notices: List<PublicCatalogNotice> docs: Option<PublicCatalogDocs> }
 type PublicCatalogEntry { key: String keywords: List<String> releases: List<PublicCatalogRelease> summary: String warnings: List<String> }
 type PublicCatalogPage { packages: List<PublicCatalogEntry> }
 type RegistryAuthBinding { id: Uuid principalId: PrincipalId issuer: String provider: String providerSubject: String authSubject: Uuid state: AccessState verifiedAt: DateTime }
