@@ -1,0 +1,43 @@
+namespace registry_api;
+
+/// In-process memo of verified releases [PACKAGE-HOSTED-ROUTES-CATALOG] (#146): a digest names immutable files, so once
+/// `Bundle::verify` accepts the stored bytes, the download, license, README and metadata they yield stay valid for the
+/// life of the process. Only successes are kept: a refusal or an outage may come from a damaged or missing stored
+/// object, so it is read again next time. Entries hold at most `budget` bytes, the least recently stored leaving first.
+/// The `Channel(1)` cell is held only to read or write entries, never across a read or a verification. The fresh public
+/// catalog still authorizes every request before the memo is asked, so a withdrawn release stops at once.
+module SourceMemo {
+    /// The production budget: 32 MiB of prepared answers, a sixteenth of the API's memory.
+    export let budgetBytes = 33554432
+    type Kept = { entries: List<HostedSource::Prepared>, used: int, full: bool }
+
+    export fn create() = MemoCell::holding([])
+
+    /// The bytes one entry holds.
+    export fn sized(p: HostedSource::Prepared) = byteLength(p.body) + byteLength(p.license) + byteLength(p.readme) + byteLength(p.summary)
+
+    fn cached(cell, digest) = {
+        let entries = recv(cell)
+        MemoCell::put(cell, entries, listGet(filterList(entries, fn(p: HostedSource::Prepared) => p.id.digest == digest), 0))
+    }
+
+    /// The longest newest-first run of `entries` that fits in `room` bytes: everything older than the first misfit leaves too.
+    fn fitting(entries, room) = foldList(entries, Kept { entries: [], used: 0, full: false }, fn(kept: Kept, p) =>
+        if !kept.full && kept.used + sized(p) <= room { Kept { entries: listConcat(kept.entries, [p]), used: kept.used + sized(p), full: false } }
+        else { Kept { entries: kept.entries, used: kept.used, full: true } }).entries
+
+    fn remember(cell, budget, prepared: HostedSource::Prepared) = {
+        let others = filterList(recv(cell), fn(p: HostedSource::Prepared) => p.id.digest != prepared.id.digest)
+        let size = sized(prepared)
+        MemoCell::put(cell, if size > budget { others } else { listPrepend(fitting(others, budget - size), prepared) }, Success { value: prepared })
+    }
+
+    /// `digest`'s prepared release from the memo, else from `load()`, remembered when it succeeds.
+    export fn prepared(cell, budget, digest, load: fn() -> Result<HostedSource::Prepared, string>) = match cached(cell, digest) {
+        Success { value } => Success { value: value }
+        Error => andThen(load(), fn(value) => remember(cell, budget, value))
+    }
+
+    /// `read`'s objects behind the memo in `cell`, holding at most `budget` bytes.
+    export fn source(cell, budget, read) = HostedSource::Source { read: read, prepared: fn(digest, load) => prepared(cell, budget, digest, load) }
+}

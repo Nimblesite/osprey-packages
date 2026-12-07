@@ -2,6 +2,7 @@ namespace registry_live_tests;
 import registry_api::HostedLogin
 import registry_api::HostedService
 import registry_api::HostedSource
+import registry_api::SourceMemo
 import registry_host::Host
 
 /// The consumer leg of [PLAN-ROLLOUT-PUBLICATION-JOURNEY]: the released `osprey-pkg` binary fetches
@@ -89,13 +90,21 @@ module Consume {
         }
     }
 
-    /// The real API, serving `catalog` and the published-source directory with sign-in unavailable,
-    /// and `osprey-pkg` consuming `digest` through it while refusing `missing`.
-    export fn fromPublished(catalog, key, version, digest, missing) = {
+    /// The real API on `port`, serving `catalog` and the published-source directory through its release memo with
+    /// sign-in unavailable, while `active(port)` runs.
+    fn serving(catalog, active) = {
         let port = 20000 + random() % 15000
-        let listened = andThen(HostedService::config(config), fn(policy) => HostedService::withListeners(policy { allowedHost: "127.0.0.1" }, "", "127.0.0.1", port, port + 1,
-                catalog, fn(pin) => HostedSource::mounted(publishedDir, pin), fn() => HostedLogin::unavailable(), fn(_path, _headers) => HostedLogin::unavailable(),
-                fn(_method, _token) => HostedLogin::unavailable(), HostedLogin::noPasskeys(), HostedLogin::noReviews(), fn() => Success { value: check(port, key, version, digest, missing) }))
-        listened ?: false
+        andThen(HostedService::config(config), fn(policy) => andThen(SourceMemo::create(), fn(memo) => HostedService::withListeners(policy { allowedHost: "127.0.0.1" }, "", "127.0.0.1", port, port + 1,
+                    catalog, SourceMemo::source(memo, SourceMemo::budgetBytes, fn(pin) => HostedSource::mounted(publishedDir, pin)), fn() => HostedLogin::unavailable(), fn(_path, _headers) => HostedLogin::unavailable(),
+                    fn(_method, _token) => HostedLogin::unavailable(), HostedLogin::noPasskeys(), HostedLogin::noReviews(), fn() => Success { value: active(port) })))
     }
+
+    /// `osprey-pkg` consuming `digest` through the real API while refusing `missing`.
+    export fn fromPublished(catalog, key, version, digest, missing) = serving(catalog, fn(port) => check(port, key, version, digest, missing)) ?: false
+
+    /// The real API's `status|body` for an edge GET of `path`, or "" when it could not listen.
+    export fn apiGet(catalog, path) = serving(catalog, fn(port) => {
+            let answer = toApi("${port}", path)
+            "${answer.status}|${answer.partialBody}"
+    }) ?: ""
 }

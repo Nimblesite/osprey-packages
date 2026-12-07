@@ -8,6 +8,7 @@ import registry::Names
 import registry::Paths
 import registry::Release
 import registry_api::HostedDocs
+import registry_host::Database
 import registry_host::Host
 
 /// Generate a per-digest API documentation bundle from a verified frozen release using the pinned
@@ -16,9 +17,17 @@ import registry_host::Host
 module ReleaseDocs {
     let failed = "docs.generate-failed"
     let unresolved = "docs.dependency-unresolved"
+    /// The outcome a docs run claims before it starts: a run killed mid-compile leaves it, never a missing outcome.
+    export let interrupted = "docs.interrupted: the docs run ended before it recorded an outcome"
 
     /// One published dependency release: its digest and frozen bytes, verified here before use.
     export type Dependency = { digest: string, bytes: string }
+
+    /// The latest eligible release each docs dependency edge resolves to: `run` executes the scanner's script and
+    /// `read` answers a published bundle by digest. Production runs it against Supabase and the published mount.
+    export fn resolving(run, read) = fn(req: ManifestModel::Requirement) => andThen(run(Database::scanScript(
+                Database::routine("dependency_release", ["", "", "bigint", "bigint"]), [req.package.scope, req.package.name, toString(req.epoch), toString(req.minimumOrdinal)])),
+        fn(found) => andThen(Digests::parse(trim(found)), fn(pin) => andThen(read(pin), fn(bytes) => Success { value: Dependency { digest: pin, bytes: bytes } })))
 
     /// The most packages one closure may hold; a deeper graph is refused, never truncated.
     let maxPackages = 64
@@ -66,7 +75,7 @@ module ReleaseDocs {
     fn bundleFromDir(outDir) = andThen(perform Host::Tree.walk(outDir), fn(walk) =>
         andThen(collectOutputs(outDir, walk.regular), fn(found) => {
                 let files = withReferenceScript(found)
-                if !hasApiIndex(files) { Error { message: failed } }
+                if !hasApiIndex(files) { Error { message: "docs.no-index: the compiler wrote no api/index.html" } }
                 else { HostedDocs::encodeBundle(files) }
     }))
 
@@ -81,7 +90,7 @@ module ReleaseDocs {
     fn measured(outDir) = {
         let du = perform Host::Process.run("du -sk ${Host::shellWord(outDir)} | cut -f1")
         let kb = parseInt(trim(du.stdout)) ?: -1
-        if du.status != 0 || kb < 0 { Error { message: failed } }
+        if du.status != 0 || kb < 0 { Error { message: "docs.unmeasured: the docs output could not be measured" } }
         else if kb > HostedDocs::maxBundleKb { Error { message: "docs.too-large: ${toString(kb)} KB exceeds the ${toString(HostedDocs::maxBundleKb)} KB limit" } }
         else { bundleFromDir(outDir) }
     }
@@ -92,7 +101,8 @@ module ReleaseDocs {
         let run = perform Host::Process.run("timeout ${toString(compilerSeconds)} ${Host::shellWord(compiler)} --docs ${Host::shellWord(srcDir)} --docs-dir ${Host::shellWord(outDir)} --docs-format html --docs-no-builtins")
         if run.status == 0 { measured(outDir) }
         else if run.status == timedOut { Error { message: "docs.timeout: the compiler ran past ${toString(compilerSeconds)} s" } }
-        else { Error { message: diagnosed(projectDir, run.stderr) } }
+        else if run.status > 128 { Error { message: "docs.killed: the compiler was killed by signal ${toString(run.status - 128)}" } }
+        else { Error { message: diagnosed(projectDir, run) } }
     }
 
     fn firstLines(lines) = match lines {
@@ -106,10 +116,11 @@ module ReleaseDocs {
         replace(built, projectDir + "/", "") ?: built
     }
 
-    /// `docs.generate-failed` with the compiler's first diagnostic lines, so a skipped release says why.
-    fn diagnosed(projectDir, stderr) = {
-        let lines = filterList(split(stderr, "\n") ?: [], fn(line) => trim(line) != "")
-        if isEmpty(lines) { failed } else { failed + ": " + join(mapList(firstLines(lines), fn(line) => unsandboxed(projectDir, line)), " | ") }
+    /// `docs.generate-failed` with the compiler's first diagnostic lines, or its exit status when it printed none.
+    fn diagnosed(projectDir, run: Host::Run) = {
+        let lines = filterList(split(run.stderr, "\n") ?: [], fn(line) => trim(line) != "")
+        if isEmpty(lines) { "${failed}: the compiler exited with status ${toString(run.status)} and no diagnostic" }
+        else { failed + ": " + join(mapList(firstLines(lines), fn(line) => unsandboxed(projectDir, line)), " | ") }
     }
 
     fn cleanup(tmpDir) = {
@@ -118,7 +129,7 @@ module ReleaseDocs {
     }
 
     fn manifestOf(release: Release::Served) = match listGet(filterList(release.files, fn(f: Release::File) => f.relPath == "osprey.toml"), 0) {
-        Error => Error { message: failed }
+        Error => Error { message: "docs.no-manifest: the release has no osprey.toml" }
         Success { value } => Manifest::accepted(Manifest::parse(value.content))
     }
 

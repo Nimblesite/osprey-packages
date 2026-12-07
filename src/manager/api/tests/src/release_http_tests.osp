@@ -12,6 +12,7 @@ import registry_api::HostedRepositories
 import registry_api::HostedService
 import registry_api::HostedDocs
 import registry_api::HostedSource
+import registry_api::SourceMemo
 import registry_api::Supabase
 
 /// Public ingress replies beyond the live listener [PACKAGE-HOSTED-ROUTES-CATALOG] [PACKAGE-HOSTED-AUTH], each through
@@ -35,6 +36,8 @@ module ReleaseHttpTests {
     let orgPath = "/v1/organizations/" + ReviewHttpTests::org
     /// A listed release whose bytes the mount cannot read.
     let unlisted = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    /// A digest no projection lists.
+    let absent = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
     let manifest = "[project]\nname = \"one\"\nsource_roots = [\"src\"]\n[package]\nname = \"@team/one\"\nlicense = \"MIT\"\nsummary = \"Fixture\"\nkeywords = [\"test\"]\n"
     let json = "application/json"
     let problem = "application/problem+json"
@@ -44,13 +47,16 @@ module ReleaseHttpTests {
     let unknownRelease = "catalog.unknown-release"
     let notReady = "registry.not-ready"
     let editedMain = "fn main() = 2"
+    let originalMain = "fn main() = 1"
+    let mainPath = "src/main.osp"
+    let unmounted = "fixture.unmounted"
     let settingsLabel = "hosted settings"
     let other = "fixture.other"
 
     /// The fixture release `@team/one` 1.1: a manifest, one program, a license document and a README.
     fn fixture() = ReleaseFiles::assemble("@team/one/1.1", [
             Release::File { relPath: "osprey.toml", content: manifest },
-            Release::File { relPath: "src/main.osp", content: "fn main() = 1\n" },
+            Release::File { relPath: mainPath, content: "fn main() = 1\n" },
             Release::File { relPath: "LICENSE", content: "MIT License\n" },
             Release::File { relPath: "README.md", content: readmeText }])
 
@@ -59,11 +65,16 @@ module ReleaseHttpTests {
     /// The projection entry of one release of `@team/one`.
     fn entry(digest, epoch, ordinal) = "{\"digest\":\"${digest}\",\"epoch\":${epoch},\"licenseExpression\":\"MIT\",\"notices\":[],\"ordinal\":${ordinal},\"publisherId\":\"${publisher}\",\"publisherName\":\"Fixture\"}"
 
-    /// The projection listing `served` beside the `unlisted` release.
-    fn projection(served) = "{\"packages\":[{\"key\":\"@team/one\",\"keywords\":[\"test\"],\"releases\":[${entry(pin(served), served.id.epoch, served.id.ordinal)},${entry(unlisted, served.id.epoch, served.id.ordinal + 1)}],\"summary\":\"Fixture\",\"warnings\":[]}]}"
+    /// The projection listing `@team/one` with the release `entries`.
+    fn listing(entries) = "{\"packages\":[{\"key\":\"@team/one\",\"keywords\":[\"test\"],\"releases\":[${join(entries, ",")}],\"summary\":\"Fixture\",\"warnings\":[]}]}"
 
-    /// The mounted source: `served`'s bundle for its own digest, nothing for any other.
-    fn mounted(served) = fn(digest) => if digest == pin(served) { Bundle::encode(served) } else { Error { message: "fixture.unmounted" } }
+    /// The projection listing `served` beside the `unlisted` release.
+    fn projection(served) = listing([entry(pin(served), served.id.epoch, served.id.ordinal), entry(unlisted, served.id.epoch, served.id.ordinal + 1)])
+
+    /// The mounted objects: `served`'s bundle for its own digest, nothing for any other.
+    fn objects(served) = fn(digest) => if digest == pin(served) { Bundle::encode(served) } else { Error { message: unmounted } }
+    /// The mounted source with no memo.
+    fn mounted(served) = HostedSource::direct(objects(served))
 
     /// One request through the public ingress over the fixture edge: `catalog` and `source` serve the catalog,
     /// `passkeys`, `session` and `reviews` answer the private routes; no identity is configured.
@@ -73,7 +84,7 @@ module ReleaseHttpTests {
 
     /// A request over the empty catalog and no mount: `passkeys`, `session` and `reviews` answer the private routes.
     fn plain(policy, passkeys, session, reviews, verb, path, headers, body) = request(policy, fn() => Success { value: "{\"packages\":[]}" },
-        fn(_digest) => Error { message: "fixture.unmounted" }, passkeys, session, reviews, verb, path, headers, body)
+        HostedSource::direct(fn(_digest) => Error { message: unmounted }), passkeys, session, reviews, verb, path, headers, body)
 
     /// `status|content-type|body` of one reply.
     fn line(response) = "${response.status}|${response.contentType}|${response.partialBody}"
@@ -102,7 +113,7 @@ module ReleaseHttpTests {
         let readme = get("", HostedSource::readmeSuffix)
         let noReadme = match ReleaseFiles::assemble("@team/one/1.1", [
                 Release::File { relPath: "osprey.toml", content: manifest },
-                Release::File { relPath: "src/main.osp", content: "fn main() = 1\n" }]) {
+                Release::File { relPath: mainPath, content: "fn main() = 1\n" }]) {
             Success { value: bare } => line(request(policy, fn() => Success { value: projection(bare) }, mounted(bare), HostedLogin::noPasskeys(),
                     noSession, ReviewHttpTests::operations(), "GET", HostedSource::prefix + pin(bare) + HostedSource::readmeSuffix, "", ""))
             Error => ""
@@ -143,17 +154,17 @@ module ReleaseHttpTests {
     fn tamperedObjects(policy, served) = {
         let catalog = fn() => Success { value: projection(served) }
         let objects = [
-            altered(served, "fn main() = 1", editedMain), altered(served, "MIT License", "GPL License"),
+            altered(served, originalMain, editedMain), altered(served, "MIT License", "GPL License"),
             altered(served, "\"key\":\"@team/one\"", "\"key\":\"@team/two\""),
             altered(served, "\"epoch\":1,", "\"epoch\":2,"), altered(served, "\"ordinal\":1}", "\"ordinal\":9}"),
             altered(served, "{\"path\":\"LICENSE\",\"text\":\"MIT License\\n\"},", ""),
             altered(served, pin(served), unlisted), "", "{}", "not json", altered(served, "\"files\":[", "\"files\":[{\"path\":\"x.osp\",\"text\":\"\"},")
         ]
-        let read = fn(object, suffix) => line(request(policy, catalog, fn(_digest) => Success { value: object }, HostedLogin::noPasskeys(), noSession,
+        let read = fn(object, suffix) => line(request(policy, catalog, HostedSource::direct(fn(_digest) => Success { value: object }), HostedLogin::noPasskeys(), noSession,
                 ReviewHttpTests::operations(), "GET", HostedSource::prefix + pin(served) + suffix, "", ""))
         let suffixes = ["", HostedSource::attachmentSuffix, HostedSource::licenseSuffix, HostedSource::readmeSuffix]
         let notRefused = filterList(objects, fn(object) => !isEmpty(filterList(suffixes, fn(suffix) => !startsWith(read(object, suffix), "422|"))))
-        let edited = altered(served, "fn main() = 1", editedMain)
+        let edited = altered(served, originalMain, editedMain)
         checkAll("an altered bucket object is never served: metadata, download and license all refuse with a permanent code", [
                 length(objects) == 11, isEmpty(notRefused),
                 isEmpty(filterList(suffixes, fn(suffix) => read(edited, suffix) != problemLine(422, "bundle.digest-mismatch"))),
@@ -161,6 +172,75 @@ module ReleaseHttpTests {
                 read("not json", "") != problemLine(503, notReady),
                 isEmpty(filterList(objects, fn(object) => contains(read(object, HostedSource::attachmentSuffix), editedMain))),
                 read(Bundle::encode(served) ?: "", HostedSource::attachmentSuffix) == "200|${json}|" + (Bundle::encode(served) ?: "")
+        ])
+    }
+
+    /// One memoized request: its path and the projection the catalog answers for it.
+    type Step = { path: string, projection: string }
+
+    /// Each step's `status|type|body@reads` on its own line, `reads` counting the object reads made by then, through one fresh memo of
+    /// `budget` bytes whose `n`th read answers `answer(n, digest)`.
+    fn memoRun(policy, budget, answer: fn(int, string) -> Result<string, string>, steps) = match Channel(1) {
+        Error { message } => message
+        Success { value: count } => {
+            send(count, 0)
+            match SourceMemo::create() {
+                Error { message } => message
+                Success { value: cell } => {
+                    let source = SourceMemo::source(cell, budget, fn(digest) => {
+                            MemoTests::bump(count)
+                            answer(MemoTests::seen(count), digest)
+                    })
+                    join(mapList(steps, fn(step: Step) => "${line(request(policy, fn() => Success { value: step.projection }, source, HostedLogin::noPasskeys(), noSession,
+                                ReviewHttpTests::operations(), "GET", step.path, "", ""))}@${MemoTests::seen(count)}"), "\n")
+                }
+            }
+        }
+    }
+
+    fn trace(lines) = join(lines, "\n")
+
+    fn sizeOf(served) = match HostedSource::prepare(served) {
+        Success { value } => SourceMemo::sized(value)
+        Error => -1
+    }
+
+    /// [PACKAGE-HOSTED-ROUTES-CATALOG] (#146): a verified release is read and verified once per process, and the memo
+    /// never outranks the listing; refusals and outages are read again, and the byte budget evicts the oldest first.
+    fn memoReplies(policy, served, other) = {
+        let both = listing([entry(pin(served), 1, 1), entry(pin(other), 1, 2), entry(unlisted, 1, 3)])
+        let objects = fn(digest) => if digest == pin(other) { Bundle::encode(other) } else { objects(served)(digest) }
+        let good = fn(_n, digest) => objects(digest)
+        let at = fn(path, listed) => Step { path: HostedSource::prefix + path, projection: listed }
+        let ok = fn(body) => "200|${json}|" + body
+        let meta = ok(Catalog::releaseJson(served) ?: "")
+        let download = ok(Bundle::encode(served) ?: "")
+        let otherDownload = ok(Bundle::encode(other) ?: "")
+        let outage = problemLine(503, notReady)
+        let unknown = problemLine(404, unknownRelease)
+        let s = pin(served)
+        let o = pin(other)
+        let dl = HostedSource::attachmentSuffix
+        let edited = altered(served, originalMain, editedMain)
+        let flaky = fn(n, digest) => if n == 1 { Success { value: edited } } else if n == 2 { Error { message: unmounted } } else { objects(digest) }
+        let downloads = fn(budget, pins) => memoRun(policy, budget, good, mapList(pins, fn(p) => at(p + dl, both)))
+        let sizes = sizeOf(served) + sizeOf(other)
+        checkAll("the release memo reads each verified release once, rechecks the listing, retries refusals and keeps to its budget (#146)", [
+                sizeOf(served) > 0 && sizeOf(other) > 0,
+                memoRun(policy, SourceMemo::budgetBytes, good, [at(s, both), at(s + dl, both), at(s + HostedSource::licenseSuffix, both),
+                        at(s + HostedSource::readmeSuffix, both), at(o, both), at(o + HostedSource::readmeSuffix, both), at(s + dl, both),
+                        at(unlisted, both), at(unlisted + dl, both), at(absent, both), at("sha256:zz", both)]) == trace([
+                        meta + "@1", download + "@1", "200|text/plain; charset=utf-8|LICENSE\n\nMIT License\n@1", "200|text/plain; charset=utf-8|${readmeText}@1",
+                        ok(Catalog::releaseJson(other) ?: "") + "@2", problemLine(404, "release.readme-unavailable") + "@2", download + "@2",
+                        outage + "@3", outage + "@4", unknown + "@4", unknown + "@4"]),
+                memoRun(policy, SourceMemo::budgetBytes, flaky, [at(s + dl, both), at(s + dl, both), at(s + dl, both), at(s + dl, both)]) == trace([
+                        problemLine(422, "bundle.digest-mismatch") + "@1", outage + "@2", download + "@3", download + "@3"]),
+                memoRun(policy, SourceMemo::budgetBytes, good, [at(s, both), at(s, listing([entry(s, 1, 9)])), at(s + dl, "{\"packages\":[]}"),
+                        at(o + dl, listing([entry(o, 1, 2), entry(s, 1, 1)])), at(s + dl, both)]) == trace([
+                        meta + "@1", problemLine(422, "release.identity-mismatch") + "@1", unknown + "@1", otherDownload + "@2", download + "@2"]),
+                downloads(sizes, [s, o, s, o]) == trace([download + "@1", otherDownload + "@2", download + "@2", otherDownload + "@2"]),
+                downloads(sizes - 1, [s, o, o, s, o]) == trace([download + "@1", otherDownload + "@2", otherDownload + "@2", download + "@3", otherDownload + "@4"]),
+                downloads(0, [s, s]) == trace([download + "@1", download + "@2"])
         ])
     }
 
@@ -181,10 +261,10 @@ module ReleaseHttpTests {
                 Release::File { relPath: "assets/theme.css", content: themeCss },
                 Release::File { relPath: "assets/reference.js", content: extracted.script }
         ]) ?: ""
-        let read = fn(key) => if key == digest + HostedDocs::docsKeySuffix { Success { value: bundle } } else { mounted(served)(key) }
+        let read = fn(key) => if key == digest + HostedDocs::docsKeySuffix { Success { value: bundle } } else { objects(served)(key) }
         let fetch = fn(host, target, suffix, extra) => HostedService::publicRequest(policy, contentHost, "GET", HostedSource::prefix + target + suffix,
             "Host: " + host + "\r\nX-Edge-Host: " + host + "\r\nX-Edge-Secret: test-only-secret-with-at-least-32-bytes" + extra, "", fn() => Success { value: projection(served) },
-            read, HostedLogin::unavailable, fn(_p, _h) => HostedLogin::unavailable(), noSession, HostedLogin::noPasskeys(), ReviewHttpTests::operations())
+            HostedSource::direct(read), HostedLogin::unavailable, fn(_p, _h) => HostedLogin::unavailable(), noSession, HostedLogin::noPasskeys(), ReviewHttpTests::operations())
         let html = fetch(contentHost, digest, docsIndex, "")
         let css = fetch(contentHost, digest, "/docs/assets/theme.css", "")
         let js = fetch(contentHost, digest, "/docs/assets/reference.js", "")
@@ -192,7 +272,6 @@ module ReleaseHttpTests {
         let withCookie = fetch(contentHost, digest, docsIndex, opaqueCookie)
         let traversal = fetch(contentHost, digest, "/docs/../secret.json", "")
         let missing = fetch(contentHost, digest, "/docs/api/missing.html", "")
-        let absent = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
         let unlistedDocs = fetch(contentHost, absent, docsIndex, "")
         let readmeOnContent = fetch(contentHost, digest, HostedSource::readmeSuffix, "")
         let readmeWithCookie = fetch(contentHost, digest, HostedSource::readmeSuffix, opaqueCookie)
@@ -229,6 +308,11 @@ module ReleaseHttpTests {
                 unreadable(policy, value)
                 tamperedObjects(policy, value)
                 docsReplies(policy, value)
+                match ReleaseFiles::assemble("@team/one/1.2", [Release::File { relPath: "osprey.toml", content: manifest },
+                        Release::File { relPath: mainPath, content: editedMain + "\n" }]) {
+                    Success { value: other } => memoReplies(policy, value, other)
+                    Error { message } => check("second fixture release", "assembled", message)
+                }
             }
     })
 
