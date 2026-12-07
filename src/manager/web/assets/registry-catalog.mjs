@@ -76,6 +76,8 @@ function safeHref(raw) {
   }
 }
 
+const INLINE_TAGS = [['`', 1, 'code'], ['**', 2, 'strong'], ['*', 1, 'em']];
+
 // Pure-DOM markdown renderer: never touches innerHTML, disables raw HTML and remote images, and allows only safe links.
 function appendInline(parent, text) {
   const token = /(!\[[^\]]*\]\([^)]+\)|`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\[[^\]\n]+\]\([^)\n]+\))/gu;
@@ -83,21 +85,14 @@ function appendInline(parent, text) {
   for (const match of text.matchAll(token)) {
     if (match.index > cursor) parent.append(document.createTextNode(text.slice(cursor, match.index)));
     const raw = match[0];
+    const styled = INLINE_TAGS.find(([prefix]) => raw.startsWith(prefix));
     if (raw.startsWith('![')) {
       const alt = raw.slice(2, raw.indexOf(']'));
       if (alt) parent.append(document.createTextNode(alt));
-    } else if (raw.startsWith('`')) {
-      const code = document.createElement('code');
-      code.textContent = raw.slice(1, -1);
-      parent.append(code);
-    } else if (raw.startsWith('**')) {
-      const strong = document.createElement('strong');
-      strong.textContent = raw.slice(2, -2);
-      parent.append(strong);
-    } else if (raw.startsWith('*')) {
-      const em = document.createElement('em');
-      em.textContent = raw.slice(1, -1);
-      parent.append(em);
+    } else if (styled) {
+      const node = document.createElement(styled[2]);
+      node.textContent = raw.slice(styled[1], -styled[1]);
+      parent.append(node);
     } else if (raw.startsWith('[')) {
       const split = raw.indexOf('](');
       const label = raw.slice(1, split);

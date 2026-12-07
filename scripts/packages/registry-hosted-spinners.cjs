@@ -175,9 +175,12 @@ async function checkSpinners({ page, website, api, failures }) {
   // The signed-in console lists the account's passkeys beside its packages.
   await page.route(api + '/v1/auth/passkey/enrollment/list', route => route.fulfill({ headers, json: { passkeys: [] } }));
   const logoutGate = await routeGated(api + '/v1/auth/logout', () => ({ status: 503, json: { code: 'registry.not-ready', status: 503 } }));
+  const assertAccountHero = async (path, heading) => {
+    await assertVisibleSpinner(page.locator('#console-root'), `${path} account load (#42)`);
+    assert.equal(await page.getByRole('heading', { level: 1, name: heading, exact: true }).isVisible(), true, `${path}: hero visible while account loads (#70)`);
+  };
   const packagesNav = page.goto(website + '/packages/mine/', { waitUntil: 'domcontentloaded' });
-  await assertVisibleSpinner(page.locator('#console-root'), '/packages/mine/ account load (#42)');
-  assert.equal(await page.getByRole('heading', { level: 1, name: 'Your packages', exact: true }).isVisible(), true, '/packages/mine/: hero visible while account loads (#70)');
+  await assertAccountHero('/packages/mine/', 'Your packages');
   await page.locator('#console-root [role="status"]').waitFor({ state: 'visible' });
   await steadyFrame(page, '/packages/mine/ while the account loads');
   const loadingBox = await page.locator('#console-root').boundingBox();
@@ -191,8 +194,7 @@ async function checkSpinners({ page, website, api, failures }) {
 
   accountGate = gate();
   await page.goto(website + '/publishers/mine/');
-  await assertVisibleSpinner(page.locator('#console-root'), 'account load');
-  assert.equal(await page.getByRole('heading', { level: 1, name: 'Your publishers', exact: true }).isVisible(), true, '/publishers/mine/: hero visible while account loads (#70)');
+  await assertAccountHero('/publishers/mine/', 'Your publishers');
   await steadyFrame(page, '/publishers/mine/ while the account loads');
   accountGate.release();
   await assertVisibleSpinner(page.locator('#invitation-list'), 'invitations load');
