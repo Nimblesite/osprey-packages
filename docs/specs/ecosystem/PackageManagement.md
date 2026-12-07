@@ -1000,7 +1000,12 @@ osprey why @scope/name              osprey audit
 osprey verify [--offline]           osprey doctor
 osprey build --release [--audit-revoked]
 osprey publish [--breaking]         osprey yank <release>
+osprey --version | version
 ```
+
+`--version` (or `version`) prints `osprey-pkg <release>` and succeeds. The
+release build stamps its tag, without the `v`, and the release smoke refuses an
+archive that prints anything else; a local build prints `osprey-pkg dev` (#180).
 
 `add`, `remove`, `lock`, `update`, and `use` print the graph/source/security
 delta before one atomic update. Development output prominently lists local

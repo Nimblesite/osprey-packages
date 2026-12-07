@@ -73,19 +73,29 @@ jobs:
         run: echo "OSPREY_CC=$(cygpath -m /ucrt64/bin/clang.exe)" >> "$GITHUB_ENV"
       - name: The pinned Osprey toolchain
         run: make _toolchain
+      # #180: the tag, without its `v`, is the client's only version; the checked-in source says "dev".
+      - name: Stamp the release into the client
+        run: |
+          set -euo pipefail
+          sed -i.orig "s/^    let stamped = \"dev\"\$/    let stamped = \"${GITHUB_REF_NAME#v}\"/" src/manager/cli/lib/version.osp
+          rm src/manager/cli/lib/version.osp.orig
+          grep -Fx "    let stamped = \"${GITHUB_REF_NAME#v}\"" src/manager/cli/lib/version.osp
       - name: Build the package client
         run: make target/osprey-pkg
       # The compiler may or may not append .exe on Windows; the archive always carries osprey-pkg${{ matrix.exe }}.
-      - name: The client answers its own help
+      - name: The client answers its own help and version
         run: |
           set -euo pipefail
           mkdir -p stage && cp "$(ls target/osprey-pkg.exe 2>/dev/null || echo target/osprey-pkg)" "stage/osprey-pkg${{ matrix.exe }}"
           if [ "${{ runner.os }}" = Windows ]; then
             bash scripts/release/stage-windows-runtime.sh stage /ucrt64 "$(cygpath -u "$SYSTEMROOT")/System32"
             (cd stage && PATH= ./osprey-pkg.exe help) | grep '^commands: ' >/dev/null
+            version=$(cd stage && PATH= ./osprey-pkg.exe --version | sed -n 1p)
           else
             ./stage/osprey-pkg help | grep '^commands: ' >/dev/null
+            version=$(./stage/osprey-pkg --version | sed -n 1p)
           fi
+          test "${version%$'\r'}" = "osprey-pkg ${GITHUB_REF_NAME#v}" || { echo "--version printed '$version', not the tag" >&2; exit 1; }
       - name: Archive
         id: archive
         run: |

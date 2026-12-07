@@ -26,6 +26,7 @@ module CollectJob {
     let sigstoreTrust = "/etc/osprey-registry/trust/sigstore"
     let subdirectoryKey = "subdirectory"
     let repositoryIdKey = "repositoryId"
+    let unchanged = "release.unchanged"
     export effect Inputs {
         query: fn(string) -> Result<string, string>
         dispatch: fn(string) -> Result<string, string>
@@ -41,10 +42,15 @@ module CollectJob {
             [id, JsonRead::textOf(doc, "packageId"), JsonRead::textOf(doc, "epoch"), JsonRead::textOf(doc, "ordinal"), digest, JsonRead::textOf(doc, "publisherId"),
                 listing.license, listing.summary, listing.keywords, listing.notices]), fn(_) => Success { value: id })
 
+    fn quarantined(id, doc, release, digest) = andThen(FrozenListing::ofRelease(release), fn(listing) => andThen(Bundle::encode(release), fn(bytes) =>
+            andThen(perform Inputs.quarantine(id, digest, bytes), fn(_) => submitted(id, doc, digest, listing))))
+
+    /// A source byte-identical to a published release can never publish (the digest is unique), so its intent
+    /// retires as `release.unchanged` before quarantine instead of blocking every later approved version (#132).
     fn frozen(id, doc, release) = {
         let digest = Release::digestOf(release)
-        andThen(FrozenListing::ofRelease(release), fn(listing) => andThen(Bundle::encode(release), fn(bytes) =>
-                andThen(perform Inputs.quarantine(id, digest, bytes), fn(_) => submitted(id, doc, digest, listing))))
+        andThen(routine("source_already_released", [""], [digest]), fn(found) =>
+            if Database::truth(found) { rejectSource(id, unchanged) } else { quarantined(id, doc, release, digest) })
     }
 
     fn authorizedFiles(repository, doc, commit) =
@@ -102,7 +108,7 @@ module CollectJob {
     fn rejectionReason(code) = {
         let head = Bytes::before(code, " ")
         if startsWith(head, "source.asset-") { invalidManifest }
-        else if listContains(["source.unclassified-builtin", "release.manifest-missing", invalidManifest], head) { head }
+        else if listContains(["source.unclassified-builtin", "release.manifest-missing", invalidManifest, unchanged], head) { head }
         else { "release.source-invalid" }
     }
 
