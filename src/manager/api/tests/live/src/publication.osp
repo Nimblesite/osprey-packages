@@ -38,6 +38,10 @@ module Publication {
     let nativeDirectory = "src/osprey/packages/native"
     let nativeKey = "@atlas/native"
     fn nativeFiles() = packageFiles(nativeKey, "native", "Native hosts", "ui", attribution, "// scan fixture native\nfn main() = 3\n")
+    /// A package whose e1.r1 and e1.r2 come from one unchanged commit (#132).
+    let twinRepository = "4244"
+    let twinKey = "@atlas/twin"
+    fn twinFiles() = packageFiles(twinKey, "twin", "Twin tools", "twin", attribution, "// scan fixture twin\nfn main() = 4\n")
     /// The bound subdirectory as GitHub holds it: the shipped files plus repository-only files outside
     /// `source_roots` (host bindings, build kit, tool caches) that the package never ships, so never freezes.
     fn nativeTree() = listConcat(nativeFiles(), mapList([
@@ -53,16 +57,17 @@ module Publication {
     /// GitHub as the fixture: repository 4242's `main` reaches `commit` (`e1.r1`) and `commit2` (`e1.r2`),
     /// even after `main` moves to a newer commit after signing.
     export fn forge(expectedAdmin) = handler Forge::Repository {
-        admin repository github => Success { value: listContains(["4242", "4243", nativeRepository], repository) && github == expectedAdmin }
+        admin repository github => Success { value: listContains(["4242", "4243", nativeRepository, twinRepository], repository) && github == expectedAdmin }
         files repository account branch sha dir => if account != expectedAdmin { Error { message: Forge::repositoryAuthority } }
         else { andThen(fixtureFiles(repository, branch, sha, dir), fn(files) => Success { value: sourceRead(files) }) }
         recheck repository account branch sha owner installation => Success { value: account == expectedAdmin
-            && listContains(["4242", nativeRepository], repository) && branch == "main" && listContains([commit, commit2], sha)
+            && listContains(["4242", nativeRepository, twinRepository], repository) && branch == "main" && listContains([commit, commit2], sha)
             && owner == evidenceOwner && installation == evidenceInstallation }
     }
 
     fn fixtureFiles(repository, branch, sha, dir) = if repository == nativeRepository && branch == "main" && dir == nativeDirectory && sha == commit { Success { value: nativeTree() } }
     else if repository == "4242" && branch == "main" && dir == "" && listContains([commit, commit2], sha) { Success { value: if sha == commit { files() } else { files2() } } }
+    else if repository == twinRepository && branch == "main" && dir == "" && sha == commit { Success { value: twinFiles() } }
     else { Error { message: "fixture.forge-unreachable" } }
     let scanDispatchFailed = "fixture.scan-dispatch"
     /// The collector's real login, with quarantine accepting only the expected frozen bytes.
@@ -182,10 +187,11 @@ module Publication {
         let unchanged = unchangedRefused(ada, eve, pkg)
         let rejected = rejectedBeforeValid(ada, eve, org)
         let secondRepository = nativeRelease(ada, rex, org) && refusalNamed()
+        let twinQueue = twinApproved(ada, rex, org)
         let clean = cleaned()
         checkAll("an approved version reaches the public catalog", [ada.digest != "", rex.digest != "", eve.digest != "", reviewer, unbound, strangerBinds, bound, noOpRebind, rebindInitial, rebound,
                 strangerRequests, registry::Bytes::canonicalUuid(job), duplicate, notFlying, flying, landed, lostForgeAuthority, forgeOffline, stillPending, submitted, accounted, private, scanned,
-                early, strangerDenied, substituted, approved, waitsForForge, verified, forged, published, replayed, listed, downloaded, unchanged, rejected, secondRepository, clean])
+                early, strangerDenied, substituted, approved, waitsForForge, verified, forged, published, replayed, listed, downloaded, unchanged, rejected, secondRepository, twinQueue, clean])
     }
 
     fn boundRoot(ada, org, name) = {
@@ -283,6 +289,31 @@ module Publication {
                 collect(digest, bytes) == job, publishing(job, digest, bytes) == job, CatalogWriter::refreshed(),
                 Consume::fromPublished(fn() => Success { value: CatalogWriter::readerBody() }, nativeKey, "e1.r1", digest, unknownDigest())]
             eachStep("a package in a second repository's subdirectory reaches each publication step", steps)
+        }
+    }
+    fn twinFrozen(ordinal) = ReleaseFiles::assemble("${twinKey}/1.${ordinal}", twinFiles())
+
+    /// Two versions of one unchanged source, both frozen and approved before either publishes: the first publishes,
+    /// and the second, whose digest is now taken and so can never publish, leaves the approved queue (#132).
+    fn twinApproved(ada, rex, org) = match twinFrozen(1) {
+        Error => false
+        Success { value: first } => {
+            let digest = Release::digestOf(first)
+            let bytes = Bundle::encode(first) ?: ""
+            let later = Bundle::encode(twinFrozen(2) ?: first) ?: ""
+            let pkg = packageOf(ada, org, "twin")
+            let bound = bindDirectory(ada, pkg, twinRepository, "main", "") == pkg
+            let job = signedJob(ada, pkg, twinKey)
+            let frozenFirst = collect(digest, bytes) == job
+            let twin = Ownership::asSession(ada, "registry.request_release('${pkg}','${commit}',1,2)")
+            let steps = [bound, frozenFirst, Passkeys::signAgain(ada, twin, twinKey), collect(digest, later) == twin,
+                scannedAs(job, digest, bytes), scannedAs(twin, digest, later), approval(rex, job, digest) == job, approval(rex, twin, digest) == twin,
+                collect(digest, bytes) == job, collect(digest, later) == twin, publishing(job, digest, bytes) == job,
+                scanner("registry.approved_release_job()") == "", publishing(twin, digest, later) == "idle",
+                Ownership::textAt(Ownership::asSession(ada, "registry.publication_receipt('${twin}')"), "status") == "unchanged",
+                Ownership::textAt(Ownership::asSession(ada, "registry.publication_receipt('${job}')"), "status") == "approved",
+                Ownership::answers("SELECT count(*) FROM registry.releases WHERE package_id='${pkg}'", "1")]
+            eachStep("an approved twin of a published digest leaves the approved queue (#132)", steps)
         }
     }
     /// A refused tree's log line names the bound subdirectory, the file count and the files the scan cannot classify.
