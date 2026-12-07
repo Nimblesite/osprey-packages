@@ -57,28 +57,39 @@ module ScanWorkerTests {
 
     fn readPublished(pinned) = readFile("target/live-published/" + Digests::hexOf(pinned) + ".json")
 
-    fn mountedStore(id, digest, bytes, config, failingClaim, stored, published) = handler ScanJob::Inputs {
+    fn fixtureDocs(_pinned, _frozen) = Error { message: docsUnavailable }
+
+    /// The pinned released compiler builds `pinned`'s docs against its published dependencies, resolved and read as the
+    /// production scanner resolves and reads them, into the published directory the API serves [PACKAGE-HOSTED-API-DOCS].
+    fn builtDocs(pinned, frozen) = andThen(ReleaseDocs::generate("target/osprey/osprey", pinned, frozen,
+            ReleaseDocs::resolving(fn(script) => FixtureJobs::answered("registry_scan_worker", script), readPublished)),
+        fn(docs) => FixtureObjects::storeDocs("target/live-published", pinned, docs))
+
+    fn mountedStore(id, digest, bytes, config, failingClaim, stored, published, docs) = handler ScanJob::Inputs {
         query script => if failingClaim && contains(script, "registry.claim_pending_scan") { Error { message: claimOutage } }
         else { FixtureJobs::answered("registry_scan_worker", script) }
         bundle requested pinned => if requested == id && pinned == digest { Success { value: bytes } } else { Error { message: "fixture.missing-bundle" } }
         settings => Success { value: config }
         store pinned frozen => stored(pinned, frozen)
-        // Docs always fail here: every publication below proves a release never waits on, or fails with, its docs.
-        // An unclaimed run fails differently, so every recorded outcome below also proves the claim came first.
-        docs pinned _frozen => Error { message: if claimed(pinned) { docsUnavailable } else { "fixture.docs-unclaimed" } }
+        // Fixture docs always fail: those publications prove a release never waits on, or fails with, its docs.
+        // An unclaimed run fails differently, so every recorded outcome also proves the claim came first.
+        docs pinned frozen => if claimed(pinned) { docs(pinned, frozen) } else { Error { message: "fixture.docs-unclaimed" } }
         published pinned => published(pinned)
     }
     fn storedFixture(pinned, frozen) = FixtureObjects::store("target/live-published", pinned, frozen)
-    fn mounted(id, digest, bytes, config, failingClaim) = mountedStore(id, digest, bytes, config, failingClaim, storedFixture, readPublished)
+    fn mounted(id, digest, bytes, config, failingClaim) = mountedStore(id, digest, bytes, config, failingClaim, storedFixture, readPublished, fixtureDocs)
     export fn mounts(id, digest, bytes) = mounted(id, digest, bytes, agentSettings, false)
 
     /// Cloud Storage still refusing after every in-run retry: the publish run fails, as it does in production (#153).
     export let storeOutage = "publication.object-store"
-    export fn storeDown(id, digest, bytes) = mountedStore(id, digest, bytes, agentSettings, false, fn(_pinned, _frozen) => Error { message: storeOutage }, readPublished)
+    export fn storeDown(id, digest, bytes) = mountedStore(id, digest, bytes, agentSettings, false, fn(_pinned, _frozen) => Error { message: storeOutage }, readPublished, fixtureDocs)
 
     /// Published bundles unreadable: a docs backfill records the read failure as the release's outcome.
     export let publishedOutage = "fixture.published-unreadable"
-    export fn publishedDown(id, digest, bytes) = mountedStore(id, digest, bytes, agentSettings, false, storedFixture, fn(_pinned) => Error { message: publishedOutage })
+    export fn publishedDown(id, digest, bytes) = mountedStore(id, digest, bytes, agentSettings, false, storedFixture, fn(_pinned) => Error { message: publishedOutage }, fixtureDocs)
+
+    /// A scanner whose docs are real: the released compiler, the published dependency closure and the served directory.
+    export fn documenting(id, digest, bytes) = mountedStore(id, digest, bytes, agentSettings, false, storedFixture, readPublished, builtDocs)
 
     /// An unavailable claim operation fails scanning while the real restricted worker can still publish.
     export fn claimOutageReported(id, digest, bytes) = match mounted(id, digest, bytes, agentSettings, true)(fn() => agent("unavailable")(fn() => ScanJob::cycle(""))) {

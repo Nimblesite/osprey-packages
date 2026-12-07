@@ -26,8 +26,9 @@ module Publication {
         Release::File { relPath: "NOTICE.md", content: notice },
         Release::File { relPath: "src/main.osp", content: source }
     ]
-    export fn packageFiles(key, name, summary, keyword, notice, source) =
-    bundleFiles("[project]\nname = \"${name}\"\nsource_roots = [\"src\"]\n[package]\nname = \"${key}\"\nlicense = \"MIT\"\nsummary = \"${summary}\"\nkeywords = [\"${keyword}\"]\n", notice, source)
+    fn packageManifest(key, name, summary, keyword) =
+    "[project]\nname = \"${name}\"\nsource_roots = [\"src\"]\n[package]\nname = \"${key}\"\nlicense = \"MIT\"\nsummary = \"${summary}\"\nkeywords = [\"${keyword}\"]\n"
+    export fn packageFiles(key, name, summary, keyword, notice, source) = bundleFiles(packageManifest(key, name, summary, keyword), notice, source)
     fn filesFor(source) = bundleFiles(manifest, attribution, source)
     fn files() = filesFor("// scan fixture\nfn main() = 1\n")
     fn files2() = filesFor("// scan fixture v2\nfn main() = 2\n")
@@ -37,7 +38,14 @@ module Publication {
     let nativeRepository = "5151"
     let nativeDirectory = "src/osprey/packages/native"
     let nativeKey = "@atlas/native"
-    fn nativeFiles() = packageFiles(nativeKey, "native", "Native hosts", "ui", attribution, "// scan fixture native\nfn main() = 3\n")
+    fn nativeFiles() = packageFiles(nativeKey, "native", "Native hosts", "ui", attribution, "// scan fixture native\nnamespace hosts;\n\n/// Native host handles.\n"
+        + "module Hosts {\n    /// One window.\n    export type Window = { id: int }\n    /// The window `id` names.\n    export fn open(id: int) -> Window = Window { id: id }\n}\n")
+    /// A package importing `@atlas/native`'s `Hosts`, so its API docs build against a published dependency (#161).
+    let appRepository = "4245"
+    let appKey = "@atlas/app"
+    fn appFiles() = bundleFiles(packageManifest(appKey, "app", "Route planner", "routes") + "[dependencies]\n\"${nativeKey}\" = { epoch = 1, min_release = 1 }\n",
+        attribution, "// scan fixture app\nnamespace app;\nimport hosts::Hosts\n\n/// The route planner.\nmodule Planner {\n    /// The planner's main window.\n"
+        + "    export fn opened(id: int) -> Hosts::Window = Hosts::open(id)\n}\n")
     /// A package whose e1.r1 and e1.r2 come from one unchanged commit (#132).
     let twinRepository = "4244"
     let twinKey = "@atlas/twin"
@@ -57,17 +65,18 @@ module Publication {
     /// GitHub as the fixture: repository 4242's `main` reaches `commit` (`e1.r1`) and `commit2` (`e1.r2`),
     /// even after `main` moves to a newer commit after signing.
     export fn forge(expectedAdmin) = handler Forge::Repository {
-        admin repository github => Success { value: listContains(["4242", "4243", nativeRepository, twinRepository], repository) && github == expectedAdmin }
+        admin repository github => Success { value: listContains(["4242", "4243", nativeRepository, twinRepository, appRepository], repository) && github == expectedAdmin }
         files repository account branch sha dir => if account != expectedAdmin { Error { message: Forge::repositoryAuthority } }
         else { andThen(fixtureFiles(repository, branch, sha, dir), fn(files) => Success { value: sourceRead(files) }) }
         recheck repository account branch sha owner installation => Success { value: account == expectedAdmin
-            && listContains(["4242", nativeRepository, twinRepository], repository) && branch == "main" && listContains([commit, commit2], sha)
+            && listContains(["4242", nativeRepository, twinRepository, appRepository], repository) && branch == "main" && listContains([commit, commit2], sha)
             && owner == evidenceOwner && installation == evidenceInstallation }
     }
 
     fn fixtureFiles(repository, branch, sha, dir) = if repository == nativeRepository && branch == "main" && dir == nativeDirectory && sha == commit { Success { value: nativeTree() } }
     else if repository == "4242" && branch == "main" && dir == "" && listContains([commit, commit2], sha) { Success { value: if sha == commit { files() } else { files2() } } }
     else if repository == twinRepository && branch == "main" && dir == "" && sha == commit { Success { value: twinFiles() } }
+    else if repository == appRepository && branch == "main" && dir == "" && sha == commit { Success { value: appFiles() } }
     else { Error { message: "fixture.forge-unreachable" } }
     let scanDispatchFailed = "fixture.scan-dispatch"
     /// The collector's real login, with quarantine accepting only the expected frozen bytes.
@@ -210,11 +219,12 @@ module Publication {
         let unchanged = unchangedRefused(ada, eve, pkg)
         let rejected = rejectedBeforeValid(ada, eve, org)
         let secondRepository = nativeRelease(ada, rex, org) && refusalNamed()
+        let documentedDependent = documentedApp(ada, rex, org)
         let twinQueue = twinApproved(ada, rex, org)
         let clean = cleaned()
         checkAll("an approved version reaches the public catalog", [ada.digest != "", rex.digest != "", eve.digest != "", reviewer, unbound, strangerBinds, bound, noOpRebind, rebindInitial, rebound,
                 strangerRequests, registry::Bytes::canonicalUuid(job), duplicate, notFlying, flying, landed, lostForgeAuthority, forgeOffline, stillPending, submitted, accounted, private, scanned,
-                early, strangerDenied, substituted, approved, waitsForForge, verified, forged, published, docsRetried, replayed, listed, downloaded, unchanged, rejected, secondRepository, twinQueue, clean])
+                early, strangerDenied, substituted, approved, waitsForForge, verified, forged, published, docsRetried, replayed, listed, downloaded, unchanged, rejected, secondRepository, documentedDependent, twinQueue, clean])
     }
 
     fn boundRoot(ada, org, name) = {
@@ -312,6 +322,31 @@ module Publication {
                 collect(digest, bytes) == job, publishing(job, digest, bytes) == job, CatalogWriter::refreshed(),
                 Consume::fromPublished(fn() => Success { value: CatalogWriter::readerBody() }, nativeKey, "e1.r1", digest, unknownDigest())]
             eachStep("a package in a second repository's subdirectory reaches each publication step", steps)
+        }
+    }
+    /// `@atlas/app` publishes through a scanner whose docs are real: the pinned released compiler builds them against the
+    /// published `@atlas/native`, and the real API serves the app's pages beside the dependency's [PACKAGE-HOSTED-API-DOCS] (#161).
+    fn documentedApp(ada, rex, org) = match ReleaseFiles::assemble("${appKey}/1.1", appFiles()) {
+        Error => false
+        Success { value } => {
+            let digest = Release::digestOf(value)
+            let bytes = Bundle::encode(value) ?: ""
+            let pkg = packageOf(ada, org, "app")
+            let bound = bindDirectory(ada, pkg, appRepository, "main", "") == pkg
+            let job = signedJob(ada, pkg, appKey)
+            let page = fn(name) => Consume::apiGet(fn() => Success { value: CatalogWriter::readerBody() }, "/v1/releases/${digest}/docs/api/${name}")
+            let indexLinks = fn() => {
+                let index = page("index.html")
+                startsWith(index, "200|") && contains(index, "href=\"app-planner-opened.html\"") && contains(index, "href=\"hosts-hosts-window.html\"")
+            }
+            eachStep("a package importing a published dependency publishes with real API docs covering both (#161)", [
+                    bound, registry::Bytes::canonicalUuid(job), collect(digest, bytes) == job, scannedAs(job, digest, bytes), approval(rex, job, digest) == job,
+                    collect(digest, bytes) == job, (ScanWorkerTests::documenting(job, digest, bytes)(ScanJob::publish) ?: "") == job,
+                    Ownership::answers("SELECT state||':'||reason FROM registry.release_docs WHERE release_id='${job}'", "generated:"), CatalogWriter::refreshed(),
+                    indexLinks(),
+                    startsWith(page("app-planner-opened.html"), "200|") && contains(page("app-planner-opened.html"), "hosts::Hosts::Window"),
+                    startsWith(page("hosts-hosts-window.html"), "200|"), startsWith(page("hosts-hosts-open.html"), "200|"),
+                    startsWith(page("missing.html"), "404|")])
         }
     }
     fn twinFrozen(ordinal) = ReleaseFiles::assemble("${twinKey}/1.${ordinal}", twinFiles())
