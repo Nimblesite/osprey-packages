@@ -1,8 +1,10 @@
 namespace registry_scan;
+import registry::Bundle
 import registry::FrozenListing
 import registry::Bytes
 import registry::Digests
 import registry::JsonRead
+import registry_api::OneShot
 import registry_host::Database
 
 /// Process one frozen scan job by UUID. A retry reads the same immutable job.
@@ -106,6 +108,23 @@ module ScanJob {
                     Error { message } => failedOr(digest, Error { message: message })
             }) })
 
+    fn judged(digest, outcome, reason) = andThen(query(Database::routine("record_release_check", ["", "", ""]), [digest, outcome, reason]),
+        fn(row) => if Bytes::canonicalUuid(row) { Success { value: outcome } } else { Error { message: "publication.check-recorded" } })
+
+    fn verdict(digest, bytes) = match Bundle::verify(bytes, digest) {
+        Success => judged(digest, "served", "")
+        Error { message } => judged(digest, "refused", message)
+    }
+
+    /// Re-verify the listed release checked longest ago, or "idle" when none is due: a stored bundle `Bundle::verify`
+    /// refuses leaves the public catalog until a later check serves it, so the catalog never lists a release the API
+    /// refuses to serve (#149). An unreadable store keeps the last verdict.
+    export fn recheck() = andThen(query("SELECT registry.unchecked_release()", []), fn(raw) => if raw == "" { Success { value: "idle" } }
+        else { andThen(Digests::parse(raw), fn(digest) => match perform Inputs.published(digest) {
+                    Success { value } => verdict(digest, value)
+                    Error { message } => judged(digest, "unreadable", message)
+            }) })
+
     /// Store the canonical bundle, publish `id` with the listing its frozen files yield, then build its docs.
     fn released(id) = fn(dir, digest, bytes) => andThen(PublicationScan::listed(dir, digest, bytes), fn(found) =>
         andThen(perform Inputs.store(digest, bytes), fn(_stored) => andThen(published(id, found), fn(done) => documented(digest, bytes, done))))
@@ -127,11 +146,19 @@ module ScanJob {
         Error => false
     }
 
-    /// With nothing to publish or scan, one undocumented release gets its docs.
+    /// Releases re-verified per run when nothing else waits; the collector wakes the scanner hourly.
+    let rechecksPerRun = 6
+
+    /// With nothing to publish or scan, one undocumented release gets its docs; with none, due releases are re-verified.
+    fn idleWork() = {
+        let documented = backfill()
+        if isIdle(documented) { OneShot::drain(recheck, rechecksPerRun) } else { documented }
+    }
+
     export fn cycle(id) = {
         let released = publish()
         let scanned = run(id)
-        let filled = if isIdle(released) && isIdle(scanned) { backfill() } else { Success { value: "idle" } }
+        let filled = if isIdle(released) && isIdle(scanned) { idleWork() } else { Success { value: "idle" } }
         andThen(released, fn(value) => andThen(scanned, fn(_) => andThen(filled, fn(_) => Success { value: value })))
     }
 }

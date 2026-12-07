@@ -1477,6 +1477,27 @@ tables:
         - { name: scanner_records_docs, permissive: true, operations: [Insert], roles: [registry_scan_worker], withCheck: "current_setting('session_authorization') = 'registry_scan_worker' AND attempted_at = statement_timestamp()" }
         - { name: scanner_rerecords_docs, permissive: true, operations: [Update], roles: [registry_scan_worker], using: "current_setting('session_authorization') = 'registry_scan_worker'", withCheck: "attempted_at = statement_timestamp()" }
 
+  # [PACKAGE-HOSTED-ROUTES-CATALOG] The scanner's latest re-verification of each published release's stored bundle (#149).
+  # A refused bundle leaves the public catalog until a later check serves it; an unreadable store keeps the last verdict.
+  - name: release_checks
+    schema: registry
+    columns:
+      - { name: release_id, type: Uuid, isNullable: false }
+      - { name: verdict, type: Text, isNullable: false, checkConstraint: "verdict IN ('served', 'refused', 'unreadable')" }
+      - { name: reason, type: Text, isNullable: false, checkConstraint: "length(reason) <= 500" }
+      - { name: checked_at, type: DateTimeOffset, isNullable: false }
+    primaryKey: { columns: [release_id] }
+    foreignKeys:
+      - { columns: [release_id], referencedSchema: registry, referencedTable: releases, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
+    rowLevelSecurity:
+      enabled: true
+      forced: true
+      policies:
+        - { name: scanner_reads_checks, permissive: true, operations: [Select], roles: [registry_scan_worker], using: "current_setting('session_authorization') = 'registry_scan_worker'" }
+        - { name: catalog_writer_reads_checks, permissive: true, operations: [Select], roles: [], using: "pg_catalog.\"current_user\"() = 'registry_catalog_writer'" }
+        - { name: scanner_records_checks, permissive: true, operations: [Insert], roles: [registry_scan_worker], withCheck: "current_setting('session_authorization') = 'registry_scan_worker' AND checked_at = statement_timestamp()" }
+        - { name: scanner_rechecks, permissive: true, operations: [Update], roles: [registry_scan_worker], using: "current_setting('session_authorization') = 'registry_scan_worker'", withCheck: "checked_at = statement_timestamp()" }
+
 # Implements [PACKAGE-OWNERSHIP-RLS]: one restricted login per workload, none with BYPASSRLS or a role
 # membership. Deploy sets each password; the migration owns existence and every privilege, and revokes
 # any grant not declared here. registry_catalog_writer is the API's one catalog writer, admitted to row 1 alone.
@@ -1642,8 +1663,10 @@ grants:
   - { schema: registry, target: Table, objectName: organizations, privileges: [SELECT], roles: [registry_scan_worker] }
   - { schema: registry, target: Table, objectName: releases, privileges: [SELECT], roles: [registry_catalog_writer] }
   - { schema: registry, target: Table, objectName: release_docs, privileges: [SELECT], roles: [registry_catalog_writer] }
+  - { schema: registry, target: Table, objectName: release_checks, privileges: [SELECT], roles: [registry_catalog_writer] }
   - { schema: registry, target: Table, objectName: releases, privileges: [SELECT, INSERT], roles: [registry_scan_worker] }
   - { schema: registry, target: Table, objectName: release_docs, privileges: [SELECT, INSERT, UPDATE], roles: [registry_scan_worker] }
+  - { schema: registry, target: Table, objectName: release_checks, privileges: [SELECT, INSERT, UPDATE], roles: [registry_scan_worker] }
   - { schema: registry, target: Table, objectName: release_approvals, privileges: [SELECT], roles: [registry_scan_worker] }
   - { schema: registry, target: Table, objectName: release_approvals, privileges: [SELECT], roles: [registry_publication_collector] }
   - { schema: registry, target: Table, objectName: releases, privileges: [SELECT], roles: [registry_publication_collector] }
@@ -1827,10 +1850,10 @@ functions:
       'licenseExpression', r.license_expression, 'notices', r.notices::jsonb) || COALESCE((SELECT jsonb_build_object('docs',
       jsonb_build_object('state', initcap(d.state), 'reason', d.reason)) FROM registry.release_docs d WHERE d.release_id = r.id), '{}'::jsonb)
       ORDER BY r.epoch DESC, r.ordinal DESC)
-      FROM registry.releases r WHERE r.package_id = p.id AND r.state = 'eligible')) AS entry
+      FROM registry.releases r WHERE r.package_id = p.id AND r.state = 'eligible' AND NOT EXISTS (SELECT 1 FROM registry.release_checks c WHERE c.release_id = r.id AND c.verdict = 'refused'))) AS entry
       FROM registry.packages p JOIN registry.organizations o ON o.id = p.organization_id
       JOIN LATERAL (SELECT r.summary, r.keywords, r.warnings FROM registry.releases r
-      WHERE r.package_id = p.id AND r.state = 'eligible' ORDER BY r.epoch DESC, r.ordinal DESC LIMIT 1) n ON true
+      WHERE r.package_id = p.id AND r.state = 'eligible' AND NOT EXISTS (SELECT 1 FROM registry.release_checks c WHERE c.release_id = r.id AND c.verdict = 'refused') ORDER BY r.epoch DESC, r.ordinal DESC LIMIT 1) n ON true
       WHERE p.state = 'active' AND o.state = 'active') e
   - schema: registry
     name: refresh_public_catalog
@@ -2289,6 +2312,39 @@ functions:
       SELECT r.digest FROM registry.releases r LEFT JOIN registry.release_docs d ON d.release_id=r.id
       WHERE r.state='eligible' AND (d.release_id IS NULL OR (d.state='failed' AND d.attempted_at < statement_timestamp() - interval '7 days'))
       ORDER BY d.release_id IS NOT NULL,r.published_at DESC,r.id LIMIT 1
+
+  # [PACKAGE-HOSTED-ROUTES-CATALOG] Record one re-verification of a release's stored bundle (#149). An unreadable store
+  # keeps the last served or refused verdict; a change in whether the release is refused marks the catalog for rebuild.
+  - schema: registry
+    name: record_release_check
+    arguments: [{ name: release_digest, type: text }, { name: outcome, type: text }, { name: why, type: text }]
+    returns: uuid
+    volatility: volatile
+    executeRoles: [registry_scan_worker]
+    body: >-
+      WITH prior AS (SELECT c.verdict FROM registry.release_checks c JOIN registry.releases r ON r.id=c.release_id WHERE r.digest=release_digest),
+      recorded AS (
+      INSERT INTO registry.release_checks AS c(release_id,verdict,reason,checked_at)
+      SELECT r.id,outcome,left(why,500),statement_timestamp() FROM registry.releases r WHERE r.digest=release_digest
+      ON CONFLICT (release_id) DO UPDATE SET
+      verdict=CASE WHEN EXCLUDED.verdict='unreadable' THEN c.verdict ELSE EXCLUDED.verdict END,
+      reason=CASE WHEN EXCLUDED.verdict='unreadable' THEN c.reason ELSE EXCLUDED.reason END,checked_at=EXCLUDED.checked_at
+      RETURNING c.release_id,c.verdict), dirty AS (
+      INSERT INTO registry.catalog_dirty(id) SELECT 1 FROM recorded
+      WHERE (recorded.verdict='refused') <> COALESCE((SELECT p.verdict='refused' FROM prior p),false)
+      ON CONFLICT (id) DO UPDATE SET id=excluded.id)
+      SELECT release_id FROM recorded
+
+  # [PACKAGE-HOSTED-ROUTES-CATALOG] The scanner's re-verification sweep, or NULL: an eligible release never checked,
+  # then the one checked longest ago, each at most every six hours (#149).
+  - schema: registry
+    name: unchecked_release
+    returns: text
+    executeRoles: [registry_scan_worker]
+    body: >-
+      SELECT r.digest FROM registry.releases r LEFT JOIN registry.release_checks c ON c.release_id=r.id
+      WHERE r.state='eligible' AND (c.release_id IS NULL OR c.checked_at < statement_timestamp() - interval '6 hours')
+      ORDER BY c.release_id IS NOT NULL,c.checked_at,r.id LIMIT 1
 
   # Publish the approved version with the discovery text its frozen manifest declares; a replay answers the same id.
   - schema: registry
