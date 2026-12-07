@@ -2279,15 +2279,16 @@ functions:
       ON CONFLICT (id) DO UPDATE SET id=excluded.id)
       SELECT release_id FROM recorded
 
-  # [PACKAGE-HOSTED-API-DOCS] The newest eligible release with no docs outcome, or NULL: the scanner's backfill.
+  # [PACKAGE-HOSTED-API-DOCS] The scanner's backfill, or NULL: the newest eligible release with no docs outcome, then
+  # the newest whose failure is a week old, so a fixed compiler or limit documents it without an operator (#161).
   - schema: registry
     name: undocumented_release
     returns: text
     executeRoles: [registry_scan_worker]
     body: >-
-      SELECT r.digest FROM registry.releases r WHERE r.state='eligible'
-      AND NOT EXISTS (SELECT FROM registry.release_docs d WHERE d.release_id=r.id)
-      ORDER BY r.published_at DESC,r.id LIMIT 1
+      SELECT r.digest FROM registry.releases r LEFT JOIN registry.release_docs d ON d.release_id=r.id
+      WHERE r.state='eligible' AND (d.release_id IS NULL OR (d.state='failed' AND d.attempted_at < statement_timestamp() - interval '7 days'))
+      ORDER BY d.release_id IS NOT NULL,r.published_at DESC,r.id LIMIT 1
 
   # Publish the approved version with the discovery text its frozen manifest declares; a replay answers the same id.
   - schema: registry
