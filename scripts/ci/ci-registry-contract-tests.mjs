@@ -376,6 +376,15 @@ done
   }
 })
 
+test('the release action defaults to a client that can release a 24 MB package (#146) [PACKAGE-HOSTED-PUBLISH-CI]', () => {
+  const action = readFileSync('.github/actions/release/action.yml', 'utf8')
+  const tag = action.match(/  osprey-pkg-version:\n[\s\S]*?    default: (\S+)\n/)?.[1]
+  assert.match(tag ?? '', /^v\d+\.\d+\.\d+$/, 'a plain release tag')
+  const [major, minor] = tag.slice(1).split('.').map(Number)
+  assert.ok(major > 0 || minor >= 9, `${tag} predates v0.9.0, whose host reads stay linear on large packages`)
+  assert.ok(action.includes(`osprey-pkg-version must be a release tag such as ${tag}`), 'the refusal names the default tag')
+})
+
 test('the release action emits links only for a successful, unambiguous intent [PACKAGE-HOSTED-PUBLISH-CI]', () => {
   const action = readFileSync('.github/actions/release/action.yml', 'utf8')
   const publish = action.match(/    - name: Request and sign release intent\n[\s\S]*?      run: \|\n([\s\S]*)/)?.[1]
