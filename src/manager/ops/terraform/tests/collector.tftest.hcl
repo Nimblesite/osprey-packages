@@ -72,6 +72,18 @@ run "open" {
   }
 }
 
+run "edge_content_host_binding" {
+  command = plan
+  plan_options { target = [cloudflare_workers_script.edge] }
+  assert {
+    condition = contains(
+      [for b in cloudflare_workers_script.edge.bindings : "${b.name}=${coalesce(b.text, "")}" if b.type == "plain_text"],
+      "CONTENT_HOST=content.example.test",
+    )
+    error_message = "The edge Worker must bind CONTENT_HOST so it can strip Cookie on the content host (#162)."
+  }
+}
+
 run "app_slug_rejected" {
   command = plan
   plan_options { target = [google_cloud_scheduler_job.collect] }

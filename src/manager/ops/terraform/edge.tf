@@ -16,6 +16,7 @@ resource "cloudflare_workers_script" "edge" {
     { type = "plain_text", name = "WEBSITE_ALIAS", text = local.website_alias },
     { type = "plain_text", name = "WEBSITE_ORIGIN", text = "https://${var.website_hostname}" },
     { type = "plain_text", name = "API_HOST", text = var.api_hostname },
+    { type = "plain_text", name = "CONTENT_HOST", text = var.content_hostname },
     { type = "secret_text", name = "EDGE_SECRET", text = random_password.edge_secret.result },
     # Per-IP, per-location: 50 requests per 10 s. Namespace IDs are account-unique integers.
     { type = "ratelimit", name = "LIMITER", namespace_id = var.environment == "production" ? "7701" : "7702", simple = { limit = 50, period = 10 } },

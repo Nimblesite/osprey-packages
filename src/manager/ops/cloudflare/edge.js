@@ -107,7 +107,10 @@ export default {
       return Response.redirect(env.WEBSITE_ORIGIN + url.pathname + url.search, 308);
     }
     if (url.origin === env.WEBSITE_ORIGIN) return websitePackage(request, url, env);
-    const hasCreds = request.headers.has("Cookie") || request.headers.has("Authorization");
+    // [PACKAGE-HOSTED-API-DOCS] (#162) The content host is cookieless: strip Cookie before the origin
+    // and let cookied GETs hit the edge cache; Authorization stays unstripped and uncached.
+    const contentHost = Boolean(env.CONTENT_HOST && url.hostname === env.CONTENT_HOST);
+    const hasCreds = (!contentHost && request.headers.has("Cookie")) || request.headers.has("Authorization");
     const foreignOrigin = request.headers.has("Origin") && request.headers.get("Origin") !== env.WEBSITE_ORIGIN;
     const cacheableReq = request.method === "GET" && !hasCreds && !foreignOrigin;
     const cache = typeof caches !== "undefined" ? caches.default : null;
@@ -119,6 +122,7 @@ export default {
     }
     if (!(await allowed(request, env)).success) return rateLimited(request, env);
     const headers = new Headers(request.headers);
+    if (contentHost) headers.delete("Cookie");
     headers.set("X-Edge-Secret", env.EDGE_SECRET);
     headers.set("X-Edge-Host", url.hostname);
     url.hostname = env.RUN_HOST;
