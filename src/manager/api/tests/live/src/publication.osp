@@ -354,8 +354,9 @@ module Publication {
     fn twinFrozen(ordinal) = ReleaseFiles::assemble("${twinKey}/1.${ordinal}", twinFiles())
 
     /// Two versions of one unchanged source, both frozen and approved before either publishes: an object-store outage
-    /// fails the first publish run and leaves it queued, the retry publishes it (#153), and the second, whose digest is
-    /// now taken and so can never publish, leaves the approved queue (#132).
+    /// fails the first publish run and leaves it queued, the retry publishes it although Cloud Storage refuses its first
+    /// insert with a 503 (#153), and the second, whose digest is now taken and so can never publish, leaves the approved
+    /// queue (#132).
     fn twinApproved(ada, rex, org) = match twinFrozen(1) {
         Error => false
         Success { value: first } => {
@@ -370,12 +371,12 @@ module Publication {
             let steps = [bound, frozenFirst, Passkeys::signAgain(ada, twin, twinKey), collect(digest, later) == twin,
                 scannedAs(job, digest, bytes), scannedAs(twin, digest, later), approval(rex, job, digest) == job, approval(rex, twin, digest) == twin,
                 collect(digest, bytes) == job, collect(digest, later) == twin, storeOutage(job, digest, bytes), queuedFirst(job),
-                Ownership::answers("SELECT count(*) FROM registry.releases WHERE package_id='${pkg}'", "0"), publishing(job, digest, bytes) == job,
+                Ownership::answers("SELECT count(*) FROM registry.releases WHERE package_id='${pkg}'", "0"), ScanWorkerTests::storeFlaky(job, digest, bytes) == "${job}|2",
                 scanner("registry.approved_release_job()") == "", publishing(twin, digest, later) == "idle",
                 Ownership::textAt(Ownership::asSession(ada, "registry.publication_receipt('${twin}')"), "status") == "unchanged",
                 Ownership::textAt(Ownership::asSession(ada, "registry.publication_receipt('${job}')"), "status") == "approved",
                 Ownership::answers("SELECT count(*) FROM registry.releases WHERE package_id='${pkg}'", "1")]
-            eachStep("an object-store outage leaves the approved version queued for its retry (#153); its approved twin leaves the queue (#132)", steps)
+            eachStep("an object-store outage leaves the approved version queued, a transient refusal is retried within the publish run (#153); its approved twin leaves the queue (#132)", steps)
         }
     }
     /// A refused tree's log line names the bound subdirectory, the file count and the files the scan cannot classify.

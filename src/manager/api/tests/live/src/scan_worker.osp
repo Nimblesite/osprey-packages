@@ -9,6 +9,7 @@ import registry::Release
 import registry::ReleaseFiles
 import registry_scan::ReleaseDocs
 import registry_scan::ScanJob
+import registry_api::CloudObjects
 import registry_api::Supabase
 
 /// Real restricted collector and scanner connections, with local quarantine and NAP fixtures.
@@ -84,6 +85,35 @@ module ScanWorkerTests {
     /// Cloud Storage still refusing after every in-run retry: the publish run fails, as it does in production (#153).
     export let storeOutage = "publication.object-store"
     export fn storeDown(id, digest, bytes) = mountedStore(id, digest, bytes, agentSettings, false, fn(_pinned, _frozen) => Error { message: storeOutage }, readPublished, fixtureDocs)
+
+    /// Insert `n` of `pinned`'s bundle into a Cloud Storage whose first insert answers 503 and whose later ones land
+    /// the bytes in the served directory; anything but that exact generation-zero insert is refused.
+    fn inserted(calls, pinned, path, frozen) = {
+        let n = recv(calls) + 1
+        send(calls, n)
+        if !endsWith(path, "&ifGenerationMatch=0&name=${Digests::hexOf(pinned)}.json") { Error { message: "fixture.unexpected-insert" } }
+        else if n == 1 { response(503, "") }
+        else { andThen(storedFixture(pinned, frozen), fn(_) => response(200, "{}")) }
+    }
+
+    fn flakyStorage(calls, pinned) = handler Supabase::Provider {
+        request method base path _headers body => if method == "GET" && base == "http://metadata.google.internal" {
+            response(200, "{\"token_type\":\"Bearer\",\"access_token\":\"fixture\"}")
+        } else { inserted(calls, pinned, path, body) }
+    }
+
+    /// The scanner's publish run through the real object-store client while Cloud Storage refuses the first insert:
+    /// the in-run retry publishes it at once (#153). Answers the run's result and the insert count, as "<job>|<inserts>".
+    export fn storeFlaky(id, digest, bytes) = match Channel(1) {
+        Error => "fixture.channel"
+        Success { value: calls } => {
+            send(calls, 0)
+            let stored = fn(pinned: string, frozen: string) -> Result<string, string> => flakyStorage(calls, pinned)(fn() =>
+                CloudObjects::create("live-registry", "", pinned, frozen, fn() => Error { message: storeOutage }))
+            let run = mountedStore(id, digest, bytes, agentSettings, false, stored, readPublished, fixtureDocs)(ScanJob::publish) ?: ""
+            "${run}|${recv(calls)}"
+        }
+    }
 
     /// Published bundles unreadable: a docs backfill records the read failure as the release's outcome.
     export let publishedOutage = "fixture.published-unreadable"
