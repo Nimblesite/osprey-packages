@@ -2,6 +2,8 @@ namespace registry_web;
 import registry::Governance
 import registry::Json
 import registry::JsonRead
+import registry::Checked
+import registry::PublicCatalog
 
 /// The shared page shell and the package page's lifecycle, severity and
 /// evidence projections: every lifecycle status renders its spec label,
@@ -156,8 +158,8 @@ module PresentationTests {
         let publishing = Guides::publishers()
         let none = directoryOf("{\"packages\":[]}", "")
         let one = directoryOf(catalogOf("Atlas <Eng>"), "")
-        let pkgWithContent = renderPkg(atlasPath(), catalogOf("Atlas"))
-        let pkgNoContent = HostedCatalog::render(atlasPath(), "", catalogOf("Atlas"), "")
+        let pkgWithContent = renderPkg(atlasPath(), documentedCatalog(generated()))
+        let pkgNoContent = HostedCatalog::render(atlasPath(), "", documentedCatalog(generated()), "")
         let digest = "sha256:${repeat("a", 64) ?: ""}"
         checkAll("web: guides live under one Docs section (#72, #77); the publishers directory lists publishers or says nobody has released yet (#75); hosted releases link API docs (#104)", [
                 ConsoleTests::hasAll(none, ["<p>No publisher has released a package yet.</p>", "<a href=\"/docs/publishing/\">publishing guide</a>"]), !contains(none, "prose-credits"),
@@ -185,8 +187,14 @@ module PresentationTests {
     fn renderPkg(path, body) = HostedCatalog::render(path, "", body, contentOrigin())
     fn releaseAt(name, epoch, ordinal, hex) = "{\"digest\":\"sha256:${repeat(hex, 64) ?: ""}\",\"epoch\":${epoch},\"licenseExpression\":\"MIT\",\"notices\":[],\"ordinal\":${ordinal},\"publisherId\":\"11111111-1111-4111-8111-111111111111\",\"publisherName\":\"${name}\"}"
     fn release(name) = releaseAt(name, 1, 1, "a")
+    /// A release carrying `docs`, its docs outcome member [PACKAGE-HOSTED-API-DOCS].
+    fn documentedAt(epoch, ordinal, hex, docs) = replace(releaseAt("Atlas", epoch, ordinal, hex), "\"epoch\"", "${docs}\"epoch\"") ?: ""
+    fn generated() = "\"docs\":{\"reason\":\"\",\"state\":\"Generated\"},"
+    fn failed(reason) = "\"docs\":{\"reason\":\"${reason}\",\"state\":\"Failed\"},"
+    fn packageOf(releases) = "{\"packages\":[{\"key\":\"@atlas/net\",\"keywords\":[],\"releases\":[${releases}],\"summary\":\"Nets\",\"warnings\":[]}]}"
+    fn documentedCatalog(docs) = packageOf(documentedAt(1, 1, "a", docs))
     fn catalogOf(name) = "{\"packages\":[{\"key\":\"@atlas/net\",\"keywords\":[],\"releases\":[${release(name)}],\"summary\":\"Nets\",\"warnings\":[]}]}"
-    fn multiCatalog() = "{\"packages\":[{\"key\":\"@atlas/net\",\"keywords\":[],\"releases\":[${releaseAt("Atlas", 1, 1, "a")},${releaseAt("Atlas", 2, 1, "c")},${releaseAt("Atlas", 1, 4, "b")}],\"summary\":\"Nets\",\"warnings\":[]}]}"
+    fn multiCatalog() = packageOf("${documentedAt(1, 1, "a", generated())},${releaseAt("Atlas", 2, 1, "c")},${releaseAt("Atlas", 1, 4, "b")}")
 
     fn versionsScaling() = {
         let single = renderPkg(atlasPath(), catalogOf("Atlas"))
@@ -210,6 +218,34 @@ module PresentationTests {
 
     fn directoryOf(body, content) = HostedCatalog::render("/publishers/", "", body, content)
 
+    fn docsHref(hex) = "${contentOrigin()}/v1/releases/sha256:${repeat(hex, 64) ?: ""}/docs/api/index.html"
+    let docsFailure = "API documentation could not be generated: "
+
+    /// The package page links API documentation only when it was generated, names the compiler's reason when it
+    /// failed and says nothing while no outcome is recorded; a malformed outcome refuses the whole projection (#161).
+    fn apiDocsOutcomes() = {
+        let reason = "unknown symbol path ui::Pick <native>"
+        let page = fn(docs) => renderPkg(atlasPath(), documentedCatalog(docs))
+        let mixed = packageOf("${documentedAt(1, 1, "a", generated())},${documentedAt(1, 2, "b", failed(reason))},${releaseAt("Atlas", 1, 3, "c")}")
+        let versions = renderPkg("${atlasPath()}versions/", mixed)
+        let malformed = [failed(repeat("x", 501) ?: ""), "\"docs\":{\"reason\":\"\",\"state\":\"Skipped\"},", "\"docs\":{\"state\":\"Generated\"},",
+            "\"docs\":{\"reason\":\"\",\"state\":\"Generated\",\"url\":\"x\"},", "\"docs\":null,", "\"docs\":\"Generated\",", "\"docs\":{\"reason\":1,\"state\":\"Failed\"},"]
+        checkAll("web: API documentation shows only a generated outcome, names a failure and refuses a malformed one (#161)", [
+                contains(page(generated()), "<a class=\"prose-docs-link\" href=\"${docsHref("a")}\">API documentation</a>"),
+                !contains(page(generated()), docsFailure),
+                contains(page(failed(reason)), "<p><span class=\"prose-docs-failed\">${docsFailure}unknown symbol path ui::Pick &lt;native&gt;</span></p>"),
+                ConsoleTests::lacksAll(page(failed(reason)), [docsHref("a"), "<native>"]),
+                ConsoleTests::lacksAll(renderPkg(atlasPath(), catalogOf("Atlas")), [docsHref("a"), docsFailure, ">API documentation<"]),
+                contains(renderPkg(atlasPath(), mixed), "id=\"e1.r3\""), ConsoleTests::lacksAll(renderPkg(atlasPath(), mixed), [docsHref("c"), docsFailure]),
+                contains(versions, "href=\"${docsHref("a")}\">API documentation</a>"),
+                contains(versions, "<span class=\"prose-docs-failed\">${docsFailure}unknown symbol path ui::Pick &lt;native&gt;</span>"),
+                ConsoleTests::lacksAll(versions, [docsHref("b"), docsHref("c")]),
+                ConsoleTests::hasAll(versions, ["Download e1.r1", "Download e1.r2", "Download e1.r3"]),
+                isEmpty(filterList(malformed, fn(docs) => page(docs) != "")),
+                !Checked::succeeded(PublicCatalog::decode(documentedCatalog("\"docs\":{\"reason\":\"\",\"state\":\"generated\"},")))
+        ])
+    }
+
     /// The suite.
     export fn run() = {
         test("web: lifecycle labels", lifecycleLabels)
@@ -222,6 +258,7 @@ module PresentationTests {
         test("web: docs and versions scaling [PACKAGE-HOSTED-ROUTES-CONSOLE-DOCS] (#160)", fn() => {
                 docs()
                 versionsScaling()
+                apiDocsOutcomes()
         })
     }
 }

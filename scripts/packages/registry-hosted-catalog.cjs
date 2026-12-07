@@ -257,6 +257,8 @@ async function checkPackageDocsLink(page, website, api, current) {
   }));
   const olderDigest = 'sha256:' + 'b'.repeat(64);
   const oldestDigest = 'sha256:' + 'c'.repeat(64);
+  // #161: a docs link only for generated docs, the compiler's reason for failed ones, nothing while none is recorded.
+  const docsReason = 'unknown symbol path ui::Pick <img src=x onerror=alert(1)>';
   current.reply = {
     status: 200,
     body: JSON.stringify({
@@ -267,8 +269,8 @@ async function checkPackageDocsLink(page, website, api, current) {
         warnings: [],
         releases: [
           { digest: oldestDigest, epoch: 1, ordinal: 1, licenseExpression: 'MIT', notices: [], publisherId: '11111111-1111-4111-8111-111111111111', publisherName: 'Demo' },
-          { digest, epoch: 1, ordinal: 3, licenseExpression: 'MIT', notices: [], publisherId: '11111111-1111-4111-8111-111111111111', publisherName: 'Demo' },
-          { digest: olderDigest, epoch: 1, ordinal: 2, licenseExpression: 'Apache-2.0', notices: [], publisherId: '11111111-1111-4111-8111-111111111111', publisherName: 'Demo' },
+          { digest, epoch: 1, ordinal: 3, licenseExpression: 'MIT', notices: [], publisherId: '11111111-1111-4111-8111-111111111111', publisherName: 'Demo', docs: { state: 'Generated', reason: '' } },
+          { digest: olderDigest, epoch: 1, ordinal: 2, licenseExpression: 'Apache-2.0', notices: [], publisherId: '11111111-1111-4111-8111-111111111111', publisherName: 'Demo', docs: { state: 'Failed', reason: docsReason } },
         ],
       }],
     }),
@@ -322,7 +324,13 @@ async function checkPackageDocsLink(page, website, api, current) {
   assert.deepEqual(await page.locator('.prose-version-row .prose-version-head strong').allTextContents(), ['e1.r3', 'e1.r2', 'e1.r1']);
   assert.equal(await page.locator('.prose-version-row .prose-version-latest').count(), 1);
   assert.equal(await page.locator('[id="e1.r1"] a.prose-version-download').getAttribute('href'), `https://content.example.test/v1/releases/${oldestDigest}/source`);
-  assert.equal(await page.locator('[id="e1.r2"] a.prose-docs-link').getAttribute('href'), `https://content.example.test/v1/releases/${olderDigest}/docs/api/index.html`);
+  assert.equal(await page.locator('[id="e1.r3"] a.prose-docs-link').getAttribute('href'), `https://content.example.test/v1/releases/${digest}/docs/api/index.html`);
+  const failedDocs = page.locator('[id="e1.r2"] .prose-docs-failed');
+  assert.equal((await failedDocs.textContent()).trim(), `API documentation could not be generated: ${docsReason}`);
+  assert.equal(await failedDocs.locator('img').count(), 0, 'the compiler reason renders as text, never markup');
+  assert.equal(await page.locator('[id="e1.r2"] a.prose-docs-link').count(), 0, 'failed docs never link (#161)');
+  assert.equal(await page.locator('[id="e1.r1"] a.prose-docs-link, [id="e1.r1"] .prose-docs-failed').count(), 0, 'no recorded outcome shows nothing (#161)');
+  assert.equal(await page.locator('.prose-version-row a.prose-docs-link').count(), 1);
   await page.unroute(readmeUrl);
 }
 
