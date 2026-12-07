@@ -334,15 +334,31 @@ module Lock {
 
     fn locked(plan, releases, fetched) = Reports::checked(ManifestJson::digest(manifestOf(plan)), fn(value) => written(plan, value, releases, fetched))
 
-    fn explained(catalog: Catalog, code, packages) = Reports::failure(listConcat(catalog.warnings, listPrepend(mapList(packages, Names::display), code)))
+    fn newer(best: Resolution::Entry, e: Resolution::Entry) = if Identity::ordinalOf(e.release) > Identity::ordinalOf(best.release) { e } else { best }
+
+    /// The newest state-viable release of `key`: the one a grant would let the resolver pick.
+    fn newestOf(graph, key) = {
+        let viable = Candidates::viableOfKey(graph, key)
+        foldList(viable, listGet(viable, 0) ?: Resolution::blankEntry(), newer)
+    }
+
+    fn quoted(caps) = join(mapList(caps, fn(c) => "\"${c}\""), ", ")
+
+    /// The manifest change that grants `key` what its newest release needs (#178).
+    fn remedy(graph, key) = "${Names::display(key)} needs capabilities = [${quoted(Candidates::ungranted(graph, newestOf(graph, key)))}] in its [dependencies] entry"
+
+    fn remedies(graph, code, packages) = if code == "resolution.capability" { mapList(packages, fn(k) => remedy(graph, k)) } else { [] }
+
+    fn explained(catalog: Catalog, code, packages, remedied) = Reports::failure(listConcat(catalog.warnings, listConcat(listPrepend(mapList(packages, Names::display), code), remedied)))
 
     // ---- the command ----
 
     fn solved(cmd, manifest, prev, catalog, locals, fetched) = {
         let plan = Plan { cmd: cmd, manifest: manifest, prev: prev, catalog: catalog, locals: locals }
-        match Resolve::solve(graphOf(manifest, prev, catalog, freshOf(cmd))) {
+        let graph = graphOf(manifest, prev, catalog, freshOf(cmd))
+        match Resolve::solve(graph) {
             Resolution::Lock { releases } => locked(plan, releases, fetched)
-            Resolution::Explain { code, packages } => explained(catalog, code, packages)
+            Resolution::Explain { code, packages } => explained(catalog, code, packages, remedies(graph, code, packages))
         }
     }
 
