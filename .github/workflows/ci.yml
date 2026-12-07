@@ -251,15 +251,19 @@ jobs:
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ hashFiles('scripts/package-lock.json') }}
-      # A stalled apt mirror or browser download fails this step within minutes, retried once,
-      # instead of consuming the whole job's budget before any test runs.
+      # A stalled apt mirror or browser download fails this step within minutes instead of consuming the
+      # whole job's budget. System libraries install once: `timeout` cannot reap apt-get, so a retried
+      # `install --with-deps` died on the dpkg lock its own first attempt still held (#188). apt now waits
+      # for any lock, and only the browser download (skipped on a cache hit) is retried.
       - name: Install the locked browser harness
         timeout-minutes: 6
         run: |
           npm ci --prefix scripts
+          echo 'DPkg::Lock::Timeout "120";' | sudo tee /etc/apt/apt.conf.d/90-lock-timeout > /dev/null
+          timeout 200 npx --prefix scripts playwright install-deps chromium
           for attempt in 1 2; do
-            timeout 150 npx --prefix scripts playwright install --with-deps chromium && exit 0
-            echo "playwright install attempt $attempt stalled or failed"
+            timeout 75 npx --prefix scripts playwright install chromium && exit 0
+            echo "playwright browser download attempt $attempt stalled or failed"
           done
           exit 1
       - name: Exercise the packaged catalog and account flows with PostgreSQL
