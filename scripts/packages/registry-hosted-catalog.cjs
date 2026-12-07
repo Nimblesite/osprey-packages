@@ -228,6 +228,8 @@ async function checkPackageDocsLink(page, website, api, current) {
     '',
     'See [package guide](/docs/packages/) and [Osprey](https://www.ospreylang.dev/) — never [evil](javascript:alert(1)), [data](data:text/html,hi), [proto](//evil.example), [slash](/\\evil.example) or ![pic](https://evil.example/a.png).',
     '',
+    'Also [plain](http://insecure.example/), [mail](mailto:team@example.com), [relative](docs/x.md) and [spaced]( /docs/spaced/ ).',
+    '',
     '>\tTab quote',
     '',
     '<script>window.__readmeXss = 1;</script><img src="x" onerror="window.__readmeXss = 2">',
@@ -235,10 +237,12 @@ async function checkPackageDocsLink(page, website, api, current) {
     '## Quickstart',
     '',
     '- First item',
-    '- Second item',
-    '',
+    '* Second item',
     '1. Start',
     '2. Stop',
+    'Prose after the lists.',
+    '- Unordered again',
+    '3. Ordered again',
     '',
     '```osprey',
     'fn main() = 0',
@@ -287,13 +291,22 @@ async function checkPackageDocsLink(page, website, api, current) {
   assert.equal((await readme.locator('h4').first().textContent()).trim(), 'Quickstart');
   assert.equal((await readme.locator('strong').first().textContent()).trim(), 'fast');
   assert.equal((await readme.locator('em').first().textContent()).trim(), 'safe');
-  assert.deepEqual(await readme.locator('ul li').allTextContents(), ['First item', 'Second item']);
-  assert.deepEqual(await readme.locator('ol li').allTextContents(), ['Start', 'Stop']);
+  // #142: every list line is consumed, a list switches kind without a blank line, and prose after a list is a paragraph.
+  assert.deepEqual(await readme.locator(':scope > *').evaluateAll(nodes => nodes.map(n => n.tagName)),
+    ['H2', 'H3', 'P', 'P', 'P', 'BLOCKQUOTE', 'P', 'H4', 'UL', 'OL', 'P', 'UL', 'OL', 'PRE']);
+  assert.deepEqual(await readme.locator('ul').evaluateAll(lists => lists.map(l => [...l.children].map(li => li.textContent))),
+    [['First item', 'Second item'], ['Unordered again']]);
+  assert.deepEqual(await readme.locator('ol').evaluateAll(lists => lists.map(l => [...l.children].map(li => li.textContent))),
+    [['Start', 'Stop'], ['Ordered again']]);
+  assert.equal(await readme.locator(':scope > p', { hasText: 'Prose after the lists.' }).textContent(), 'Prose after the lists.');
+  assert.equal(await readme.locator(':scope > p', { hasText: 'Also' }).textContent(), 'Also plain, mail, relative and spaced.');
   assert.equal((await readme.locator('blockquote').textContent()).trim(), 'Tab quote');
   assert.equal((await readme.locator('pre code').textContent()).trim(), 'fn main() = 0');
   assert.deepEqual(await readme.locator('a').evaluateAll(nodes => nodes.map(n => [n.textContent, n.getAttribute('href'), n.rel])), [
     ['package guide', new URL('/docs/packages/', website).href, ''],
     ['Osprey', 'https://www.ospreylang.dev/', 'noopener noreferrer'],
+    ['mail', 'mailto:team@example.com', 'noopener noreferrer'],
+    ['spaced', new URL('/docs/spaced/', website).href, ''],
   ]);
   assert.equal(await readme.locator('script, img').count(), 0, 'raw HTML and remote images are never rendered');
   assert.equal(await page.evaluate(() => window.__readmeXss), undefined, 'README never executes script');

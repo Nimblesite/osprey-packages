@@ -96,3 +96,23 @@ run "app_slug_rejected" {
   }
   expect_failures = [var.forge_app_slug]
 }
+
+run "edge_browser_lifetime" {
+  command = plan
+  plan_options { target = [cloudflare_ruleset.registry_cache_settings] }
+  variables {
+    cloudflare_zone_id = "0123456789abcdef0123456789abcdef"
+  }
+  assert {
+    condition     = cloudflare_ruleset.registry_cache_settings.phase == "http_request_cache_settings" && cloudflare_ruleset.registry_cache_settings.kind == "zone"
+    error_message = "#156: the browser lifetime is a zone cache-settings rule."
+  }
+  assert {
+    condition     = cloudflare_ruleset.registry_cache_settings.rules[0].expression == "(http.host in {\"packages-api.example.test\" \"content.example.test\"})"
+    error_message = "#156: only the registry API and content hosts respect the origin's browser lifetime; the website and the shared zone are untouched."
+  }
+  assert {
+    condition     = cloudflare_ruleset.registry_cache_settings.rules[0].action == "set_cache_settings" && cloudflare_ruleset.registry_cache_settings.rules[0].action_parameters.browser_ttl.mode == "respect_origin" && length(cloudflare_ruleset.registry_cache_settings.rules) == 1
+    error_message = "#156: one rule, and it only makes browsers keep the origin's Cache-Control."
+  }
+}

@@ -79,3 +79,22 @@ resource "cloudflare_ruleset" "website_config" {
     enabled           = true
   }]
 }
+
+# [PACKAGE-HOSTED-EDGE] (#156) The zone's Browser Cache TTL (4 h) rewrites max-age on every edge HIT after the
+# Worker has restored the API's own Cache-Control, so an approved version stayed invisible for hours. Browsers
+# keep the origin's lifetime on the registry's API and content hosts only; the shared zone's other hosts keep
+# their settings, and the zone had no cache-settings entrypoint for this to replace.
+resource "cloudflare_ruleset" "registry_cache_settings" {
+  zone_id     = var.cloudflare_zone_id
+  name        = "osprey-registry-cache-settings"
+  description = "Registry API and content: browsers keep the origin's Cache-Control"
+  kind        = "zone"
+  phase       = "http_request_cache_settings"
+  rules = [{
+    description       = "Respect the origin browser lifetime on the registry API and content hosts"
+    expression        = "(http.host in {\"${var.api_hostname}\" \"${var.content_hostname}\"})"
+    action            = "set_cache_settings"
+    action_parameters = { browser_ttl = { mode = "respect_origin" } }
+    enabled           = true
+  }]
+}
