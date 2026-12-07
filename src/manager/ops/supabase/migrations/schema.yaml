@@ -1974,6 +1974,7 @@ functions:
     body: >-
       SELECT json_build_object('submissionId',j.id,'packageId',j.package_id,'digest',j.digest,'epoch',j.epoch,'ordinal',j.ordinal,
       'status',CASE WHEN EXISTS (SELECT FROM registry.releases r WHERE r.id=j.id) THEN 'approved'
+      WHEN EXISTS (SELECT FROM registry.releases r WHERE r.digest=j.digest) THEN 'unchanged'
       WHEN s.verdict <> 'accepted' THEN 'rejected' WHEN source.intent_id IS NULL THEN 'resubmit-source'
       WHEN a.submission_id IS NOT NULL THEN 'approved' WHEN s.verdict='accepted' THEN 'awaiting-admin' ELSE 'pending-scan' END,
       'canApprove',COALESCE(s.verdict='accepted' AND a.submission_id IS NULL AND source.intent_id IS NOT NULL AND EXISTS (SELECT FROM registry.release_reviewers),false),
@@ -2228,6 +2229,8 @@ functions:
       LIMIT 1
 
   # [PACKAGE-HOSTED-PUBLISH-FLOW] One approved version not yet published, as `{"id","dir","digest"}`, or NULL.
+  # #132: a version whose digest another release already holds can never publish (releases.digest is unique), so it
+  # leaves the queue instead of holding up every later approved version.
   - schema: registry
     name: approved_release_job
     returns: text
@@ -2238,7 +2241,7 @@ functions:
       JOIN registry.packages p ON p.id=a.package_id JOIN registry.organizations o ON o.id=p.organization_id
       WHERE j.listing_hash IS NOT NULL AND registry.can_submit_intent(j.id,j.publisher_id,a.package_id)
       AND registry.publication_source_current(j.id,a.approved_at) AND p.state='active' AND o.state='active'
-      AND NOT EXISTS (SELECT FROM registry.releases r WHERE r.id=a.submission_id)
+      AND NOT EXISTS (SELECT FROM registry.releases r WHERE r.id=a.submission_id OR r.digest=a.digest)
       ORDER BY a.approved_at,a.submission_id LIMIT 1
 
   # [PACKAGE-HOSTED-API-DOCS] The digest of the latest eligible release one docs dependency edge resolves to, or NULL.
