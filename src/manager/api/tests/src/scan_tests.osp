@@ -115,6 +115,7 @@ module ScanTests {
     let depManifest = "[project]\nname = \"dep\"\nsource_roots = [\"lib\"]\n[package]\nname = \"@team/dep\"\nlicense = \"MIT\"\nsummary = \"Dep\"\nkeywords = [\"test\"]\n[dependencies]\n\"@team/one\" = { epoch = 1, min_release = 1 }\n"
     let unresolved = "docs.dependency-unresolved"
     let docsFailed = "docs.generate-failed"
+    let unmeasured = "docs.unmeasured: the docs output could not be measured"
     let usesDep = "[dependencies]\n\"@team/dep\" = { epoch = 1, min_release = 2 }\n"
 
     fn depRelease(at, text) = ReleaseFiles::assemble(at, [Release::File { relPath: "osprey.toml", content: text }, Release::File { relPath: "lib/dep.osp", content: "fn dep() = 1\n" }])
@@ -167,8 +168,8 @@ module ScanTests {
                 contains(HostedDocs::lookup(generated, apiIndex) ?: "", "<script src=\"../assets/reference.js\"></script>"),
                 (HostedDocs::lookup(generated, themeCss) ?: "") == "body{}",
                 Fixture::code(HostedDocs::lookup(generated, ".osprey-html-pages.json")) == HostedDocs::unavailable,
-                missingIndex == docsFailed,
-                compilerFailed == docsFailed,
+                missingIndex == "docs.no-index: the compiler wrote no api/index.html",
+                compilerFailed == docsFailed + ": the compiler exited with status 1 and no diagnostic",
                 diagnosed == docsFailed + ": app.osp: unknown symbol path `Messages::ignoring` | app.osp: unknown symbol path `Messages::dispatch` | three",
                 tampered != ""
         ])
@@ -178,9 +179,20 @@ module ScanTests {
                 sized("16384") == "", sized("1") == "",
                 sized("16385") == "docs.too-large: 16385 KB exceeds the 16384 KB limit",
                 sized("28188") == "docs.too-large: 28188 KB exceeds the 16384 KB limit",
-                sized("") == docsFailed, sized("lots") == docsFailed, sized("-1") == docsFailed,
+                sized("") == unmeasured, sized("lots") == unmeasured, sized("-1") == unmeasured,
                 Fixture::code(runFull(124, "", [apiIndex], release.id.digest, bytes, none, "")) == "docs.timeout: the compiler ran past 120 s",
                 Fixture::code(runFull(124, "partial\n", [apiIndex], release.id.digest, bytes, none, "")) == "docs.timeout: the compiler ran past 120 s"
+        ])
+        // A compiler that dies says how: a signal (137 is the kernel's out-of-memory kill), or a bare exit status.
+        let exited = fn(status, stderr) => Fixture::code(runFull(status, stderr, [apiIndex], release.id.digest, bytes, none, ""))
+        checkAll("ReleaseDocs::generate names a killed compiler and a silent exit (#161)", [
+                exited(137, "") == "docs.killed: the compiler was killed by signal 9",
+                exited(139, "partial\n") == "docs.killed: the compiler was killed by signal 11",
+                exited(143, "") == "docs.killed: the compiler was killed by signal 15",
+                exited(2, "") == docsFailed + ": the compiler exited with status 2 and no diagnostic",
+                exited(2, " \n\n") == docsFailed + ": the compiler exited with status 2 and no diagnostic",
+                exited(128, "") == docsFailed + ": the compiler exited with status 128 and no diagnostic",
+                exited(128, "x\n") == docsFailed + ": x"
         ])
         // A reason names files as the package does, never the scanner's sandbox: its own sources and a dependency's tree.
         checkAll("ReleaseDocs::generate reasons name package paths, not the sandbox (#161)", [

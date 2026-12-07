@@ -124,7 +124,7 @@ module Publication {
     /// Recording a docs outcome marks the catalog for rebuild, and the rebuilt catalog carries it, so a package page
     /// follows its docs from a failure to a generated reference without waiting for the hourly rebuild (#161).
     fn docsListed(job, digest, adaId) = {
-        let failed = CatalogWriter::refreshed() && catalogLists(digest, adaId, "Failed fixture.docs-unavailable")
+        let failed = CatalogWriter::refreshed() && catalogLists(digest, adaId, "Failed " + ScanWorkerTests::docsUnavailable)
         let regenerated = scanner("registry.record_release_docs('${digest}','generated','')") == job && catalogDirty()
         eachStep("the public catalog carries each release's docs outcome (#161)",
             [failed, regenerated, CatalogWriter::refreshed(), catalogLists(digest, adaId, "Generated ")])
@@ -185,7 +185,7 @@ module Publication {
         let published = outageVisible && Ownership::answers("SELECT count(*) FROM registry.releases WHERE id='${job}' AND digest='${digest}'", "1")
         checkAll("a scan claim outage is reported and the separately approved digest publishes", [outageVisible, published])
         let docsRow = "SELECT state||' '||reason FROM registry.release_docs WHERE release_id='${job}'"
-        let docsFailed = "failed fixture.docs-unavailable"
+        let docsFailed = "failed " + ScanWorkerTests::docsUnavailable
         let docsRecorded = Ownership::answers(docsRow, docsFailed)
         let nothingUndocumented = (worker(job, digest, bytes, ScanJob::backfill) ?: "") == "idle"
         let forgotten = CatalogWriter::sql("DELETE FROM registry.release_docs").status == 0
@@ -193,11 +193,16 @@ module Publication {
         let forgedDocs = scanner("1; INSERT INTO registry.release_docs VALUES ('${job}','generated','',now() - interval '1 day')") == "error"
         checkAll("a release's docs outcome is recorded, and the scanner backfills a release with none [PACKAGE-HOSTED-API-DOCS] (#161)", [
                 docsRecorded, nothingUndocumented, forgotten, backfilled, forgedDocs, Ownership::answers(docsRow, docsFailed)])
-        let docsRetried = eachStep("a failed docs outcome a week old is retried, so a fixed compiler documents it; a newer one is not (#161)", [
+        let docsRetried = eachStep("a failed docs outcome a week old is retried, so a fixed compiler documents it; a newer one is not, "
+            + "and an unreadable bundle is recorded instead of retried every cycle (#161)", [
                 agedDocs(6), (worker(job, digest, bytes, ScanJob::backfill) ?: "") == "idle",
                 agedDocs(8), (worker(job, digest, bytes, ScanJob::backfill) ?: "") == "failed", Ownership::answers(docsRow, docsFailed),
                 Ownership::answers("SELECT attempted_at > now() - interval '1 hour' FROM registry.release_docs WHERE release_id='${job}'", "t"),
-                (worker(job, digest, bytes, ScanJob::backfill) ?: "") == "idle"])
+                (worker(job, digest, bytes, ScanJob::backfill) ?: "") == "idle",
+                agedDocs(8), (ScanWorkerTests::publishedDown(job, digest, bytes)(ScanJob::backfill) ?: "") == "failed",
+                Ownership::answers(docsRow, "failed " + ScanWorkerTests::publishedOutage),
+                (worker(job, digest, bytes, ScanJob::backfill) ?: "") == "idle",
+                agedDocs(8), (worker(job, digest, bytes, ScanJob::backfill) ?: "") == "failed", Ownership::answers(docsRow, docsFailed)])
         let replayed = unpublishable(job, digest, bytes, "Other")
         let listed = docsListed(job, digest, adaId)
         let landed = !contains(Ownership::asSession(ada, accountListing), "\"inFlight\" : {")

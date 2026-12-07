@@ -78,9 +78,12 @@ module ScanJob {
     fn recorded(digest, outcome, reason) = andThen(query(Database::routine("record_release_docs", ["", "", ""]), [digest, outcome, reason]),
         fn(row) => if Bytes::canonicalUuid(row) { Success { value: outcome } } else { Error { message: docsRecorded } })
 
-    /// Build and store `digest`'s docs, then record the outcome: `generated`, or `failed` with the reason the
-    /// compiler or store gave, logged too [PACKAGE-HOSTED-API-DOCS].
-    fn documentedAs(digest, bytes) = match perform Inputs.docs(digest, bytes) {
+    /// Claim the run as `interrupted`, build and store `digest`'s docs, then record the outcome: `generated`, or
+    /// `failed` with the reason the compiler or store gave, logged too [PACKAGE-HOSTED-API-DOCS]. A run killed
+    /// mid-compile keeps the claim, retried a week later like any failure, so it never starves the backfill queue.
+    fn documentedAs(digest, bytes) = andThen(recorded(digest, "failed", ReleaseDocs::interrupted), fn(_) => failedOr(digest, perform Inputs.docs(digest, bytes)))
+
+    fn failedOr(digest, built) = match built {
         Success => recorded(digest, "generated", "")
         Error { message } => {
             print("docs: failed " + digest + " (" + message + ")")
@@ -95,9 +98,13 @@ module ScanJob {
         Success { value: id }
     }
 
-    /// Document the newest published release with no docs outcome yet, or "idle" when every one has one.
+    /// Document the newest published release with no docs outcome yet, or "idle" when every one has one. An
+    /// unreadable bundle is that release's failed outcome, so the next cycle moves on.
     export fn backfill() = andThen(query("SELECT registry.undocumented_release()", []), fn(raw) => if raw == "" { Success { value: "idle" } }
-        else { andThen(Digests::parse(raw), fn(digest) => andThen(perform Inputs.published(digest), fn(bytes) => documentedAs(digest, bytes))) })
+        else { andThen(Digests::parse(raw), fn(digest) => match perform Inputs.published(digest) {
+            Success { value } => documentedAs(digest, value)
+            Error { message } => failedOr(digest, Error { message: message })
+        }) })
 
     /// Store the canonical bundle, publish `id` with the listing its frozen files yield, then build its docs.
     fn released(id) = fn(dir, digest, bytes) => andThen(PublicationScan::listed(dir, digest, bytes), fn(found) =>
