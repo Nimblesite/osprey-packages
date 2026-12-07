@@ -70,7 +70,7 @@ grep -qx "$grant_id" "$work/peer"
 [[ $("${psql[@]}" -U registry_scan_worker <<< "SELECT id FROM registry.releases WHERE state='eligible';") == "$release_id" ]]
 
 # Reset the disposable fixture so the second ordering starts from the same approval.
-"${psql[@]}" <<< "DELETE FROM registry.release_docs; DELETE FROM registry.releases WHERE id=md5('1')::uuid;
+"${psql[@]}" <<< "DELETE FROM registry.release_docs; DELETE FROM registry.release_checks; DELETE FROM registry.releases WHERE id=md5('1')::uuid;
 DELETE FROM registry.catalog_dirty;
 UPDATE registry.package_permissions SET state='active' WHERE id=md5('grant')::uuid;"
 hold registry_session_runtime "$revoke" "$grant_id"

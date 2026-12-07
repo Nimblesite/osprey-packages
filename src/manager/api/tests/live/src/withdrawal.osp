@@ -1,0 +1,43 @@
+namespace registry_live_tests;
+import registry::Checked
+import registry::PublicCatalog
+import registry_api::OneShot
+import registry_scan::ScanJob
+
+/// [PACKAGE-HOSTED-ROUTES-CATALOG] (#149): the scanner re-verifies each listed release's stored bundle. One that
+/// `Bundle::verify` refuses leaves the public catalog, so the catalog never lists a release the API refuses to serve,
+/// and returns once a later check serves it; an unreadable store changes no verdict.
+module Withdrawal {
+    let edited = "fn main() = 9"
+
+    fn aged() = CatalogWriter::sql("UPDATE registry.release_checks SET checked_at = now() - interval '7 hours'").status == 0
+    fn dirty() = Ownership::answers("SELECT count(*) FROM registry.catalog_dirty", "1")
+    fn verdict(job, expected) = Ownership::answers("SELECT verdict||':'||reason FROM registry.release_checks WHERE release_id='${job}'", expected)
+
+    /// Every release due for a check, re-verified by a scanner whose published reads answer `read`.
+    fn swept(job, digest, bytes, read: fn(string) -> Result<string, string>) =
+    (ScanWorkerTests::withPublished(job, digest, bytes, read)(fn() => OneShot::drain(ScanJob::recheck, 50)) ?: "") == OneShot::idle
+
+    /// No release is due: a re-verification reads nothing and answers idle.
+    fn nothingDue(job, digest, bytes) = (ScanWorkerTests::withPublished(job, digest, bytes, unexpected)(ScanJob::recheck) ?: "") == OneShot::idle
+
+    fn tampered(pinned: string) -> Result<string, string> = andThen(ScanWorkerTests::readPublished(pinned),
+        fn(text) => Success { value: replace(text, "fn main() = 1", edited) ?: text })
+    fn unexpected(_pinned: string) -> Result<string, string> = Error { message: "fixture.unexpected-read" }
+    fn down(_pinned: string) -> Result<string, string> = Error { message: ScanWorkerTests::publishedOutage }
+
+    fn source(digest) = Consume::apiGet(fn() => Success { value: CatalogWriter::readerBody() }, "/v1/releases/${digest}/source")
+
+    fn unlisted(digest) = CatalogWriter::refreshed() && Checked::succeeded(PublicCatalog::decode(CatalogWriter::readerBody()))
+    && !contains(CatalogWriter::readerBody(), digest)
+
+    /// The withdrawal and return of published `job` at `digest`, `listed()` saying whether the catalog lists it as before.
+    export fn steps(job, digest, bytes, listed) = {
+        let good = ScanWorkerTests::readPublished
+        [swept(job, digest, bytes, good), verdict(job, "served:"), !dirty(), nothingDue(job, digest, bytes),
+            aged(), swept(job, digest, bytes, tampered), verdict(job, "refused:bundle.digest-mismatch"), dirty(), unlisted(digest),
+            startsWith(source(digest), "404|") && contains(source(digest), "catalog.unknown-release"),
+            aged(), swept(job, digest, bytes, down), verdict(job, "refused:bundle.digest-mismatch"), !dirty(), unlisted(digest),
+            aged(), swept(job, digest, bytes, good), verdict(job, "served:"), dirty(), CatalogWriter::refreshed(), listed(), startsWith(source(digest), "200|")]
+    }
+}
