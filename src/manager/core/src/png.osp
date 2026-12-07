@@ -23,8 +23,10 @@ module Png {
 
     fn allowed(kind) = Order::anyString(["IHDR", "PLTE", "tRNS", "IDAT", "IEND"], fn(name) => kind == tag(name))
 
-    fn dimensionCode(width, height) = if width <= 0 || height <= 0 || width > maxSide || height > maxSide { "asset.png-dimensions" }
-    else if width * height > maxPixels { "asset.png-pixels" }
+    /// The dimension verdict of a `kind` raster: each side 1 to `side`, and
+    /// at most 16 million pixels; read from its header before any decoding.
+    export fn rasterCode(kind, width, height, side) = if width <= 0 || height <= 0 || width > side || height > side { "asset.${kind}-dimensions" }
+    else if width * height > maxPixels { "asset.${kind}-pixels" }
     else { "" }
 
     fn endCode(bytes, next, idat) = if next != length(bytes) { "asset.png-trailing" }
@@ -43,18 +45,17 @@ module Png {
         else { w { at: next, idat: w.idat || kind == tag("IDAT") } }
     }
 
-    /// Every chunk is at least 12 bytes, so the fold has a step for each
-    /// chunk the file can hold; a fold, never recursion, so a file of a
-    /// million empty chunks costs no stack ([PACKAGE-HARDENING]).
+    /// Every chunk is at least 12 bytes, so the walk has a step for each
+    /// chunk the file can hold and never recurses ([PACKAGE-HARDENING]).
     fn walk(bytes) = {
         let start = Walk { at: firstChunk, idat: false, code: "", done: false }
-        let last = fold(range(0, intDiv(length(bytes), chunkOverhead) + 1), start, fn(w: Walk, _i) => if w.done { w } else { chunk(bytes, w) })
+        let last = Checked::walk(intDiv(length(bytes), chunkOverhead) + 1, start, fn(w: Walk) => w.done, fn(w, _i) => chunk(bytes, w))
         if last.done { last.code } else { "asset.png-truncated" }
     }
 
     fn headerCode(bytes) = if Bytes::hex(Bytes::slice(bytes, 0, firstChunk)) != "89504e470d0a1a0a" { "asset.png-signature" }
     else if Bytes::u32At(bytes, firstChunk) != ihdrLength || Bytes::tagAt(bytes, firstChunk + 4) != tag("IHDR") { "asset.png-ihdr" }
-    else { dimensionCode(Bytes::u32At(bytes, 16), Bytes::u32At(bytes, 20)) }
+    else { rasterCode("png", Bytes::u32At(bytes, 16), Bytes::u32At(bytes, 20), maxSide) }
 
     /// "" for a structurally valid PNG, else the first refusal code.
     export fn structureCode(bytes) = {

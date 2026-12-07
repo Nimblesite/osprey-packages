@@ -20,9 +20,10 @@ Normative constraints for the [canonical domain model](PackageDomainModel.md). T
   forge-admin attestation for the same stable repository; both bind its one-use
   nonce and enrollment expiry. A challenge has only the pinned registry-role
   proof. Intent and final-authorization envelopes have publisher proofs only.
-- `Utf8Text`, `Json`, and `Png` have exactly the extensions, media types, parsers,
-  and limits in `[PACKAGE-PUBLISH]`; byte lengths are non-negative and match the
-  digest input. Unknown asset roles/kinds are schema errors. Discovery metadata
+- `Utf8Text`, `Json`, `Ndjson`, `Svg`, `Css`, `Vtt`, `Png`, `Jpeg`, `Woff2`,
+  `Ttf`, and `Mp4` have exactly the extensions, media types, gates, and limits in
+  `[PACKAGE-PUBLISH]`; byte lengths are non-negative and match the digest input,
+  which for a binary kind is its decoded bytes. Unknown asset roles/kinds are schema errors. Discovery metadata
   satisfies the byte, grammar, count, and uniqueness limits in the Evidence and Fair Discovery spec.
 - JSON encoding of the model is fixed: a `type` is an object whose members are
   its fields; an alias is its underlying scalar; an `Option<T>` field is omitted

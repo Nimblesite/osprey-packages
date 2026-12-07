@@ -6,6 +6,7 @@ import registry::JsonRead
 import registry::Names
 import registry::Manifest
 import registry::ManifestJson
+import registry::ManifestModel
 import registry::Release
 import registry::Paths
 import registry_api::Loader
@@ -119,9 +120,26 @@ module Probes {
 
     fn fileTexts(s: Release::Served, read) = join(mapList(s.files, fn(f) => read(f)), "\n--\n")
 
+    /// Read through `Host::Files`, so a binary asset compares as the base64 of its bytes on disk.
     fn installed(s) = observation("installed ${installedDir(s)} is byte-identical to the served release",
         fileTexts(s, fn(f) => f.content),
-        fileTexts(s, fn(f) => readFile("${installedDir(s)}/${f.relPath}") ?: "<missing ${f.relPath}>"))
+        fileTexts(s, fn(f) => perform Host::Files.read("${installedDir(s)}/${f.relPath}") ?: "<missing ${f.relPath}>"))
+
+    fn declaredAssets(s: Release::Served) = match Manifest::accepted(Manifest::parse(Install::fileNamed(s.files, "osprey.toml"))) {
+        Success { value } => value.assets
+        Error => []
+    }
+
+    /// The system `shasum` over the installed tree, outside Osprey's own
+    /// SHA-256 and base64: every asset's bytes on disk hash to the digest
+    /// its manifest declares, binary kinds included ([PACKAGE-PUBLISH]).
+    fn assetsOnDisk(s) = {
+        let assets = declaredAssets(s)
+        let listed = join(mapList(assets, fn(a: ManifestModel::Asset) => Host::shellWord(a.path)), " ")
+        observation("${keyOf(s)} assets on disk hash to their declared digests",
+            join(mapList(assets, fn(a: ManifestModel::Asset) => "${drop(a.digest, 7)}  ${a.path}"), "\n"),
+            trim(sh("cd ${Host::shellWord(installedDir(s))} && shasum -a 256 ${listed}").stdout))
+    }
 
     fn consumerDir(cwd) = "${cwd}/${work}/consumer"
 
@@ -368,7 +386,8 @@ module Probes {
     fn running(cwd, catalog) = {
         let endpoints = mapList(paths(catalog), fn(p) => exchange(catalog, p))
         let fetches = listConcat(mapList(["@demo/greeting", "@demo/maths@e1", "@demo/report", "@demo/pyadd"], fetched), mapList(Release::servedOf(catalog), fn(s) => fetched(Release::digestOf(s))))
-        let files = mapList(Release::servedOf(catalog), installed)
+        let files = listConcat(mapList(Release::servedOf(catalog), installed),
+            mapList(filterList(Release::servedOf(catalog), fn(s) => !isEmpty(declaredAssets(s))), assetsOnDisk))
         concatAll([endpoints, fetches, files, projects(cwd, catalog)])
     }
 

@@ -8,8 +8,9 @@ namespace registry;
 /// and every `href` and `url()` a same-document `#` fragment. CSS: no
 /// escapes, markup, legacy script hooks, `image-set()` or `@import` except of
 /// a `url()`, and every `url()` a relative path inside the package. WebVTT:
-/// the `WEBVTT` signature line first. Implements the `Svg`, `Css` and `Vtt`
-/// limits of [PACKAGE-PUBLISH].
+/// the `WEBVTT` signature line first. NDJSON: at most 8 MiB, every line one
+/// strict JSON value; trailing blank lines are ignored. Implements the `Svg`,
+/// `Css`, `Vtt` and `Ndjson` limits of [PACKAGE-PUBLISH].
 module TextAssets {
     let maxBytes = 1048576
     let urlOpen = "url("
@@ -24,9 +25,11 @@ module TextAssets {
         Error => []
     }
 
+    fn startsWithAny(text, prefixes) = Order::anyString(prefixes, fn(prefix) => startsWith(text, prefix))
+
     fn unquoted(text) = {
         let trimmed = trimStart(text)
-        if startsWith(trimmed, "\"") || startsWith(trimmed, "'") { drop(trimmed, 1) } else { trimmed }
+        if startsWithAny(trimmed, ["\"", "'"]) { drop(trimmed, 1) } else { trimmed }
     }
 
     /// The value after an attribute name: `=`, optional blanks and quote.
@@ -37,7 +40,7 @@ module TextAssets {
 
     fn fragmentsOnly(values) = foldList(values, true, fn(ok, value) => ok && startsWith(value, "#"))
 
-    fn nameByte(b) = Bytes::isAlnum(b) || b == 45 || b == 95 || b == 46
+    fn nameByte(b) = Bytes::isAlnumIn(b, [Bytes::hyphen, Bytes::underscore, Bytes::dot])
 
     fn blank(b) = b == 32 || b == 9 || b == 10 || b == 13 || b == 12
 
@@ -58,7 +61,7 @@ module TextAssets {
 
     fn svgShape(lower) = {
         let trimmed = trim(lower)
-        (startsWith(trimmed, "<svg") || startsWith(trimmed, "<?xml ")) && endsWith(trimmed, "</svg>")
+        startsWithAny(trimmed, ["<svg", "<?xml "]) && endsWith(trimmed, "</svg>")
     }
 
     fn svgLower(lower) = if !svgShape(lower) { "asset.svg-shape" }
@@ -70,13 +73,12 @@ module TextAssets {
     /// "" for an SVG document the gate admits, else the first refusal code.
     export fn svgCode(text) = if byteLength(text) > maxBytes { "asset.svg-too-large" } else { svgLower(toLowerCase(text)) }
 
-    fn pathByte(b) = Bytes::isLowerDigit(b) || b == 45 || b == 95 || b == 46 || b == 47
+    fn pathByte(b) = Bytes::isLowerDigitIn(b, [Bytes::hyphen, Bytes::underscore, Bytes::dot, Bytes::slash])
 
     /// A `url()` target: a relative path of lowercase letters, digits and
     /// `-_./`, never rooted and never climbing with `..`.
     fn relativeTarget(rest) = {
-        let target = trimEnd(Bytes::before(unquoted(rest), ")"))
-        let path = if endsWith(target, "\"") || endsWith(target, "'") { take(target, byteLength(target) - 1) } else { target }
+        let path = trimEnd(Bytes::before(Bytes::before(Bytes::before(unquoted(rest), ")"), "\""), "'"))
         byteLength(path) > 0 && Bytes::everyByte(path, pathByte) && !startsWith(path, "/") && !contains(path, "..")
     }
 
@@ -90,8 +92,18 @@ module TextAssets {
     /// "" for a stylesheet the gate admits, else the first refusal code.
     export fn cssCode(text) = if byteLength(text) > maxBytes { "asset.css-too-large" } else { cssLower(toLowerCase(text)) }
 
+    let maxNdjsonBytes = 8388608
+
+    fn lineCode(line) = match Json::parse(line) {
+        Success => ""
+        Error => "asset.ndjson-line"
+    }
+
+    /// "" for newline-delimited JSON, else the first refusal code; a blank line between values is not a value.
+    export fn ndjsonCode(text) = if byteLength(text) > maxNdjsonBytes { "asset.ndjson-too-large" } else { Order::firstText(mapList(split(trimEnd(text), "\n") ?: [""], lineCode)) }
+
     /// "" for a WebVTT file: the `WEBVTT` signature, then a blank or the end.
     export fn vttCode(text) = if byteLength(text) > maxBytes { "asset.vtt-too-large" }
-    else if text == "WEBVTT" || Order::anyString([" ", "\t", "\n", "\r"], fn(sep) => startsWith(text, "WEBVTT" + sep)) { "" }
+    else if text == "WEBVTT" || startsWithAny(text, mapList([" ", "\t", "\n", "\r"], fn(blank) => "WEBVTT" + blank)) { "" }
     else { "asset.vtt-signature" }
 }

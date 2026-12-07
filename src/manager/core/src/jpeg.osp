@@ -10,7 +10,6 @@ namespace registry;
 /// limits of [PACKAGE-PUBLISH].
 module Jpeg {
     let maxSide = 8192
-    let maxPixels = 16000000
     let maxBytes = 8388608
     let marker = 255
     let startOfScan = 218
@@ -34,12 +33,8 @@ module Jpeg {
 
     fn refused(w: Walk, code) = w { code: code }
 
-    fn dimensionCode(height, width) = if height <= 0 || width <= 0 || height > maxSide || width > maxSide { "asset.jpeg-dimensions" }
-    else if height * width > maxPixels { "asset.jpeg-pixels" }
-    else { "" }
-
     fn frame(bytes, w: Walk, i, size) = {
-        let code = if size < 8 || w.frames > 0 { "asset.jpeg-frame" } else { dimensionCode(Bytes::u16At(bytes, i + 5), Bytes::u16At(bytes, i + 7)) }
+        let code = if size < 8 || w.frames > 0 { "asset.jpeg-frame" } else { Png::rasterCode("jpeg", Bytes::u16At(bytes, i + 7), Bytes::u16At(bytes, i + 5), maxSide) }
         if code == "" { w { frames: 1 } } else { refused(w, code) }
     }
 
@@ -62,7 +57,7 @@ module Jpeg {
         else { refused(w, "asset.jpeg-marker") }
     }
 
-    fn step(bytes, w: Walk, i) = if w.code != "" || w.end >= 0 || i < w.next { w }
+    fn step(bytes, w: Walk, i) = if i < w.next { w }
     else if !w.scanning { segment(bytes, w, i) }
     else if markerStart(bytes, i) { segment(bytes, w, i) }
     else { w }
@@ -75,7 +70,7 @@ module Jpeg {
 
     fn walk(bytes) = {
         let start = Walk { next: 2, scanning: false, frames: 0, scans: 0, end: -1, code: "" }
-        verdict(bytes, fold(range(2, length(bytes)), start, fn(w: Walk, i) => step(bytes, w, i)))
+        verdict(bytes, Checked::walk(length(bytes) - 2, start, fn(w: Walk) => w.code != "" || w.end >= 0, fn(w, i) => step(bytes, w, i + 2)))
     }
 
     /// "" for a structurally valid JPEG, else the first refusal code.
