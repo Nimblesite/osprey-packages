@@ -118,6 +118,8 @@ module Publication {
         Error => false
     }
     fn catalogDirty() = Ownership::answers("SELECT count(*) FROM registry.catalog_dirty", "1")
+    /// Every docs outcome, as if last attempted `days` ago.
+    fn agedDocs(days) = CatalogWriter::sql("UPDATE registry.release_docs SET attempted_at = now() - interval '${toString(days)} days'").status == 0
 
     /// Recording a docs outcome marks the catalog for rebuild, and the rebuilt catalog carries it, so a package page
     /// follows its docs from a failure to a generated reference without waiting for the hourly rebuild (#161).
@@ -191,6 +193,11 @@ module Publication {
         let forgedDocs = scanner("1; INSERT INTO registry.release_docs VALUES ('${job}','generated','',now() - interval '1 day')") == "error"
         checkAll("a release's docs outcome is recorded, and the scanner backfills a release with none [PACKAGE-HOSTED-API-DOCS] (#161)", [
                 docsRecorded, nothingUndocumented, forgotten, backfilled, forgedDocs, Ownership::answers(docsRow, docsFailed)])
+        let docsRetried = eachStep("a failed docs outcome a week old is retried, so a fixed compiler documents it; a newer one is not (#161)", [
+                agedDocs(6), (worker(job, digest, bytes, ScanJob::backfill) ?: "") == "idle",
+                agedDocs(8), (worker(job, digest, bytes, ScanJob::backfill) ?: "") == "failed", Ownership::answers(docsRow, docsFailed),
+                Ownership::answers("SELECT attempted_at > now() - interval '1 hour' FROM registry.release_docs WHERE release_id='${job}'", "t"),
+                (worker(job, digest, bytes, ScanJob::backfill) ?: "") == "idle"])
         let replayed = unpublishable(job, digest, bytes, "Other")
         let listed = docsListed(job, digest, adaId)
         let landed = !contains(Ownership::asSession(ada, accountListing), "\"inFlight\" : {")
@@ -202,7 +209,7 @@ module Publication {
         let clean = cleaned()
         checkAll("an approved version reaches the public catalog", [ada.digest != "", rex.digest != "", eve.digest != "", reviewer, unbound, strangerBinds, bound, noOpRebind, rebindInitial, rebound,
                 strangerRequests, registry::Bytes::canonicalUuid(job), duplicate, notFlying, flying, landed, lostForgeAuthority, forgeOffline, stillPending, submitted, accounted, private, scanned,
-                early, strangerDenied, substituted, approved, waitsForForge, verified, forged, published, replayed, listed, downloaded, unchanged, rejected, secondRepository, twinQueue, clean])
+                early, strangerDenied, substituted, approved, waitsForForge, verified, forged, published, docsRetried, replayed, listed, downloaded, unchanged, rejected, secondRepository, twinQueue, clean])
     }
 
     fn boundRoot(ada, org, name) = {
