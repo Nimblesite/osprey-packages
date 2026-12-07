@@ -76,9 +76,9 @@ module Surface {
     let nativeDeclaration = "<extern>"
     let continuation = "<expression>"
     let expressionDelimiters = [61, 62, 60, 43, 45, 42, 47, 37, 38, 124, 94, 33, 63, 40, 91, 44, 58]
-    type Scan = { mode: int, start: int, previous: string, found: List<string>, declared: List<string>, frames: List<int>, skip: int, python: bool, ml: bool, typescript: bool, boundary: bool }
+    type Scan = { mode: int, start: int, previous: string, found: List<string>, unknown: List<string>, declared: List<string>, frames: List<int>, skip: int, python: bool, ml: bool, typescript: bool, boundary: bool }
 
-    fn begin(text) = Scan { mode: codeMode, start: -1, previous: "", found: [], declared: [], frames: [], skip: if startsWith(text, bom) { byteLength(bom) } else { 0 }, python: startsWith(text, pythonMarker) || startsWith(text, bom + pythonMarker), ml: false, typescript: false, boundary: true }
+    fn begin(text) = Scan { mode: codeMode, start: -1, previous: "", found: [], unknown: [], declared: [], frames: [], skip: if startsWith(text, bom) { byteLength(bom) } else { 0 }, python: startsWith(text, pythonMarker) || startsWith(text, bom + pythonMarker), ml: false, typescript: false, boundary: true }
 
     fn identByte(s, b) = Bytes::isAlnum(b) || b == 95 || ((s.ml || s.python) && b >= 128)
 
@@ -89,10 +89,12 @@ module Surface {
     fn closedWord(s, word) = {
         // Implements [PACKAGE-CAPABILITY-CONFINEMENT]: native calls have no classified grant.
         let capability = if s.previous == nativeDeclaration || (s.python && word == "extern" && s.previous == "@") { "io/unknown" } else { capabilityOf(word) }
+        let name = if s.previous == nativeDeclaration { "extern" } else { word }
         s {
             start: -1, previous: if !s.python && word == "extern" && s.boundary { nativeDeclaration } else { word },
             boundary: s.boundary && word == "export",
             found: if capability == "" { s.found } else { listAppend(s.found, capability) },
+            unknown: if capability == "io/unknown" { listAppend(s.unknown, name) } else { s.unknown },
             declared: if declares(s, capability) { listAppend(s.declared, word) } else { s.declared }
         }
     }
@@ -168,7 +170,7 @@ module Surface {
 
     // A TypeScript identifier may spell its letters as `\u` escapes, which the
     // whole-word match cannot read, so any code backslash is unclassifiable.
-    fn unclassified(s: Scan) = s { found: listAppend(s.found, "io/unknown") }
+    fn unclassified(s: Scan) = s { found: listAppend(s.found, "io/unknown"), unknown: listAppend(s.unknown, "\\u") }
 
     fn inString(text, s, i, b) = {
         let delimiter = s.mode % tripleOffset
@@ -229,10 +231,22 @@ module Surface {
     /// as a canonical set; a published package may declare none.
     export fn declaredBuiltins(text) = canonicalOrEmpty(declaredIn(scanned(text)))
 
-    /// Whether any source file of a tree declares a builtin's name.
-    export fn shadowsBuiltin(fileList) = foldList(fileList, false, fn(found, f) => found || shadowsFile(f))
+    fn unknownIn(s: Scan) = s.unknown
 
-    fn shadowsFile(f) = isSource(pathOf(f)) && !isEmpty(declaredIn(scannedFile(f)))
+    /// The first source file of a tree with a name `namesOf` picks from its scan, as `<path> <name>`
+    /// (printable, bounded), or "" when no source file has one.
+    fn firstNamed(fileList, namesOf) = foldList(fileList, "", fn(found, f) => if found != "" || !isSource(pathOf(f)) { found }
+        else { match listGet(namesOf(scannedFile(f)), 0) {
+                Success { value } => Bytes::printable("${take(pathOf(f), 255)} ${take(value, 64)}")
+                Error => ""
+            } })
+
+    /// The first source file declaring a builtin's name, and that name, as `<path> <name>`; "" when none does.
+    export fn firstShadowed(fileList) = firstNamed(fileList, declaredIn)
+
+    /// The first source file naming what the scan cannot classify (a raw `extern`, an unknown
+    /// `term` builtin, an escaped TypeScript identifier `\\u`), as `<path> <name>`; "" when none does.
+    export fn firstUnclassified(fileList) = firstNamed(fileList, unknownIn)
 
     // A `.d.ts` file declares types only and is never compiled (the Osprey TypeScript-flavor spec).
     fn typescriptSource(path) = endsWith(path, ".ts") && !endsWith(path, ".d.ts")
