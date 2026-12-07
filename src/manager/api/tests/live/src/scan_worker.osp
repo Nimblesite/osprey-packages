@@ -48,17 +48,22 @@ module ScanWorkerTests {
     let manualSettings = "{\"mode\":\"manual-review\"}"
     let claimOutage = "fixture.scan-claim-unavailable"
 
-    fn mounted(id, digest, bytes, config, failingClaim) = handler ScanJob::Inputs {
+    fn mountedStore(id, digest, bytes, config, failingClaim, stored) = handler ScanJob::Inputs {
         query script => if failingClaim && contains(script, "registry.claim_pending_scan") { Error { message: claimOutage } }
         else { FixtureJobs::answered("registry_scan_worker", script) }
         bundle requested pinned => if requested == id && pinned == digest { Success { value: bytes } } else { Error { message: "fixture.missing-bundle" } }
         settings => Success { value: config }
-        store pinned frozen => FixtureObjects::store("target/live-published", pinned, frozen)
+        store pinned frozen => stored(pinned, frozen)
         // Docs always fail here: every publication below proves a release never waits on, or fails with, its docs.
         docs _pinned _frozen => Error { message: "fixture.docs-unavailable" }
         published pinned => readFile("target/live-published/" + Digests::hexOf(pinned) + ".json")
     }
+    fn mounted(id, digest, bytes, config, failingClaim) = mountedStore(id, digest, bytes, config, failingClaim, fn(pinned, frozen) => FixtureObjects::store("target/live-published", pinned, frozen))
     export fn mounts(id, digest, bytes) = mounted(id, digest, bytes, agentSettings, false)
+
+    /// Cloud Storage still refusing after every in-run retry: the publish run fails, as it does in production (#153).
+    export let storeOutage = "publication.object-store"
+    export fn storeDown(id, digest, bytes) = mountedStore(id, digest, bytes, agentSettings, false, fn(_pinned, _frozen) => Error { message: storeOutage })
 
     /// An unavailable claim operation fails scanning while the real restricted worker can still publish.
     export fn claimOutageReported(id, digest, bytes) = match mounted(id, digest, bytes, agentSettings, true)(fn() => agent("unavailable")(fn() => ScanJob::cycle(""))) {
