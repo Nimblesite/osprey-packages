@@ -73,14 +73,25 @@ module ReleaseDocs {
     /// Seconds the compiler may spend on a release's docs; the scan job's whole task has 280.
     let compilerSeconds = 120
 
-    /// Docs that take too long, or whose output exceeds the served bundle limit, are skipped before
-    /// anything is read, so a large package publishes without docs instead of timing out unpublished.
+    /// `timeout`'s exit status when the compiler ran past `compilerSeconds`.
+    let timedOut = 124
+
+    /// Output over the served bundle limit is refused with its measured size before anything is read, so a large
+    /// package publishes without docs and its page says why (Nimblesite/osprey#494). Unmeasurable output is refused.
+    fn measured(outDir) = {
+        let du = perform Host::Process.run("du -sk ${Host::shellWord(outDir)} | cut -f1")
+        let kb = parseInt(trim(du.stdout)) ?: -1
+        if du.status != 0 || kb < 0 { Error { message: failed } }
+        else if kb > HostedDocs::maxBundleKb { Error { message: "docs.too-large: ${toString(kb)} KB exceeds the ${toString(HostedDocs::maxBundleKb)} KB limit" } }
+        else { bundleFromDir(outDir) }
+    }
+
+    /// Docs that take too long are skipped, so a large package publishes without docs instead of timing out unpublished.
     fn runCompiler(compiler, srcDir, outDir) = {
-        let limitKb = toString(HostedDocs::maxBundleKb)
-        let out = Host::shellWord(outDir)
-        let cmd = "timeout ${toString(compilerSeconds)} ${Host::shellWord(compiler)} --docs ${Host::shellWord(srcDir)} --docs-dir ${out} --docs-format html --docs-no-builtins && test \"$(du -sk ${out} | cut -f1)\" -le ${limitKb}"
-        let run = perform Host::Process.run(cmd)
-        if run.status == 0 { bundleFromDir(outDir) } else { Error { message: diagnosed(run.stderr) } }
+        let run = perform Host::Process.run("timeout ${toString(compilerSeconds)} ${Host::shellWord(compiler)} --docs ${Host::shellWord(srcDir)} --docs-dir ${Host::shellWord(outDir)} --docs-format html --docs-no-builtins")
+        if run.status == 0 { measured(outDir) }
+        else if run.status == timedOut { Error { message: "docs.timeout: the compiler ran past ${toString(compilerSeconds)} s" } }
+        else { Error { message: diagnosed(run.stderr) } }
     }
 
     fn firstLines(lines) = match lines {

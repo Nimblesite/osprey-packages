@@ -108,11 +108,13 @@ module ScanTests {
 
     let manifest = "[project]\nname = \"one\"\nsource_roots = [\"src\"]\n[package]\nname = \"@team/one\"\nlicense = \"MIT\"\nsummary = \"Fixture\"\nkeywords = [\"test\"]\n"
 
-    /// The docs command runs under a time limit and refuses output over the served bundle limit.
-    fn bounded(cmd) = startsWith(cmd, "timeout 120 ") && endsWith(cmd, "| cut -f1)\" -le 16384")
+    /// The docs command runs under a time limit; its output is then measured against the served bundle limit.
+    fn bounded(cmd) = startsWith(cmd, "timeout 120 ") && endsWith(cmd, "--docs-format html --docs-no-builtins")
+    fn measuring(cmd) = startsWith(cmd, "du -sk '") && endsWith(cmd, "/out' | cut -f1")
 
     let depManifest = "[project]\nname = \"dep\"\nsource_roots = [\"lib\"]\n[package]\nname = \"@team/dep\"\nlicense = \"MIT\"\nsummary = \"Dep\"\nkeywords = [\"test\"]\n[dependencies]\n\"@team/one\" = { epoch = 1, min_release = 1 }\n"
     let unresolved = "docs.dependency-unresolved"
+    let docsFailed = "docs.generate-failed"
     let usesDep = "[dependencies]\n\"@team/dep\" = { epoch = 1, min_release = 2 }\n"
 
     fn depRelease(at, text) = ReleaseFiles::assemble(at, [Release::File { relPath: "osprey.toml", content: text }, Release::File { relPath: "lib/dep.osp", content: "fn dep() = 1\n" }])
@@ -130,7 +132,7 @@ module ScanTests {
         let rawHtml = "<html><body><script src=\"../assets/search-index.js\"></script>\n<script>initDocs();</script>\n</body></html>"
         let dep = depRelease("@team/dep/1.3", depManifest)
         let depHex = match dep { Success { value } => drop(value.id.digest, 7) Error => "" }
-        let runFull = fn(compilerStatus, stderr, regularFiles, digest, sourceBytes, fetch, hex) => {
+        let runSized = fn(compilerStatus, stderr, regularFiles, digest, sourceBytes, fetch, hex, kb) => {
             handle Host::Tree {
                 ensure _dir => Success { value: 0 }
                 walk _dir => Success { value: Host::Walk { regular: regularFiles, executable: [], special: [] } }
@@ -144,10 +146,12 @@ module ScanTests {
                 else { Error { message: "missing" } }
             }
             handle Host::Process {
-                run cmd => Host::Run { status: if startsWith(cmd, "rm -rf ") { 0 } else if bounded(cmd) && contains(cmd, "/pkg/.osprey/build' ") { compilerStatus } else { 99 }, stdout: "", stderr: stderr }
+                run cmd => if measuring(cmd) { Host::Run { status: if kb == "" { 1 } else { 0 }, stdout: kb + "\n", stderr: "" } }
+                else { Host::Run { status: if startsWith(cmd, "rm -rf ") { 0 } else if bounded(cmd) && contains(cmd, "/pkg/.osprey/build' ") { compilerStatus } else { 99 }, stdout: "", stderr: stderr } }
             }
             ReleaseDocs::generate("/usr/local/bin/osprey", digest, sourceBytes, fetch)
         }
+        let runFull = fn(compilerStatus, stderr, regularFiles, digest, sourceBytes, fetch, hex) => runSized(compilerStatus, stderr, regularFiles, digest, sourceBytes, fetch, hex, "16384")
         let none = fn(_req) => Error { message: "unexpected fetch" }
         let runWith = fn(compilerStatus, regularFiles, sourceBytes) => runFull(compilerStatus, "", regularFiles, release.id.digest, sourceBytes, none, "")
         let generated = runWith(0, [apiIndex, themeCss, ".osprey-html-pages.json"], bytes) ?: ""
@@ -155,15 +159,26 @@ module ScanTests {
         let compilerFailed = Fixture::code(runWith(1, [apiIndex], bytes))
         let tampered = Fixture::code(runWith(0, [apiIndex], replace(bytes, reviewMarker, "CHANGED") ?: ""))
         let diagnosed = Fixture::code(runFull(1, "app.osp: unknown symbol path `Messages::ignoring`\n\napp.osp: unknown symbol path `Messages::dispatch`\nthree\nfour\n", [apiIndex], release.id.digest, bytes, none, ""))
+        let sized = fn(kb) => Fixture::code(runSized(0, "", [apiIndex, themeCss], release.id.digest, bytes, none, "", kb))
         checkAll("ReleaseDocs::generate extracts verified source, strips inline scripts and rejects broken output (#104)", [
                 (HostedDocs::lookup(generated, "assets/reference.js") ?: "") == "initDocs();",
                 contains(HostedDocs::lookup(generated, apiIndex) ?: "", "<script src=\"../assets/reference.js\"></script>"),
                 (HostedDocs::lookup(generated, themeCss) ?: "") == "body{}",
                 Fixture::code(HostedDocs::lookup(generated, ".osprey-html-pages.json")) == HostedDocs::unavailable,
-                missingIndex == "docs.generate-failed",
-                compilerFailed == "docs.generate-failed",
-                diagnosed == "docs.generate-failed: app.osp: unknown symbol path `Messages::ignoring` | app.osp: unknown symbol path `Messages::dispatch` | three",
+                missingIndex == docsFailed,
+                compilerFailed == docsFailed,
+                diagnosed == docsFailed + ": app.osp: unknown symbol path `Messages::ignoring` | app.osp: unknown symbol path `Messages::dispatch` | three",
                 tampered != ""
+        ])
+        // The page names why: an oversized bundle says its measured size against the limit, a timeout says so,
+        // and an unmeasurable output is refused, never served (Nimblesite/osprey#494).
+        checkAll("ReleaseDocs::generate names an oversized, timed-out or unmeasured docs run (#161)", [
+                sized("16384") == "", sized("1") == "",
+                sized("16385") == "docs.too-large: 16385 KB exceeds the 16384 KB limit",
+                sized("28188") == "docs.too-large: 28188 KB exceeds the 16384 KB limit",
+                sized("") == docsFailed, sized("lots") == docsFailed, sized("-1") == docsFailed,
+                Fixture::code(runFull(124, "", [apiIndex], release.id.digest, bytes, none, "")) == "docs.timeout: the compiler ran past 120 s",
+                Fixture::code(runFull(124, "partial\n", [apiIndex], release.id.digest, bytes, none, "")) == "docs.timeout: the compiler ran past 120 s"
         ])
         match assemble(manifest + usesDep) {
             Success { value } => {
