@@ -49,13 +49,28 @@ module ReleaseFiles {
     fn actualAssetBytes(files, assets) = {
         let paths = foldList(assets, Map(), fn(index, asset) => mapSet(index, asset.path, true))
         foldList(files, 0, fn(sum, file) =>
-            if mapGet(paths, file.relPath) ?: false { sum + byteLength(file.content) } else { sum })
+            if mapGet(paths, file.relPath) ?: false { sum + Release::sizeOf(file) } else { sum })
     }
 
+    fn kindsOf(assets) = foldList(assets, Map(), fn(index, asset: ManifestModel::Asset) => mapSet(index, asset.path, AssetFormats::kindOfRole(asset.role)))
+
+    fn formatCode(kinds, file: Release::File, bytes) = match mapGet(kinds, file.relPath) {
+        Success { value } => AssetFormats::code(value, file.content, bytes)
+        Error => ""
+    }
+
+    /// A file's tree entry, hashed from its bytes once a declared asset's
+    /// kind gate admits those same bytes.
+    fn entryOfFile(kinds, file: Release::File) = andThen(Release::bytesOf(file), fn(bytes) => {
+            let code = formatCode(kinds, file, bytes)
+            if code == "" { Success { value: Source::entryOf(file.relPath, bytes) } } else { Error { message: "${code} ${file.relPath}" } }
+    })
+
     fn digestFiles(files, assets) = {
-        let entries = mapList(files, fn(file: Release::File) => Source::entryOf(file.relPath, Bytes::ofString(file.content)))
-        andThen(Source::digest(entries), fn(treeDigest) =>
-            if isEmpty(assets) { Success { value: treeDigest } } else { checkedAssetEntries(entries, assets, treeDigest) })
+        let kinds = kindsOf(assets)
+        andThen(Checked::collectAll(files, fn(file) => entryOfFile(kinds, file)), fn(entries) =>
+            andThen(Source::digest(entries), fn(treeDigest) =>
+                if isEmpty(assets) { Success { value: treeDigest } } else { checkedAssetEntries(entries, assets, treeDigest) }))
     }
 
     fn boundedAssets(files, assets) = {
@@ -72,7 +87,7 @@ module ReleaseFiles {
 
     fn digested(id, files) = andThen(digest(files), fn(value) => Success { value: Release::Served { id: withDigest(id, value), files: sorted(files) } })
 
-    fn totalBytes(files) = foldList(files, 0, fn(sum, file) => sum + byteLength(file.content))
+    fn totalBytes(files) = foldList(files, 0, fn(sum, file) => sum + Release::sizeOf(file))
 
     // A `.py` file is Osprey source only when it carries the Python-flavor
     // marker line first ([PACKAGE-SOURCE-CANONICAL]).

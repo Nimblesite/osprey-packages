@@ -1,4 +1,6 @@
 namespace registry_host;
+import registry::Dsse
+import registry::ManifestModel
 
 /// Operating-system handlers for `Host`, built only on Osprey builtins.
 /// Process output is captured through shell redirection into `.osprey/scratch`
@@ -13,10 +15,24 @@ module Native {
         Error { message } => Error { message: message }
     }
 
-    /// Files answered by `readFile`/`writeFile`.
+    /// One byte past the largest asset total, so an oversized file reads long and is refused, never truncated to fit.
+    let binaryLimit = 26214401
+
+    fn binaryRead(path) = match readFileBytes(path, 0, binaryLimit) {
+        Success { value } => Success { value: Dsse::base64(value) }
+        Error { message } => Error { message: message }
+    }
+
+    fn binaryWrite(path, text) = match Dsse::decodeBase64(text) {
+        Success { value } => relay(writeFileBytes(path, value))
+        Error { message } => Error { message: message }
+    }
+
+    /// Files answered by `readFile`/`writeFile`, and a binary asset path by
+    /// `readFileBytes`/`writeFileBytes` as the base64 of its bytes.
     export fn files() = handler Host::Files {
-        read path => relay(readFile(path))
-        write path content => relay(writeFile(path, content))
+        read path => if ManifestModel::binaryPath(path) { binaryRead(path) } else { relay(readFile(path)) }
+        write path content => if ManifestModel::binaryPath(path) { binaryWrite(path, content) } else { relay(writeFile(path, content)) }
         exists path => fileExists(path)
         remove path => pathOk("rm -f --", path, "host.remove")
     }

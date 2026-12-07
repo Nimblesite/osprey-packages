@@ -1,0 +1,97 @@
+namespace registry;
+
+/// The structural gates of the `Svg`, `Css` and `Vtt` asset kinds: UTF-8 text
+/// of at most 1 MiB that a consumer renders, so each gate refuses whatever
+/// could run code or reach past the package. SVG: one `<svg>` document with no
+/// scripts, event handlers, foreign objects, document type or entity
+/// declarations, embedded documents, images, animations or style elements,
+/// and every `href` and `url()` a same-document `#` fragment. CSS: no
+/// escapes, markup, legacy script hooks, `image-set()` or `@import` except of
+/// a `url()`, and every `url()` a relative path inside the package. WebVTT:
+/// the `WEBVTT` signature line first. Implements the `Svg`, `Css` and `Vtt`
+/// limits of [PACKAGE-PUBLISH].
+module TextAssets {
+    let maxBytes = 1048576
+    let urlOpen = "url("
+    let svgDenied = ["<script", "<foreignobject", "<!doctype", "<!entity", "<iframe", "<embed", "<object", "<image", "<animate", "<set", "<style", "<?xml-stylesheet", "javascript:"]
+    let cssDenied = ["\\", "<", "expression(", "javascript:", "-moz-binding", "behavior", "image-set("]
+
+    fn anyContains(text, needles) = Order::anyString(needles, fn(needle) => contains(text, needle))
+
+    /// The text after each occurrence of `separator`.
+    fn after(text, separator) = match split(text, separator) {
+        Success { value } => match value { [_first, ...rest] => rest _ => [] }
+        Error => []
+    }
+
+    fn unquoted(text) = {
+        let trimmed = trimStart(text)
+        if startsWith(trimmed, "\"") || startsWith(trimmed, "'") { drop(trimmed, 1) } else { trimmed }
+    }
+
+    /// The value after an attribute name: `=`, optional blanks and quote.
+    fn assigned(text) = {
+        let trimmed = trimStart(text)
+        if startsWith(trimmed, "=") { unquoted(drop(trimmed, 1)) } else { "" }
+    }
+
+    fn fragmentsOnly(values) = foldList(values, true, fn(ok, value) => ok && startsWith(value, "#"))
+
+    fn nameByte(b) = Bytes::isAlnum(b) || b == 45 || b == 95 || b == 46
+
+    fn blank(b) = b == 32 || b == 9 || b == 10 || b == 13 || b == 12
+
+    /// The end of the run from `i` of bytes satisfying `keep`, looking at most 64 bytes ahead.
+    fn runFrom(bytes, i, keep) = fold(range(i, i + 64), i, fn(end, k) => if end == k && keep(Bytes::byteOr(bytes, k)) { end + 1 } else { end })
+
+    /// An `on…=` attribute starting at `i`: `on`, a letter run, blanks, `=`.
+    fn handlerAt(bytes, i) = {
+        let letters = runFrom(bytes, i + 2, Bytes::isLetter)
+        Bytes::byteOr(bytes, i) == 111 && Bytes::byteOr(bytes, i + 1) == 110 && !nameByte(Bytes::byteOr(bytes, i - 1))
+        && letters > i + 2 && Bytes::byteOr(bytes, runFrom(bytes, letters, blank)) == 61
+    }
+
+    fn handlers(lower) = {
+        let bytes = Bytes::ofString(lower)
+        fold(range(0, length(bytes)), false, fn(found, i) => found || handlerAt(bytes, i))
+    }
+
+    fn svgShape(lower) = {
+        let trimmed = trim(lower)
+        (startsWith(trimmed, "<svg") || startsWith(trimmed, "<?xml ")) && endsWith(trimmed, "</svg>")
+    }
+
+    fn svgLower(lower) = if !svgShape(lower) { "asset.svg-shape" }
+    else if anyContains(lower, svgDenied) { "asset.svg-active" }
+    else if !fragmentsOnly(mapList(after(lower, "href"), assigned)) || !fragmentsOnly(mapList(after(lower, urlOpen), unquoted)) { "asset.svg-reference" }
+    else if handlers(lower) { "asset.svg-handler" }
+    else { "" }
+
+    /// "" for an SVG document the gate admits, else the first refusal code.
+    export fn svgCode(text) = if byteLength(text) > maxBytes { "asset.svg-too-large" } else { svgLower(toLowerCase(text)) }
+
+    fn pathByte(b) = Bytes::isLowerDigit(b) || b == 45 || b == 95 || b == 46 || b == 47
+
+    /// A `url()` target: a relative path of lowercase letters, digits and
+    /// `-_./`, never rooted and never climbing with `..`.
+    fn relativeTarget(rest) = {
+        let target = trimEnd(Bytes::before(unquoted(rest), ")"))
+        let path = if endsWith(target, "\"") || endsWith(target, "'") { take(target, byteLength(target) - 1) } else { target }
+        byteLength(path) > 0 && Bytes::everyByte(path, pathByte) && !startsWith(path, "/") && !contains(path, "..")
+    }
+
+    fn importsUrl(rest) = startsWith(trimStart(rest), urlOpen)
+
+    fn cssLower(lower) = if anyContains(lower, cssDenied) { "asset.css-active" }
+    else if !foldList(after(lower, "@import"), true, fn(ok, rest) => ok && importsUrl(rest)) { "asset.css-import" }
+    else if !foldList(after(lower, urlOpen), true, fn(ok, rest) => ok && relativeTarget(rest)) { "asset.css-reference" }
+    else { "" }
+
+    /// "" for a stylesheet the gate admits, else the first refusal code.
+    export fn cssCode(text) = if byteLength(text) > maxBytes { "asset.css-too-large" } else { cssLower(toLowerCase(text)) }
+
+    /// "" for a WebVTT file: the `WEBVTT` signature, then a blank or the end.
+    export fn vttCode(text) = if byteLength(text) > maxBytes { "asset.vtt-too-large" }
+    else if text == "WEBVTT" || Order::anyString([" ", "\t", "\n", "\r"], fn(sep) => startsWith(text, "WEBVTT" + sep)) { "" }
+    else { "asset.vtt-signature" }
+}

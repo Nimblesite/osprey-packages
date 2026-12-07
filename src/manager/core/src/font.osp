@@ -1,0 +1,76 @@
+namespace registry;
+
+/// The structural gates of the `Ttf` and `Woff2` asset kinds, each at most
+/// 4 MiB. A TrueType font has the TrueType sfnt version, 1 to 64 tables
+/// listed in strictly ascending tag order with printable tags, every table
+/// 4-byte aligned after the directory and inside the file, and `head`,
+/// `maxp` and `cmap` present. A WOFF2 font has its signature, a TrueType or
+/// CFF flavor, a length equal to the file's, 1 to 64 tables, a zero reserved
+/// field, compressed data inside the file, no metadata or private block, and
+/// a decoded size of at most 16 MiB, so a font cannot inflate past that.
+/// Glyph programs and table contents belong to the renderer. Implements the
+/// `Ttf` and `Woff2` limits of [PACKAGE-PUBLISH].
+module Font {
+    let maxBytes = 4194304
+    let maxTables = 64
+    let maxSfntBytes = 16777216
+    let trueType = 65536
+    let directoryStart = 12
+    let recordBytes = 16
+    let woff2Header = 48
+
+    fn tag(name) = Bytes::tagOf(name)
+
+    fn tablesOk(count) = count >= 1 && count <= maxTables
+
+    fn printableTag(bytes, at) = foldList(Bytes::slice(bytes, at, 4), true, fn(ok, b) => ok && b >= 32 && b <= 126)
+
+    fn recordAt(k) = directoryStart + recordBytes * k
+
+    fn ascending(bytes, k) = k == 0 || Order::compareStrings(Bytes::tagAt(bytes, recordAt(k - 1)), Bytes::tagAt(bytes, recordAt(k))) < 0
+
+    fn recordCode(bytes, k, count) = {
+        let offset = Bytes::u32At(bytes, recordAt(k) + 8)
+        let size = Bytes::u32At(bytes, recordAt(k) + 12)
+        if !printableTag(bytes, recordAt(k)) { "asset.ttf-tag" }
+        else if !ascending(bytes, k) { "asset.ttf-order" }
+        else if offset % 4 != 0 || offset < recordAt(count) || size < 0 || offset + size > length(bytes) { "asset.ttf-table" }
+        else { "" }
+    }
+
+    fn required(bytes, count) = {
+        let tags = mapList(range(0, count) |> toList, fn(k) => Bytes::tagAt(bytes, recordAt(k)))
+        foldList(["head", "maxp", "cmap"], true, fn(ok, name) => ok && listContains(tags, tag(name)))
+    }
+
+    fn directoryCode(bytes, count) = {
+        let code = Order::firstText(mapList(range(0, count) |> toList, fn(k) => recordCode(bytes, k, count)))
+        if code != "" { code } else if !required(bytes, count) { "asset.ttf-required" } else { "" }
+    }
+
+    /// "" for a structurally valid TrueType font, else the first refusal code.
+    export fn ttfCode(bytes) = {
+        let count = Bytes::u16At(bytes, 4)
+        let version = Bytes::u32At(bytes, 0)
+        if length(bytes) > maxBytes { "asset.ttf-too-large" }
+        else if version != trueType && version != Bytes::u32At(Bytes::ofString("true"), 0) { "asset.ttf-signature" }
+        else if !tablesOk(count) { "asset.ttf-tables" }
+        else if recordAt(count) > length(bytes) { "asset.ttf-truncated" }
+        else { directoryCode(bytes, count) }
+    }
+
+    fn flavorOk(flavor) = flavor == trueType || Order::anyString(["true", "OTTO"], fn(name) => flavor == Bytes::u32At(Bytes::ofString(name), 0))
+
+    fn woff2Bounds(bytes) = if Bytes::u32At(bytes, 8) != length(bytes) { "asset.woff2-length" }
+    else if !tablesOk(Bytes::u16At(bytes, 12)) { "asset.woff2-tables" }
+    else if Bytes::u16At(bytes, 14) != 0 { "asset.woff2-reserved" }
+    else if Bytes::u32At(bytes, 16) > maxSfntBytes { "asset.woff2-inflate" }
+    else if Bytes::u32At(bytes, 20) >= length(bytes) - woff2Header { "asset.woff2-compressed" }
+    else if foldList([28, 32, 36, 40, 44], false, fn(found, at) => found || Bytes::u32At(bytes, at) != 0) { "asset.woff2-metadata" }
+    else { "" }
+
+    /// "" for a structurally valid WOFF2 font, else the first refusal code.
+    export fn woff2Code(bytes) = if length(bytes) > maxBytes { "asset.woff2-too-large" }
+    else if length(bytes) < woff2Header || Bytes::tagAt(bytes, 0) != tag("wOF2") || !flavorOk(Bytes::u32At(bytes, 4)) { "asset.woff2-signature" }
+    else { woff2Bounds(bytes) }
+}

@@ -8,6 +8,8 @@ import registry::Source
 import registry::Digests
 import registry::Bytes
 import registry::Png
+import registry::AssetFormats
+import registry::ManifestModel
 
 /// The declarative fixtures under src/manager/core/tests/fixtures, read through the
 /// Osprey JSON parser and asserted case by case. A fixture is the normative
@@ -115,6 +117,40 @@ module FixtureTests {
 
     fn pngBombs() = Fixtures::report("png structure and bombs", Fixtures::loadItems("malicious/png-bombs.json", "cases"), pngCaseHolds)
 
+    fn gate(kind, text, bytes) = match ManifestModel::kindOf(kind) {
+        Success { value } => AssetFormats::code(value, text, bytes)
+        Error { message } => message
+    }
+
+    /// A format case: its kind's gate gives exactly its `code`, on its `hex`
+    /// bytes (whose length must be its `byteLength`) or on its `text`.
+    fn formatCaseHolds(c) = match Json::get(c, "hex") {
+        Success => {
+            let bytes = Bytes::fromHex(Fixtures::textOf(c, "hex"))
+            length(bytes) == Fixtures::numberOf(c, "byteLength") && gate(Fixtures::textOf(c, "kind"), "", bytes) == Fixtures::textOf(c, "code")
+        }
+        Error => {
+            let text = Fixtures::textOf(c, "text")
+            gate(Fixtures::textOf(c, "kind"), text, Bytes::ofString(text)) == Fixtures::textOf(c, "code")
+        }
+    }
+
+    /// Every kind refuses one byte over its bound before reading a header:
+    /// one 16 MiB + 1 buffer is over every binary bound, and 1 MiB + 1 of
+    /// text over every text bound.
+    fn formatBounds() = {
+        let bytes = range(0, 16777217) |> map(fn(_i) => 0) |> toList
+        let text = repeat("a", 1048577) ?: ""
+        checkAll("every asset kind refuses one byte over its size bound", [
+                structuralEquals(mapList(["png", "jpeg", "mp4", "ttf", "woff2"], fn(kind) => gate(kind, "", bytes)), ["asset.png-too-large", "asset.jpeg-too-large", "asset.mp4-too-large", "asset.ttf-too-large", "asset.woff2-too-large"]),
+                structuralEquals(mapList(["svg", "css", "vtt"], fn(kind) => gate(kind, text, [])), ["asset.svg-too-large", "asset.css-too-large", "asset.vtt-too-large"]),
+                gate("text", text, []) == "" && gate("json", "{}", []) == "",
+                gate("gif", "", []) == "manifest.asset.kind"
+        ])
+    }
+
+    fn formatGates() = Fixtures::report("asset format gates", Fixtures::loadItems("malicious/asset-formats.json", "cases"), formatCaseHolds)
+
     /// Every declarative fixture under `tests/fixtures`, one test per table:
     /// names, release ids, paths, tree rules, domain hashes, confusables and
     /// PNG bombs.
@@ -130,5 +166,7 @@ module FixtureTests {
         test("fixtures: domain hashes", domainHashes)
         test("fixtures: unicode confusables", confusables)
         test("fixtures: png decompression bombs", pngBombs)
+        test("fixtures: asset format gates", formatGates)
+        test("fixtures: asset size bounds", formatBounds)
     }
 }
