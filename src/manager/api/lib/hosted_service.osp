@@ -80,17 +80,19 @@ module HostedService {
         Error => false
     }
 
-    fn cachedAnonymous(headers, mime, body, cacheControl, extra) = {
-        let digest = Digests::format(Sha256::digest(Bytes::ofString(body)))
+    fn cachedAnonymous(headers, mime, body, digest, cacheControl, extra) = {
         let etag = "\"${digest}\""
         let base = "Cache-Control: ${cacheControl}\r\nETag: ${etag}\r\nX-Content-Type-Options: nosniff\r\n" + extra
         if etagMatches(headers, etag) { HttpResponse { status: 304, contentType: mime, headers: base, streamFd: -1, isComplete: true, partialBody: "" } }
         else { HttpResponse { status: 200, contentType: mime, headers: "Content-Type: ${mime}\r\n" + base, streamFd: -1, isComplete: true, partialBody: body } }
     }
 
-    fn cachedReply(headers, mime, body, cacheControl, extra) = if !anonymous(headers) {
+    fn cachedTagged(headers, mime, body, digest: fn() -> string, cacheControl, extra) = if !anonymous(headers) {
         replyWith(200, mime, body, extra)
-    } else { cachedAnonymous(headers, mime, body, cacheControl, extra) }
+    } else { cachedAnonymous(headers, mime, body, digest(), cacheControl, extra) }
+
+    fn cachedReply(headers, mime, body, cacheControl, extra) =
+    cachedTagged(headers, mime, body, fn() => Digests::format(Sha256::digest(Bytes::ofString(body))), cacheControl, extra)
 
     fn reply(status, mime, body) = replyWith(status, mime, body, "")
     fn problemWith(status, code, headers) = replyWith(status, problemType, "{\"code\":\"${code}\",\"status\":${status}}", headers)
@@ -379,7 +381,7 @@ module HostedService {
         else { unavailable(cors) }
         Success { value } => if endsWith(path, HostedSource::licenseSuffix) { releaseText(headers, value.prepared.license, "release.license-unavailable", cors) }
         else if endsWith(path, HostedSource::readmeSuffix) { releaseText(headers, value.prepared.readme, "release.readme-unavailable", cors) }
-        else if value.download { cachedReply(headers, jsonType, value.prepared.body, immutableCache, cors + "Content-Disposition: attachment; filename=\"osprey-source.json\"\r\n") }
+        else if value.download { cachedTagged(headers, jsonType, value.prepared.body, fn() => value.prepared.id.digest, immutableCache, cors + "Content-Disposition: attachment; filename=\"osprey-source.json\"\r\n") }
         else { cachedReply(headers, jsonType, value.prepared.summary, immutableCache, cors) }
     }
 
