@@ -1,5 +1,7 @@
 namespace registry_live_tests;
+import registry::Bytes
 import registry::Checked
+import registry::JsonRead
 import registry::PublicCatalog
 import registry_api::OneShot
 import registry_scan::ScanJob
@@ -9,6 +11,7 @@ import registry_scan::ScanJob
 /// and returns once a later check serves it; an unreadable store changes no verdict.
 module Withdrawal {
     let edited = "fn main() = 9"
+    let mismatch = "bundle.digest-mismatch"
 
     fn aged() = CatalogWriter::sql("UPDATE registry.release_checks SET checked_at = now() - interval '7 hours'").status == 0
     fn dirty() = Ownership::answers("SELECT count(*) FROM registry.catalog_dirty", "1")
@@ -31,13 +34,37 @@ module Withdrawal {
     fn unlisted(digest) = CatalogWriter::refreshed() && Checked::succeeded(PublicCatalog::decode(CatalogWriter::readerBody()))
     && !contains(CatalogWriter::readerBody(), digest)
 
+    /// The package-page warning for `version`, withdrawn because its stored bundle is refused with `reason` (#144).
+    export fn warning(version, reason) = "${version} is withdrawn: its stored bundle fails verification (${reason})"
+
+    fn digests(entry) = join(mapList(PublicCatalog::items(entry, "releases"), fn(r) => PublicCatalog::text(r, "digest")), ",")
+
+    /// `key`'s catalog entry as `<release digests>|<warnings>`, each comma-joined.
+    fn listing(key) = match PublicCatalog::decode(CatalogWriter::readerBody()) {
+        Error => "undecodable"
+        Success { value } => join(mapList(filterList(value, fn(e) => PublicCatalog::text(e, "key") == key),
+                fn(e) => digests(e) + "|" + join(mapList(PublicCatalog::items(e, "warnings"), JsonRead::text), ",")), ";")
+    }
+
+    /// Published `version` at `digest`, the older of `key`'s releases beside `newer`: refused, the package stays listed
+    /// with `newer` alone and warns of the withdrawn version on its page; served again, both are listed with no warning.
+    export fn warned(key, version, digest, newer) = {
+        let job = trim(Ownership::owner("SELECT id FROM registry.releases WHERE digest='${digest}'").stdout)
+        let bytes = ScanWorkerTests::readPublished(digest) ?: ""
+        [Bytes::canonicalUuid(job), aged(), swept(job, digest, bytes, tampered), verdict(job, "refused:${mismatch}"),
+            CatalogWriter::refreshed(), listing(key) == "${newer}|${warning(version, mismatch)}",
+            startsWith(source(digest), "404|"), startsWith(source(newer), "200|"),
+            aged(), swept(job, digest, bytes, ScanWorkerTests::readPublished), verdict(job, "served:"),
+            CatalogWriter::refreshed(), listing(key) == "${newer},${digest}|"]
+    }
+
     /// The withdrawal and return of published `job` at `digest`, `listed()` saying whether the catalog lists it as before.
     export fn steps(job, digest, bytes, listed) = {
         let good = ScanWorkerTests::readPublished
         [swept(job, digest, bytes, good), verdict(job, "served:"), !dirty(), nothingDue(job, digest, bytes),
-            aged(), swept(job, digest, bytes, tampered), verdict(job, "refused:bundle.digest-mismatch"), dirty(), unlisted(digest),
+            aged(), swept(job, digest, bytes, tampered), verdict(job, "refused:${mismatch}"), dirty(), unlisted(digest),
             startsWith(source(digest), "404|") && contains(source(digest), "catalog.unknown-release"),
-            aged(), swept(job, digest, bytes, down), verdict(job, "refused:bundle.digest-mismatch"), !dirty(), unlisted(digest),
+            aged(), swept(job, digest, bytes, down), verdict(job, "refused:${mismatch}"), !dirty(), unlisted(digest),
             aged(), swept(job, digest, bytes, good), verdict(job, "served:"), dirty(), CatalogWriter::refreshed(), listed(), startsWith(source(digest), "200|")]
     }
 }
