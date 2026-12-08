@@ -24,7 +24,7 @@ for worker in scan collect; do
     gcloud run jobs update "$service-$worker" "${options[@]}" --max-retries=2
   fi
 done
-# The rollout owns the request timeout too (terraform is not applied here): a 24 MB release takes about a
-# minute of one vCPU to verify before it is served (#146), and 512Mi OOM-killed that verification.
+# The rollout owns the request timeout and memory too (terraform is not applied here): a 24 MB release takes
+# over 90 s of one vCPU to verify cold (#146), and 512Mi OOM-killed that verification.
 # Keep both equal to `timeout` and `memory` in gcp.tf.
-gcloud run services update "$service" "${options[@]}" --timeout=90 --memory=2Gi
+gcloud run services update "$service" "${options[@]}" --timeout=300 --memory=2Gi
