@@ -528,8 +528,8 @@ BEGIN
 END $$;
 RESET SESSION AUTHORIZATION;
 SAVEPOINT expired_source_check;
-UPDATE publication_source_authorities SET check_started_at=statement_timestamp()-interval '4 minutes',verified_at=NULL WHERE intent_id=md5('1')::uuid;
-UPDATE publication_source_authorities SET verified_at=statement_timestamp()-interval '3 minutes' WHERE intent_id=md5('1')::uuid;
+UPDATE publication_source_authorities SET check_started_at=statement_timestamp()-interval '12 minutes',verified_at=NULL WHERE intent_id=md5('1')::uuid;
+UPDATE publication_source_authorities SET verified_at=statement_timestamp()-interval '11 minutes' WHERE intent_id=md5('1')::uuid;
 SET LOCAL SESSION AUTHORIZATION registry_scan_worker;
 DO $$ BEGIN
   IF registry.approved_release_job() IS NOT NULL THEN RAISE EXCEPTION 'an expired check reached the publication queue'; END IF;
