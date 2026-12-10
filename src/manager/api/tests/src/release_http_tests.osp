@@ -156,6 +156,8 @@ module ReleaseHttpTests {
 
     /// [PACKAGE-HARDENING] C1 + [PACKAGE-HOSTED-ROUTES-CATALOG]: whatever the bucket now holds under a listed digest,
     /// the API serves it only when `Bundle::verify` recomputes that digest and the bundle names the listed key, epoch and ordinal.
+    let digestMismatch = "bundle.digest-mismatch"
+
     fn tamperedObjects(policy, served) = {
         let catalog = fn() => Success { value: projection(served) }
         let objects = [
@@ -172,7 +174,7 @@ module ReleaseHttpTests {
         let edited = altered(served, originalMain, editedMain)
         checkAll("an altered bucket object is never served: metadata, download and license all refuse with a permanent code", [
                 length(objects) == 11, isEmpty(notRefused),
-                isEmpty(filterList(suffixes, fn(suffix) => read(edited, suffix) != problemLine(422, "bundle.digest-mismatch"))),
+                isEmpty(filterList(suffixes, fn(suffix) => read(edited, suffix) != problemLine(422, digestMismatch))),
                 read(altered(served, "\"ordinal\":1}", "\"ordinal\":9}"), "") == problemLine(422, "release.identity-mismatch"),
                 read("not json", "") != problemLine(503, notReady),
                 isEmpty(filterList(objects, fn(object) => contains(read(object, HostedSource::attachmentSuffix), editedMain))),
@@ -239,13 +241,78 @@ module ReleaseHttpTests {
                         ok(Catalog::releaseJson(other) ?: "") + "@2", problemLine(404, "release.readme-unavailable") + "@2", download + "@2",
                         outage + "@3", outage + "@4", unknown + "@4", unknown + "@4"]),
                 memoRun(policy, SourceMemo::budgetBytes, flaky, [at(s + dl, both), at(s + dl, both), at(s + dl, both), at(s + dl, both)]) == trace([
-                        problemLine(422, "bundle.digest-mismatch") + "@1", outage + "@2", download + "@3", download + "@3"]),
+                        problemLine(422, digestMismatch) + "@1", outage + "@2", download + "@3", download + "@3"]),
                 memoRun(policy, SourceMemo::budgetBytes, good, [at(s, both), at(s, listing([entry(s, 1, 9)])), at(s + dl, "{\"packages\":[]}"),
                         at(o + dl, listing([entry(o, 1, 2), entry(s, 1, 1)])), at(s + dl, both)]) == trace([
                         meta + "@1", problemLine(422, "release.identity-mismatch") + "@1", unknown + "@1", otherDownload + "@2", download + "@2"]),
                 downloads(sizes, [s, o, s, o]) == trace([download + "@1", otherDownload + "@2", download + "@2", otherDownload + "@2"]),
                 downloads(sizes - 1, [s, o, o, s, o]) == trace([download + "@1", otherDownload + "@2", otherDownload + "@2", download + "@3", otherDownload + "@4"]),
                 downloads(0, [s, s]) == trace([download + "@1", download + "@2"])
+        ])
+        singleFlightReplies(policy, served, other, both, objects, download, otherDownload, edited)
+    }
+
+    fn waitUntil(cell, digest, target, count, limit) = fold(range(0, 50000), false, fn(done, _i) =>
+        done || SourceMemo::waiters(cell, digest) >= target || MemoTests::seen(count) > limit)
+
+    fn heldLoad(enteredCh, gateCh, failFirst, edited, objects, digest) = {
+        send(enteredCh, 1)
+        let _go = recv(gateCh)
+        if failFirst { Success { value: edited } } else { objects(digest) }
+    }
+
+    fn flightFailureOk(ask, s, dl, countCh, download, queued, beforeRelease, afterRelease, cleared, first, second, third) = {
+        let mismatch = problemLine(422, digestMismatch)
+        let retried = ask(s + dl)
+        queued == 2 && beforeRelease == 1 && afterRelease == 1 && cleared == 0
+        && first == mismatch && second == mismatch && third == mismatch
+        && retried == download && MemoTests::seen(countCh) == 2
+    }
+
+    fn flightSuccessOk(independent, otherDownload, download, queued, beforeRelease, afterRelease, cleared, first, second, third) =
+    queued == 2 && beforeRelease == 2 && afterRelease == 2 && cleared == 0
+    && independent == otherDownload && first == download
+    && second == "200|text/plain; charset=utf-8|LICENSE\n\nMIT License\n"
+    && third == "200|text/plain; charset=utf-8|${readmeText}"
+
+    /// Concurrent cold reads for the same digest share one verification while independent digests proceed unblocked.
+    fn singleFlightCase(policy, both, objects, s, o, dl, download, otherDownload, failFirst, edited) =
+    andThen(Channel(1), fn(countCh) => andThen(Channel(1), fn(enteredCh) => andThen(Channel(1), fn(gateCh) => andThen(SourceMemo::create(), fn(memo) => {
+                        send(countCh, 0)
+                        let source = SourceMemo::source(memo, SourceMemo::budgetBytes, fn(digest) => {
+                                MemoTests::bump(countCh)
+                                if digest == s && MemoTests::seen(countCh) == 1 { heldLoad(enteredCh, gateCh, failFirst, edited, objects, digest) }
+                                else { objects(digest) }
+                        })
+                        let ask = fn(suffix) => line(request(policy, fn() => Success { value: both }, source, HostedLogin::noPasskeys(), noSession,
+                                ReviewHttpTests::operations(), "GET", HostedSource::prefix + suffix, "", ""))
+                        let leader = spawn ask(s + dl)
+                        let _arrived = recv(enteredCh)
+                        let independent = if failFirst { otherDownload } else { ask(o + dl) }
+                        let followerOne = spawn ask(s + HostedSource::licenseSuffix)
+                        let followerTwo = spawn ask(s + HostedSource::readmeSuffix)
+                        let limit = if failFirst { 1 } else { 2 }
+                        let _queued = waitUntil(memo, s, 2, countCh, limit)
+                        let queued = SourceMemo::waiters(memo, s)
+                        let beforeRelease = MemoTests::seen(countCh)
+                        send(gateCh, 1)
+                        let first = await(leader)
+                        let second = await(followerOne)
+                        let third = await(followerTwo)
+                        let afterRelease = MemoTests::seen(countCh)
+                        let cleared = SourceMemo::waiters(memo, s)
+                        let ok = if failFirst { flightFailureOk(ask, s, dl, countCh, download, queued, beforeRelease, afterRelease, cleared, first, second, third) }
+                        else { flightSuccessOk(independent, otherDownload, download, queued, beforeRelease, afterRelease, cleared, first, second, third) }
+                        Success { value: ok }
+    })))) ?: false
+
+    fn singleFlightReplies(policy, served, other, both, objects, download, otherDownload, edited) = {
+        let s = pin(served)
+        let o = pin(other)
+        let dl = HostedSource::attachmentSuffix
+        checkAll("concurrent cold reads share one verification per digest and never block other digests (#146)", [
+                singleFlightCase(policy, both, objects, s, o, dl, download, otherDownload, false, edited),
+                singleFlightCase(policy, both, objects, s, o, dl, download, otherDownload, true, edited)
         ])
     }
 
