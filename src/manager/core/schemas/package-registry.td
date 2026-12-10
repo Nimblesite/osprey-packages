@@ -23,9 +23,7 @@ union AccessState { Active {} Revoked {} }
 union ActiveMembershipState { Active {} }
 union RegistryPackageState { Draft {} Active {} WriteFrozen {} Deprecated {} Tombstoned {} }
 union PackagePermission { PublishRelease {} YankRelease {} EditMetadata {} ManageMaintenance {} ManageSecurity {} }
-union AdminTransferState { Pending {} Completed {} Cancelled {} Declined {} Expired {} }
 union InvitationState { Pending {} Accepted {} Revoked {} Expired {} }
-union MaintenanceReportState { Open {} Acknowledged {} Resolved {} Withdrawn {} }
 type RegistryPrincipal { id: PrincipalId kind: PrincipalKind state: PrincipalState credentialEpoch: AuthorityEpoch createdAt: DateTime }
 type PendingLogin { stateDigest: Digest browserDigest: Digest verifierEnvelope: String createdAt: DateTime }
 type BrowserSession { id: Uuid cookieDigest: Digest bindingId: Uuid principalId: PrincipalId credentialEpoch: AuthorityEpoch tokenEnvelope: Option<String> startedAt: DateTime lastUsedAt: DateTime revokedAt: Option<DateTime> refreshId: Option<Uuid> refreshStartedAt: Option<DateTime> }
@@ -51,7 +49,6 @@ type OrganizationMembership {
   authorityEpoch: AuthorityEpoch
   acceptedAt: DateTime
 }
-type OrganizationRecoveryAuthority { id: Uuid organizationId: Uuid principalId: PrincipalId principalKind: HumanPrincipalKind state: AccessState governanceEpoch: AuthorityEpoch enrollmentDigest: Digest enrolledAt: DateTime }
 type RegistryPackage {
   id: Uuid
   organizationId: Uuid
@@ -76,27 +73,7 @@ type PackagePermissionGrant {
   grantedAt: DateTime
   expiresAt: Option<DateTime>
 }
-type PackageAdminTransfer {
-  id: Uuid
-  organizationId: Uuid
-  packageId: Uuid
-  fromMembershipId: Uuid
-  toMembershipId: Uuid
-  toMembershipState: ActiveMembershipState
-  toPrincipalKind: HumanPrincipalKind
-  expectedAuthorityEpoch: AuthorityEpoch
-  state: AdminTransferState
-  proposalDigest: Digest
-  acceptanceDigest: Option<Digest>
-  createdAt: DateTime
-  notBefore: DateTime
-  expiresAt: DateTime
-  decidedAt: Option<DateTime>
-}
 type OrganizationInvitation { id: Uuid organizationId: Uuid targetPrincipalId: PrincipalId issuerMembershipId: Uuid role: OrganizationRole tokenDigest: Digest state: InvitationState expectedGovernanceEpoch: AuthorityEpoch createdAt: DateTime expiresAt: DateTime }
-type PackageMaintenanceReport { id: Uuid organizationId: Uuid packageId: Uuid reporterMembershipId: Uuid summary: String evidenceDigest: Digest state: MaintenanceReportState createdAt: DateTime }
-union GovernanceEventKind { OrganizationCreated {} MembershipChanged {} PackageCreated {} PermissionChanged {} AdminProposed {} AdminReplaced {} MaintenanceChanged {} Recovery {} OrganizationTransfer {} }
-type GovernanceEvent { id: Uuid organizationId: Uuid packageId: Option<Uuid> actorPrincipalId: PrincipalId kind: GovernanceEventKind authorityEpoch: AuthorityEpoch proofDigest: Digest previousEventDigest: Option<Digest> createdAt: DateTime }
 
 # Publication: bind the repository, verify the publisher and authorize one exact release.
 type SourceRef { forge: String repositoryId: String subdirectory: RelativePath commit: CommitId }
