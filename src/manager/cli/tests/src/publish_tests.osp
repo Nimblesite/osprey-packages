@@ -158,6 +158,14 @@ module PublishTests {
     let apiOrigin = "https://packages-api.example.test"
     let commitHash = "0123456789abcdef0123456789abcdef01234567"
     let intentId = "44444444-4444-4444-8444-444444444444"
+    let grantId = "55555555-5555-4555-8555-555555555555"
+    let signedIntent = "{\"commit\":\"${commitHash}\",\"epoch\":2,\"intent\":\"${intentId}\",\"ordinal\":8,\"package\":\"@demo/one\"}"
+
+    fn createdIntentReply() = registry_host::Host::Reply { status: 201, etag: "", body: "{\"id\":\"${intentId}\"}" }
+
+    fn ciIntentReply(framing, acknowledgment) = fn(path) =>
+    if endsWith(path, "/intents") { registry_host::Host::Reply { status: 201, etag: "", body: "{\"grantId\":\"${grantId}\",\"intent\":\"${intentId}\",\"paeBase64\":\"${framing}\",\"payload\":${signedIntent}}" } }
+    else { registry_host::Host::Reply { status: 200, etag: "", body: acknowledgment } }
 
     /// `publish` against `projectFiles`: `command` answers each shell command, `replyTo` each POST path.
     fn hostedProject(args, projectFiles, command, replyTo, webRoutes) = {
@@ -213,7 +221,7 @@ module PublishTests {
 
     /// `--commit`, `--tag` and `--branch` post canonical `{epoch,ordinal,ref}` intents [PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE].
     fn hostedSources() = {
-        let ok = registry_host::Host::Reply { status: 201, etag: "", body: "{\"id\":\"${intentId}\"}" }
+        let ok = createdIntentReply()
         let byCommit = hostedRun(["--registry", apiOrigin, "--commit", commitHash, "--project", project], 0, "tok-1\n", [], ok)
         let byTag = hostedRun(["--registry", apiOrigin, "--tag", "v1.2.0", "--project", project], 0, "tok-1\n", [], ok)
         let byBranch = hostedRun(["--registry", apiOrigin, "--branch", "release/1", "--breaking", "--project", project], 0, "tok-1\n", [], ok)
@@ -231,7 +239,7 @@ module PublishTests {
 
     /// Mixed flags, multiple sources, malformed refs, missing login and outside-branch refusal.
     fn hostedRefusals() = {
-        let ok = registry_host::Host::Reply { status: 201, etag: "", body: "{\"id\":\"${intentId}\"}" }
+        let ok = createdIntentReply()
         let badCases = [
             ["--folder", folder, "--registry", apiOrigin, "--branch", "main", "--project", project],
             ["--registry", apiOrigin, "--tag", "v1", "--branch", "main", "--project", project],
@@ -279,12 +287,8 @@ module PublishTests {
 
     /// `publish --ci` requests OIDC JWT, creates intent, signs PAE with cosign and posts Sigstore bundle [PACKAGE-HOSTED-PUBLISH-CI].
     fn ciPublish() = {
-        let grantId = "55555555-5555-4555-8555-555555555555"
-        let signed = "{\"commit\":\"${commitHash}\",\"epoch\":2,\"intent\":\"${intentId}\",\"ordinal\":8,\"package\":\"@demo/one\"}"
-        let pae = Dsse::base64(Dsse::workflowIntentPae(signed))
-        let runCase = fn(args, oidcOk, signOk, framing, runnerSha, acknowledgment) => hostedWith(args, ciCommands(oidcOk, signOk, runnerSha), fn(path) =>
-            if endsWith(path, "/intents") { registry_host::Host::Reply { status: 201, etag: "", body: "{\"grantId\":\"${grantId}\",\"intent\":\"${intentId}\",\"paeBase64\":\"${framing}\",\"payload\":${signed}}" } }
-            else { registry_host::Host::Reply { status: 200, etag: "", body: acknowledgment } }, [])
+        let pae = Dsse::base64(Dsse::workflowIntentPae(signedIntent))
+        let runCase = fn(args, oidcOk, signOk, framing, runnerSha, acknowledgment) => hostedWith(args, ciCommands(oidcOk, signOk, runnerSha), ciIntentReply(framing, acknowledgment), [])
         let ciArgs = ["--ci", "--registry", apiOrigin, "--project", project]
         let accepted = "{\"id\":\"${intentId}\",\"status\":\"authorized\"}"
         let normal = fn(args, oidc, sign, framing) => runCase(args, oidc, sign, framing, commitHash, accepted)
@@ -340,9 +344,7 @@ module PublishTests {
 
     /// `publish --ci` validates the checked-out release tree and declared assets before touching OIDC, cosign or intents (#137).
     fn ciPreflight() = {
-        let grantId = "55555555-5555-4555-8555-555555555555"
-        let signed = "{\"commit\":\"${commitHash}\",\"epoch\":2,\"intent\":\"${intentId}\",\"ordinal\":8,\"package\":\"@demo/one\"}"
-        let pae = Dsse::base64(Dsse::workflowIntentPae(signed))
+        let pae = Dsse::base64(Dsse::workflowIntentPae(signedIntent))
         let assetPath = "docs/intro.md"
         let assetDigest = "sha256:edd3a863872a04239eb29ad4bc12fc892b3d4ae57cc7e786a3697816f8e141c2"
         let badDigest = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
@@ -351,9 +353,7 @@ module PublishTests {
             let base = [Fixture::file("osprey.toml", mf), Fixture::file(mainPath, "fn main() = 0\n")]
             if includeFile { listAppend(base, Fixture::file(assetPath, "é\n")) } else { base }
         }
-        let runTree = fn(treeFiles) => hostedProject(["--ci", "--registry", apiOrigin, "--project", project], treeFiles, ciCommands(true, true, commitHash), fn(path) =>
-            if endsWith(path, "/intents") { registry_host::Host::Reply { status: 201, etag: "", body: "{\"grantId\":\"${grantId}\",\"intent\":\"${intentId}\",\"paeBase64\":\"${pae}\",\"payload\":${signed}}" } }
-            else { registry_host::Host::Reply { status: 200, etag: "", body: "{\"id\":\"${intentId}\",\"status\":\"authorized\"}" } }, [])
+        let runTree = fn(treeFiles) => hostedProject(["--ci", "--registry", apiOrigin, "--project", project], treeFiles, ciCommands(true, true, commitHash), ciIntentReply(pae, "{\"id\":\"${intentId}\",\"status\":\"authorized\"}"), [])
         let ok = runTree(withAsset(3, assetDigest, true))
         let badLength = runTree(withAsset(2, assetDigest, true))
         let badHash = runTree(withAsset(3, badDigest, true))
@@ -371,26 +371,38 @@ module PublishTests {
         ])
     }
 
+    let dartLinkPath = "src/link.dart"
+    let dartLinkSource = "class Link { final String uri; const Link(this.uri); }\n"
+    let dartManifest = "[project]\nname = \"url_launcher\"\nsource_roots = [\"src\"]\ndart_sources = [\"${dartLinkPath}\"]\ndefault_namespace = \"url_launcher\"\n\n[package]\nname = \"@osprey/url-launcher\"\nlicense = \"MIT AND BSD-3-Clause\"\nsummary = \"URL launcher Link widget\"\nkeywords = [\"dart\", \"flutter\", \"url-launcher\"]\n\n[modules]\nallow_wildcard_imports = true\n\n[analysis]\ndiagnostics = false\n"
+
     /// [PACKAGE-MANIFEST] A Dart-flavor package with `dart_sources` and `[analysis]` publishes cleanly and its `.dart` source is scanned (#198).
     fn dartPackage() = {
-        let mf = "[project]\nname = \"url_launcher\"\nsource_roots = [\"src\"]\ndart_sources = [\"src/link.dart\"]\ndefault_namespace = \"url_launcher\"\n\n[package]\nname = \"@osprey/url-launcher\"\nlicense = \"MIT AND BSD-3-Clause\"\nsummary = \"URL launcher Link widget\"\nkeywords = [\"dart\", \"flutter\", \"url-launcher\"]\n\n[modules]\nallow_wildcard_imports = true\n\n[analysis]\ndiagnostics = false\n"
-        let goodLink = "class Link { final String uri; const Link(this.uri); }\n"
-        let badLink = "void readFile() {}\n"
         let runDart = fn(body) => {
-            let tree = [Fixture::file("osprey.toml", mf), Fixture::file("src/link.dart", body)]
-            RegistryFixture::runWith(RegistryFixture::readRoutesAt(project, tree), [Fixture::walkRoute(project, ["osprey.toml", "src/link.dart"])], [],
+            let tree = [Fixture::file("osprey.toml", dartManifest), Fixture::file(dartLinkPath, body)]
+            RegistryFixture::runWith(RegistryFixture::readRoutesAt(project, tree), [Fixture::walkRoute(project, ["osprey.toml", dartLinkPath])], [],
                 ["publish", "--folder", folder, "--project", project])
         }
-        let ok = runDart(goodLink)
-        let bad = runDart(badLink)
+        let ok = runDart(dartLinkSource)
+        let bad = runDart("void readFile() {}\n")
         checkAll("Dart package with dart_sources + [analysis] publishes and scans .dart sources", [
                 RegistryFixture::statusOf(ok) == 0,
-                RegistryFixture::writtenTo(ok, "${folder}/@osprey/url-launcher/1.1/osprey.toml") == mf,
-                RegistryFixture::writtenTo(ok, "${folder}/@osprey/url-launcher/1.1/src/link.dart") == goodLink,
+                RegistryFixture::writtenTo(ok, "${folder}/@osprey/url-launcher/1.1/osprey.toml") == dartManifest,
+                RegistryFixture::writtenTo(ok, "${folder}/@osprey/url-launcher/1.1/${dartLinkPath}") == dartLinkSource,
                 startsWith(RegistryFixture::lineOf(ok, 0), "published @osprey/url-launcher e1.r1 sha256:"),
                 RegistryFixture::statusOf(bad) == 1,
-                RegistryFixture::lineOf(bad, 0) == "source.shadowed-builtin src/link.dart readFile",
+                RegistryFixture::lineOf(bad, 0) == "source.shadowed-builtin ${dartLinkPath} readFile",
                 RegistryFixture::writesTo(bad, "${folder}/@osprey/url-launcher/1.1/osprey.toml") == 0
+        ])
+    }
+
+    /// [PACKAGE-MANIFEST] A consumer locks against a published Dart-flavor package with `dart_sources` and `[analysis]` (#198).
+    fn dartConsume() = {
+        let served = Fixture::served("@osprey/url-launcher/1.1", [Fixture::file("osprey.toml", dartManifest), Fixture::file(dartLinkPath, dartLinkSource)])
+        let consumer = "[project]\nname = \"app\"\nsource_roots = [\"src\"]\n\n[dependencies]\n\"@osprey/url-launcher\" = { epoch = 1, min_release = 1 }\n\n[analysis]\ndiagnostics = false\n"
+        let a = RegistryFixture::runWith(RegistryFixture::reads(consumer, [served]), [], RegistryFixture::websOf([served]), ["lock", "--project", project])
+        checkAll("a consumer locks cleanly against a published Dart package", [
+                RegistryFixture::accepted(a),
+                contains(RegistryFixture::writtenTo(a, RegistryFixture::lockPath), "\"name\":\"url-launcher\"")
         ])
     }
 
@@ -403,6 +415,7 @@ module PublishTests {
             { name: "publish: licenses survive publication", work: licenses },
             { name: "publish: host_roots ships scanned host sources only", work: hostRoots },
             { name: "publish: Dart package with dart_sources and [analysis]", work: dartPackage },
+            { name: "publish: consumer locks against a Dart package", work: dartConsume },
             { name: "publish: hosted --commit, --tag and --branch", work: hostedSources },
             { name: "publish: hosted refusals", work: hostedRefusals },
             { name: "publish: --ci OIDC + cosign workflow release", work: ciPublish },
