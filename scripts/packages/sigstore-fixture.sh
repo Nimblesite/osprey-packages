@@ -161,14 +161,16 @@ printf '%s' "${payload%?}X" > "$out/payload.tampered.bin"
 openssl dgst -sha256 -sign "$out/leaf-good.key" -out "$out/payload.good.sig" "$out/payload.bin"
 
 # 1796083260 is 2026-12-01 00:01:00 UTC, leaf-good's start time plus 60 seconds.
-openssl verify -no-CAfile -no-CApath -no-CAstore -purpose codesign -attime 1796083260 -trusted "$out/root.pem" \
+openssl verify -no-CAfile -no-CApath -no-CAstore -attime 1796083260 -trusted "$out/root.pem" \
   -untrusted "$out/intermediate.pem" "$out/leaf-good.pem"
-for bad in foreign no-codesign; do
-  if openssl verify -no-CAfile -no-CApath -no-CAstore -purpose codesign -attime 1796083260 -trusted "$out/root.pem" \
-    -untrusted "$out/intermediate.pem" "$out/leaf-$bad.pem" >/dev/null 2>&1; then
-    echo "$bad leaf unexpectedly verified" >&2; exit 1
-  fi
-done
+openssl x509 -in "$out/leaf-good.pem" -noout -ext extendedKeyUsage | grep -Eq '(^|[[:space:],])Code Signing($|,)'
+if openssl verify -no-CAfile -no-CApath -no-CAstore -attime 1796083260 -trusted "$out/root.pem" \
+  -untrusted "$out/intermediate.pem" "$out/leaf-foreign.pem" >/dev/null 2>&1; then
+  echo "foreign leaf unexpectedly verified" >&2; exit 1
+fi
+if openssl x509 -in "$out/leaf-no-codesign.pem" -noout -ext extendedKeyUsage | grep -Eq '(^|[[:space:],])Code Signing($|,)'; then
+  echo "no-codesign leaf unexpectedly has Code Signing EKU" >&2; exit 1
+fi
 openssl x509 -in "$out/leaf-good.pem" -pubkey -noout > "$ca/leaf-good.pub"
 openssl dgst -sha256 -verify "$ca/leaf-good.pub" -signature "$out/payload.good.sig" "$out/payload.bin"
 if openssl dgst -sha256 -verify "$ca/leaf-good.pub" -signature "$out/payload.good.sig" \
