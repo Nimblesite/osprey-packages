@@ -90,17 +90,19 @@ module Passkeys {
     }
 
     fn enrolAs(who, challenge, key, attested, flags) = route(who, origin, PublisherSigning::enrollments, enrolment(challenge, key, attested, flags))
+    fn enrolChallengeFor(who) = Ownership::textAt(ok(route(who, origin, PublisherSigning::enrollmentChallenges, "{}")), challengeAt)
 
     /// Ada enrols `spki` once every refusal is seen; the enrolment challenge she used.
     fn enrols(ada, eve, spki) = {
-        let challenge = Ownership::textAt(ok(route(ada, origin, PublisherSigning::enrollmentChallenges, "{}")), challengeAt)
+        let challenge = enrolChallengeFor(ada)
         let other = take(spki, 121) + (if endsWith(spki, "A") { "B" } else { "A" })
-        let unverified = refusedBy(enrolAs(ada, challenge, spki, spki, 65))
-        let stranger = refusedBy(enrolAs(eve, challenge, spki, spki, 69))
-        let swapped = refusedBy(enrolAs(ada, challenge, other, spki, 69))
-        let unattested = refusedBy(enrolAs(ada, challenge, spki, other, 69))
+        let refused = fn(who, key, attested, flags) => refusedBy(enrolAs(who, challenge, key, attested, flags))
+        let unverified = refused(ada, spki, spki, 65)
+        let stranger = refused(eve, spki, spki, 69)
+        let swapped = refused(ada, other, spki, 69)
+        let unattested = refused(ada, spki, other, 69)
         let enrolled = Bytes::canonicalUuid(Ownership::textAt(ok(enrolAs(ada, challenge, spki, spki, 69)), "id"))
-        let replayed = refusedBy(enrolAs(ada, challenge, spki, spki, 69))
+        let replayed = refused(ada, spki, spki, 69)
         checkAll("a publisher enrols only the passkey the authenticator attested", [spki != "", challenge != "", unverified, stranger, swapped, unattested, enrolled, replayed])
         challenge
     }
@@ -147,7 +149,7 @@ module Passkeys {
     /// Enrol a fresh P-256 passkey for `who` without running the full refusal assertions.
     export fn enrolFresh(who) = {
         let spki = newKey()
-        let challenge = Ownership::textAt(ok(route(who, origin, PublisherSigning::enrollmentChallenges, "{}")), challengeAt)
+        let challenge = enrolChallengeFor(who)
         spki != "" && challenge != "" && Bytes::canonicalUuid(Ownership::textAt(ok(enrolAs(who, challenge, spki, spki, 69)), "id"))
     }
 
