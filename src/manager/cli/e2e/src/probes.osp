@@ -29,9 +29,11 @@ module Probes {
 
     fn observation(label, expected, actual) = Probe { label: label, expected: expected, actual: actual }
 
-    let port = 18797
-    let base = "http://127.0.0.1:18797"
-    let work = ".osprey/e2e"
+    /// The run's loopback port: `OSPREY_E2E_PORT`, which make picks at random below the Linux ephemeral range,
+    /// so concurrent runs never share a server; the work folder is named after it.
+    fn port() = parseInt(env("OSPREY_E2E_PORT") ?: "") ?: 18797
+    fn base() = "http://127.0.0.1:${port()}"
+    fn work() = ".osprey/e2e-${port()}"
     /// The package system's folder, relative to the repository root: the one
     /// path every fixture, sample registry and server build below is found by.
     let managerDir = "src/manager"
@@ -40,7 +42,7 @@ module Probes {
     fn sh(command) = perform Host::Process.run(command)
 
     /// The client against the served registry for the project at `dir`, with `words` before the flags.
-    fn against(dir, words) = Dispatch::run(listConcat(words, ["--registry", base, "--project", dir]))
+    fn against(dir, words) = Dispatch::run(listConcat(words, ["--registry", base(), "--project", dir]))
 
     /// `verify --offline` of the project at `dir`, against the installed trees only.
     fn verifyOffline(dir) = Dispatch::run(["verify", "--offline", "--project", dir])
@@ -72,15 +74,17 @@ module Probes {
 
     fn runBuild(cwd, args) = buildProcess(cwd)(fn() => Build::run(args))
 
-    fn configText(cwd) = "{\"address\":\"127.0.0.1\",\"port\":${port},\"root\":\"${cwd}/${managerDir}/cli/e2e/sample-registry\"}"
+    fn configText(cwd) = "{\"address\":\"127.0.0.1\",\"port\":${port()},\"root\":\"${cwd}/${managerDir}/cli/e2e/sample-registry\"}"
 
     /// Build the server binary and start it in the work directory, where it
     /// reads `registry-server.json`; `exec` keeps the recorded PID the server's.
+    /// The publication tests reuse the binary from `.osprey/e2e/registry-server`.
     fn start(cwd) = {
-        let _made = perform Host::Tree.ensure(work)
-        let _written = perform Host::Files.write("${work}/registry-server.json", configText(cwd))
-        let built = sh("${Host::shellWord(compiler(cwd))} build ${Host::shellWord(cwd + "/" + managerDir + "/api")} --no-warnings -o ${Host::shellWord(work + "/registry-server")} --memory=${Host::shellWord(memory())}")
-        let _started = sh("(cd ${work} && exec ./registry-server > server.log 2>&1) & echo $! > ${work}/server.pid")
+        let _made = perform Host::Tree.ensure(work())
+        let _written = perform Host::Files.write("${work()}/registry-server.json", configText(cwd))
+        let built = sh("${Host::shellWord(compiler(cwd))} build ${Host::shellWord(cwd + "/" + managerDir + "/api")} --no-warnings -o ${Host::shellWord(work() + "/registry-server")} --memory=${Host::shellWord(memory())}")
+        let _shared = sh("mkdir -p .osprey/e2e && cp ${work()}/registry-server .osprey/e2e/registry-server")
+        let _started = sh("(cd ${work()} && exec ./registry-server > server.log 2>&1) & echo $! > ${work()}/server.pid")
         built.status
     }
 
@@ -104,7 +108,7 @@ module Probes {
 
     fn exchange(catalog, path) = observation("GET ${path} equals the router byte for byte",
         replyText(Router::respond(catalog, "GET", path)),
-        match perform Host::Web.get(base, path) {
+        match perform Host::Web.get(base(), path) {
             Success { value } => replyText(value)
             Error { message } => message
     })
@@ -114,7 +118,7 @@ module Probes {
             "/v1/releases/sha256:0000000000000000000000000000000000000000000000000000000000000000"],
         foldList(Release::servedOf(catalog), [], fn(out, s) => listConcat(out, ["/v1/releases/${Release::digestOf(s)}", "/v1/releases/${Release::digestOf(s)}/source"])))
 
-    fn fetched(target) = observation("fetch ${target}", "0", "${Fetch::run([target, "--registry", base]).status}")
+    fn fetched(target) = observation("fetch ${target}", "0", "${Fetch::run([target, "--registry", base()]).status}")
 
     fn installedDir(s: Release::Served) = ".osprey/packages/${Names::display(s.id.key)}/${Digests::hexOf(s.id.digest)}"
 
@@ -141,7 +145,7 @@ module Probes {
             trim(sh("cd ${Host::shellWord(installedDir(s))} && shasum -a 256 ${listed}").stdout))
     }
 
-    fn consumerDir(cwd) = "${cwd}/${work}/consumer"
+    fn consumerDir(cwd) = "${cwd}/${work()}/consumer"
 
     /// An empty consumer tree at `dir`: the directory removed, `src` recreated.
     fn freshProject(dir) = {
@@ -190,7 +194,7 @@ module Probes {
     }
 
     /// Actual compiler invocations cover both default forms and both project forms.
-    export fn buildPaths(cwd) = buildProbes(cwd, consumerDir(cwd), "${work}/consumer", consumerDir(cwd),
+    export fn buildPaths(cwd) = buildProbes(cwd, consumerDir(cwd), "${work()}/consumer", consumerDir(cwd),
         { bare: "bare build compiles the consumer", run: "bare build --run executes the consumer",
             relative: "relative --project executes the consumer", absolute: "absolute --project executes the consumer" }, consumerLine)
 
@@ -354,7 +358,7 @@ module Probes {
     /// A consumer of `@demo/pyadd`, which declares `python/interop`: the outcome
     /// depends on whether the host has uv, and both outcomes are asserted.
     fn pythonConsumer(cwd) = {
-        let dir = freshProject("${cwd}/${work}/consumer-py space's \\path")
+        let dir = freshProject("${cwd}/${work()}/consumer-py space's \\path")
         let _manifest = perform Host::Files.write("${dir}/osprey.toml", pyConsumerManifest + pyConsumerPlane)
         let _python = perform Host::Files.write("${dir}/osprey_consumer_probe.py", consumerPython)
         let _pyproject = perform Host::Files.write("${dir}/pyproject.toml", consumerPyproject)
@@ -374,9 +378,9 @@ module Probes {
             !foldList(Release::servedOf(catalog), false, fn(newer, o) => newer || (keyOf(o) == keyOf(s) && ordinalOf(o) > ordinalOf(s)))), refused: [], yanked: [] }
 
     fn stop() = {
-        let _killed = sh("kill $(cat ${work}/server.pid)")
+        let _killed = sh("kill $(cat ${work()}/server.pid)")
         let _slept = sh("sleep 0.5")
-        observation("server stops", "false", "${healthy(base)}")
+        observation("server stops", "false", "${healthy(base())}")
     }
 
     fn concatAll(groups) = foldList(groups, [], fn(out, group) => listConcat(out, group))
@@ -401,7 +405,7 @@ module Probes {
         let cwd = trim(sh("pwd").stdout)
         let catalog = catalogOf(cwd)
         let built = start(cwd)
-        let up = awaitServer(base, 0)
+        let up = awaitServer(base(), 0)
         let header = [observation("server binary builds", "0", "${built}"), observation("server answers on loopback", "true", "${up}"),
             observation("a port that never answers is retried, then given up", "false", "${awaitServer(deadBase, 97)}")]
         if up { listConcat(header, running(cwd, catalog)) } else { listConcat(header, [stop()]) }
