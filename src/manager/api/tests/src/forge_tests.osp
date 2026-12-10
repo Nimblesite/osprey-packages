@@ -135,21 +135,24 @@ module ForgeTests {
     /// Whether binding `seats` — each `{ repository, account }` — is refused in the plain fixture.
     fn refused(seats) = isEmpty(filterList(seats, fn(s) => Fixture::code(admin("", s.repository, s.account)) != refusal))
 
-    fn administration() = checkAll("only the account GitHub reports as the repository's administrator binds it", [
-            Fixture::clock(1000, 0)(fn() => Forge::closed()(fn() => Fixture::code(HostedLogin::bound("cookie", "issuer", "subject", "7201", "package", "4242", "main", dir)))) == Forge::unconfigured,
-            Forge::closed()(fn() => Fixture::code(perform Forge::Repository.files("4242", "7201", "main", commit, dir))) == Forge::unconfigured,
-            (admin("", "4242", "7201") ?: false) == true,
-            (admin("", "6161", "7201") ?: false) == true,
-            (admin("", "7171", "7201") ?: true) == false,
-            Fixture::code(admin("uninstalled", "4242", "7201")) == refusal,
-            Fixture::code(admin("installation-shape", "4242", "7201")) == ForgeGithub::unavailable,
-            (admin("", "4242", "7202") ?: true) == false,
-            (admin("impostor", "4242", "7201") ?: true) == false,
-            refused([{ repository: "4242", account: "7204" }, { repository: "4242", account: "7203" }, { repository: "9999", account: "7201" }]),
-            Fixture::code(admin("", "042", "7201")) == Forge::unconfigured,
-            Fixture::code(admin("outage", "4242", "7201")) == ForgeGithub::unavailable,
-            Fixture::code(admin("kms", "4242", "7201")) != ""
-    ])
+    fn administration() = {
+        let adminCode = fn(variant, repository, account) => Fixture::code(admin(variant, repository, account))
+        checkAll("only the account GitHub reports as the repository's administrator binds it", [
+                Fixture::clock(1000, 0)(fn() => Forge::closed()(fn() => Fixture::code(HostedLogin::bound("cookie", "issuer", "subject", "7201", "package", "4242", "main", dir)))) == Forge::unconfigured,
+                Forge::closed()(fn() => Fixture::code(perform Forge::Repository.files("4242", "7201", "main", commit, dir))) == Forge::unconfigured,
+                (admin("", "4242", "7201") ?: false) == true,
+                (admin("", "6161", "7201") ?: false) == true,
+                (admin("", "7171", "7201") ?: true) == false,
+                adminCode("uninstalled", "4242", "7201") == refusal,
+                adminCode("installation-shape", "4242", "7201") == ForgeGithub::unavailable,
+                (admin("", "4242", "7202") ?: true) == false,
+                (admin("impostor", "4242", "7201") ?: true) == false,
+                refused([{ repository: "4242", account: "7204" }, { repository: "4242", account: "7203" }, { repository: "9999", account: "7201" }]),
+                adminCode("", "042", "7201") == Forge::unconfigured,
+                adminCode("outage", "4242", "7201") == ForgeGithub::unavailable,
+                adminCode("kms", "4242", "7201") != ""
+        ])
+    }
 
     fn collected(result) = match result {
         Error { message } => message
@@ -186,13 +189,14 @@ module ForgeTests {
         let expected = "osprey.toml=${manifest}|src/main.osp=${program}"
         let allowed = observedFiles("", "7201")
         let denied = observedFiles("", "7202")
+        let pathAt = fn(paths, i) => listGet(paths, i) ?: ""
         checkAll("exactly the bound branch's commit is read, as plain files below the subdirectory", [
                 collected(allowed.result) == expected,
                 length(filterList(allowed.paths, fn(path) => endsWith(path, "/access_tokens"))) == 1,
-                (listGet(allowed.paths, 3) ?: "") == "GET ${repo}/collaborators/ada/permission",
-                (listGet(allowed.paths, 4) ?: "") == "GET ${repo}/git/ref/heads/main",
+                pathAt(allowed.paths, 3) == "GET ${repo}/collaborators/ada/permission",
+                pathAt(allowed.paths, 4) == "GET ${repo}/git/ref/heads/main",
                 Fixture::code(denied.result) == Forge::repositoryAuthority,
-                length(denied.paths) == 4 && (listGet(denied.paths, 3) ?: "") == "GET ${repo}/collaborators/rex/permission",
+                length(denied.paths) == 4 && pathAt(denied.paths, 3) == "GET ${repo}/collaborators/rex/permission",
                 collected(files("", "main", head, dir)) == expected,
                 fileCode("impostor", "main", commit, dir) == Forge::repositoryAuthority,
                 isEmpty(filterList(["7204", ""], fn(account) => Fixture::code(filesAs("", account, "main", commit, dir)) != refusal)),
@@ -205,13 +209,14 @@ module ForgeTests {
 
     fn publicationRecheck() = {
         let check = fn(variant, account, sha) => with(variant, fn() => perform Forge::Repository.recheck("4242", account, "main", sha, "98", "88"))
+        let recheckCode = fn(variant, account, sha) => Fixture::code(check(variant, account, sha))
         checkAll("after approval GitHub must confirm the original owner, App installation, administrator and commit", [
                 check("", "7201", commit) ?: false,
                 isEmpty(filterList(["transferred", "reinstalled"], fn(variant) => check(variant, "7201", commit) ?: true)),
-                Fixture::code(check("uninstalled", "7201", commit)) == refusal,
-                Fixture::code(check("", "7201", diverged)) == refusal,
-                Fixture::code(check("", "7202", commit)) == Forge::repositoryAuthority,
-                Fixture::code(check("outage", "7201", commit)) == ForgeGithub::unavailable
+                recheckCode("uninstalled", "7201", commit) == refusal,
+                recheckCode("", "7201", diverged) == refusal,
+                recheckCode("", "7202", commit) == Forge::repositoryAuthority,
+                recheckCode("outage", "7201", commit) == ForgeGithub::unavailable
         ])
     }
 

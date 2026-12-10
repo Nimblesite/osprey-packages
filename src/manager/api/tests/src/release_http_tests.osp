@@ -103,10 +103,16 @@ module ReleaseHttpTests {
     /// The strong ETag of `body`, as the anonymous cache answers it.
     fn etagOf(body) = "\"${Digests::format(Sha256::digest(Bytes::ofString(body)))}\""
 
+    fn publicGet(policy, served, target, headers) = request(policy, fn() => Success { value: projection(served) }, mounted(served),
+        HostedLogin::noPasskeys(), noSession, ReviewHttpTests::operations(), "GET", target, headers, "")
+
+    fn jsonOk(body) = "200|${json}|" + body
+    fn plainOk(body) = "200|text/plain; charset=utf-8|" + body
+    fn notMod(r) = line(r) == "304|${json}|" && contains(r.headers, immutable)
+
     fn releaseReplies(policy, served) = {
         let path = HostedSource::prefix + pin(served)
-        let get = fn(headers, suffix) => request(policy, fn() => Success { value: projection(served) }, mounted(served), HostedLogin::noPasskeys(),
-            noSession, ReviewHttpTests::operations(), "GET", path + suffix, headers, "")
+        let get = fn(headers, suffix) => publicGet(policy, served, path + suffix, headers)
         let metadata = get("", "")
         let download = get("", HostedSource::attachmentSuffix)
         let license = get("", HostedSource::licenseSuffix)
@@ -114,35 +120,34 @@ module ReleaseHttpTests {
         let noReadme = match ReleaseFiles::assemble("@team/one/1.1", [
                 Release::File { relPath: "osprey.toml", content: manifest },
                 Release::File { relPath: mainPath, content: "fn main() = 1\n" }]) {
-            Success { value: bare } => line(request(policy, fn() => Success { value: projection(bare) }, mounted(bare), HostedLogin::noPasskeys(),
-                    noSession, ReviewHttpTests::operations(), "GET", HostedSource::prefix + pin(bare) + HostedSource::readmeSuffix, "", ""))
+            Success { value: bare } => line(publicGet(policy, bare, HostedSource::prefix + pin(bare) + HostedSource::readmeSuffix, ""))
             Error => ""
         }
-        let etag = etagOf(Catalog::releaseJson(served) ?: "")
+        let metaBody = Catalog::releaseJson(served) ?: ""
+        let etag = etagOf(metaBody)
         let sourceEtag = "\"${pin(served)}\""
         let private = get(opaqueCookie, "")
         let privateDownload = get(opaqueCookie, HostedSource::attachmentSuffix)
         let notModified = get("\r\nIf-None-Match: " + etag, "")
         let sourceNotModified = get("\r\nIf-None-Match: " + sourceEtag, HostedSource::attachmentSuffix)
         checkAll("a listed release serves its metadata, source download, license and README immutably, and nothing else", [
-                line(metadata) == "200|${json}|" + (Catalog::releaseJson(served) ?: ""),
+                line(metadata) == jsonOk(metaBody),
                 contains(metadata.headers, immutable) && contains(metadata.headers, "ETag: ${etag}\r\n"),
-                line(download) == "200|${json}|" + (Bundle::encode(served) ?: ""), contains(download.headers, attachment) && contains(download.headers, immutable) && contains(download.headers, "ETag: ${sourceEtag}\r\n"),
-                line(sourceNotModified) == "304|${json}|" && contains(sourceNotModified.headers, immutable),
+                line(download) == jsonOk(Bundle::encode(served) ?: ""), contains(download.headers, attachment) && contains(download.headers, immutable) && contains(download.headers, "ETag: ${sourceEtag}\r\n"),
+                notMod(sourceNotModified),
                 !contains(privateDownload.headers, "ETag:"),
-                line(license) == "200|text/plain; charset=utf-8|LICENSE\n\nMIT License\n", contains(license.headers, immutable),
-                line(readme) == "200|text/plain; charset=utf-8|# One\n\nSafe docs.\n", contains(readme.headers, immutable),
+                line(license) == plainOk(licenseText) && contains(license.headers, immutable),
+                line(readme) == plainOk(readmeText) && contains(readme.headers, immutable),
                 noReadme == problemLine(404, "release.readme-unavailable"),
                 line(get("", "/other")) == problemLine(404, unknownRelease),
-                line(notModified) == "304|${json}|" && contains(notModified.headers, immutable),
-                line(private) == "200|${json}|" + (Catalog::releaseJson(served) ?: ""), !contains(private.headers, "ETag:")
+                notMod(notModified),
+                line(private) == jsonOk(metaBody), !contains(private.headers, "ETag:")
         ])
     }
 
     /// The same mount's answers for the release it cannot read and for digests that are not digests.
     fn unreadable(policy, served) = {
-        let catalog = fn() => Success { value: projection(served) }
-        let read = fn(target) => request(policy, catalog, mounted(served), HostedLogin::noPasskeys(), noSession, ReviewHttpTests::operations(), "GET", target, "", "")
+        let read = fn(target) => publicGet(policy, served, target, "")
         let listed = HostedSource::prefix + unlisted
         let malformed = HostedSource::prefix + "sha256:zz"
         checkAll("a listed release the mount cannot read is an outage; a malformed digest is unknown", [
@@ -178,7 +183,7 @@ module ReleaseHttpTests {
                 read(altered(served, "\"ordinal\":1}", "\"ordinal\":9}"), "") == problemLine(422, "release.identity-mismatch"),
                 read("not json", "") != problemLine(503, notReady),
                 isEmpty(filterList(objects, fn(object) => contains(read(object, HostedSource::attachmentSuffix), editedMain))),
-                read(Bundle::encode(served) ?: "", HostedSource::attachmentSuffix) == "200|${json}|" + (Bundle::encode(served) ?: "")
+                read(Bundle::encode(served) ?: "", HostedSource::attachmentSuffix) == jsonOk(Bundle::encode(served) ?: "")
         ])
     }
 
@@ -218,11 +223,11 @@ module ReleaseHttpTests {
         let both = listing([entry(pin(served), 1, 1), entry(pin(other), 1, 2), entry(unlisted, 1, 3)])
         let objects = fn(digest) => if digest == pin(other) { Bundle::encode(other) } else { objects(served)(digest) }
         let good = fn(_n, digest) => objects(digest)
+        let bothAt = fn(path) => Step { path: HostedSource::prefix + path, projection: both }
         let at = fn(path, listed) => Step { path: HostedSource::prefix + path, projection: listed }
-        let ok = fn(body) => "200|${json}|" + body
-        let meta = ok(Catalog::releaseJson(served) ?: "")
-        let download = ok(Bundle::encode(served) ?: "")
-        let otherDownload = ok(Bundle::encode(other) ?: "")
+        let meta = jsonOk(Catalog::releaseJson(served) ?: "")
+        let download = jsonOk(Bundle::encode(served) ?: "")
+        let otherDownload = jsonOk(Bundle::encode(other) ?: "")
         let outage = problemLine(503, notReady)
         let unknown = problemLine(404, unknownRelease)
         let s = pin(served)
@@ -230,26 +235,26 @@ module ReleaseHttpTests {
         let dl = HostedSource::attachmentSuffix
         let edited = altered(served, originalMain, editedMain)
         let flaky = fn(n, digest) => if n == 1 { Success { value: edited } } else if n == 2 { Error { message: unmounted } } else { objects(digest) }
-        let downloads = fn(budget, pins) => memoRun(policy, budget, good, mapList(pins, fn(p) => at(p + dl, both)))
+        let downloads = fn(budget, pins) => memoRun(policy, budget, good, mapList(pins, fn(p) => bothAt(p + dl)))
         let sizes = sizeOf(served) + sizeOf(other)
         checkAll("the release memo reads each verified release once, rechecks the listing, retries refusals and keeps to its budget (#146)", [
                 sizeOf(served) > 0 && sizeOf(other) > 0,
-                memoRun(policy, SourceMemo::budgetBytes, good, [at(s, both), at(s + dl, both), at(s + HostedSource::licenseSuffix, both),
-                        at(s + HostedSource::readmeSuffix, both), at(o, both), at(o + HostedSource::readmeSuffix, both), at(s + dl, both),
-                        at(unlisted, both), at(unlisted + dl, both), at(absent, both), at("sha256:zz", both)]) == trace([
-                        meta + "@1", download + "@1", "200|text/plain; charset=utf-8|LICENSE\n\nMIT License\n@1", "200|text/plain; charset=utf-8|${readmeText}@1",
-                        ok(Catalog::releaseJson(other) ?: "") + "@2", problemLine(404, "release.readme-unavailable") + "@2", download + "@2",
+                memoRun(policy, SourceMemo::budgetBytes, good, mapList([s, s + dl, s + HostedSource::licenseSuffix,
+                            s + HostedSource::readmeSuffix, o, o + HostedSource::readmeSuffix, s + dl,
+                            unlisted, unlisted + dl, absent, "sha256:zz"], bothAt)) == trace([
+                        meta + "@1", download + "@1", plainOk(licenseText) + "@1", plainOk(readmeText) + "@1",
+                        jsonOk(Catalog::releaseJson(other) ?: "") + "@2", problemLine(404, "release.readme-unavailable") + "@2", download + "@2",
                         outage + "@3", outage + "@4", unknown + "@4", unknown + "@4"]),
-                memoRun(policy, SourceMemo::budgetBytes, flaky, [at(s + dl, both), at(s + dl, both), at(s + dl, both), at(s + dl, both)]) == trace([
+                memoRun(policy, SourceMemo::budgetBytes, flaky, mapList([s + dl, s + dl, s + dl, s + dl], bothAt)) == trace([
                         problemLine(422, digestMismatch) + "@1", outage + "@2", download + "@3", download + "@3"]),
-                memoRun(policy, SourceMemo::budgetBytes, good, [at(s, both), at(s, listing([entry(s, 1, 9)])), at(s + dl, "{\"packages\":[]}"),
-                        at(o + dl, listing([entry(o, 1, 2), entry(s, 1, 1)])), at(s + dl, both)]) == trace([
+                memoRun(policy, SourceMemo::budgetBytes, good, [bothAt(s), at(s, listing([entry(s, 1, 9)])), at(s + dl, "{\"packages\":[]}"),
+                        at(o + dl, listing([entry(o, 1, 2), entry(s, 1, 1)])), bothAt(s + dl)]) == trace([
                         meta + "@1", problemLine(422, "release.identity-mismatch") + "@1", unknown + "@1", otherDownload + "@2", download + "@2"]),
                 downloads(sizes, [s, o, s, o]) == trace([download + "@1", otherDownload + "@2", download + "@2", otherDownload + "@2"]),
                 downloads(sizes - 1, [s, o, o, s, o]) == trace([download + "@1", otherDownload + "@2", otherDownload + "@2", download + "@3", otherDownload + "@4"]),
                 downloads(0, [s, s]) == trace([download + "@1", download + "@2"])
         ])
-        singleFlightReplies(policy, served, other, both, objects, download, otherDownload, edited)
+        singleFlightReplies(policy, s, o, dl, both, objects, download, otherDownload, edited)
     }
 
     fn waitUntil(cell, digest, target, count, limit) = fold(range(0, 50000), false, fn(done, _i) =>
@@ -261,19 +266,22 @@ module ReleaseHttpTests {
         if failFirst { Success { value: edited } } else { objects(digest) }
     }
 
+    fn flightSettled(queued, beforeRelease, afterRelease, cleared, reads) =
+    queued == 2 && beforeRelease == reads && afterRelease == reads && cleared == 0
+
     fn flightFailureOk(ask, s, dl, countCh, download, queued, beforeRelease, afterRelease, cleared, first, second, third) = {
         let mismatch = problemLine(422, digestMismatch)
         let retried = ask(s + dl)
-        queued == 2 && beforeRelease == 1 && afterRelease == 1 && cleared == 0
+        flightSettled(queued, beforeRelease, afterRelease, cleared, 1)
         && first == mismatch && second == mismatch && third == mismatch
         && retried == download && MemoTests::seen(countCh) == 2
     }
 
     fn flightSuccessOk(independent, otherDownload, download, queued, beforeRelease, afterRelease, cleared, first, second, third) =
-    queued == 2 && beforeRelease == 2 && afterRelease == 2 && cleared == 0
+    flightSettled(queued, beforeRelease, afterRelease, cleared, 2)
     && independent == otherDownload && first == download
-    && second == "200|text/plain; charset=utf-8|LICENSE\n\nMIT License\n"
-    && third == "200|text/plain; charset=utf-8|${readmeText}"
+    && second == plainOk(licenseText)
+    && third == plainOk(readmeText)
 
     /// Concurrent cold reads for the same digest share one verification while independent digests proceed unblocked.
     fn singleFlightCase(policy, both, objects, s, o, dl, download, otherDownload, failFirst, edited) =
@@ -306,16 +314,11 @@ module ReleaseHttpTests {
                         Success { value: ok }
     })))) ?: false
 
-    fn singleFlightReplies(policy, served, other, both, objects, download, otherDownload, edited) = {
-        let s = pin(served)
-        let o = pin(other)
-        let dl = HostedSource::attachmentSuffix
-        checkAll("concurrent cold reads share one verification per digest and never block other digests (#146)", [
-                singleFlightCase(policy, both, objects, s, o, dl, download, otherDownload, false, edited),
-                singleFlightCase(policy, both, objects, s, o, dl, download, otherDownload, true, edited)
-        ])
-    }
+    fn singleFlightReplies(policy, s, o, dl, both, objects, download, otherDownload, edited) =
+    check("concurrent cold reads share one verification per digest and never block other digests (#146)", true,
+        RequestTests::allHold([false, true], fn(failFirst) => singleFlightCase(policy, both, objects, s, o, dl, download, otherDownload, failFirst, edited)))
 
+    let licenseText = "LICENSE\n\nMIT License\n"
     let readmeText = "# One\n\nSafe docs.\n"
     let themeCss = "body{margin:0}"
     let htmlType = "text/html; charset=utf-8"
@@ -351,21 +354,21 @@ module ReleaseHttpTests {
         let withBearer = fetch(contentHost, digest, docsIndex, "\r\nAuthorization: Bearer x")
         let cssWithCookie = fetch(contentHost, digest, "/docs/assets/theme.css", opaqueCookie)
         let servedOk = fn(r, mime, body) => r.status == 200 && r.contentType == mime && r.partialBody == body
+        let htmlNoCookie = fn(r) => servedOk(r, htmlType, extracted.html) && !contains(r.headers, "Set-Cookie")
         checkAll("per-digest API docs serve on the content origin to any browser, cookies ignored, with strict CSP and never on API origin (#104) (#161)", [
                 extracted.script == inlineScript,
                 contains(extracted.html, "<script src=\"../assets/reference.js\"></script>"),
                 !contains(extracted.html, inlineScript),
-                servedOk(html, htmlType, extracted.html),
-                contains(html.headers, HostedDocs::csp) && contains(html.headers, immutable) && !contains(html.headers, "Set-Cookie"),
+                htmlNoCookie(html) && contains(html.headers, HostedDocs::csp) && contains(html.headers, immutable),
                 servedOk(css, "text/css; charset=utf-8", themeCss),
                 servedOk(js, "application/javascript; charset=utf-8", inlineScript),
                 servedOk(readmeOnContent, "text/plain; charset=utf-8", readmeText) && contains(readmeOnContent.headers, immutable),
                 servedOk(readmeWithCookie, "text/plain; charset=utf-8", readmeText) && !contains(readmeWithCookie.headers, "Set-Cookie"),
-                servedOk(analyticsCookie, htmlType, extracted.html) && !contains(analyticsCookie.headers, "Set-Cookie") && contains(analyticsCookie.headers, HostedDocs::csp),
+                htmlNoCookie(analyticsCookie) && contains(analyticsCookie.headers, HostedDocs::csp),
                 servedOk(cssWithCookie, "text/css; charset=utf-8", themeCss),
                 withBearer.status == 421,
                 line(onApi) == problemLine(404, unknownRelease),
-                servedOk(withCookie, htmlType, extracted.html) && !contains(withCookie.headers, "Set-Cookie"),
+                htmlNoCookie(withCookie),
                 (traversal.status == 400 || traversal.status == 404) && Fixture::code(HostedDocs::parsePath(HostedSource::prefix + digest + "/docs/../secret.json")) == unknownRelease,
                 line(missing) == problemLine(404, HostedDocs::unavailable),
                 line(unlistedDocs) == problemLine(404, unknownRelease)
@@ -408,11 +411,15 @@ module ReleaseHttpTests {
         let signed = signedHeaders()
         let stale = origin + "\r\nCookie: __Host-registry=${revoked}\r\nX-Csrf-Token: ${HostedLogin::csrfToken(revoked)}"
         let post = fn(headers, body) => plain(policy, HostedLogin::noPasskeys(), probed, ReviewHttpTests::operations(), "POST", logoutPath, headers, body)
+        let expired204 = fn(headers) => {
+            let r = post(headers, "")
+            line(r) == "204|text/plain|" && contains(r.headers, expired)
+        }
         checkAll("logout expires the session cookie with or without a live session, behind the origin and CSRF chain", [
                 line(post("", "")) == problemLine(403, "req.origin-required"),
-                line(post(origin, "")) == "204|text/plain|" && contains(post(origin, "").headers, expired),
+                expired204(origin),
                 line(post(origin + "\r\nCookie: __Host-registry=${token}", "")) == problemLine(403, "req.csrf-missing"),
-                line(post(signed, "")) == "204|text/plain|" && contains(post(signed, "").headers, expired),
+                expired204(signed),
                 line(post(stale, "")) == problemLine(503, notReady),
                 line(post(signed, "x")) == problemLine(400, "req.logout-body")
         ])
@@ -427,13 +434,14 @@ module ReleaseHttpTests {
         let signed = signedHeaders()
         let options = fn(code) => plain(policy, refusingPasskeys(code), noSession, ReviewHttpTests::operations(), "POST", enrollment + "options", signed, "{}")
         let verify = fn(code) => plain(policy, refusingPasskeys(code), noSession, ReviewHttpTests::operations(), "POST", verifyPath, origin, "{}")
+        let refusedAs = fn(reply, status, code) => line(reply) == problemLine(status, code)
         checkAll("a refused enrolment or sign-in answers its reason once, expiring the challenge cookie", [
-                line(options(Supabase::passkeyRejected)) == problemLine(400, Supabase::passkeyRejected),
-                line(options(HostedLogin::sessionRequired)) == problemLine(401, HostedLogin::sessionRequired),
-                line(options(other)) == problemLine(503, Supabase::passkeyUnavailable),
-                line(verify(Supabase::passkeyRejected)) == problemLine(401, Supabase::passkeyRejected),
+                refusedAs(options(Supabase::passkeyRejected), 400, Supabase::passkeyRejected),
+                refusedAs(options(HostedLogin::sessionRequired), 401, HostedLogin::sessionRequired),
+                refusedAs(options(other), 503, Supabase::passkeyUnavailable),
+                refusedAs(verify(Supabase::passkeyRejected), 401, Supabase::passkeyRejected),
                 contains(verify(Supabase::passkeyRejected).headers, expiredPasskey),
-                line(verify(other)) == problemLine(503, notReady),
+                refusedAs(verify(other), 503, notReady),
                 contains(verify(other).headers, expiredPasskey)
         ])
     }

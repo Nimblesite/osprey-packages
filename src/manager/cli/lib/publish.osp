@@ -115,7 +115,10 @@ module Publish {
 
     fn withKey(cmd, mf, key) = Reports::checked(treeFiles(cmd.project, mf), fn(value) => assembled(cmd, key, value))
 
-    fn withManifest(cmd, mf) = Reports::checked(ManifestEdit::publicationKey(mf, noPackageCode), fn(value) => withKey(cmd, mf, value))
+    /// `next` with the manifest's publishable package key, or the refusal when it names none.
+    fn withPublicationKey(mf, next) = Reports::checked(ManifestEdit::publicationKey(mf, noPackageCode), next)
+
+    fn withManifest(cmd, mf) = withPublicationKey(mf, fn(key) => withKey(cmd, mf, key))
 
     // ---- hosted release intent ([PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE]) ----
 
@@ -193,9 +196,12 @@ module Publish {
 
     fn withHostedKey(cmd, source, key) = Reports::checked(storedToken(cmd.registry), fn(token) => requestHosted(cmd, key, source, token))
 
-    fn withHostedManifest(cmd, source, mf) = Reports::checked(ManifestEdit::publicationKey(mf, noPackageCode), fn(key) => withHostedKey(cmd, source, key))
+    fn withHostedManifest(cmd, source, mf) = withPublicationKey(mf, fn(key) => withHostedKey(cmd, source, key))
 
-    fn hasHostedFlag(cmd: CommandLine) = cmd.registry != "" || cmd.commit != "" || cmd.tag != "" || cmd.branch != ""
+    /// Whether the command line names a `commit:`, `tag:` or `branch:` source.
+    fn namesSource(cmd: CommandLine) = cmd.commit != "" || cmd.tag != "" || cmd.branch != ""
+
+    fn hasHostedFlag(cmd) = cmd.registry != "" || namesSource(cmd)
 
     fn runHosted(cmd) = {
         let source = sourceRef(cmd)
@@ -283,10 +289,10 @@ module Publish {
     fn checkedCi(cmd, mf, key) = Reports::checked(ciOrigin(if cmd.registry != "" { cmd.registry } else { Fetch::defaultRegistry }),
         fn(origin) => preflightCi(cmd, mf, key, origin))
 
-    fn runCi(cmd) = if cmd.folder != "" || cmd.commit != "" || cmd.tag != "" || cmd.branch != "" {
+    fn runCi(cmd) = if cmd.folder != "" || namesSource(cmd) {
         Reports::usageFor(usageCode, usageText)
     } else {
-        Project::withManifestAt(cmd.project, fn(mf) => Reports::checked(ManifestEdit::publicationKey(mf, noPackageCode), fn(key) => checkedCi(cmd, mf, key)))
+        Project::withManifestAt(cmd.project, fn(mf) => withPublicationKey(mf, fn(key) => checkedCi(cmd, mf, key)))
     }
 
     fn withCommand(cmd) = if cmd.ci { runCi(cmd) }

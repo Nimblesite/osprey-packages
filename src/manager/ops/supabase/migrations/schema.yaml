@@ -373,6 +373,15 @@ tables:
             or new.binding_check_id <> old.binding_check_id or (new.binding_check_id is null) <> (old.binding_check_id is null)
             or not registry.quarantine_clear_authorized(new.package_id, old.binding_check_id, old.quarantine_until))
         errorMessage: quarantine cannot be cleared early without a passkey-signed quarantine_clear_events record
+      # #129: a source move, by any role including the owner, carries a new binding check and a full 24-hour quarantine.
+      - name: require_rebind_quarantine
+        events: [Update]
+        raiseWhen: >-
+          (new.repository_id <> old.repository_id or new.branch <> old.branch or new.subdirectory <> old.subdirectory)
+          and (new.binding_check_id is null or (old.binding_check_id is not null and new.binding_check_id = old.binding_check_id)
+            or new.bound_at <> statement_timestamp() or new.quarantine_until is null
+            or new.quarantine_until < statement_timestamp() + interval '24 hours')
+        errorMessage: a rebind needs a new binding check and a 24-hour quarantine
     rowLevelSecurity:
       enabled: true
       forced: true
@@ -571,6 +580,12 @@ tables:
         events: [Update]
         raiseWhen: "old.id <> new.id or old.package_id <> new.package_id or old.principal_id <> new.principal_id or old.principal_kind <> new.principal_kind or old.repository_id <> new.repository_id or old.repository_full_name <> new.repository_full_name or old.workflow_path <> new.workflow_path or old.ref_pattern <> new.ref_pattern or old.environment <> new.environment or (old.environment is null) <> (new.environment is null) or old.granted_by <> new.granted_by or old.credential_id <> new.credential_id or old.authenticator_data <> new.authenticator_data or old.client_data_json <> new.client_data_json or old.signature <> new.signature or old.created_at <> new.created_at or old.expires_at <> new.expires_at"
         errorMessage: workflow publisher grant identity is immutable
+      # #130: a passkey assertion signs one grant's own challenge (one tap may grant several packages at once); an
+      # assertion copied from an earlier grant is refused, by any role.
+      - name: refuse_copied_grant_assertion
+        events: [Insert]
+        raiseWhen: "registry.grant_assertion_reused(new.id, new.signature, new.client_data_json, new.created_at, new.granted_by, new.credential_id)"
+        errorMessage: a workflow grant's passkey assertion must be its own
       - *serialize_publication_authority
     rowLevelSecurity:
       enabled: true
@@ -1229,6 +1244,33 @@ tables:
             AND ((verified_at IS NULL AND check_started_at = statement_timestamp())
             OR (verified_at = statement_timestamp() AND check_started_at >= clock_timestamp()-interval '1 minute'))
 
+  # [PACKAGE-HOSTED-PUBLISH-FLOW] #193: a scanner stages an approved version once its bundle is verified and stored.
+  # Publication needs a GitHub source recheck that started after the stage and was verified within two minutes, so the
+  # slow work never sits inside the freshness window. For 15 minutes the stage also keeps other scanners off the version.
+  - name: publication_stages
+    schema: registry
+    columns:
+      - { name: intent_id, type: Uuid, isNullable: false }
+      - { name: staged_at, type: DateTimeOffset, isNullable: false }
+    primaryKey: { columns: [intent_id] }
+    foreignKeys:
+      - { columns: [intent_id], referencedSchema: registry, referencedTable: release_intents, referencedColumns: [id], onDelete: Cascade }
+    rowLevelSecurity:
+      enabled: true
+      forced: true
+      policies:
+        - { name: scanner_reads_stage, permissive: true, operations: [Select], roles: [registry_scan_worker], using: "current_setting('session_authorization') = 'registry_scan_worker'" }
+        - { name: collector_reads_stage, permissive: true, operations: [Select], roles: [registry_publication_collector], using: "current_setting('session_authorization') = 'registry_publication_collector'" }
+        - name: scanner_stages_approved
+          permissive: true
+          operations: [Insert]
+          roles: [registry_scan_worker]
+          withCheck: &fresh_stage >-
+            current_setting('session_authorization') = 'registry_scan_worker' AND staged_at = statement_timestamp()
+            AND EXISTS (SELECT 1 FROM registry.release_approvals a WHERE a.submission_id = publication_stages.intent_id)
+            AND NOT EXISTS (SELECT 1 FROM registry.releases r WHERE r.id = publication_stages.intent_id)
+        - { name: scanner_restages_expired, permissive: true, operations: [Update], roles: [registry_scan_worker], using: "staged_at <= statement_timestamp() - interval '15 minutes'", withCheck: *fresh_stage }
+
   # [PACKAGE-HOSTED-PUBLISH-FLOW] An immutable source refusal retires only that intent.
   - name: collection_rejections
     schema: registry
@@ -1655,6 +1697,8 @@ grants:
   - { schema: registry, target: Table, objectName: collection_rejections, privileges: [SELECT], roles: [registry_session_runtime] }
   - { schema: registry, target: Table, objectName: scan_dispatches, privileges: [SELECT, INSERT], roles: [registry_publication_collector] }
   - { schema: registry, target: Table, objectName: scan_claims, privileges: [SELECT, INSERT, UPDATE], roles: [registry_scan_worker] }
+  - { schema: registry, target: Table, objectName: publication_stages, privileges: [SELECT, INSERT, UPDATE], roles: [registry_scan_worker] }
+  - { schema: registry, target: Table, objectName: publication_stages, privileges: [SELECT], roles: [registry_publication_collector] }
   - { schema: registry, target: Table, objectName: review_scans, privileges: [INSERT, SELECT], roles: [registry_scan_worker] }
   - { schema: registry, target: Table, objectName: review_scans, privileges: [SELECT], roles: [registry_session_runtime] }
   - { schema: registry, target: Table, objectName: release_reviewers, privileges: [SELECT], roles: [registry_session_runtime] }
@@ -2125,11 +2169,12 @@ functions:
         JOIN registry.release_intents i ON i.id=s.intent_id
         JOIN registry.package_repositories r ON r.package_id=i.package_id
         JOIN registry.repository_binding_accounts b ON b.package_id=i.package_id
-        WHERE (s.check_started_at IS NULL OR s.check_started_at<clock_timestamp()-interval '1 minute')
-        AND (s.verified_at IS NULL OR s.verified_at<clock_timestamp()-interval '10 minutes')
+        LEFT JOIN registry.publication_stages g ON g.intent_id=s.intent_id
+        WHERE (s.check_started_at IS NULL OR s.check_started_at<clock_timestamp()-interval '1 minute' OR s.check_started_at<g.staged_at)
+        AND (s.verified_at IS NULL OR s.verified_at<clock_timestamp()-interval '2 minutes' OR s.verified_at<g.staged_at)
         AND registry.can_submit_intent(i.id,i.publisher_id,i.package_id)
         AND NOT EXISTS (SELECT FROM registry.releases p WHERE p.id=s.intent_id)
-        ORDER BY s.check_started_at NULLS FIRST,a.approved_at,s.intent_id LIMIT 1 FOR UPDATE OF s SKIP LOCKED),
+        ORDER BY COALESCE(s.check_started_at<g.staged_at,false) DESC,s.check_started_at NULLS FIRST,a.approved_at,s.intent_id LIMIT 1 FOR UPDATE OF s SKIP LOCKED),
       claimed AS (
         UPDATE registry.publication_source_authorities s SET check_id=gen_random_uuid(),check_started_at=statement_timestamp(),verified_at=NULL
         FROM candidate c WHERE s.intent_id=c.intent_id RETURNING s.intent_id,s.check_id,s.owner_id,s.installation_id)
@@ -2157,9 +2202,40 @@ functions:
     volatility: volatile
     executeRoles: [registry_scan_worker]
     body: >-
-      SELECT EXISTS (SELECT FROM registry.publication_source_authorities s WHERE s.intent_id=job
-      AND s.check_started_at>=approved AND s.verified_at>=s.check_started_at
-      AND s.verified_at>=clock_timestamp()-interval '10 minutes')
+      SELECT EXISTS (SELECT FROM registry.publication_source_authorities s JOIN registry.publication_stages g ON g.intent_id=s.intent_id
+      WHERE s.intent_id=job AND s.check_started_at>=GREATEST(approved,g.staged_at)
+      AND s.verified_at>=s.check_started_at AND s.verified_at>=clock_timestamp()-interval '2 minutes')
+
+  # [PACKAGE-HOSTED-PUBLISH-FLOW] #193: the staged version `job` may publish now; the scanner polls this after waking the collector.
+  - schema: registry
+    name: publication_ready
+    arguments: [{ name: job, type: uuid }]
+    returns: boolean
+    volatility: volatile
+    executeRoles: [registry_scan_worker]
+    body: >-
+      SELECT EXISTS (SELECT FROM registry.release_approvals a WHERE a.submission_id=job AND registry.publication_source_current(job,a.approved_at))
+
+  # [PACKAGE-HOSTED-PUBLISH-FLOW] #193: approved version `job` has its bundle verified and stored; only a source recheck
+  # that starts after this moment can publish it. NULL while another scanner's stage is under 15 minutes old.
+  - schema: registry
+    name: stage_publication
+    arguments: [{ name: job, type: uuid }]
+    returns: uuid
+    volatility: volatile
+    executeRoles: [registry_scan_worker]
+    body: >-
+      WITH renewed AS (
+        UPDATE registry.publication_stages g SET staged_at=statement_timestamp()
+        WHERE g.intent_id=job AND g.staged_at<=statement_timestamp()-interval '15 minutes'
+        AND NOT EXISTS (SELECT FROM registry.releases r WHERE r.id=job) RETURNING g.intent_id),
+      fresh AS (
+        INSERT INTO registry.publication_stages(intent_id,staged_at)
+        SELECT a.submission_id,statement_timestamp() FROM registry.release_approvals a
+        WHERE a.submission_id=job AND NOT EXISTS (SELECT FROM registry.releases r WHERE r.id=job)
+        AND NOT EXISTS (SELECT FROM registry.publication_stages g WHERE g.intent_id=job)
+        ON CONFLICT (intent_id) DO NOTHING RETURNING intent_id)
+      SELECT intent_id FROM renewed UNION ALL SELECT intent_id FROM fresh
 
   - schema: registry
     name: submit_frozen_version
@@ -2258,7 +2334,8 @@ functions:
       WHERE a.submission_id=job_id AND a.digest=reviewed_digest AND EXISTS (SELECT FROM registry.release_reviewers r WHERE r.principal_id=a.reviewer_id)
       LIMIT 1
 
-  # [PACKAGE-HOSTED-PUBLISH-FLOW] One approved version not yet published, as `{"id","dir","digest"}`, or NULL.
+  # [PACKAGE-HOSTED-PUBLISH-FLOW] One approved version not yet published, as `{"id","dir","digest"}`, or NULL: its source
+  # was verified after approval and no scanner staged it in the last 15 minutes. Publishing still needs a fresh recheck (#193).
   # #132: a version whose digest another release already holds can never publish (releases.digest is unique), so it
   # leaves the queue instead of holding up every later approved version.
   - schema: registry
@@ -2270,7 +2347,11 @@ functions:
       FROM registry.release_approvals a JOIN registry.review_submissions j ON j.id=a.submission_id
       JOIN registry.packages p ON p.id=a.package_id JOIN registry.organizations o ON o.id=p.organization_id
       WHERE j.listing_hash IS NOT NULL AND registry.can_submit_intent(j.id,j.publisher_id,a.package_id)
-      AND registry.publication_source_current(j.id,a.approved_at) AND p.state='active' AND o.state='active'
+      AND EXISTS (SELECT FROM registry.publication_source_authorities s WHERE s.intent_id=j.id
+        AND s.check_started_at>=a.approved_at AND s.verified_at>=s.check_started_at)
+      AND NOT EXISTS (SELECT FROM registry.publication_stages g WHERE g.intent_id=a.submission_id
+        AND g.staged_at>statement_timestamp()-interval '15 minutes')
+      AND p.state='active' AND o.state='active'
       AND NOT EXISTS (SELECT FROM registry.releases r WHERE r.id=a.submission_id OR r.digest=a.digest)
       ORDER BY a.approved_at,a.submission_id LIMIT 1
 
@@ -3303,6 +3384,17 @@ functions:
     body: >-
       SELECT EXISTS (SELECT 1 FROM registry.quarantine_clear_events e WHERE e.package_id=pkg
       AND e.binding_check_id IS NOT DISTINCT FROM chk AND e.previous_quarantine_until=prev_until AND e.cleared_at=statement_timestamp())
+
+  # #130: a grant other than the one signed together with this row (same moment, signer and credential) already
+  # carries this passkey signature or client data.
+  - schema: registry
+    name: grant_assertion_reused
+    arguments: [{name: grant_id, type: uuid}, {name: sig, type: text}, {name: client, type: text}, {name: created, type: timestamp with time zone}, {name: signer, type: uuid}, {name: credential, type: uuid}]
+    returns: boolean
+    executeRoles: [registry_session_runtime]
+    body: >-
+      SELECT EXISTS (SELECT 1 FROM registry.workflow_publishers w WHERE w.id<>grant_id AND (w.signature=sig OR w.client_data_json=client)
+      AND (w.created_at<>created OR w.granted_by<>signer OR w.credential_id<>credential))
 
   # [PACKAGE-HOSTED-PUBLISH-FLOW] Active quarantine details for a package administrator requesting an early clear (#109, #124).
   - schema: registry

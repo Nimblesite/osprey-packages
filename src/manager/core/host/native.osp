@@ -125,6 +125,8 @@ module Native {
 
     fn entryInto(root, rel, walk, entry) = andThen(walk, fn(w) => {
             let path = joinRel(rel, baseName(entry))
+            // `listDir` marks only a real directory with a trailing slash: `kindOf` follows links, so a symlinked
+            // directory must never be asked, or its target's files would be walked in as sources.
             if endsWith(replace(entry, "\\", "/") ?: entry, "/") { listedInto(root, path, w) }
             else { andThen(kindOf(entry), fn(kind) => Success { value: withFile(w, kind, path) }) }
     })
@@ -145,10 +147,14 @@ module Native {
 
     fn linksFrom(root, walk, out) = {
         let code = status(spawnProcess(WindowsLinks::command(root, out), quiet))
-        let text = readFile(out) ?: ""
-        let _removed = status(spawnProcess("del /q \"${out}\"", quiet))
+        let read = readFile(out)
+        let winOut = replace(out, "/", "\\") ?: out
+        let _removed = status(spawnProcess("del /q \"${winOut}\"", quiet))
         if code != 0 { Error { message: "host.links: PowerShell exited ${code}" } }
-        else { Success { value: WindowsLinks::marked(walk, WindowsLinks::listed(text)) } }
+        else { match read {
+                Success { value } => Success { value: WindowsLinks::marked(walk, WindowsLinks::listed(value)) }
+                Error { message } => Error { message: "host.links: unreadable output: ${message}" }
+            } }
     }
 
     /// SYSTEMROOT, which every Windows process needs and MSYS2 keeps (`OS` is cleared by a login shell),
@@ -302,16 +308,18 @@ module Native {
         }
     }
 
+    /// `next()` when the shell `command` exits 0; `code` otherwise.
+    fn shellOr(command, code, next) = if shellStatus(command) == 0 { next() } else { Error { message: code } }
+
     fn inPrivateDirectory(port, dir) = {
         let answer = listenForCallback(port, dir)
-        if shellStatus("rm -rf -- " + Host::shellWord(dir)) == 0 { answer } else { Error { message: "auth.cli-cleanup" } }
+        shellOr("rm -rf -- " + Host::shellWord(dir), "auth.cli-cleanup", fn() => answer)
     }
 
     /// Atomic exclusive creation prevents a collision from sharing another callback's directory.
     fn awaitCallback(port) = {
         let dir = "/tmp/osprey-login-${random()}-${random()}"
-        if shellStatus("mkdir -m 700 -- " + Host::shellWord(dir)) == 0 { inPrivateDirectory(port, dir) }
-        else { Error { message: "auth.cli-storage" } }
+        shellOr("mkdir -m 700 -- " + Host::shellWord(dir), "auth.cli-storage", fn() => inPrivateDirectory(port, dir))
     }
 
     /// Auth answered by the runtime HTTP client and a one-shot loopback listener.

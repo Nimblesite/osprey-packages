@@ -51,7 +51,7 @@ module SigningTests {
     /// CTAP2 authenticator data for `rpId`: the RP ID hash, the flags, a zero 32-bit counter, then the attested
     /// credential data (a zero AAGUID, the id length and id, the COSE key) for a creation ceremony.
     fn authenticator(kind) = if kind == create {
-        Bytes::concatAll([Bytes::fromHex(Sha256::ofString(rpId)), [69, 0, 0, 0, 0], mapList(range(0, 16) |> toList, fn(_i) => 0),
+        Bytes::concatAll([Bytes::fromHex(Sha256::ofString(rpId)), [69, 0, 0, 0, 0], Fixture::zeroBytes(16),
                 [0, byteLength(credentialText)], Bytes::ofString(credentialText), cose()])
     } else { Bytes::concatAll([Bytes::fromHex(Sha256::ofString(rpId)), [5, 0, 0, 0, 0]]) }
 
@@ -149,8 +149,7 @@ module SigningTests {
     /// [PACKAGE-HOSTED-PUBLISH-CI-COSIGN] The database names the step: the publisher's own release, or the cosignature
     /// an @osprey workflow intent awaits; the challenge is issued for exactly that purpose, and any other answer is refused.
     fn cosignOptions() = checkAll("release options issue the challenge for the step the database names", [
-            route(purposed("release", "release"), challenges, "{}") == "",
-            route(purposed("cosign", "cosign"), challenges, "{}") == "",
+            isEmpty(filterList(["release", "cosign"], fn(purpose) => route(purposed(purpose, purpose), challenges, "{}") != "")),
             reply(purposed("cosign", "cosign"), challenges, "{}") == reply(standard(), challenges, "{}"),
             route(purposed("cosign", "release"), challenges, "{}") == "fixture.wrong-purpose",
             isEmpty(filterList(["", "enroll", "workflow-grant", "COSIGN"], fn(purpose) => route(purposed(purpose, purpose), challenges, "{}") != refused)),
@@ -236,7 +235,7 @@ module SigningTests {
     let later = "33333333-3333-4333-8333-333333333333"
     /// One signature granting `earlier`, the page's package and `later`, always sorted and distinct.
     let groupSigned = "{\"environment\":\"\",\"expiresDays\":30,\"nonce\":\"${nonce}\",\"packageIds\":[\"${earlier}\",\"${packageId}\",\"${later}\"],${grantFields}}"
-    fn listing(ids) = "\"packageIds\":[" + join(mapList(ids, fn(id) => "\"${id}\""), ",") + "],"
+    fn listing(ids) = "\"packageIds\":" + Fixture::stringArray(ids) + ","
 
     fn adminOn(variant, s, method, path, body) = Fixture::answer(RepositoryTests::fakeGateway(variant)(fn() => WorkflowRoutes::routeAdmin(s, method, path, body)))
     fn admin(s, method, path, body) = adminOn("", s, method, path, body)
@@ -265,8 +264,8 @@ module SigningTests {
         checkAll("workflow grants: one passkey signature grants a sorted, distinct package list; malformed lists are refused", [
                 isEmpty(filterList(groups, fn(ids) => !contains(admin(s, "POST", grantChallenges, grantRequest(listing(ids), "30")), "\"grant\":${groupSigned}"))),
                 isEmpty(filterList(badGroups, fn(ids) => admin(s, "POST", grantChallenges, grantRequest(listing(ids), "30")) != bad)),
-                admin(s, "POST", grantChallenges, numeric) == bad, admin(s, "POST", grantChallenges, textual) == bad,
-                admin(s, "POST", grantChallenges, grantRequest(listing(tooMany), "30")) == bad,
+                isEmpty(filterList([numeric, textual, grantRequest(listing(tooMany), "30")],
+                        fn(g) => admin(s, "POST", grantChallenges, g) != bad)),
                 admin(s, "POST", grantChallenges, grantRequest("\"packageIds\":null,", "30")) != bad
         ])
         checkAll("workflow grants: an admin's passkey signs exactly the grant created; malformed grants are refused", [
@@ -285,9 +284,9 @@ module SigningTests {
                 admin(unrevoked, "POST", revoke, "") == "!" + WorkflowRoutes::grantDenied,
                 admin(s, "POST", grants + "/not-a-uuid/revoke", "") == bad,
                 admin(s, "DELETE", grants, "") == bad, admin(s, "GET", grantChallenges, "") == bad,
-                WorkflowRoutes::ownsAdmin(grants), WorkflowRoutes::ownsAdmin(grantChallenges), WorkflowRoutes::ownsAdmin(revoke),
-                !WorkflowRoutes::ownsAdmin(WorkflowRoutes::packagesPrefix + "not-a-uuid" + WorkflowRoutes::grantsSuffix),
-                !WorkflowRoutes::ownsAdmin(grants + "/" + row), !WorkflowRoutes::ownsAdmin(WorkflowRoutes::packagesPrefix + packageId)
+                isEmpty(filterList([grants, grantChallenges, revoke], fn(path) => !WorkflowRoutes::ownsAdmin(path))),
+                isEmpty(filterList([WorkflowRoutes::packagesPrefix + "not-a-uuid" + WorkflowRoutes::grantsSuffix,
+                            grants + "/" + row, WorkflowRoutes::packagesPrefix + packageId], fn(path) => WorkflowRoutes::ownsAdmin(path)))
         ])
         quarantineClear()
     }
@@ -301,10 +300,10 @@ module SigningTests {
         let clearReq = "{\"credential\":${credential(get, chal, assertionSig)},\"reason\":\"verified rebind\"}"
         let badCode = "!" + WorkflowRoutes::badRequest
         let denied = "!" + WorkflowRoutes::grantDenied
+        let clearOptions = admin(s, "POST", clearChallenges, "{\"reason\":\"verified rebind\"}")
         checkAll("quarantine clear: passkey-signed challenge and audited clear (#109, #124)", [
                 WorkflowRoutes::ownsAdmin(clearPath), WorkflowRoutes::ownsAdmin(clearChallenges),
-                contains(admin(s, "POST", clearChallenges, "{\"reason\":\"verified rebind\"}"), "\"quarantineClear\":${signed}"),
-                contains(admin(s, "POST", clearChallenges, "{\"reason\":\"verified rebind\"}"), "\"challenge\":\"${chal}\""),
+                isEmpty(filterList(["\"quarantineClear\":${signed}", "\"challenge\":\"${chal}\""], fn(expected) => !contains(clearOptions, expected))),
                 admin(s, "POST", clearChallenges, "{\"reason\":\"   \"}") == badCode,
                 admin(answering("package_quarantine_details", ""), "POST", clearChallenges, "{\"reason\":\"ok\"}") == denied,
                 admin(s, "POST", clearPath, clearReq) == "{\"id\":\"${row}\"}",

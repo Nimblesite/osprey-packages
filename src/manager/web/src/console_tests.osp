@@ -7,6 +7,7 @@ module ConsoleTests {
     let mainBranch = "?branch=main"
     let signButton = "Sign with your passkey"
     let unknownRef = "{\"code\":\"source.unknown-ref\"}"
+    let noSuchRef = "error\nThe bound repository has no such commit, tag or branch. Check it was pushed there."
     let publishRequired = "error\nYou need the publish-release permission for this package."
     let shortCommit = "{\"commit\":\"abc\"}"
     let org = "22222222-2222-4222-8222-222222222222"
@@ -33,10 +34,12 @@ module ConsoleTests {
     let linkChanged = "error\nThis package's source repository changed since this page loaded. Reload this page and try again."
     let githubAdmin = "error\nGitHub does not list your signed-in account as an admin of that repository. Sign in with an account that administers it, or ask its owner for admin access."
     let packageAdmin = "error\nOnly this package's administrator can connect its source repository."
+    let packageAdminOnly = "error\nOnly the package administrator can manage package permissions."
     let permissionGrant = "permission-grant"
     let permissionRenew = "permission-renew"
     let grants = "/v1/organizations/${org}/packages/${pkg}/permissions"
     let unavailable = "error\nThe registry is unavailable. Try again shortly."
+    let notFound = "error\nThe registry could not find this publisher, package or member."
     let noCredential = "Your passkey returned no credential. Try again."
     let minePath = "/publishers/mine/"
     let packagesMinePath = "/packages/mine/"
@@ -103,6 +106,8 @@ module ConsoleTests {
 
     fn replyCases(code, cases) = mapList(cases, fn(c) => replyEq(c.action, code, c.body, c.path, c.expected))
     fn rCase(action, body, path, expected) = { action: action, body: body, path: path, expected: expected }
+    fn pubCase(action, body, expected) = rCase(action, body, publisherPath, expected)
+    fn codeBody(code) = "{\"code\":\"${code}\"}"
 
     fn replies() = checkAll("console: replies name success and each refusal", [foldList([
                     replyCases(201, [
@@ -110,39 +115,39 @@ module ConsoleTests {
                             rCase(packageCreate, "{\"id\":\"${pkg}\",\"name\":\"net\"}", newPackagePath, "ok\nPackage created. Connect it to its source repository.\n/packages/@acme/net/settings/\n"),
                             rCase("release", "{}", releasePath, unavailable)
                     ]),
-                    replyCases(204, [rCase(publisherEdit, "", publisherPath, "ok\nPublisher settings saved.\n\n")]),
+                    replyCases(204, [pubCase(publisherEdit, "", "ok\nPublisher settings saved.\n\n")]),
                     replyCases(409, [
-                            rCase("resolve", "{\"code\":\"source.outside-branch\"}", releasePath + mainBranch, "error\nThat tag/commit is not on the release branch main."),
-                            rCase(repositoryLink, "{\"code\":\"source.package-mismatch @acme/net @acme/web\"}", packagePath, "error\nThis package needs @acme/net. The selected folder declares @acme/web."),
-                            rCase(repositoryLink, "{\"code\":\"ownership.refused\"}", packagePath, linkChanged),
-                            rCase("member-remove", "{\"code\":\"organization.last-custodian\"}", publisherPath, "error\nA publisher must keep at least one custodian. Hand over custodianship first."),
-                            rCase(permissionRenew, "{\"code\":\"publisher.conflict\"}", publisherPath, "error\nChoose an expiry date after today."),
-                            rCase(permissionGrant, "{\"code\":\"publisher.conflict\"}", publisherPath, "error\nThat member already holds publish-release. Renew it instead.")
+                            rCase("resolve", codeBody("source.outside-branch"), releasePath + mainBranch, "error\nThat tag/commit is not on the release branch main."),
+                            rCase(repositoryLink, codeBody("source.package-mismatch @acme/net @acme/web"), packagePath, "error\nThis package needs @acme/net. The selected folder declares @acme/web."),
+                            rCase(repositoryLink, codeBody("ownership.refused"), packagePath, linkChanged),
+                            pubCase("member-remove", codeBody("organization.last-custodian"), "error\nA publisher must keep at least one custodian. Hand over custodianship first."),
+                            pubCase(permissionRenew, codeBody("publisher.conflict"), "error\nChoose an expiry date after today."),
+                            pubCase(permissionGrant, codeBody("publisher.conflict"), "error\nThat member already holds publish-release. Renew it instead.")
                     ]),
                     replyCases(404, [
-                            rCase("resolve", unknownRef, releasePath + "?branch=history", "error\nThe bound repository has no such commit, tag or branch. Check it was pushed there."),
-                            rCase("latest", unknownRef, releasePath + mainBranch, "error\nThe bound repository has no such commit, tag or branch. Check it was pushed there."),
+                            rCase("resolve", unknownRef, releasePath + "?branch=history", noSuchRef),
+                            rCase("latest", unknownRef, releasePath + mainBranch, noSuchRef),
                             rCase(repositoryLink, unknownRef, packagePath, "error\nThe selected branch and folder have no osprey.toml. Check the repository, branch, and subdirectory."),
-                            rCase("members", "", publisherPath, "error\nThe registry could not find this publisher, package or member.")
+                            pubCase("members", "", notFound)
                     ]),
                     replyCases(403, [
-                            rCase(repositoryLink, "{\"code\":\"repository.github-admin-required\"}", packagePath, githubAdmin),
-                            rCase("link-each", "{\"code\":\"repository.github-admin-required\"}", packagesMinePath, githubAdmin),
-                            rCase(repositoryLink, "{\"code\":\"repository.admin-required\"}", packagePath, packageAdmin),
+                            rCase(repositoryLink, codeBody("repository.github-admin-required"), packagePath, githubAdmin),
+                            rCase("link-each", codeBody("repository.github-admin-required"), packagesMinePath, githubAdmin),
+                            rCase(repositoryLink, codeBody("repository.admin-required"), packagePath, packageAdmin),
                             rCase("link-each", "", packagesMinePath, packageAdmin),
                             rCase("latest", "", releasePath, publishRequired),
-                            rCase("invite", "", publisherPath, "error\nOnly a publisher custodian can manage members."),
-                            rCase(permissionGrant, "", publisherPath, "error\nOnly the package administrator can manage package permissions."),
-                            rCase(permissionRenew, "", publisherPath, "error\nOnly the package administrator can manage package permissions.")
+                            pubCase("invite", "", "error\nOnly a publisher custodian can manage members."),
+                            pubCase(permissionGrant, "", packageAdminOnly),
+                            pubCase(permissionRenew, "", packageAdminOnly)
                     ]),
                     replyCases(400, [
                             rCase("latest", "", releasePath, "error\nCheck the release source."),
-                            rCase(publisherEdit, "", publisherPath, "error\nCheck the display name and description."),
-                            rCase(permissionRenew, "", publisherPath, "error\nCheck the expiry date.")
+                            pubCase(publisherEdit, "", "error\nCheck the display name and description."),
+                            pubCase(permissionRenew, "", "error\nCheck the expiry date.")
                     ]),
                     replyCases(503, [rCase("latest", "", releasePath, unavailable), rCase("release", "", releasePath, unavailable)]),
-                    replyCases(401, [rCase(publisherEdit, "", publisherPath, sessionEnded)]),
-                    replyCases(200, [rCase(permissionRenew, "{\"id\":\"${grant}\"}", publisherPath, "ok\nPublish-release permission renewed.\n\n")])
+                    replyCases(401, [pubCase(publisherEdit, "", sessionEnded)]),
+                    replyCases(200, [pubCase(permissionRenew, "{\"id\":\"${grant}\"}", "ok\nPublish-release permission renewed.\n\n")])
                 ], [], listConcat) |> foldList(true, fn(ok, matched) => ok && matched)])
 
     /// Active grants offer renew and revoke; retired grants stay listed without actions.
@@ -223,8 +228,10 @@ module ConsoleTests {
     let signPath = releasePath + "?intent=" + intent
     let credential = "{\"id\":\"cred\",\"response\":{\"clientDataJSON\":\"x\"},\"type\":\"public-key\"}"
     let options = "{\"challenge\":\"abc\",\"rpId\":\"packages.example.test\"}"
+    fn signChallenge(path) = request("sign", path, [intent]) == "POST\n/v1/releases/${intent}/challenges\n{}"
+
     fn signRequests() = checkAll("console: signing requests name the intent's routes and carry only a credential", [
-            request("sign", releasePath, [intent]) == "POST\n/v1/releases/${intent}/challenges\n{}",
+            signChallenge(releasePath),
             request("enrol", releasePath, [intent]) == "POST\n/v1/auth/webauthn/enrollment-challenges\n{}",
             request("authorize", releasePath, [intent, credential]) == "POST\n/v1/releases/${intent}/authorizations\n${credential}",
             request("enrolled", releasePath, [intent, credential]) == "POST\n/v1/auth/webauthn/enrollments\n${credential}",
@@ -246,11 +253,11 @@ module ConsoleTests {
                 replyEq("enrol", 200, "{\"publicKey\":${options}}", signPath, "webauthn\ncreate\n${options}\nenrolled\n${intent}\nThe passkey step was cancelled or failed. Try again."),
                 startsAndHas(enrolled, "ok\nPasskey enrolled. Confirm the release with it.\n\n", ["<form data-console-auto class=\"console-form\" data-console-action=\"sign\""]),
                 replyEq("authorize", 200, "{\"id\":\"${intent}\"}", signPath, "ok\nRelease signed. The registry now fetches, scans and reviews it.\n${statusPath}\n"),
-                replyEq("authorize", 403, "{\"code\":\"publication.signature-refused\"}", signPath, "error\nThe registry refused this passkey. Use the passkey you enrolled, and try again."),
+                replyEq("authorize", 403, codeBody("publication.signature-refused"), signPath, "error\nThe registry refused this passkey. Use the passkey you enrolled, and try again."),
                 replyEq("enrolled", 400, "", signPath, "error\nYour passkey could not be enrolled. Try again."),
                 replyEq("authorize", 400, "", signPath, "error\nYour passkey could not sign this release. Try again."),
                 replyEq("sign", 403, "", signPath, "error\nYou need the publish-release permission to sign this release. GitHub Actions releases need no passkey, only your approval on the Approvals page (/approvals/)."),
-                replyEq("release", 409, "{\"code\":\"ownership.refused\"}", releasePath, "error\nThe registry refused this release: either the repository was rebound in the last 24 hours, or your publish-release grant has ended. Reload this page: a rebind shows when releases resume; otherwise ask a custodian to renew your grant."),
+                replyEq("release", 409, codeBody("ownership.refused"), releasePath, "error\nThe registry refused this release: either the repository was rebound in the last 24 hours, or your publish-release grant has ended. Reload this page: a rebind shows when releases resume; otherwise ask a custodian to renew your grant."),
                 !contains(Console::reply("release", 409, "", releasePath), "already exists"),
                 standardRefusals("sign", signPath)
         ])
@@ -286,7 +293,7 @@ module ConsoleTests {
         let queue = accountWith(reviewAccount, packagesMinePath)
         checkAll("console: the signed release's status and its reviewer approval", [
                 hasAndLacks(resumedPanel, [signButton, "value=\"${intent}\""], [releaseControl]),
-                request("sign", resumePath, [intent]) == "POST\n/v1/releases/${intent}/challenges\n{}",
+                signChallenge(resumePath),
                 hasAndLacks(queue, ["Releases awaiting approval", "href=\"${statusPath}\">Review @acme/net e2.r7</a>"], ["Review @acme/net e2.r8"]),
                 !contains(okAccount(packagesMinePath), "Releases awaiting approval"),
                 hasAndLacks(page, ["<div id=\"release-status\"><div data-console-load=\"receipt\" data-console-target=\"release-status\"><input type=\"hidden\" name=\"release\" value=\"${intent}\">", "<h2>Release status</h2>"], ["Request release"]),
@@ -503,7 +510,7 @@ module ConsoleTests {
                             { code: 400, words: "error\nCheck the repository, release branch and subdirectory." },
                             { code: 403, words: packageAdmin },
                             { code: 401, words: sessionEnded }, { code: 503, words: unavailable },
-                            { code: 404, words: "error\nThe registry could not find this publisher, package or member." }
+                            { code: 404, words: notFound }
                         ], fn(c) => !replyEq(linkEach, c.code, "{}", packagesMinePath, c.words)))
         ])
     }

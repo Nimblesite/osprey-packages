@@ -2,6 +2,7 @@ namespace registry_web;
 import registry::Bytes
 import registry::Json
 import registry::Names
+import registry::JsonRead
 
 /// HTML fragments returned for console GETs and source resolution. No fragment contains executable
 /// script, and every dynamic value passes through the web package's HTML escaper.
@@ -13,7 +14,7 @@ module ConsoleFragments {
     fn options(rows, render) = join(mapList(rows, render), "")
     /// `render(id)` for a row whose `id` is a UUID; "" for a row without one.
     fn identified(row, render) = {
-        let id = ConsoleData::text(row, "id")
+        let id = JsonRead::textOf(row, "id")
         if !ConsoleData::uuid(id) { "" } else { render(id) }
     }
 
@@ -21,18 +22,18 @@ module ConsoleFragments {
     fn answer(id, action, button) = ConsolePages::form(action, ConsolePages::hidden("invitation", id), button)
 
     fn invitation(row) = identified(row, fn(id) => {
-            let publisher = ConsoleData::text(row, "handle")
+            let publisher = JsonRead::textOf(row, "handle")
             let label = if publisher == "" { "Publisher invitation" } else { "@${publisher}" }
             "<article class=\"console-card\"><h3>${esc(label)}</h3><p>${ConsolePages::cell(row, "name")}, as ${ConsolePages::cell(row, "role")}</p>" +
             answer(id, "invitation-accept", "Accept") + answer(id, "invitation-decline", "Decline") + "</article>"
     })
 
-    export fn invitations(doc) = ConsolePages::listed(ConsoleData::items(doc, "invitations"), "<p>No pending invitations.</p>", invitation)
+    export fn invitations(doc) = ConsolePages::listed(JsonRead::itemsOf(doc, "invitations"), "<p>No pending invitations.</p>", invitation)
 
     fn roleForm(row) = {
-        let id = ConsoleData::text(row, "id")
-        let choices = option("member", "Member", ConsoleData::text(row, "role") == "member") + option("custodian", "Custodian", ConsoleData::text(row, "role") == "custodian")
-        ConsolePages::form("member-role", ConsolePages::hidden("membership", id) + ConsolePages::select("role-${id}", "Role for ${ConsoleData::text(row, "githubLogin")}", "role", "Member or custodian.", choices, ""), "Change role")
+        let id = JsonRead::textOf(row, "id")
+        let choices = option("member", "Member", JsonRead::textOf(row, "role") == "member") + option("custodian", "Custodian", JsonRead::textOf(row, "role") == "custodian")
+        ConsolePages::form("member-role", ConsolePages::hidden("membership", id) + ConsolePages::select("role-${id}", "Role for ${JsonRead::textOf(row, "githubLogin")}", "role", "Member or custodian.", choices, ""), "Change role")
     }
 
     /// A table cell and a definition pair holding the escaped member `key` of `doc`.
@@ -43,15 +44,15 @@ module ConsoleFragments {
         roleForm(row) + ConsolePages::form("member-remove", ConsolePages::hidden("membership", id), "Remove member") + "</td></tr>")
 
     export fn members(doc) = {
-        let rows = ConsoleData::items(doc, "members")
+        let rows = JsonRead::itemsOf(doc, "members")
         let table = if isEmpty(rows) { "<p>No members found.</p>" } else { "<div class=\"console-table\"><table><thead><tr><th>GitHub login</th><th>Role</th><th>State</th><th>Actions</th></tr></thead><tbody>${join(mapList(rows, member), "")}</tbody></table></div>" }
         table + "<h3>Invite a member</h3>" + ConsolePages::form("invite", ConsolePages::field("invite-login", "GitHub login", "githubLogin", "", "1–39 letters, digits or hyphens.", "required maxlength=\"39\" autocomplete=\"off\""), "Invite member")
     }
 
-    fn memberOption(row) = identified(row, fn(id) => option(id, ConsoleData::text(row, "githubLogin"), false))
+    fn memberOption(row) = identified(row, fn(id) => option(id, JsonRead::textOf(row, "githubLogin"), false))
 
     fn grantForm(doc, key) = {
-        let choices = options(ConsoleData::items(doc, "members"), memberOption)
+        let choices = options(JsonRead::itemsOf(doc, "members"), memberOption)
         let id = Html::id(key)
         if choices == "" { "<p>No eligible members were returned for a new grant.</p>" } else {
             ConsolePages::form("permission-grant", ConsolePages::hidden("package", key) +
@@ -68,26 +69,26 @@ module ConsoleFragments {
     }
 
     fn grant(key, row) = identified(row, fn(id) => {
-            let expiry = ConsoleData::text(row, "expiresAt")
-            let actions = if ConsoleData::text(row, "state") == "active" { grantActions(key, id) } else { "" }
+            let expiry = JsonRead::textOf(row, "expiresAt")
+            let actions = if JsonRead::textOf(row, "state") == "active" { grantActions(key, id) } else { "" }
             "<article class=\"console-grant\"><p><strong>${ConsolePages::cell(row, "githubLogin")}</strong> · ${ConsolePages::cell(row, "permission")} · ${ConsolePages::cell(row, "state")}${if expiry == "" { "" } else { " · expires ${esc(expiry)}" }}</p>${actions}</article>"
     })
 
     export fn permissions(path, doc) = {
         let requested = ConsoleData::query(path, "package")
-        let grants = ConsoleData::items(doc, "permissions")
+        let grants = JsonRead::itemsOf(doc, "permissions")
         let rows = join(mapList(grants, fn(row) => grant(requested, row)), "")
         (if rows == "" { "<p>No publish-release grants.</p>" } else { rows }) + grantForm(doc, requested)
     }
 
     fn candidate(row) = {
-        let id = ConsoleData::text(row, "id")
-        if ConsoleData::repositoryIdOk(id) && ConsoleData::text(row, "fullName") != "" { option(id, ConsoleData::text(row, "fullName"), false) } else { "" }
+        let id = JsonRead::textOf(row, "id")
+        if ConsoleData::repositoryIdOk(id) && JsonRead::textOf(row, "fullName") != "" { option(id, JsonRead::textOf(row, "fullName"), false) } else { "" }
     }
 
     /// The registry's GitHub App install page named by the API, or "" when the deployment names none.
     fn installUrl(doc) = {
-        let url = ConsoleData::text(doc, "installUrl")
+        let url = JsonRead::textOf(doc, "installUrl")
         let slug = Bytes::before(drop(url, 24), "/")
         if startsWith(url, "https://github.com/apps/") && url == "https://github.com/apps/${slug}/installations/new" && Names::scopeCode(slug) == "" { url } else { "" }
     }
@@ -100,7 +101,7 @@ module ConsoleFragments {
     }
 
     export fn candidates(doc) = {
-        let choices = options(ConsoleData::items(doc, "repositories"), candidate)
+        let choices = options(JsonRead::itemsOf(doc, "repositories"), candidate)
         if choices == "" { installNote(doc, "The registry cannot read any of your GitHub repositories yet.", "Install the registry GitHub App on your repository") }
         else { ConsolePages::select("repository-candidate", "Repository", repositoryId, "Choose a repository by its GitHub owner/name.", "<option value=\"\">Choose a repository</option>${choices}", "branches") +
             installNote(doc, "Repository not listed?", "Give the registry GitHub App access to it") }
@@ -109,14 +110,14 @@ module ConsoleFragments {
     fn branch(defaultBranch, value) = {
         let name = if Json::isNull(value) { "" } else { match value {
                 Json::Str { text } => text
-                _ => ConsoleData::text(value, "name")
+                _ => JsonRead::textOf(value, "name")
             } }
         if ConsoleData::gitRefOk(name) { option(name, name, name == defaultBranch) } else { "" }
     }
 
     export fn branches(doc) = {
-        let defaultBranch = ConsoleData::text(doc, "defaultBranch")
-        let choices = options(ConsoleData::items(doc, "branches"), fn(value) => branch(defaultBranch, value))
+        let defaultBranch = JsonRead::textOf(doc, "defaultBranch")
+        let choices = options(JsonRead::itemsOf(doc, "branches"), fn(value) => branch(defaultBranch, value))
         if choices == "" { "<p>No branches were returned for this repository.</p>" }
         else { ConsolePages::select("repository-branch", "Release branch", "branch", "Releases must be reachable from this branch.", choices, "") }
     }
@@ -128,10 +129,10 @@ module ConsoleFragments {
 
     /// The release branch's `[package]` fields, and the refusal a release would meet, if any.
     export fn manifest(doc) = {
-        let commit = ConsoleData::text(doc, "commit")
-        let problem = ConsoleData::text(doc, "problem")
-        let fields = if ConsoleData::text(doc, "name") == "" { "" }
-        else { "<dl>${fact("Name", doc, "name")}${fact("License", doc, "license")}${fact("Summary", doc, "summary")}<dt>Keywords</dt><dd>${join(filterList(mapList(ConsoleData::items(doc, "keywords"), keyword), fn(k) => k != ""), ", ")}</dd></dl>" }
+        let commit = JsonRead::textOf(doc, "commit")
+        let problem = JsonRead::textOf(doc, "problem")
+        let fields = if JsonRead::textOf(doc, "name") == "" { "" }
+        else { "<dl>${fact("Name", doc, "name")}${fact("License", doc, "license")}${fact("Summary", doc, "summary")}<dt>Keywords</dt><dd>${join(filterList(mapList(JsonRead::itemsOf(doc, "keywords"), keyword), fn(k) => k != ""), ", ")}</dd></dl>" }
         if !ConsoleData::commitOk(commit) { "<p role=\"alert\">The registry returned an invalid commit. Reload to retry.</p>" }
         else { "<p>Read from commit <code>${commit}</code>.</p>${fields}" +
             (if problem == "" { "<p>A release from this branch would accept these fields.</p>" } else { "<p role=\"alert\">${esc(problem)}</p>" }) }
@@ -142,9 +143,9 @@ module ConsoleFragments {
     fn lines(text) = join(mapList(split(replace(text, "\r", "") ?: text, "\n") ?: [text], esc), "<br>")
 
     export fn resolved(label, doc) = {
-        let commit = ConsoleData::text(doc, "commit")
+        let commit = JsonRead::textOf(doc, "commit")
         if !ConsoleData::commitOk(commit) { "<p role=\"alert\">The registry returned an invalid commit. Choose the commit again.</p>" }
         else { "<label><input type=\"radio\" name=\"commit\" value=\"${commit}\" checked> ${esc(label)} <code>${take(commit, 7)}</code></label>" +
-            "<dl class=\"console-resolution\"><dt>Commit</dt><dd><code>${commit}</code></dd><dt>Message</dt><dd>${lines(ConsoleData::text(doc, "message"))}</dd>${fact("Author", doc, "author")}${fact("Date", doc, "date")}</dl>" }
+            "<dl class=\"console-resolution\"><dt>Commit</dt><dd><code>${commit}</code></dd><dt>Message</dt><dd>${lines(JsonRead::textOf(doc, "message"))}</dd>${fact("Author", doc, "author")}${fact("Date", doc, "date")}</dl>" }
     }
 }

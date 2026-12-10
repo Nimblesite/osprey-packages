@@ -1,10 +1,7 @@
 namespace registry_live_tests;
-import registry::Bundle
 import registry::Bytes
 import registry::Canonical
 import registry::JsonRead
-import registry::Release
-import registry::ReleaseFiles
 import registry_api::Forge
 import registry_api::HostedHeaders
 import registry_api::HostedRepositories
@@ -198,10 +195,7 @@ module WorkflowCi {
 
     fn prodGrant(ada, pkg) = Ownership::textAt(createGrant(ada, pkg, "4242", "prod"), "id")
 
-    fn withAssembled(key, work) = match ReleaseFiles::assemble("${key}/1.1", sampleFiles(key)) {
-        Error => false
-        Success { value: rel } => work(Release::digestOf(rel), Bundle::encode(rel) ?: "")
-    }
+    fn withAssembled(key, work) = FixtureJobs::frozenAs("${key}/1.1", sampleFiles(key), work)
 
     fn verifyPipeline(intentId) = withAssembled("@acme/net", fn(digest, bytes) => deliverRelease(intentId, digest, bytes))
 
@@ -216,23 +210,32 @@ module WorkflowCi {
     fn authorizeIntent(cell, count, created, grantId) = ciPost(cell, count, true, "", "/v1/ci/intents/${Ownership::textAt(created, "intent")}/authorize",
         "{\"grantId\":\"${grantId}\",\"bundle\":${signBundle("good", Ownership::textAt(created, "paeBase64"))}}")
 
+    fn authorizedReply(intentId) = "{\"id\":\"${intentId}\",\"status\":\"authorized\"}"
+    fn seatRoster() = Ownership::owner("SELECT registry.appoint_publication_principal('osprey',1,'https://supabase.example.test/auth/v1','7401')").status == 0
     fn pendingId() = Ownership::textAt(Ownership::collector(pendingIntent), "id")
+
+    type AuthorizedIntent = { created: string, intentId: string, authorized: bool }
+
+    fn openOspreyIntent(cell, count, environment, grantId) = {
+        let created = ospreyIntent(cell, count, environment)
+        let intentId = Ownership::textAt(created, "intent")
+        let authReply = authorizeIntent(cell, count, created, grantId)
+        AuthorizedIntent { created: created, intentId: intentId, authorized: authReply == authorizedReply(intentId) }
+    }
 
     /// [PACKAGE-HOSTED-PUBLISH-CI-EXTRA-SECURITY] with the flag off: a second @osprey workflow intent goes to the
     /// collector with no cosignature and no cosign step, but only while a seated roster member signed its grant.
     fn verifyOspreyUncosigned(cell, count, ada, grantId) = {
         let off = extraSecurity(false)
-        let created = ospreyIntent(cell, count, "osprey-open")
-        let intentId = Ownership::textAt(created, "intent")
-        let authReply = authorizeIntent(cell, count, created, grantId)
-        let noCosignStep = Ownership::asSession(ada, "registry.cosign_eligible(${Ownership::principalOf("7401")},'${intentId}')") == "f"
-        let pendingAtOnce = pendingId() == intentId
+        let opened = openOspreyIntent(cell, count, "osprey-open", grantId)
+        let noCosignStep = Ownership::asSession(ada, "registry.cosign_eligible(${Ownership::principalOf("7401")},'${opened.intentId}')") == "f"
+        let pendingAtOnce = pendingId() == opened.intentId
         let unseated = Ownership::owner("DELETE FROM registry.publication_roster").status == 0
         let heldWithoutRosterGrant = pendingId() == ""
-        let reseated = Ownership::owner("SELECT registry.appoint_publication_principal('osprey',1,'https://supabase.example.test/auth/v1','7401')").status == 0
-        off && Bytes::canonicalUuid(intentId) && ordinalOf(created) == 2
-        && authReply == "{\"id\":\"${intentId}\",\"status\":\"authorized\"}" && noCosignStep && pendingAtOnce
-        && unseated && heldWithoutRosterGrant && reseated && pendingId() == intentId
+        let reseated = seatRoster()
+        off && Bytes::canonicalUuid(opened.intentId) && ordinalOf(opened.created) == 2
+        && opened.authorized && noCosignStep && pendingAtOnce
+        && unseated && heldWithoutRosterGrant && reseated && pendingId() == opened.intentId
     }
 
     /// [PACKAGE-HOSTED-PUBLISH-CI-COSIGN]: with `osprey-extra-security` on, an @osprey workflow intent waits for a
@@ -241,16 +244,14 @@ module WorkflowCi {
     fn verifyOspreyCosign(cell, count, ada) = {
         let on = extraSecurity(true)
         let pkg = setupPkg(ada, "osprey", "Osprey")
-        let seated = Ownership::owner("SELECT registry.appoint_publication_principal('osprey',1,'https://supabase.example.test/auth/v1','7401')").status == 0
+        let seated = seatRoster()
         let grantId = prodGrant(ada, pkg)
-        let created = ospreyIntent(cell, count, "osprey")
-        let intentId = Ownership::textAt(created, "intent")
-        let authReply = authorizeIntent(cell, count, created, grantId)
+        let opened = openOspreyIntent(cell, count, "osprey", grantId)
         let heldBeforeCosign = Ownership::collector(pendingIntent) == ""
-        let cosigned = Passkeys::signAgain(ada, intentId, "@osprey/net")
-        let collected = withAssembled("@osprey/net", fn(digest, bytes) => collectCi("@osprey/net", digest, bytes) == intentId)
+        let cosigned = Passkeys::signAgain(ada, opened.intentId, "@osprey/net")
+        let collected = withAssembled("@osprey/net", fn(digest, bytes) => collectCi("@osprey/net", digest, bytes) == opened.intentId)
         let uncosigned = verifyOspreyUncosigned(cell, count, ada, grantId)
-        on && pkg != "" && seated && Bytes::canonicalUuid(grantId) && authReply == "{\"id\":\"${intentId}\",\"status\":\"authorized\"}"
+        on && pkg != "" && seated && Bytes::canonicalUuid(grantId) && opened.authorized
         && heldBeforeCosign && cosigned && collected && uncosigned
     }
 

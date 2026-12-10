@@ -63,6 +63,9 @@ module BuildTests {
 
     fn commandChecks(a, expected) = { succeeded: a.report.status == 0, commands: a.commands == expected }
 
+    /// `entry`'s command checks against `reads` and `walks`, expecting the compiler command `word`.
+    fn commandsOf(entry, reads, walks, word) = commandChecks(runWith(entry, reads, walks, ["--project", project]), word)
+
     // ---- the project and its two packages ----
 
     fn manifestText() = "[project]\nname = \"app\"\nsource_roots = [\"src\"]\ndefault_namespace = \"app\"\nentry = \"src/main.osp\"\n"
@@ -136,6 +139,13 @@ module BuildTests {
     fn buildAll(packages) = buildWith(packages, ["--project", project])
 
     fn standardPackages() = [one(), two()]
+
+    /// The standard packages under their matching lock, with their reads and walks.
+    fn standardSetup() = {
+        let packages = standardPackages()
+        let lock = matchingLock(mapList(packages, pkgOf))
+        { lock: lock, reads: readsOf(lock, packages), walks: walksOf(packages) }
+    }
 
     /// A passing verify writes the exact derived project and runs the compiler.
     fn derived() = {
@@ -234,17 +244,15 @@ module BuildTests {
     }
 
     fn compilerDiagnostics() = {
-        let packages = standardPackages()
-        let reads = readsOf(matchingLock(mapList(packages, pkgOf)), packages)
-        let walks = walksOf(packages)
-        let reportFor = fn(result) => runObserved(Build::run, reads, walks, ["--project", project], result).report
+        let setup = standardSetup()
+        let reportFor = fn(result) => runObserved(Build::run, setup.reads, setup.walks, ["--project", project], result).report
         let failed = reportFor(Host::Run { status: 7, stdout: "checking\n", stderr: "src/main.osp: error\n\n  expected int\n" })
         let stderrOnly = reportFor(Host::Run { status: 1, stdout: "", stderr: "compiler could not start\n" })
         let passed = reportFor(Host::Run { status: 0, stdout: "built\n", stderr: "compiler progress\n" })
         checkAll("failed compiler reports retain diagnostics and the compiler exit status", [
-                failed.status == 7, structuralEquals(failed.lines, ["checking", "src/main.osp: error", "  expected int"]),
-                stderrOnly.status == 1, structuralEquals(stderrOnly.lines, ["compiler could not start"]),
-                passed.status == 0, structuralEquals(passed.lines, ["built"])
+                RegistryFixture::reportHas(failed, 7, ["checking", "src/main.osp: error", "  expected int"]),
+                RegistryFixture::reportHas(stderrOnly, 1, ["compiler could not start"]),
+                RegistryFixture::reportHas(passed, 0, ["built"])
         ])
     }
 
@@ -252,17 +260,14 @@ module BuildTests {
     /// release lock when no override is active and the development lock when an
     /// overlay is active ([PACKAGE-LOCAL-OVERRIDE]).
     fn runAndTestCommands() = {
-        let packages = standardPackages()
-        let lock = matchingLock(mapList(packages, pkgOf))
-        let reads = readsOf(lock, packages)
-        let walks = walksOf(packages)
-        let runs = fn(routes) => commandChecks(runWith(Build::exec, routes, walks, ["--project", project]), "'${compilerPath}' '${project}/.osprey/build' --run|")
-        let tests = fn(routes) => commandChecks(runWith(Build::runTest, routes, walks, ["--project", project]), "'${compilerPath}' test '${project}/.osprey/build'|")
-        let ran = runs(reads)
-        let tested = tests(reads)
+        let setup = standardSetup()
+        let runs = fn(routes) => commandsOf(Build::exec, routes, setup.walks, "'${compilerPath}' '${project}/.osprey/build' --run|")
+        let tests = fn(routes) => commandsOf(Build::runTest, routes, setup.walks, "'${compilerPath}' test '${project}/.osprey/build'|")
+        let ran = runs(setup.reads)
+        let tested = tests(setup.reads)
         let overlay = Fixture::readRoute("${project}/.osprey/local-overrides.json", "{\"overrides\":[{\"key\":\"@demo/one\",\"path\":\"../one\"}]}")
-        let localLock = Fixture::readRoute("${project}/osprey.local.lock", lock)
-        let localReads = listConcat([overlay, localLock], reads)
+        let localLock = Fixture::readRoute("${project}/osprey.local.lock", setup.lock)
+        let localReads = listConcat([overlay, localLock], setup.reads)
         let ranLocal = runs(localReads)
         let testedLocal = tests(localReads)
         checkAll("bare run and test select release or development lock offline", [

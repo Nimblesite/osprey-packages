@@ -18,7 +18,7 @@ module GraphModel {
     fn packageKey(v) = Fixtures::keyOf(JsonRead::field(v, "package"))
 
     /// The requirement object `v`: its package, epoch and minimumOrdinal floor.
-    fn requirement(v) = ManifestModel::Requirement { package: packageKey(v), epoch: Fixtures::numberOf(v, "epoch"), minimumOrdinal: Fixtures::numberOf(v, "minimumOrdinal") }
+    fn requirement(v) = ManifestModel::Requirement { package: packageKey(v), epoch: JsonRead::numberOf(v, "epoch"), minimumOrdinal: JsonRead::numberOf(v, "minimumOrdinal") }
 
     /// The requirement an edge body `value` carries.
     fn required(value) = requirement(JsonRead::field(value, "requirement"))
@@ -26,9 +26,12 @@ module GraphModel {
     /// One edge object `{"Runtime": {"requirement": {...}}}` into its
     /// `ManifestModel::Edge` variant: `Runtime` outranks `Build`, and a body
     /// naming neither is a `Test` edge whose requirement may be absent.
-    fn edge(v) = if has(v, "Runtime") { ManifestModel::Runtime { requirement: required(JsonRead::field(v, "Runtime")) } }
-    else if has(v, "Build") { ManifestModel::Build { requirement: required(JsonRead::field(v, "Build")) } }
-    else { ManifestModel::Test { requirement: required(JsonRead::field(v, "Test")) } }
+    fn edge(v) = {
+        let reqOf = fn(name) => required(JsonRead::field(v, name))
+        if has(v, "Runtime") { ManifestModel::Runtime { requirement: reqOf("Runtime") } }
+        else if has(v, "Build") { ManifestModel::Build { requirement: reqOf("Build") } }
+        else { ManifestModel::Test { requirement: reqOf("Test") } }
+    }
 
     fn releaseState(v) = match Json::get(v, "Eligible") {
         Success => "Eligible"
@@ -41,19 +44,19 @@ module GraphModel {
     fn entry(v) = Resolution::Entry {
         release: Fixtures::releaseIdOf(JsonRead::field(v, "release")),
         activation: releaseState(JsonRead::field(v, "state")),
-        targets: Fixtures::textsOf(v, "targets"),
-        capabilities: Fixtures::textsOf(v, "capabilities"),
+        targets: JsonRead::textsOf(v, "targets"),
+        capabilities: JsonRead::textsOf(v, "capabilities"),
         dependencies: Fixtures::mappedItems(v, "dependencies", edge)
     }
 
     /// One `{"package": {...}, "capabilities": [...]}` grant of the root.
-    fn grant(v) = ManifestModel::Grant { package: packageKey(v), capabilities: Fixtures::textsOf(v, "capabilities") }
+    fn grant(v) = ManifestModel::Grant { package: packageKey(v), capabilities: JsonRead::textsOf(v, "capabilities") }
 
     /// The typed graph of one parsed fixture object, its members read in
     /// fixture order; `grants` is optional and empty when the fixture carries none.
     export fn graphOf(v) = Resolution::Graph {
-        target: Fixtures::textOf(v, "target"),
-        granted: Fixtures::textsOf(v, "grantedCapabilities"),
+        target: JsonRead::textOf(v, "target"),
+        granted: JsonRead::textsOf(v, "grantedCapabilities"),
         rootDeps: mapList(JsonRead::items(JsonRead::at(v, "root/dependencies")), edge),
         current: Fixtures::mappedItems(v, "current", Fixtures::releaseIdOf),
         catalog: Fixtures::mappedItems(v, "catalog", entry),

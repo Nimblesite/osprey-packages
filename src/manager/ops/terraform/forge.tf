@@ -172,6 +172,15 @@ resource "google_cloud_run_v2_job_iam_member" "api_collect" {
   member   = "serviceAccount:${google_service_account.runtime.email}"
 }
 
+# The scanner wakes the collector to recheck a staged version's source (#193).
+resource "google_cloud_run_v2_job_iam_member" "scan_collect" {
+  count    = length(google_cloud_run_v2_job.collect)
+  location = var.region
+  name     = google_cloud_run_v2_job.collect[0].name
+  role     = "roles/run.invoker"
+  member   = "serviceAccount:${google_service_account.publication["scanner"].email}"
+}
+
 resource "google_cloud_run_v2_job_iam_member" "deploy_collector" {
   count    = length(google_cloud_run_v2_job.collect)
   location = var.region

@@ -118,26 +118,22 @@ function withRegistryFixture(body) {
 
 {
   test('hosted registry browser and database tests gate CI on prebuilt inputs', () => {
-    const build = job('build')
-    const site = job('build-site')
-    const editor = job('build-editor')
-    const policy = job('test-policy')
-    const hosted = job('test-hosted')
-    assert.match(build, /make target\/osprey-pkg target\/osprey-registry _registry-migration-tool/)
-    assert.doesNotMatch(build, /setup-wasm|_registry-website-fixture|package-workspace\.wasm/)
-    assert.match(site, /make _registry-website-fixture/)
-    assert.match(site, /target\/registry-site-build\/hosted-fixture\//)
-    assert.doesNotMatch(site, /needs:|package-workspace\.wasm/)
-    assert.match(editor, /needs: \[build\]/)
-    assert.match(editor, /make -o target\/osprey-pkg target\/package-workspace\.wasm/)
-    assert.match(policy, /needs: \[build\]/)
-    assert.match(policy, /make _registry-policy-verify/)
-    assert.doesNotMatch(policy, /website-fixture|playwright|setup-wasm/)
-    assert.match(hosted, /needs: \[build, build-site\]\n/)
-    assert.match(hosted, /name: website-fixture\s+path: target\/registry-site-build\/hosted-fixture/)
+    const build = job('build'), site = job('build-site'), editor = job('build-editor'), policy = job('test-policy'), hosted = job('test-hosted')
+    for (const [text, pattern] of [
+      [build, /make target\/osprey-pkg target\/osprey-registry _registry-migration-tool/],
+      [site, /make _registry-website-fixture/], [site, /target\/registry-site-build\/hosted-fixture\//],
+      [editor, /needs: \[build\]/], [editor, /make -o target\/osprey-pkg target\/package-workspace\.wasm/],
+      [policy, /needs: \[build\]/], [policy, /make _registry-policy-verify/],
+      [hosted, /needs: \[build, build-site\]\n/], [hosted, /name: website-fixture\s+path: target\/registry-site-build\/hosted-fixture/]
+    ]) assert.match(text, pattern)
+    for (const [text, pattern] of [
+      [build, /setup-wasm|_registry-website-fixture|package-workspace\.wasm/],
+      [site, /needs:|package-workspace\.wasm/],
+      [policy, /website-fixture|playwright|setup-wasm/],
+      [hosted, /make _registry-(?:website-fixture|migration-tool|policy-verify)/]
+    ]) assert.doesNotMatch(text, pattern)
     const restoreBinaries = hosted.indexOf('chmod u+x target/osprey-pkg target/registry-tools/*/bin/DataProviderMigrate')
     assert.ok(restoreBinaries >= 0 && restoreBinaries < hosted.indexOf('make _registry-integration-verify'))
-    assert.doesNotMatch(hosted, /make _registry-(?:website-fixture|migration-tool|policy-verify)/)
     assert.match(makeRecipe('_registry-integration-verify').join('\n'), /REGISTRY_BROWSER_CHECK=1 \$\(MAKE\) _registry-live-db-verify/)
     assert.match(job('ci'), /needs: \[analysis, build, build-site, build-editor, test, test-web, test-policy, proofs, test-hosted, coverage\]/)
     for (const required of ['build-site', 'build-editor', 'test-web', 'test-policy']) {
@@ -146,7 +142,7 @@ function withRegistryFixture(body) {
     assert.match(job('ci'), /if: always\(\)/)
   })
 
-  test('phase 1 gates analysis: warnings are errors, sources are formatted, duplication stays under 3%', () => {
+  test('phase 1 gates analysis: warnings are errors, sources are formatted, duplication stays under 2.4%', () => {
     const analysis = job('analysis')
     assert.ok(analysis.includes('run: make _lint'), 'phase 1 analysis gates lint')
     assert.doesNotMatch(analysis, /needs:/, 'analysis runs beside the build in phase 1')
@@ -156,7 +152,7 @@ function withRegistryFixture(body) {
     const project = readFileSync(recipes, 'utf8').match(/^LINT_PROJECT = (.*)$/m)?.[1] ?? ''
     for (const mode of ['--check --warnings-as-errors', '[ -z "$$out" ]']) assert.ok(project.includes(mode), `every project fails on any diagnostic: ${mode}`)
     assert.doesNotMatch(lint + project, /-d "?\$\$1\/src/, 'no project is skipped')
-    assert.match(readFileSync('.deslop.toml', 'utf8'), /max_duplication_percent = 3\.0/)
+    assert.match(readFileSync('.deslop.toml', 'utf8'), /max_duplication_percent = 2\.4/)
     assert.doesNotMatch(readFileSync('Makefile', 'utf8'), /--no-warnings/, 'no build silences warnings')
   })
 
@@ -242,7 +238,8 @@ function withRegistryFixture(body) {
     assert.ok(makeRecipe('_test_cli').includes('$(MAKE) _package-hashing'), 'allocation-free hashing runs with the client group')
     for (const script of ['publication', 'interruption']) assert.match(commands.join('\n'), new RegExp(`OSPREY_PACKAGE_CLIENT=.*target/osprey-pkg.*python3 scripts/packages/test-package-${script}\\.py`))
     for (const suite of registrySuites) {
-      assert.ok(commands.includes(`$(OSPREY) test src/manager/${suite} --memory=$(${variableOf(suite)}) $(call registry_coverage,${suite.replaceAll('/', '-')})`), suite)
+      const expected = `$(OSPREY) test src/manager/${suite} --memory=$(${variableOf(suite)}) $(call registry_coverage,${suite.replaceAll('/', '-')})`
+      assert.ok(commands.some(command => command === expected || command === `OSPREY_E2E_PORT=$(E2E_PORT) ${expected}`), suite)
     }
   })
 
@@ -447,4 +444,25 @@ test('the release action emits links only for a successful, unambiguous intent [
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
+})
+
+test('no workflow step can read a persisted GitHub token: every checkout sets persist-credentials: false', () => {
+  const dirs = ['.github/workflows', ...readdirSync('.github/actions').map((name) => join('.github/actions', name))]
+  const files = dirs.flatMap((dir) => readdirSync(dir).filter((f) => /\.ya?ml$/.test(f)).map((f) => join(dir, f)))
+  let checkouts = 0
+  for (const file of files) {
+    const lines = readFileSync(file, 'utf8').replaceAll('\r\n', '\n').split('\n')
+    lines.forEach((line, i) => {
+      if (!/uses: actions\/checkout@/.test(line)) return
+      checkouts += 1
+      const indent = line.search(/\S/) + (line.trimStart().startsWith('- ') ? 2 : 0)
+      const block = []
+      for (const next of lines.slice(i + 1)) {
+        if (next.trim() !== '' && next.search(/\S/) <= indent - (next.trimStart().startsWith('- ') ? 0 : 1)) break
+        block.push(next)
+      }
+      assert.ok(block.some((l) => /^\s*persist-credentials: false\s*$/.test(l)), `${file}:${i + 1} checks out with a persisted token`)
+    })
+  }
+  assert.ok(checkouts >= 10, `expected every workflow checkout to be inspected, saw ${checkouts}`)
 })

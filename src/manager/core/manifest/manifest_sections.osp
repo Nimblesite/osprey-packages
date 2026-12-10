@@ -72,10 +72,22 @@ module ManifestSections {
     /// The integer of a pair, else `code` at its span.
     export fn intOf(pair, code) = scalarOf(pair, code, fn(_) => fail(code, pair.span), fn(value) => Success { value: value })
 
+    /// The items of an array pair, else `code` at its span.
+    export fn arrayOf(pair, code) = match pair.value {
+        Toml::Arr { items } => Success { value: items }
+        _ => fail(code, pair.span)
+    }
+
     /// A required string pair; a missing one fails at `span`.
     export fn requiredString(pairs, key, code, span) = withPair(pairs, key, fail(code, span), fn(value) => stringOf(value, code))
 
     fn optionalString(pairs, key, code) = withPair(pairs, key, Success { value: Maybe::none() }, fn(value) => Maybe::ofResult(stringOf(value, code)))
+
+    /// `read` of the pair `key` when it is present, else `fallback`.
+    export fn optionalBy(pairs, key, fallback, read) = match find(pairs, key) {
+        Error => Success { value: fallback }
+        Success { value } => read(value)
+    }
 
     fn stringItems(items, span, code) = Checked::collectAll(items, fn(item) => match item {
             Toml::Str { text } => Success { value: text }
@@ -83,10 +95,8 @@ module ManifestSections {
     })
 
     /// A string array pair, `fallback` when absent.
-    export fn stringList(pairs, key, fallback, code) = withPair(pairs, key, Success { value: fallback }, fn(value) => match Toml::valueOf(value) {
-            Toml::Arr { items } => stringItems(items, Toml::pairSpan(value), code)
-            _ => fail(code, Toml::pairSpan(value))
-    })
+    export fn stringList(pairs, key, fallback, code) = withPair(pairs, key, Success { value: fallback }, fn(value) =>
+        andThen(arrayOf(value, code), fn(items) => stringItems(items, Toml::pairSpan(value), code)))
 
     fn allValidPaths(paths) = foldList(paths, true, fn(ok, path) => ok && Checked::succeeded(Paths::validate(path)))
 
@@ -145,9 +155,10 @@ module ManifestSections {
     fn flavorSources(pairs, span, key, suffix, code) = rootsWith(fn(value) => foldList(value, true, fn(ok, path) => ok && flavorPath(path, suffix)), pairs, key, [], code, span)
 
     fn sourcesOf(pairs, span) = {
-        use python <- andThen(flavorSources(pairs, span, "python_sources", ".py", "manifest.project.python-sources"))
-        use typescript <- andThen(flavorSources(pairs, span, "typescript_sources", ".ts", "manifest.project.typescript-sources"))
-        use dart <- andThen(flavorSources(pairs, span, "dart_sources", ".dart", "manifest.project.dart-sources"))
+        let read = fn(name, ext) => flavorSources(pairs, span, "${name}_sources", ext, "manifest.project.${name}-sources")
+        use python <- andThen(read("python", ".py"))
+        use typescript <- andThen(read("typescript", ".ts"))
+        use dart <- andThen(read("dart", ".dart"))
         Success { value: FlavorSources { python: python, typescript: typescript, dart: dart } }
     }
 
@@ -166,10 +177,8 @@ module ManifestSections {
 
     fn nonEmpty(pairs, key, code, span) = andThen(requiredString(pairs, key, code, span), fn(value) => if value == "" { fail(code, spanOf(pairs, key, span)) } else { Success { value: value } })
 
-    fn disciplineBody(pairs, span) = andThen(nonEmpty(pairs, "name", "manifest.discipline.name", span), fn(_) => andThen(nonEmpty(pairs, "checker", "manifest.discipline.checker", span), fn(_) => match find(pairs, "timeout_seconds") {
-                Error => Success { value: 0 }
-                Success { value } => intOf(value, "manifest.discipline.timeout-seconds")
-    }))
+    fn disciplineBody(pairs, span) = andThen(nonEmpty(pairs, "name", "manifest.discipline.name", span), fn(_) => andThen(nonEmpty(pairs, "checker", "manifest.discipline.checker", span), fn(_) =>
+            optionalBy(pairs, "timeout_seconds", 0, fn(value) => intOf(value, "manifest.discipline.timeout-seconds"))))
 
     /// `[discipline]`: a type-discipline package's word and checker
     /// (the compiler's discipline registry). The compiler runs the checker; the
@@ -225,18 +234,15 @@ module ManifestSections {
         Error { message } => fail(message, span)
     }
 
-    fn parsedKey(text, span) = located(Names::parse(text), span)
-
-    fn packageName(pairs, span) = {
-        use text <- andThen(requiredString(pairs, "name", "manifest.package.name", span))
-        parsedKey(text, spanOf(pairs, "name", span))
+    fn validatedField(pairs, span, key, missingCode, check) = {
+        use text <- andThen(requiredString(pairs, key, missingCode, span))
+        located(check(text), spanOf(pairs, key, span))
     }
+
+    fn packageName(pairs, span) = validatedField(pairs, span, "name", "manifest.package.name", Names::parse)
 
     /// The SPDX `license` expression, validated; its own refusal is located at the pair.
-    fn license(pairs, span) = {
-        use text <- andThen(requiredString(pairs, "license", "manifest.license", span))
-        located(Spdx::validate(text), spanOf(pairs, "license", span))
-    }
+    fn license(pairs, span) = validatedField(pairs, span, "license", "manifest.license", Spdx::validate)
 
     fn keywords(pairs, span) = if !has(pairs, "keywords") { fail("manifest.keywords.missing", span) }
     else { andThen(stringList(pairs, "keywords", [], "manifest.keyword.grammar"), fn(value) => keywordsOk(value, spanOf(pairs, "keywords", span))) }

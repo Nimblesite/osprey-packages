@@ -133,7 +133,9 @@ module Database {
     fn executed(config, source) = attempted(fn() => perform Host::Process.run(command(config, source)), "database.transaction-failed")
 
     /// The anonymous API reads only the live verified projection, through its stored function.
-    fn readerScript(query) = "BEGIN READ ONLY; " + local + " SET LOCAL statement_timeout='3s';\n\\o /dev/null\n" + roleGuard + "SELECT 1/((current_user='registry_catalog_reader')::int);\n\\o\n" + query + "; COMMIT;\n"
+    /// `begin`, the local settings, then the role guard that stops the script unless `current_user` is `role`, then `rest`.
+    fn guarded(begin, role, rest) = begin + local + " SET LOCAL statement_timeout='3s';\n\\o /dev/null\n" + roleGuard + "SELECT 1/((current_user='${role}')::int);\n" + rest
+    fn readerScript(query) = guarded("BEGIN READ ONLY; ", "registry_catalog_reader", "\\o\n" + query + "; COMMIT;\n")
     /// `<expires_at unix seconds> <body>`, or an empty line when no row is live.
     export fn timedCatalogScript() = readerScript("SELECT registry.public_catalog_timed()")
     /// A dedicated service file mounted at `serviceFile`, verified against the catalog CA.
@@ -145,7 +147,7 @@ module Database {
 
     export fn timedPublicCatalog() = executed(mountedConnection("catalog"), timedCatalogScript())
     /// Re-attest the public catalog from its eligible releases, as the catalog writer login.
-    export fn refreshCatalogScript() = "BEGIN; " + local + " SET LOCAL statement_timeout='3s';\n\\o /dev/null\n" + roleGuard + "SELECT 1/((current_user='registry_catalog_writer')::int);\nSELECT registry.refresh_public_catalog();\n\\o\nCOMMIT;\n"
+    export fn refreshCatalogScript() = guarded("BEGIN; ", "registry_catalog_writer", "SELECT registry.refresh_public_catalog();\n\\o\nCOMMIT;\n")
     export fn refreshPublicCatalog() = executed(mountedConnection("catalog-writer"), refreshCatalogScript())
 
     fn preAuthScript(role, keys, scope, statement, values) =
@@ -176,13 +178,16 @@ module Database {
 
     export fn sessionRevoker(source) = executed(mountedConnection("session-revoker"), source)
 
+    /// A worker's script: bound to the setting `key` by the job id that is the first value.
+    fn jobScript(role, key, statement, values) = preAuthScript(role, [key], [listGet(values, 0) ?: ""], statement, values)
+
     /// The collector freezes release intents [PACKAGE-HOSTED-PUBLISH-FLOW]; the first value scopes its job.
-    export fn collectorScript(statement, values) = preAuthScript("registry_publication_collector", ["frozen_job"], [listGet(values, 0) ?: ""], statement, values)
+    export fn collectorScript(statement, values) = jobScript("registry_publication_collector", "frozen_job", statement, values)
 
     /// Dedicated service mount for the collector login, with no browser-session credentials.
     export fn collector(source) = executed(serviceConnection("collector", "/run/registry-collector-db/pg_service.conf"), source)
 
-    export fn scanScript(statement, values) = preAuthScript("registry_scan_worker", ["scan_job"], [listGet(values, 0) ?: ""], statement, values)
+    export fn scanScript(statement, values) = jobScript("registry_scan_worker", "scan_job", statement, values)
 
     /// A guarded write succeeds only when the routine echoes the requested row identifier.
     export fn confirmedRow(id, code) = fn(row: string) => if row == id { Success { value: id } } else { Error { message: code } }

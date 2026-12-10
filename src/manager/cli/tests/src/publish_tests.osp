@@ -36,7 +36,16 @@ module PublishTests {
 
     fn expectedDigest(dir) = Fixture::digestOf(Fixture::served(dir, files()))
 
-    fn excludedAt(a, dir) = foldList(excludedFiles(), true, fn(ok, path) => ok && RegistryFixture::writesTo(a, "${folder}/${dir}/${path}") == 0)
+    /// The run wrote nothing to `path`.
+    fn nothingWritten(a, path) = RegistryFixture::writesTo(a, path) == 0
+
+    /// The path of `rel` inside the published `@demo/one` 1.1 release directory.
+    fn oneRelease(rel) = "${folder}/@demo/one/1.1/${rel}"
+
+    /// The host entry's path inside the release.
+    fn hostEntry() = "host/entry.ospml"
+
+    fn excludedAt(a, dir) = foldList(excludedFiles(), true, fn(ok, path) => ok && nothingWritten(a, "${folder}/${dir}/${path}"))
 
     /// The project entries the publisher must leave behind: every one that is not the release's own.
     fn excludedFiles() = filterList(projectEntries, fn(p) => !listContains(releasePaths(), p))
@@ -83,7 +92,7 @@ module PublishTests {
                 RegistryFixture::lineOf(plain, 0) == "publish.no-package",
                 RegistryFixture::lineOf(noFolder, 0) == "publish.usage",
                 RegistryFixture::lineOf(badPython, 0) == "source.python-flavor-header",
-                isEmpty(RegistryFixture::linesOf(plain)) == false && RegistryFixture::writesTo(badPython, "${folder}/@demo/one/1.1/osprey.toml") == 0
+                isEmpty(RegistryFixture::linesOf(plain)) == false && nothingWritten(badPython, oneRelease("osprey.toml"))
         ])
     }
 
@@ -95,8 +104,8 @@ module PublishTests {
         let a = publish(reads)
         checkAll("unclassified native externs are refused before registry writes", [
                 RegistryFixture::statusOf(a) == 1,
-                RegistryFixture::writesTo(a, "${folder}/@demo/one/1.1/osprey.toml") == 0,
-                RegistryFixture::writesTo(a, "${folder}/@demo/one/1.1/src/main.osp") == 0
+                nothingWritten(a, oneRelease("osprey.toml")),
+                nothingWritten(a, oneRelease("src/main.osp"))
         ])
     }
 
@@ -116,9 +125,9 @@ module PublishTests {
         let a = RegistryFixture::runWith(reads, [Fixture::walkRoute(project, paths)], [], ["publish", "--folder", folder, "--project", project])
         checkAll("publishing retains MIT, upstream licenses and modification notices", [
                 RegistryFixture::statusOf(a) == 0,
-                foldList(legalFiles(), true, fn(ok, f) => ok && RegistryFixture::writtenTo(a, "${folder}/@demo/one/1.1/${f.relPath}") == f.content),
+                foldList(legalFiles(), true, fn(ok, f) => ok && RegistryFixture::writtenTo(a, oneRelease(f.relPath)) == f.content),
                 RegistryFixture::lineOf(a, 0) == "published @demo/one e1.r1 ${Fixture::digestOf(Fixture::served("@demo/one/1.1", source))}",
-                RegistryFixture::writesTo(a, "${folder}/@demo/one/1.1/LICENSES-backup/private.txt") == 0
+                nothingWritten(a, oneRelease("LICENSES-backup/private.txt"))
         ])
     }
 
@@ -126,7 +135,7 @@ module PublishTests {
 
     /// `host_roots` sources a consuming app compiles; the folder also holds files that must never ship.
     fn hostFiles(entry) = [
-        Fixture::file("host/entry.ospml", entry),
+        Fixture::file(hostEntry(), entry),
         Fixture::file("host/nested/slices.osp", "fn slice() = 1\n"),
         Fixture::file("host/osprey.toml", "[project]\nname = \"host\"\n"),
         Fixture::file("host/README.md", "host notes\n")
@@ -141,17 +150,17 @@ module PublishTests {
     /// [PACKAGE-PUBLISH] `host_roots` ships its Osprey sources, scanned like any source, and nothing else there (#133).
     fn hostRoots() = {
         let a = hostPublish("fn hostEntry() = 2\n")
-        let shipped = fn(path) => RegistryFixture::writtenTo(a, "${folder}/@demo/one/1.1/${path}")
+        let shipped = fn(path) => RegistryFixture::writtenTo(a, oneRelease(path))
         let refused = hostPublish("extern fn puts(text: string) -> int\nfn hostEntry() = puts(\"x\")\n")
         checkAll("host_roots ships and scans its Osprey sources, never its manifest or other files", [
                 RegistryFixture::statusOf(a) == 0,
-                shipped("host/entry.ospml") == "fn hostEntry() = 2\n",
+                shipped(hostEntry()) == "fn hostEntry() = 2\n",
                 shipped("host/nested/slices.osp") == "fn slice() = 1\n",
                 shipped("osprey.toml") == hostManifest(),
-                RegistryFixture::writesTo(a, "${folder}/@demo/one/1.1/host/osprey.toml") == 0,
-                RegistryFixture::writesTo(a, "${folder}/@demo/one/1.1/host/README.md") == 0,
+                nothingWritten(a, oneRelease("host/osprey.toml")),
+                nothingWritten(a, oneRelease("host/README.md")),
                 RegistryFixture::statusOf(refused) != 0,
-                RegistryFixture::writesTo(refused, "${folder}/@demo/one/1.1/host/entry.ospml") == 0
+                nothingWritten(refused, oneRelease(hostEntry()))
         ])
     }
 
@@ -162,6 +171,9 @@ module PublishTests {
     let signedIntent = "{\"commit\":\"${commitHash}\",\"epoch\":2,\"intent\":\"${intentId}\",\"ordinal\":8,\"package\":\"@demo/one\"}"
 
     fn createdIntentReply() = registry_host::Host::Reply { status: 201, etag: "", body: "{\"id\":\"${intentId}\"}" }
+
+    /// The refusal of a CI intent whose ref lives outside the release branch.
+    fn outsideBranch() = "source.outside-branch"
 
     fn ciIntentReply(framing, acknowledgment) = fn(path) =>
     if endsWith(path, "/intents") { registry_host::Host::Reply { status: 201, etag: "", body: "{\"grantId\":\"${grantId}\",\"intent\":\"${intentId}\",\"paeBase64\":\"${framing}\",\"payload\":${signedIntent}}" } }
@@ -209,11 +221,15 @@ module PublishTests {
 
     fn hostedWith(args, command, replyTo, webRoutes) = hostedProject(args, files(), command, replyTo, webRoutes)
 
-    /// A run's report lines joined by `|`, and its `i`th POST.
+    /// A run's report lines joined by `|`, its `i`th POST and its `i`th command.
     fn linesOf(run) = join(run.report.lines, "|")
     fn postOf(run, i) = listGet(run.posted, i) ?: ""
+    fn commandOf(run, i) = listGet(run.commands, i) ?: ""
     /// The run failed with exactly `code` and posted nothing it should not have.
-    fn refusedWith(run, code) = run.report.status == 1 && linesOf(run) == code
+    fn refusedWith(run, code) = RegistryFixture::reportRefusedOnly(run.report, code)
+
+    /// `flags` between the hosted registry and project every hosted case passes.
+    fn hostedFlags(flags) = listConcat(["--registry", apiOrigin], listConcat(flags, ["--project", project]))
 
     fn hostedRun(args, tokenStatus, tokenOut, webRoutes, reply) = hostedWith(args, fn(cmd) =>
         if cmd == "uname -s" { registry_host::Host::Run { status: 0, stdout: "Darwin\n", stderr: "" } }
@@ -222,9 +238,9 @@ module PublishTests {
     /// `--commit`, `--tag` and `--branch` post canonical `{epoch,ordinal,ref}` intents [PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE].
     fn hostedSources() = {
         let ok = createdIntentReply()
-        let byCommit = hostedRun(["--registry", apiOrigin, "--commit", commitHash, "--project", project], 0, "tok-1\n", [], ok)
-        let byTag = hostedRun(["--registry", apiOrigin, "--tag", "v1.2.0", "--project", project], 0, "tok-1\n", [], ok)
-        let byBranch = hostedRun(["--registry", apiOrigin, "--branch", "release/1", "--breaking", "--project", project], 0, "tok-1\n", [], ok)
+        let byCommit = hostedRun(hostedFlags(["--commit", commitHash]), 0, "tok-1\n", [], ok)
+        let byTag = hostedRun(hostedFlags(["--tag", "v1.2.0"]), 0, "tok-1\n", [], ok)
+        let byBranch = hostedRun(hostedFlags(["--branch", "release/1", "--breaking"]), 0, "tok-1\n", [], ok)
         let commitPost = postOf(byCommit, 0)
         checkAll("hosted publish accepts --commit, --tag and --branch", [
                 structuralEquals([byCommit.report.status, byTag.report.status, byBranch.report.status], [0, 0, 0]),
@@ -242,20 +258,20 @@ module PublishTests {
         let ok = createdIntentReply()
         let badCases = [
             ["--folder", folder, "--registry", apiOrigin, "--branch", "main", "--project", project],
-            ["--registry", apiOrigin, "--tag", "v1", "--branch", "main", "--project", project],
-            ["--registry", apiOrigin, "--project", project],
-            ["--registry", apiOrigin, "--commit", "not-a-sha", "--project", project],
-            ["--registry", apiOrigin, "--tag", "HEAD", "--project", project],
-            ["--registry", apiOrigin, "--branch", "bad..ref", "--project", project]
+            hostedFlags(["--tag", "v1", "--branch", "main"]),
+            hostedFlags([]),
+            hostedFlags(["--commit", "not-a-sha"]),
+            hostedFlags(["--tag", "HEAD"]),
+            hostedFlags(["--branch", "bad..ref"])
         ]
         let badRuns = mapList(badCases, fn(args) => hostedRun(args, 0, "tok-1\n", [], ok))
-        let noLogin = hostedRun(["--registry", apiOrigin, "--branch", "main", "--project", project], 1, "", [], ok)
-        let outside = hostedRun(["--registry", apiOrigin, "--tag", "outside", "--project", project], 0, "tok-1\n", [],
-            registry_host::Host::Reply { status: 409, etag: "", body: "{\"code\":\"source.outside-branch\",\"status\":409}" })
+        let noLogin = hostedRun(hostedFlags(["--branch", "main"]), 1, "", [], ok)
+        let outside = hostedRun(hostedFlags(["--tag", "outside"]), 0, "tok-1\n", [],
+            registry_host::Host::Reply { status: 409, etag: "", body: ciBody(409, outsideBranch()) })
         checkAll("hosted publish refuses bad flags, bad refs, missing login and outside-branch tags", [
                 foldList(badRuns, true, fn(all, r) => all && r.report.status == 2 && isEmpty(r.posted)),
                 refusedWith(noLogin, "publish.login-required") && isEmpty(noLogin.posted),
-                refusedWith(outside, "source.outside-branch")
+                refusedWith(outside, outsideBranch())
         ])
     }
 
@@ -268,8 +284,14 @@ module PublishTests {
     else { runResult(signOk, "{\"mediaType\":\"application/vnd.dev.sigstore.bundle.v0.3+json\"}", "cosign failed") }
 
     /// A run the registry refuses with `body` and `status` when it asks for an intent.
-    fn ciRefused(status, body) = hostedWith(["--ci", "--registry", apiOrigin, "--project", project], ciCommands(true, true, commitHash),
+    fn ciRefused(status, body) = hostedWith(hostedFlags(["--ci"]), ciCommands(true, true, commitHash),
         fn(_path) => registry_host::Host::Reply { status: status, etag: "", body: body }, [])
+
+    /// The bare `{"code","status"}` refusal body naming `code`.
+    fn ciBody(status, code) = "{\"code\":\"${code}\",\"status\":${status}}"
+
+    /// A run the registry refuses with the body naming `code`.
+    fn ciCode(status, code) = ciRefused(status, ciBody(status, code))
 
     /// A missing or ended workflow grant says what to do; other refusals stay a bare code.
     fn ciRefusals() = {
@@ -278,8 +300,8 @@ module PublishTests {
                 ungranted.report.status == 1, (listGet(ungranted.report.lines, 0) ?: "") == "ci.grant",
                 contains(listGet(ungranted.report.lines, 1) ?: "", "Grant this workflow under Release from GitHub Actions in the package's settings"),
                 length(ungranted.posted) == 1,
-                refusedWith(ciRefused(401, "{\"code\":\"ci.oidc-invalid\",\"status\":401}"), "ci.oidc-invalid"),
-                refusedWith(ciRefused(409, "{\"code\":\"source.outside-branch\",\"status\":409}"), "source.outside-branch"),
+                refusedWith(ciCode(401, "ci.oidc-invalid"), "ci.oidc-invalid"),
+                refusedWith(ciCode(409, outsideBranch()), outsideBranch()),
                 refusedWith(ciRefused(503, "not json"), "publish.reply 503")
         ])
     }
@@ -319,11 +341,11 @@ module PublishTests {
                 refusedWith(noRunnerCommit, "publish.ci-commit") && isEmpty(noRunnerCommit.posted)
         ])
         checkAll("publish --ci uses the same HTTPS authority for GitHub audience and registry POST", [
-                contains(listGet(ok.commands, 1) ?: "", "--proto =https"),
-                contains(listGet(ok.commands, 1) ?: "", "-H @-"),
-                !contains(listGet(ok.commands, 1) ?: "", "-H \"Authorization: Bearer"),
+                contains(commandOf(ok, 1), "--proto =https"),
+                contains(commandOf(ok, 1), "-H @-"),
+                !contains(commandOf(ok, 1), "-H \"Authorization: Bearer"),
                 alternate.report.status == 0,
-                contains(listGet(alternate.commands, 1) ?: "", "audience=staging.example.test:8443"),
+                contains(commandOf(alternate, 1), "audience=staging.example.test:8443"),
                 contains(postOf(alternate, 0), "https://staging.example.test:8443/v1/ci/packages/")
         ])
         forEachList(["{}", "[]", "{\"status\":\"authorized\"}", "{\"id\":\"${intentId}\"}",
@@ -390,7 +412,7 @@ module PublishTests {
                 startsWith(RegistryFixture::lineOf(ok, 0), "published @osprey/url-launcher e1.r1 sha256:"),
                 RegistryFixture::statusOf(bad) == 1,
                 RegistryFixture::lineOf(bad, 0) == "source.shadowed-builtin ${dartLinkPath} readFile",
-                RegistryFixture::writesTo(bad, "${folder}/@osprey/url-launcher/1.1/osprey.toml") == 0
+                nothingWritten(bad, "${folder}/@osprey/url-launcher/1.1/osprey.toml")
         ])
     }
 

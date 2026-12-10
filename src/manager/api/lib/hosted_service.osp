@@ -120,11 +120,25 @@ module HostedService {
         }
     }
 
+    fn postRequest(headers, path, body, cors, reviews, session, passkeys) = if path == HostedReview::bulkPath { bulkReviewRequest(headers, body, cors, reviews.approve) }
+    else if startsWith(path, HostedReview::prefix) { reviewRequest(headers, path, cors, reviews.approve) }
+    else if path == logoutPath { logoutRequest(headers, session, cors) }
+    else if path == passkeyOptionsPath { passkeyOptions(passkeys.options, cors) }
+    else if path == passkeyVerifyPath { passkeyVerify(passkeys.verify, HostedLogin::passkeyChallenge(headers), body, cors) }
+    else if startsWith(path, enrollmentPrefix) { enrollmentRequest(headers, "POST " + drop(path, byteLength(enrollmentPrefix)), body, cors, passkeys) }
+    else if HostedOwnership::owns(path) { ownershipRequest(headers, path, body, cors, reviews) }
+    else if PublisherSigning::owns(path) { publisherRequest(headers, path, body, cors, reviews.publisher) }
+    else if WorkflowRoutes::ownsAdmin(path) { workflowAdminRequest(headers, "POST", path, body, cors, reviews.workflowAdmin) }
+    else if WorkflowRoutes::ownsCi(path) { workflowCiRequest(headers, path, body, cors, reviews.workflowCi) }
+    else if HostedPublishers::owns(path) { publisherConsoleRequest(headers, "POST", path, body, cors, reviews.publishers) }
+    else { problemWith(404, notFound, cors) }
+
     fn dispatch(headers, policy, contentHost, method, path, body, catalog, source, login, callback, session, passkeys, reviews) = {
         let origin = if HostedHeaders::has(headers, "origin") { policy.allowedOrigin } else { "" }
         let cors = if origin == "" { "" } else { browserHeaders(origin) }
         if path == "/v1/ready" { problem(404, notFound) }
         else if method == "OPTIONS" { preflight(headers, origin) }
+        else if method == "POST" { postRequest(headers, path, body, cors, reviews, session, passkeys) }
         else if method == "GET" && (path == "/v1/packages" || (startsWith(path, "/v1/packages/") && !WorkflowRoutes::ownsAdmin(path)) || startsWith(path, publisherPrefix) || startsWith(path, HostedSource::prefix)) { catalogResponse(headers, catalog(), path, cors, source, contentHost) }
         else if method == "GET" && startsWith(path, HostedReview::receipts) { receiptRequest(headers, path, cors, reviews.receipt) }
         else if method == "GET" && path == HostedLogin::startPath { loginResponse(login(), cors) }
@@ -134,17 +148,9 @@ module HostedService {
         else if method == "GET" && path == accountPath { sessionRead(headers, cors, reviews.account) }
         else if method == "GET" && HostedRepositories::owns(path) { sessionRead(headers, cors, fn(token) => HostedRepositories::route(path, token, reviews)) }
         else if method == "GET" && path == "/v1/auth/session" { sessionRequest(headers, session, cors) }
-        else if method == "POST" && path == HostedReview::bulkPath { bulkReviewRequest(headers, body, cors, reviews.approve) }
-        else if method == "POST" && startsWith(path, HostedReview::prefix) { reviewRequest(headers, path, cors, reviews.approve) }
-        else if method == "POST" && path == logoutPath { logoutRequest(headers, session, cors) }
-        else if method == "POST" && path == passkeyOptionsPath { passkeyOptions(passkeys.options, cors) }
-        else if method == "POST" && path == passkeyVerifyPath { passkeyVerify(passkeys.verify, HostedLogin::passkeyChallenge(headers), body, cors) }
-        else if (method == "GET" || method == "POST") && startsWith(path, enrollmentPrefix) { enrollmentRequest(headers, method + " " + drop(path, byteLength(enrollmentPrefix)), body, cors, passkeys) }
-        else if method == "POST" && HostedOwnership::owns(path) { ownershipRequest(headers, path, body, cors, reviews) }
-        else if method == "POST" && PublisherSigning::owns(path) { publisherRequest(headers, path, body, cors, reviews.publisher) }
-        else if (method == "GET" || method == "POST") && WorkflowRoutes::ownsAdmin(path) { workflowAdminRequest(headers, method, path, body, cors, reviews.workflowAdmin) }
-        else if method == "POST" && WorkflowRoutes::ownsCi(path) { workflowCiRequest(headers, path, body, cors, reviews.workflowCi) }
-        else if listContains(["GET", "PATCH", "POST"], method) && HostedPublishers::owns(path) { publisherConsoleRequest(headers, method, path, body, cors, reviews.publishers) }
+        else if method == "GET" && startsWith(path, enrollmentPrefix) { enrollmentRequest(headers, "GET " + drop(path, byteLength(enrollmentPrefix)), body, cors, passkeys) }
+        else if method == "GET" && WorkflowRoutes::ownsAdmin(path) { workflowAdminRequest(headers, method, path, body, cors, reviews.workflowAdmin) }
+        else if (method == "GET" || method == "PATCH") && HostedPublishers::owns(path) { publisherConsoleRequest(headers, method, path, body, cors, reviews.publishers) }
         else { problemWith(404, notFound, cors) }
     }
 
@@ -363,10 +369,12 @@ module HostedService {
     else if startsWith(path, publisherPrefix) { publisherDocument(headers, JsonRead::items(JsonRead::field(doc, "packages")), path, cors) }
     else { packageDocument(headers, doc, path, cors) }
 
+    fn matchingItems(doc, arrayKey, memberKey, want) = filterList(JsonRead::itemsOf(doc, arrayKey), fn(item) => AuthText::field(item, memberKey) == want)
+
     fn packageDocument(headers, doc, path, cors) = {
         let requested = drop(path, byteLength("/v1/packages/"))
         let key = if startsWith(requested, "@") { requested } else { "@" + requested }
-        match listGet(filterList(JsonRead::items(JsonRead::field(doc, "packages")), fn(item) => AuthText::field(item, "key") == key), 0) {
+        match listGet(matchingItems(doc, "packages", "key", key), 0) {
             Success { value } => cachedJsonReply(headers, value, cors)
             Error => problemWith(404, "catalog.unknown-package", cors)
         }
@@ -375,17 +383,22 @@ module HostedService {
     fn releaseText(headers, text, code, cors) = if text == "" { problemWith(404, code, cors) }
     else { cachedReply(headers, "text/plain; charset=utf-8", text, immutableCache, cors) }
 
-    fn releaseResponse(headers, resolution, path, cors) = match resolution {
-        Error { message } => if message == HostedSource::unknownRelease { problemWith(404, "catalog.unknown-release", cors) }
-        else if startsWith(message, HostedSource::refused) { problemWith(422, drop(message, byteLength(HostedSource::refused)), cors) }
-        else { unavailable(cors) }
-        Success { value } => if endsWith(path, HostedSource::licenseSuffix) { releaseText(headers, value.prepared.license, "release.license-unavailable", cors) }
-        else if endsWith(path, HostedSource::readmeSuffix) { releaseText(headers, value.prepared.readme, "release.readme-unavailable", cors) }
+    fn releaseSuccess(headers, value, path, cors) = {
+        let textFile = fn(text, kind) => releaseText(headers, text, "release.${kind}-unavailable", cors)
+        if endsWith(path, HostedSource::licenseSuffix) { textFile(value.prepared.license, "license") }
+        else if endsWith(path, HostedSource::readmeSuffix) { textFile(value.prepared.readme, "readme") }
         else if value.download { cachedTagged(headers, jsonType, value.prepared.body, fn() => value.prepared.id.digest, immutableCache, cors + "Content-Disposition: attachment; filename=\"osprey-source.json\"\r\n") }
         else { cachedReply(headers, jsonType, value.prepared.summary, immutableCache, cors) }
     }
 
-    fn credited(item, id) = filterList(JsonRead::items(JsonRead::field(item, "releases")), fn(release) => AuthText::field(release, "publisherId") == id)
+    fn releaseResponse(headers, resolution, path, cors) = match resolution {
+        Error { message } => if message == HostedSource::unknownRelease { problemWith(404, "catalog.unknown-release", cors) }
+        else if startsWith(message, HostedSource::refused) { problemWith(422, drop(message, byteLength(HostedSource::refused)), cors) }
+        else { unavailable(cors) }
+        Success { value } => releaseSuccess(headers, value, path, cors)
+    }
+
+    fn credited(item, id) = matchingItems(item, "releases", "publisherId", id)
 
     fn publisherPackage(item, id) = Json::obj([
             Json::member("key", JsonRead::field(item, "key")),

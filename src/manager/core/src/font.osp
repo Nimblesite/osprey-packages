@@ -6,10 +6,12 @@ namespace registry;
 /// 4-byte aligned after the directory and inside the file, and `head`,
 /// `maxp` and `cmap` present. A WOFF2 font has its signature, a TrueType or
 /// CFF flavor, a length equal to the file's, 1 to 64 tables, a zero reserved
-/// field, compressed data inside the file, no metadata or private block, and
-/// a decoded size of at most 16 MiB, so a font cannot inflate past that.
+/// field, a valid variable-length table directory (canonical UIntBase128
+/// lengths, legal transform versions, unique printable tags, `head`/`maxp`/`cmap`
+/// present, total uncompressed size at most 16 MiB), compressed data tiling
+/// the file with zero 4-byte padding, and no metadata or private block.
 /// Glyph programs and table contents belong to the renderer. Implements the
-/// `Ttf` and `Woff2` limits of [PACKAGE-PUBLISH].
+/// `Ttf` and `Woff2` limits of [PACKAGE-PUBLISH] (#164).
 module Font {
     let maxBytes = 4194304
     let maxTables = 64
@@ -18,6 +20,13 @@ module Font {
     let directoryStart = 12
     let recordBytes = 16
     let woff2Header = 48
+    let customKnown = 63
+    let glyfKnown = 10
+    let locaKnown = 11
+    let hmtxKnown = 12
+    let cmapKnown = 0
+    let headKnown = 1
+    let maxpKnown = 4
 
     fn tag(name) = Bytes::tagOf(name)
 
@@ -61,13 +70,98 @@ module Font {
 
     fn flavorOk(flavor) = flavor == trueType || Order::anyString(["true", "OTTO"], fn(name) => flavor == Bytes::u32At(Bytes::ofString(name), 0))
 
-    fn woff2Bounds(bytes) = if Bytes::u32At(bytes, 8) != length(bytes) { "asset.woff2-length" }
-    else if !tablesOk(Bytes::u16At(bytes, 12)) { "asset.woff2-tables" }
-    else if Bytes::u16At(bytes, 14) != 0 { "asset.woff2-reserved" }
-    else if Bytes::u32At(bytes, 16) > maxSfntBytes { "asset.woff2-inflate" }
-    else if Bytes::u32At(bytes, 20) >= length(bytes) - woff2Header { "asset.woff2-compressed" }
-    else if foldList([28, 32, 36, 40, 44], false, fn(found, at) => found || Bytes::u32At(bytes, at) != 0) { "asset.woff2-metadata" }
-    else { "" }
+    /// One decoded WOFF2 `UIntBase128`: value, next byte offset, and whether it is canonical.
+    type VarInt = { value: int, next: int, ok: bool, done: bool }
+
+    fn varByte(bytes, v: VarInt, step) = {
+        let b = Bytes::byteOr(bytes, v.next)
+        let accum = v.value * 128 + (b % 128)
+        let more = b >= 128
+        if (step == 0 && b == 128) || accum > 4294967295 || (step == 4 && more) { v { ok: false, done: true } }
+        else { VarInt { value: accum, next: v.next + 1, ok: true, done: !more } }
+    }
+
+    fn varStep(bytes, v: VarInt, step) = if v.next >= length(bytes) { v { ok: false, done: true } }
+    else { varByte(bytes, v, step) }
+
+    fn readUIntBase128(bytes, at) = Checked::walk(5, VarInt { value: 0, next: at, ok: false, done: false }, fn(v: VarInt) => v.done, fn(v, step) => varStep(bytes, v, step))
+
+    /// WOFF2 table directory walk state.
+    type DirWalk = { at: int, totalOrig: int, seen: List<string>, code: string }
+
+    let dirErr = "asset.woff2-directory"
+    let xformErr = "asset.woff2-transform"
+
+    fn dirFail(w: DirWalk, code) = w { code: code }
+
+    fn transformLegal(known, xform) = if known == glyfKnown || known == locaKnown { xform == 0 || xform == 3 }
+    else if known == hmtxKnown { xform == 0 || xform == 1 }
+    else { xform == 0 }
+
+    fn hasTransformLength(known, xform) = ((known == glyfKnown || known == locaKnown) && xform == 0) || (known == hmtxKnown && xform == 1)
+
+    fn entryKey(bytes, at, known) = if known == customKnown { "c:" + Bytes::tagAt(bytes, at) } else { "k:" + toString(known) }
+
+    fn advanceDir(at, totalOrig, seen) = DirWalk { at: at, totalOrig: totalOrig, seen: seen, code: "" }
+
+    fn checkedTransform(bytes, w: DirWalk, known, afterOrig, nextSeen, at) = {
+        let xlen = readUIntBase128(bytes, at)
+        if !xlen.ok || !xlen.done { dirFail(w, dirErr) }
+        else if xlen.value > maxSfntBytes || (known == locaKnown && xlen.value != 0) { dirFail(w, xformErr) }
+        else { advanceDir(xlen.next, afterOrig, nextSeen) }
+    }
+
+    fn withTransform(bytes, w: DirWalk, known, xform, key, orig: VarInt) = {
+        let afterOrig = w.totalOrig + orig.value
+        let nextSeen = listAppend(w.seen, key)
+        if !orig.ok || !orig.done { dirFail(w, dirErr) }
+        else if orig.value > maxSfntBytes || afterOrig > maxSfntBytes { dirFail(w, "asset.woff2-inflate") }
+        else if !hasTransformLength(known, xform) { advanceDir(orig.next, afterOrig, nextSeen) }
+        else { checkedTransform(bytes, w, known, afterOrig, nextSeen, orig.next) }
+    }
+
+    fn dirEntryAt(bytes, w: DirWalk) = {
+        let flags = Bytes::byteOr(bytes, w.at)
+        let known = flags % 64
+        let xform = intDiv(flags, 64)
+        let tagEnd = if known == customKnown { w.at + 5 } else { w.at + 1 }
+        let key = entryKey(bytes, w.at + 1, known)
+        if !transformLegal(known, xform) { dirFail(w, xformErr) }
+        else if tagEnd > length(bytes) { dirFail(w, dirErr) }
+        else if known == customKnown && !printableTag(bytes, w.at + 1) { dirFail(w, "asset.woff2-tag") }
+        else if listContains(w.seen, key) { dirFail(w, "asset.woff2-duplicate") }
+        else { withTransform(bytes, w, known, xform, key, readUIntBase128(bytes, tagEnd)) }
+    }
+
+    fn dirEntry(bytes, w: DirWalk) = if w.at >= length(bytes) { dirFail(w, dirErr) } else { dirEntryAt(bytes, w) }
+
+    fn zeroPadding(bytes, start, count) = foldList(Bytes::slice(bytes, start, count), true, fn(ok, b) => ok && b == 0)
+
+    fn hasWoff2Table(seen, known, name) = listContains(seen, "k:" + toString(known)) || listContains(seen, "c:" + tag(name))
+
+    fn woff2Directory(bytes, count) = {
+        let start = DirWalk { at: woff2Header, totalOrig: 0, seen: [], code: "" }
+        let last = Checked::walk(count, start, fn(w: DirWalk) => w.code != "", fn(w, _i) => dirEntry(bytes, w))
+        let compressed = Bytes::u32At(bytes, 20)
+        let streamEnd = last.at + compressed
+        let pad = (4 - (streamEnd % 4)) % 4
+        if last.code != "" { last.code }
+        else if !hasWoff2Table(last.seen, cmapKnown, "cmap") || !hasWoff2Table(last.seen, headKnown, "head") || !hasWoff2Table(last.seen, maxpKnown, "maxp") { "asset.woff2-required" }
+        else if compressed <= 0 || streamEnd > length(bytes) || streamEnd + pad > length(bytes) { "asset.woff2-compressed" }
+        else if streamEnd + pad != length(bytes) || !zeroPadding(bytes, streamEnd, pad) { "asset.woff2-trailing" }
+        else { "" }
+    }
+
+    fn woff2Bounds(bytes) = {
+        let count = Bytes::u16At(bytes, 12)
+        if Bytes::u32At(bytes, 8) != length(bytes) { "asset.woff2-length" }
+        else if !tablesOk(count) { "asset.woff2-tables" }
+        else if Bytes::u16At(bytes, 14) != 0 { "asset.woff2-reserved" }
+        else if Bytes::u32At(bytes, 16) > maxSfntBytes { "asset.woff2-inflate" }
+        else if Bytes::u32At(bytes, 20) >= length(bytes) - woff2Header { "asset.woff2-compressed" }
+        else if foldList([28, 32, 36, 40, 44], false, fn(found, at) => found || Bytes::u32At(bytes, at) != 0) { "asset.woff2-metadata" }
+        else { woff2Directory(bytes, count) }
+    }
 
     /// "" for a structurally valid WOFF2 font, else the first refusal code.
     export fn woff2Code(bytes) = if length(bytes) > maxBytes { "asset.woff2-too-large" }

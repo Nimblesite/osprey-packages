@@ -42,8 +42,7 @@ module Supabase {
         let login = AuthText::field(JsonRead::field(document, "user_metadata"), "user_name")
         if length(identities) != 1 || AuthText::field(identity, "provider") != "github" || !Bytes::canonicalUuid(subject)
         || AuthText::field(identity, "user_id") != subject || providerId == "" || startsWith(providerId, "0")
-        || !Bytes::everyByte(providerId, Bytes::isDigit) || byteLength(login) < 1 || byteLength(login) > 39
-        || startsWith(login, "-") || endsWith(login, "-") || !Bytes::everyByte(login, fn(b) => Bytes::isAlnum(b) || b == Bytes::hyphen) { Error { message: "auth.github-identity" } }
+        || !Bytes::everyByte(providerId, Bytes::isDigit) || !Bytes::githubLogin(login) { Error { message: "auth.github-identity" } }
         else { Success { value: Identity { authSubject: subject, githubId: providerId, githubLogin: login } } }
     }
 
@@ -62,7 +61,7 @@ module Supabase {
     /// to its registry principal. A changed binding requires explicit linking.
     export fn verify(config: OAuth::Config, token) = match OAuth::configCode(config) {
         "" => match bearerCode(token) {
-            "" => match perform Provider.request("GET", config.supabaseOrigin, "/auth/v1/user", "apikey: ${config.publishableKey}\r\nAuthorization: Bearer ${token}", "") {
+            "" => match getAs(config, "/auth/v1/user", token) {
                 Success { value } => verifiedReply(value)
                 Error => Error { message: providerUnavailable }
             }
@@ -112,6 +111,9 @@ module Supabase {
 
     fn postAs(config, path, auth, body) = perform Provider.request("POST", config.supabaseOrigin, path,
         "apikey: ${config.publishableKey}\r\n${auth}Content-Type: application/json", body)
+
+    /// A signed-in person's own read of `path`, with their access token as the bearer.
+    fn getAs(config, path, access) = perform Provider.request("GET", config.supabaseOrigin, path, "apikey: ${config.publishableKey}\r\nAuthorization: Bearer ${access}", "")
 
     fn jsonRequest(config, path, body) = postAs(config, path, "", body)
 
@@ -186,7 +188,7 @@ module Supabase {
 
     /// The sign-in passkeys Supabase keeps for the person holding `access`: only each one's name and when it was added [PACKAGE-HOSTED-AUTH].
     export fn passkeyList(config, access) = if OAuth::configCode(config) != "" || bearerCode(access) != "" { Error { message: passkeyUnavailable } }
-    else { match perform Provider.request("GET", config.supabaseOrigin, "/auth/v1/passkeys", "apikey: ${config.publishableKey}\r\nAuthorization: Bearer ${access}", "") {
+    else { match getAs(config, "/auth/v1/passkeys", access) {
             Success { value } => listReply(value)
             Error => Error { message: passkeyUnavailable }
         } }

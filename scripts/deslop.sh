@@ -10,14 +10,19 @@ case "$(uname -s)-$(uname -m)" in
     *) echo "deslop.sh: no pinned deslop for $(uname -s)-$(uname -m)" >&2; exit 1 ;;
 esac
 name="deslop-${tag#v}-$platform"
-bin="$here/target/deslop-bin/$name/deslop"
-if [ ! -x "$bin" ]; then
-    mkdir -p "$here/target/deslop-bin"
-    archive="$here/target/deslop-bin/$name.tar.gz"
+cache="$here/target/deslop-bin"
+archive="$cache/$name.tar.gz"
+mkdir -p "$cache"
+# The cached archive is checked on every run and the binary always comes fresh out of it, so a
+# tampered cache or a binary swapped in place never runs.
+if ! echo "$sha  $archive" | shasum -a 256 -c - >/dev/null 2>&1; then
     curl -fsSL --retry 3 -o "$archive" "https://github.com/Nimblesite/deslop/releases/download/$tag/$name.tar.gz"
     echo "$sha  $archive" | shasum -a 256 -c - >/dev/null
-    tar -xzf "$archive" -C "$here/target/deslop-bin"
 fi
+unpacked=$(mktemp -d "$cache/run.XXXXXX")
+trap 'rm -rf -- "$unpacked"' EXIT
+tar -xzf "$archive" -C "$unpacked"
+bin="$unpacked/$name/deslop"
 cd "$here"
 "$bin" . --nohtml --nojson --output target/deslop/gate/report "$@"
 sed -n 2p target/deslop/gate/report.txt

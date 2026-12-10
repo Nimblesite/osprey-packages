@@ -1,6 +1,7 @@
 namespace registry_web;
 import registry::Json
 import registry::Names
+import registry::JsonRead
 
 /// Account-driven console pages. Every server string is escaped and all visitor-editable controls
 /// carry a visible label, format hint and described error [PACKAGE-HOSTED-ROUTES-CONSOLE-CONTROLS].
@@ -10,7 +11,7 @@ module ConsolePages {
     let subdirectory = "subdirectory"
     fn esc(text) = Html::escape(text)
     /// The escaped text of the string member `key` of `doc`.
-    export fn cell(doc, key) = esc(ConsoleData::text(doc, key))
+    export fn cell(doc, key) = esc(JsonRead::textOf(doc, key))
     export fn hidden(name, value) = "<input type=\"hidden\" name=\"${name}\" value=\"${esc(value)}\">"
     /// The rendered rows, or `none` when there are no rows.
     export fn listed(rows, none, render) = if isEmpty(rows) { none } else { join(mapList(rows, render), "") }
@@ -44,16 +45,16 @@ module ConsolePages {
     export fn select(id, label, name, hint, options, load) = control(id, label, name, "select",
         (if load == "" { "" } else { " data-console-load=\"${load}\" data-console-target=\"branch-fields\"" }) + ">${options}</select>", hint)
 
-    fn validOrg(value) = ConsoleData::uuid(ConsoleData::text(value, "id")) && Names::scopeCode(ConsoleData::text(value, "handle")) == ""
-    fn validPackage(value) = ConsoleData::uuid(ConsoleData::text(value, "id")) && ConsoleData::uuid(ConsoleData::text(value, "organizationId"))
-    && match Names::parse(ConsoleData::text(value, "key")) {
+    fn validOrg(value) = ConsoleData::uuid(JsonRead::textOf(value, "id")) && Names::scopeCode(JsonRead::textOf(value, "handle")) == ""
+    fn validPackage(value) = ConsoleData::uuid(JsonRead::textOf(value, "id")) && ConsoleData::uuid(JsonRead::textOf(value, "organizationId"))
+    && match Names::parse(JsonRead::textOf(value, "key")) {
         Success => true
         Error => false
     }
     fn orgs(account) = filterList(ConsoleData::organizations(account), validOrg)
     fn packages(account) = filterList(ConsoleData::packages(account), validPackage)
-    fn preferred(values, last) = listConcat(filterList(values, fn(o) => ConsoleData::text(o, "handle") == last),
-        filterList(values, fn(o) => ConsoleData::text(o, "handle") != last))
+    fn preferred(values, last) = listConcat(filterList(values, fn(o) => JsonRead::textOf(o, "handle") == last),
+        filterList(values, fn(o) => JsonRead::textOf(o, "handle") != last))
     /// The caller's organizations, the one the query names first.
     fn preferredOrgs(account, path) = preferred(orgs(account), ConsoleData::query(path, "publisher"))
     /// The next release version of `pkg`: its epoch and the following ordinal.
@@ -65,7 +66,7 @@ module ConsolePages {
     }
 
     fn publisherCard(org) = {
-        let orgHandle = ConsoleData::text(org, "handle")
+        let orgHandle = JsonRead::textOf(org, "handle")
         "<article class=\"console-card\"><h2>@${esc(orgHandle)}</h2><p>${cell(org, "name")}</p><nav aria-label=\"@${esc(orgHandle)} actions\"><a href=\"/publishers/${orgHandle}/settings/\">Settings</a><a href=\"/publishers/${orgHandle}/packages/new/\">New package</a></nav></article>"
     }
 
@@ -87,18 +88,18 @@ module ConsolePages {
     fn folderOf(folder) = if folder == "" { "repository root" } else { esc(folder) }
 
     /// The bound source in words: branch and folder, or that there is none yet (#68).
-    fn sourceOf(pkg) = if ConsoleData::bool(pkg, "bound") { "Branch ${esc(ConsoleData::text(pkg, "branch"))} · ${folderOf(ConsoleData::text(pkg, subdirectory))}" }
+    fn sourceOf(pkg) = if ConsoleData::bool(pkg, "bound") { "Branch ${esc(JsonRead::textOf(pkg, "branch"))} · ${folderOf(JsonRead::textOf(pkg, subdirectory))}" }
     else { "No source repository yet" }
 
     /// One compact row per package: key, next version, source and inline actions (#68).
     fn packageRow(pkg) = {
-        let key = ConsoleData::text(pkg, "key")
+        let key = JsonRead::textOf(pkg, "key")
         let release = if ConsoleData::bool(pkg, "bound") { "<a href=\"/packages/${key}/release/\">Release</a>" } else { "" }
         "<li class=\"console-row\"><h2>${esc(key)}</h2><span>Next ${nextVersion(pkg)}</span><span>${sourceOf(pkg)}</span><nav aria-label=\"${esc(key)} actions\"><a href=\"/packages/${key}/settings/\">Settings</a>${release}</nav></li>"
     }
 
     fn publishLink(account) = match listGet(orgs(account), 0) {
-        Success { value } => "/publishers/${ConsoleData::text(value, "handle")}/packages/new/"
+        Success { value } => "/publishers/${JsonRead::textOf(value, "handle")}/packages/new/"
         Error => "/publishers/new/?next=package"
     }
 
@@ -106,7 +107,7 @@ module ConsolePages {
         "<li><a href=\"${ConsoleReview::statusPath(key, id)}\">Review ${esc(key)} ${version}</a></li>")
 
     fn readyReviews(account) = {
-        let links = join(mapList(ConsoleData::items(account, "readyReviews"), reviewLink), "")
+        let links = join(mapList(JsonRead::itemsOf(account, "readyReviews"), reviewLink), "")
         if links == "" { "" } else { "<section><h2>Releases awaiting approval</h2><ul>${links}</ul></section>" }
     }
 
@@ -119,7 +120,7 @@ module ConsolePages {
     }
 
     let linkEveryPath = "/packages/mine/?link=all"
-    fn unlinkedKeys(account) = mapList(filterList(packages(account), fn(pkg) => !ConsoleData::bool(pkg, "bound")), fn(pkg) => ConsoleData::text(pkg, "key"))
+    fn unlinkedKeys(account) = mapList(filterList(packages(account), fn(pkg) => !ConsoleData::bool(pkg, "bound")), fn(pkg) => JsonRead::textOf(pkg, "key"))
 
     /// The packages page only links to the link-every page, so it never reads GitHub unasked.
     fn linkEveryLink(keys) = if isEmpty(keys) { "" } else { "<p><a href=\"${linkEveryPath}\">Connect ${counted(keys)} to ${if length(keys) == 1 { "its" } else { "their" }} GitHub source</a></p>" }
@@ -148,18 +149,18 @@ module ConsolePages {
     fn publisher(path, account) = withEntry(account, path, ConsoleData::organizationAt, unknownPublisher, fn(org) => publisherEditor(org, account))
 
     fn publisherEditor(org, account) = {
-        let orgHandle = ConsoleData::text(org, "handle")
-        let owned = filterList(packages(account), fn(pkg) => ConsoleData::text(pkg, "organizationId") == ConsoleData::text(org, "id"))
+        let orgHandle = JsonRead::textOf(org, "handle")
+        let owned = filterList(packages(account), fn(pkg) => JsonRead::textOf(pkg, "organizationId") == JsonRead::textOf(org, "id"))
         remember(orgHandle) + back("/publishers/mine/", "Your publishers") + heading("@${orgHandle} settings", "Edit the publisher, its members and package permissions.") +
         "<p>Publisher handle: <strong>@${esc(orgHandle)}</strong>. The handle never changes.</p>" +
-        form("publisher-edit", field("publisher-display", "Display name", "name", ConsoleData::text(org, "name"), "1–128 characters.", "required maxlength=\"128\"") +
-            area("publisher-description", "Description", "description", ConsoleData::text(org, "description"), "At most 512 characters.", "maxlength=\"512\""), "Save publisher") +
+        form("publisher-edit", field("publisher-display", "Display name", "name", JsonRead::textOf(org, "name"), "1–128 characters.", "required maxlength=\"128\"") +
+            area("publisher-description", "Description", "description", JsonRead::textOf(org, "description"), "At most 512 characters.", "maxlength=\"512\""), "Save publisher") +
         "<section><h2>Members</h2><div id=\"publisher-members\">${loader("members", "publisher-members", "")}</div></section>" +
         "<section><h2>Package permissions</h2><p>Package administrators grant publish-release permission; publisher custodianship alone does not.</p>${join(mapList(owned, permissionLoader), "")}</section>"
     }
 
     fn permissionLoader(pkg) = {
-        let key = ConsoleData::text(pkg, "key")
+        let key = JsonRead::textOf(pkg, "key")
         let id = Html::id(key)
         "<section class=\"console-card\"><h3>${esc(key)}</h3><div id=\"permissions-${id}\">${loader("permissions", "permissions-${id}", hidden("package", key))}</div></section>"
     }
@@ -167,13 +168,13 @@ module ConsolePages {
     fn newPackage(path, account) = withEntry(account, path, ConsoleData::organizationAt, unknownPublisher, newPackageFor)
 
     fn newPackageFor(org) = {
-        let orgHandle = ConsoleData::text(org, "handle")
+        let orgHandle = JsonRead::textOf(org, "handle")
         remember(orgHandle) + back("/publishers/${orgHandle}/settings/", "@${orgHandle} settings") + heading("Create a package", "Create a package under @${orgHandle}, then connect it to its source repository on GitHub.") +
         form("package-create", slugField("package-name", "Package name", "name", "63"), "Create package")
     }
 
     fn quarantineNotice(pkg) = {
-        let until = ConsoleData::text(pkg, "quarantineUntil")
+        let until = JsonRead::textOf(pkg, "quarantineUntil")
         if until == "" { "" } else {
             "<p class=\"console-error\" role=\"status\">The source repository changed, so releases are paused until ${esc(until)} UTC. Request this release after then.</p>" +
             "<details><summary>End quarantine early (passkey required)</summary>" +
@@ -193,16 +194,16 @@ module ConsolePages {
 
     /// The saved repository and branch, so the editor reselects them once the lists load.
     fn saved(pkg) = if ConsoleData::bool(pkg, "bound") {
-        " data-saved-repository=\"${esc(ConsoleData::text(pkg, "repositoryId"))}\" data-saved-branch=\"${esc(ConsoleData::text(pkg, "branch"))}\""
+        " data-saved-repository=\"${esc(JsonRead::textOf(pkg, "repositoryId"))}\" data-saved-branch=\"${esc(JsonRead::textOf(pkg, "branch"))}\""
     } else { "" }
 
     fn packageEditor(pkg, account) = {
-        let key = ConsoleData::text(pkg, "key")
+        let key = JsonRead::textOf(pkg, "key")
         let action = if ConsoleData::bool(pkg, "bound") { "Change source repository" } else { "Connect source repository" }
         back(packagesPath, packagesHeading) + heading("${key} settings", "Choose the GitHub source repository, its release branch and the folder holding this package. Releases come only from that folder.") +
         "<p>Package name: <strong>${esc(key)}</strong>. The name never changes.</p>" + binding(pkg) +
         "<section><h2>GitHub repository</h2><form class=\"console-form\" data-console-action=\"repository-link\"${saved(pkg)}><div id=\"repository-fields\">${loader("candidates", "repository-fields", "")}</div><div id=\"branch-fields\"></div>" +
-        field("package-subdirectory", "Subdirectory", subdirectory, ConsoleData::text(pkg, subdirectory), "Package directory, or blank for the repository root.", "maxlength=\"255\" autocomplete=\"off\"") +
+        field("package-subdirectory", "Subdirectory", subdirectory, JsonRead::textOf(pkg, subdirectory), "Package directory, or blank for the repository root.", "maxlength=\"255\" autocomplete=\"off\"") +
         "<button class=\"console-button\">${action}</button></form></section>" +
         (if ConsoleData::bool(pkg, "bound") { ConsoleWorkflows::section(pkg, account) } else { "" })
     }
@@ -224,9 +225,9 @@ module ConsolePages {
     else { "<div id=\"resolved-source\">${releasePanel(branch, version)}</div>${sourceDialog()}" }
 
     fn releaseEditor(pkg, intent) = {
-        let key = ConsoleData::text(pkg, "key")
-        let branch = ConsoleData::text(pkg, "branch")
-        let paused = ConsoleData::text(pkg, "quarantineUntil") != ""
+        let key = JsonRead::textOf(pkg, "key")
+        let branch = JsonRead::textOf(pkg, "branch")
+        let paused = JsonRead::textOf(pkg, "quarantineUntil") != ""
         back(packagesPath, packagesHeading) + heading("Release ${key}", if paused { "Releases are paused after a rebind." } else { "Tap Request release, then confirm with your passkey." }) +
         "<p>Release branch: <strong>${esc(branch)}</strong>. <a href=\"/packages/${esc(key)}/settings/\">Change the release branch in settings</a></p>" +
         (if paused { quarantineNotice(pkg) } else { inFlightNotice(key, pkg) + releaseContent(branch, nextVersion(pkg), intent, flightId(pkg)) })
@@ -234,14 +235,14 @@ module ConsolePages {
 
     /// A signed release still fetching, scanning or awaiting review is followed, not requested again [PACKAGE-HOSTED-PUBLISH-FLOW].
     fn inFlightNotice(key, pkg) = {
-        let flight = ConsoleData::member(pkg, "inFlight", fn(value) => value)
-        let id = ConsoleData::text(flight, "id")
+        let flight = JsonRead::field(pkg, "inFlight")
+        let id = JsonRead::textOf(flight, "id")
         if !ConsoleData::uuid(id) { "" }
-        else { "<p class=\"console-hint\" role=\"status\">${esc(ConsoleData::text(flight, "version"))} is signed and on its way. <a href=\"${esc(ConsoleReview::statusPath(key, id))}\">Follow its progress</a>; the reviewer approves it on <a href=\"/approvals/\">Approvals</a>. Request another release only for a different commit.</p>" }
+        else { "<p class=\"console-hint\" role=\"status\">${esc(JsonRead::textOf(flight, "version"))} is signed and on its way. <a href=\"${esc(ConsoleReview::statusPath(key, id))}\">Follow its progress</a>; the reviewer approves it on <a href=\"/approvals/\">Approvals</a>. Request another release only for a different commit.</p>" }
     }
 
     /// The in-flight release's intent, or "" when none is in flight.
-    fn flightId(pkg) = ConsoleData::text(ConsoleData::member(pkg, "inFlight", fn(value) => value), "id")
+    fn flightId(pkg) = JsonRead::textOf(JsonRead::field(pkg, "inFlight"), "id")
 
     /// [PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE-PANEL]: the branch head resolves itself into a checked radio; the one button requests and signs.
     fn releasePanel(branch, version) = form("release", "<fieldset class=\"console-source\"><legend>Commit</legend>" +

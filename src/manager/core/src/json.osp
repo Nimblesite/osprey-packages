@@ -183,13 +183,9 @@ module Json {
         else { err(unexpectedToken, j) }
     }
 
-    fn parseStr(text, j) = andThen(JsonScan::scan(text, j + 1), fn(value) => Success { value: Step { value: Str { text: value.text }, next: value.next } })
+    fn stepOf(value, next) = Success { value: Step { value: value, next: next } }
 
-    /// The step that closes an object at `j` after `members`.
-    fn closedObject(j, members) = Success { value: Step { value: Obj { members: members }, next: j + 1 } }
-
-    /// The step that closes an array at `j` after `items`.
-    fn closedArray(j, items) = Success { value: Step { value: Arr { items: items }, next: j + 1 } }
+    fn parseStr(text, j) = andThen(JsonScan::scan(text, j + 1), fn(value) => stepOf(Str { text: value.text }, value.next))
 
     /// `inside` one level deeper, or `json.depth` when nesting is exhausted.
     fn nested(depth, i, inside) = match depth.level + 1 > depthMax {
@@ -213,16 +209,17 @@ module Json {
         if mapGet(seen, key) ?: false { err(duplicateKey, keyAt) }
         else { Success { value: MemberStep { member: Member { key: key, value: step.value }, next: step.next } } })
 
+    fn expectByte(text, j, expected, onMatch) = if j >= byteLength(text) { endErr(text) }
+    else if (byteAt(text, j) ?: 0) != expected { err(unexpectedToken, j) }
+    else { onMatch() }
+
     fn afterKey(text, scan, keyAt, depth, seen) = {
         let colon = skipWs(text, scan.next)
-        if colon >= byteLength(text) { endErr(text) }
-        else if (byteAt(text, colon) ?: 0) != colonByte { err(unexpectedToken, colon) }
-        else { afterColon(text, colon, keyAt, scan.text, depth, seen) }
+        expectByte(text, colon, colonByte, fn() => afterColon(text, colon, keyAt, scan.text, depth, seen))
     }
 
-    fn parseMember(text, j, depth, seen) = if j >= byteLength(text) { endErr(text) }
-    else if (byteAt(text, j) ?: 0) != quote { err(unexpectedToken, j) }
-    else { andThen(JsonScan::scan(text, j + 1), fn(scan) => afterKey(text, scan, j, depth, seen)) }
+    fn parseMember(text, j, depth, seen) = expectByte(text, j, quote, fn() =>
+        andThen(JsonScan::scan(text, j + 1), fn(scan) => afterKey(text, scan, j, depth, seen)))
 
     fn objectStep(text, depth, acc: Result<ObjectChunk, string>) = match acc {
         Error => acc
@@ -248,15 +245,20 @@ module Json {
     fn objectBlock(text, start, depth, seen, budget) -> Result<ObjectChunk, string> = if budget <= 1 { objectLeaf(text, start, depth, seen) }
     else { splitObject(text, start, depth, seen, budget, intDiv(budget, 2)) }
 
-    fn readObject(text, first, next) = andThen(objectBlock(text, first, next, Map(), intDiv(byteLength(text) - first, containerLeaf * 4) + 2), fn(chunk) =>
-        if chunk.done { Success { value: Step { value: Obj { members: chunk.members }, next: chunk.next } } } else { endErr(text) })
+    fn readContainer(text, first, close, empty, run, wrap) = if (byteAt(text, first) ?: 0) == close { stepOf(empty, first + 1) }
+    else { andThen(run(), fn(chunk) => if chunk.done { stepOf(wrap(chunk), chunk.next) } else { endErr(text) }) }
 
-    fn parseObject(text, i, depth) = nested(depth, i, fn(next) => {
+    fn readObject(text, first, next) = readContainer(text, first, closeObject, Obj { members: [] },
+        fn() => objectBlock(text, first, next, Map(), intDiv(byteLength(text) - first, containerLeaf * 4) + 2),
+        fn(chunk) => Obj { members: chunk.members })
+
+    /// Any container at `i`: one level deeper, then whatever `read` makes of the text from its first byte.
+    fn parseContainer(text, i, depth, read) = nested(depth, i, fn(next) => {
             let first = skipWs(text, i + 1)
-            if first >= byteLength(text) { endErr(text) }
-            else if (byteAt(text, first) ?: 0) == closeObject { closedObject(first, []) }
-            else { readObject(text, first, next) }
+            if first >= byteLength(text) { endErr(text) } else { read(text, first, next) }
     })
+
+    fn parseObject(text, i, depth) = parseContainer(text, i, depth, readObject)
 
     fn arrayStep(text, depth, acc: Result<ArrayChunk, string>) = match acc {
         Error => acc
@@ -278,15 +280,11 @@ module Json {
     fn arrayBlock(text, start, depth, budget) -> Result<ArrayChunk, string> = if budget <= 1 { arrayLeaf(text, start, depth) }
     else { splitArray(text, start, depth, budget, intDiv(budget, 2)) }
 
-    fn readArray(text, first, next) = andThen(arrayBlock(text, first, next, intDiv(byteLength(text) - first, containerLeaf * 2) + 2), fn(chunk) =>
-        if chunk.done { Success { value: Step { value: Arr { items: chunk.items }, next: chunk.next } } } else { endErr(text) })
+    fn readArray(text, first, next) = readContainer(text, first, closeArray, Arr { items: [] },
+        fn() => arrayBlock(text, first, next, intDiv(byteLength(text) - first, containerLeaf * 2) + 2),
+        fn(chunk) => Arr { items: chunk.items })
 
-    fn parseArray(text, i, depth) = nested(depth, i, fn(next) => {
-            let first = skipWs(text, i + 1)
-            if first >= byteLength(text) { endErr(text) }
-            else if (byteAt(text, first) ?: 0) == closeArray { closedArray(first, []) }
-            else { readArray(text, first, next) }
-    })
+    fn parseArray(text, i, depth) = parseContainer(text, i, depth, readArray)
 
     /// The strict RFC 8259 parse of `text`, or the code and byte offset of
     /// its first problem. Implements [PACKAGE-PUBLISH].

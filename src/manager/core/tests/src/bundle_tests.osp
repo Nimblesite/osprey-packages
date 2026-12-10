@@ -47,8 +47,11 @@ module BundleTests {
     /// The reason code of verifying the bundle `text` against `digest`.
     fn verifyCode(text, digest) = codeOf(Bundle::verify(text, digest))
 
+    /// Raw `files` as the source entries `Source::digest` hashes.
+    fn sourceEntries(files) = mapList(files, fn(f) => Source::entryOf(f.relPath, Bytes::ofString(f.content)))
+
     /// The source entries of the two files: what `Source::digest` hashes.
-    fn entries() = mapList(twoFiles(), fn(f) => Source::entryOf(f.relPath, Bytes::ofString(f.content)))
+    fn entries() = sourceEntries(twoFiles())
 
     fn sourceAgrees() = checkAll("Source::digest matches the independent golden", [
             (Source::digest(entries()) ?: "") == goldenDigest
@@ -85,7 +88,7 @@ module BundleTests {
         Release::File { relPath: path, content: text }
     ]
 
-    fn assetBundleCode(files) = codeOf(andThen(Source::digest(mapList(files, fn(f) => Source::entryOf(f.relPath, Bytes::ofString(f.content)))), fn(digest) =>
+    fn assetBundleCode(files) = codeOf(andThen(Source::digest(sourceEntries(files)), fn(digest) =>
             andThen(Names::parse(ledgerKey), fn(key) => andThen(Bundle::encode(Release::Served {
                             id: Identity::ReleaseId { key: key, epoch: 1, ordinal: 3, digest: digest },
                             files: files
@@ -186,29 +189,32 @@ module BundleTests {
     /// A bundle with the golden identity, `digest` claim and raw `files` array members.
     fn filesBundle(digest, files) = "{\"digest\":\"${digest}\",\"epoch\":1,\"files\":[${join(files, ",")}],\"key\":\"@finch/ledger\",\"ordinal\":3}"
 
+    /// A bundle claiming the golden digest: the shape every tamper permutation starts from.
+    fn goldenBundle(files) = filesBundle(goldenDigest, files)
+
     /// [PACKAGE-HARDENING] C1 + [PACKAGE-SOURCE-CANONICAL]: every way the stored bytes can drift
     /// from the released files is refused by the one shared `Bundle::verify` the API, CLI and scanner run.
     fn tamperPermutations() = {
         let cases = [
-            { name: "golden", text: filesBundle(goldenDigest, [manifestEntry(), mainEntry()]), code: "" },
-            { name: "extra file", text: filesBundle(goldenDigest, [manifestEntry(), mainEntry(), entry("src/z.osp", "x")]), code: mismatch },
-            { name: "dropped file", text: filesBundle(goldenDigest, [manifestEntry()]), code: mismatch },
-            { name: "renamed file", text: filesBundle(goldenDigest, [manifestEntry(), entry("src/maim.osp", mainText)]), code: mismatch },
-            { name: "swapped contents", text: filesBundle(goldenDigest, [entry("osprey.toml", mainText), entry(mainPath, "key = \\\"ledger\\\"\\n")]), code: "release.manifest-invalid" },
-            { name: "trailing newline dropped", text: filesBundle(goldenDigest, [manifestEntry(), entry(mainPath, "fn main() = 0")]), code: mismatch },
-            { name: "one byte appended", text: filesBundle(goldenDigest, [manifestEntry(), entry(mainPath, "fn main() = 0\\n ")]), code: mismatch },
-            { name: "one byte flipped", text: filesBundle(goldenDigest, [manifestEntry(), entry(mainPath, "fn main() = 1\\n")]), code: mismatch },
-            { name: "empty file text", text: filesBundle(goldenDigest, [manifestEntry(), entry(mainPath, "")]), code: mismatch },
+            { name: "golden", text: goldenBundle([manifestEntry(), mainEntry()]), code: "" },
+            { name: "extra file", text: goldenBundle([manifestEntry(), mainEntry(), entry("src/z.osp", "x")]), code: mismatch },
+            { name: "dropped file", text: goldenBundle([manifestEntry()]), code: mismatch },
+            { name: "renamed file", text: goldenBundle([manifestEntry(), entry("src/maim.osp", mainText)]), code: mismatch },
+            { name: "swapped contents", text: goldenBundle([entry("osprey.toml", mainText), entry(mainPath, "key = \\\"ledger\\\"\\n")]), code: "release.manifest-invalid" },
+            { name: "trailing newline dropped", text: goldenBundle([manifestEntry(), entry(mainPath, "fn main() = 0")]), code: mismatch },
+            { name: "one byte appended", text: goldenBundle([manifestEntry(), entry(mainPath, "fn main() = 0\\n ")]), code: mismatch },
+            { name: "one byte flipped", text: goldenBundle([manifestEntry(), entry(mainPath, "fn main() = 1\\n")]), code: mismatch },
+            { name: "empty file text", text: goldenBundle([manifestEntry(), entry(mainPath, "")]), code: mismatch },
             { name: "claim rewritten to tampered bytes", text: filesBundle(wrongDigest, [manifestEntry(), mainEntry()]), code: mismatch },
-            { name: "parent segment", text: filesBundle(goldenDigest, [manifestEntry(), entry("../main.osp", "x")]), code: "path.dot-segment" },
-            { name: "absolute path", text: filesBundle(goldenDigest, [entry("/etc/passwd", "x"), manifestEntry()]), code: "path.absolute" },
-            { name: "backslash path", text: filesBundle(goldenDigest, [manifestEntry(), entry("src\\\\main.osp", "x")]), code: "path.backslash" },
-            { name: "duplicate path", text: filesBundle(goldenDigest, [manifestEntry(), mainEntry(), mainEntry()]), code: "path.duplicate" },
-            { name: "case collision", text: filesBundle(goldenDigest, [manifestEntry(), mainEntry(), entry("src/Main.osp", "x")]), code: "path.case-collision" },
-            { name: "device stem", text: filesBundle(goldenDigest, [manifestEntry(), entry("src/con.osp", "x")]), code: "path.device-stem" },
+            { name: "parent segment", text: goldenBundle([manifestEntry(), entry("../main.osp", "x")]), code: "path.dot-segment" },
+            { name: "absolute path", text: goldenBundle([entry("/etc/passwd", "x"), manifestEntry()]), code: "path.absolute" },
+            { name: "backslash path", text: goldenBundle([manifestEntry(), entry("src\\\\main.osp", "x")]), code: "path.backslash" },
+            { name: "duplicate path", text: goldenBundle([manifestEntry(), mainEntry(), mainEntry()]), code: "path.duplicate" },
+            { name: "case collision", text: goldenBundle([manifestEntry(), mainEntry(), entry("src/Main.osp", "x")]), code: "path.case-collision" },
+            { name: "device stem", text: goldenBundle([manifestEntry(), entry("src/con.osp", "x")]), code: "path.device-stem" },
             { name: "duplicate member", text: "{\"digest\":\"${goldenDigest}\",\"digest\":\"${goldenDigest}\",\"epoch\":1,\"files\":[${manifestEntry()},${mainEntry()}],\"key\":\"@finch/ledger\",\"ordinal\":3}", code: "json.duplicate-key at byte 84" },
-            { name: "trailing text", text: filesBundle(goldenDigest, [manifestEntry(), mainEntry()]) + "x", code: "json.trailing-text at byte 238" },
-            { name: "front truncated", text: drop(filesBundle(goldenDigest, [manifestEntry(), mainEntry()]), 1), code: "json.trailing-text at byte 8" },
+            { name: "trailing text", text: goldenBundle([manifestEntry(), mainEntry()]) + "x", code: "json.trailing-text at byte 238" },
+            { name: "front truncated", text: drop(goldenBundle([manifestEntry(), mainEntry()]), 1), code: "json.trailing-text at byte 8" },
             { name: "end truncated", text: take(goodBundle(), byteLength(goodBundle()) - 1), code: "json.unexpected-end at byte 237" }
         ]
         let codes = mapList(cases, fn(c) => c.name + "=" + verifyCode(c.text, goldenDigest))

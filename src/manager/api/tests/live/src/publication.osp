@@ -34,6 +34,10 @@ module Publication {
     fn files2() = filesFor("// scan fixture v2\nfn main() = 2\n")
     fn frozen() = ReleaseFiles::assemble("@atlas/net/1.1", files())
     fn frozen2() = ReleaseFiles::assemble("@atlas/net/1.2", files2())
+    fn withFrozen(failure, run) = match frozen() {
+        Error => failure()
+        Success { value } => run(value)
+    }
     /// A second package of the same publisher, kept in another repository's subdirectory, as `@osprey/native` is.
     let nativeRepository = "5151"
     let nativeDirectory = "src/osprey/packages/native"
@@ -57,7 +61,10 @@ module Publication {
                 ["build-kit.sh", "#!/bin/sh\ncp -R src osprey.toml LICENSE NOTICE.md \"$1\"\n"],
                 ["src/.osprey/cache.osp", "extern fn cached() -> string\n"], ["tests/main_test.osp", "extern fn probe() -> int\n"]
             ], fn(pair) => Release::File { relPath: listGet(pair, 0) ?: "", content: listGet(pair, 1) ?: "" }))
-    fn worker(job, digest, bytes, work) = ScanWorkerTests::mounts(job, digest, bytes)(work)
+    /// The scanner as production runs it: its collector wake runs the real collector job against the fixture GitHub (#193).
+    /// The scanner wakes the real collector, which rechecks GitHub as the repository's admin (`admin`).
+    fn workerAs(admin, job, digest, bytes, work) = ScanWorkerTests::waking(job, digest, bytes, fn() => collectAs(digest, bytes, admin))(work)
+    fn worker(job, digest, bytes, work) = workerAs("7201", job, digest, bytes, work)
     let evidenceOwner = "7201"
     let evidenceInstallation = "8800"
     fn sourceRead(files) = Forge::SourceRead { files: files, ownerId: evidenceOwner, installationId: evidenceInstallation }
@@ -75,8 +82,9 @@ module Publication {
 
     fn fixtureFiles(repository, branch, sha, dir) = if repository == nativeRepository && branch == "main" && dir == nativeDirectory && sha == commit { Success { value: nativeTree() } }
     else if repository == "4242" && branch == "main" && dir == "" && listContains([commit, commit2], sha) { Success { value: if sha == commit { files() } else { files2() } } }
-    else if repository == twinRepository && branch == "main" && dir == "" && sha == commit { Success { value: twinFiles() } }
-    else if repository == appRepository && branch == "main" && dir == "" && sha == commit { Success { value: appFiles() } }
+    else if listContains([twinRepository, appRepository], repository) && branch == "main" && dir == "" && sha == commit {
+        Success { value: if repository == twinRepository { twinFiles() } else { appFiles() } }
+    }
     else { Error { message: "fixture.forge-unreachable" } }
     let scanDispatchFailed = "fixture.scan-dispatch"
     /// The collector's real login, with quarantine accepting only the expected frozen bytes.
@@ -107,6 +115,8 @@ module Publication {
     }
     fn collect(digest, bytes) = collectAs(digest, bytes, "7201") ?: "error"
     fn scanner(call) = Ownership::selectAs("registry_scan_worker", call)
+    /// The next approved version the scanner would publish, or "".
+    fn queuedRelease() = scanner("registry.approved_release_job()")
     let cleanup = "DELETE FROM registry.public_catalog; DELETE FROM registry.release_docs; DELETE FROM registry.release_checks; DELETE FROM registry.releases; DELETE FROM registry.release_approvals; DELETE FROM registry.release_reviewers; DELETE FROM registry.review_scans; DELETE FROM registry.scan_claims; DELETE FROM registry.review_submissions; DELETE FROM registry.publication_source_authorities; DELETE FROM registry.release_intents; DELETE FROM registry.repository_binding_events; DELETE FROM registry.package_repositories; DELETE FROM registry.repository_binding_checks; DELETE FROM registry.package_permissions; DELETE FROM registry.packages; DELETE FROM registry.invitations; DELETE FROM registry.memberships; DELETE FROM registry.organizations; DELETE FROM registry.browser_sessions; DELETE FROM registry.auth_bindings WHERE provider_subject IN ('7201','7202','7203'); DELETE FROM registry.principals p WHERE NOT EXISTS (SELECT FROM registry.auth_bindings b WHERE b.principal_id=p.id);"
 
     fn listedEntry(entry, digest, adaId, docs) = CatalogReleases::atlasNet(entry, "HTTP tools", "http,web") && match PublicCatalog::field(entry, "releases") {
@@ -195,23 +205,25 @@ module Publication {
         checkAll("a scan claim outage is reported and the separately approved digest publishes", [outageVisible, published])
         let docsRow = "SELECT state||' '||reason FROM registry.release_docs WHERE release_id='${job}'"
         let docsFailed = "failed " + ScanWorkerTests::docsUnavailable
-        let docsRecorded = Ownership::answers(docsRow, docsFailed)
-        let nothingUndocumented = (worker(job, digest, bytes, ScanJob::backfill) ?: "") == "idle"
+        let backfill = fn() => worker(job, digest, bytes, ScanJob::backfill) ?: ""
+        let docsStillFailed = fn() => Ownership::answers(docsRow, docsFailed)
+        let docsRecorded = docsStillFailed()
+        let nothingUndocumented = backfill() == "idle"
         let forgotten = CatalogWriter::sql("DELETE FROM registry.release_docs").status == 0
-        let backfilled = (worker(job, digest, bytes, ScanJob::backfill) ?: "") == "failed" && Ownership::answers(docsRow, docsFailed)
+        let backfilled = backfill() == "failed" && docsStillFailed()
         let forgedDocs = scanner("1; INSERT INTO registry.release_docs VALUES ('${job}','generated','',now() - interval '1 day')") == "error"
         checkAll("a release's docs outcome is recorded, and the scanner backfills a release with none [PACKAGE-HOSTED-API-DOCS] (#161)", [
-                docsRecorded, nothingUndocumented, forgotten, backfilled, forgedDocs, Ownership::answers(docsRow, docsFailed)])
+                docsRecorded, nothingUndocumented, forgotten, backfilled, forgedDocs, docsStillFailed()])
+        let failedAgedDocs = fn() => [agedDocs(8), backfill() == "failed", docsStillFailed()]
         let docsRetried = eachStep("a failed docs outcome a week old is retried, so a fixed compiler documents it; a newer one is not, "
-            + "and an unreadable bundle is recorded instead of retried every cycle (#161)", [
-                agedDocs(6), (worker(job, digest, bytes, ScanJob::backfill) ?: "") == "idle",
-                agedDocs(8), (worker(job, digest, bytes, ScanJob::backfill) ?: "") == "failed", Ownership::answers(docsRow, docsFailed),
-                Ownership::answers("SELECT attempted_at > now() - interval '1 hour' FROM registry.release_docs WHERE release_id='${job}'", "t"),
-                (worker(job, digest, bytes, ScanJob::backfill) ?: "") == "idle",
-                agedDocs(8), (ScanWorkerTests::publishedDown(job, digest, bytes)(ScanJob::backfill) ?: "") == "failed",
-                Ownership::answers(docsRow, "failed " + ScanWorkerTests::publishedOutage),
-                (worker(job, digest, bytes, ScanJob::backfill) ?: "") == "idle",
-                agedDocs(8), (worker(job, digest, bytes, ScanJob::backfill) ?: "") == "failed", Ownership::answers(docsRow, docsFailed)])
+            + "and an unreadable bundle is recorded instead of retried every cycle (#161)",
+            listConcat([agedDocs(6), backfill() == "idle"], listConcat(failedAgedDocs(), listConcat([
+                            Ownership::answers("SELECT attempted_at > now() - interval '1 hour' FROM registry.release_docs WHERE release_id='${job}'", "t"),
+                            backfill() == "idle",
+                            agedDocs(8), (ScanWorkerTests::publishedDown(job, digest, bytes)(ScanJob::backfill) ?: "") == "failed",
+                            Ownership::answers(docsRow, "failed " + ScanWorkerTests::publishedOutage),
+                            backfill() == "idle"
+                        ], failedAgedDocs()))))
         let replayed = unpublishable(job, digest, bytes, "Other")
         let listed = docsListed(job, digest, adaId)
         let withdrawn = eachStep("a release whose stored bundle is refused leaves the catalog until a check serves it again (#149)",
@@ -238,6 +250,15 @@ module Publication {
         let job = requestRelease(ada, pkg)
         if Passkeys::signAgain(ada, job, key) { job } else { "" }
     }
+
+    fn withBoundJob(ada, org, name, repository, directory, key, run) = {
+        let pkg = packageOf(ada, org, name)
+        run(pkg, bindDirectory(ada, pkg, repository, "main", directory) == pkg, signedJob(ada, pkg, key))
+    }
+
+    fn approvedCollection(rex, job, digest, bytes) = [
+        scannedAs(job, digest, bytes), approval(rex, job, digest) == job, collect(digest, bytes) == job
+    ]
 
     fn refusedSource(ada, eve, org, name, source, expected) = {
         let rejected = boundRoot(ada, org, name)
@@ -311,46 +332,38 @@ module Publication {
     }
 
     /// `@atlas/native`, bound to repository 5151's `main` at `src/osprey/packages/native`, goes from bind to an `osprey-pkg` download.
-    fn nativeRelease(ada, rex, org) = match ReleaseFiles::assemble("@atlas/native/1.1", nativeFiles()) {
-        Error => false
-        Success { value } => {
-            let digest = Release::digestOf(value)
-            let bytes = Bundle::encode(value) ?: ""
-            let pkg = packageOf(ada, org, "native")
-            let bound = bindDirectory(ada, pkg, nativeRepository, "main", nativeDirectory) == pkg
-            let job = signedJob(ada, pkg, nativeKey)
-            let signed = registry::Bytes::canonicalUuid(job)
-            let steps = [bound, signed, (collectAs(digest, bytes, "7201") ?: "error") == job, scannedAs(job, digest, bytes), approval(rex, job, digest) == job,
-                collect(digest, bytes) == job, publishing(job, digest, bytes) == job, CatalogWriter::refreshed(),
-                Consume::fromPublished(fn() => Success { value: CatalogWriter::readerBody() }, nativeKey, "e1.r1", digest, unknownDigest())]
-            eachStep("a package in a second repository's subdirectory reaches each publication step", steps)
-        }
-    }
+    fn nativeRelease(ada, rex, org) = FixtureJobs::frozenAs("@atlas/native/1.1", nativeFiles(), fn(digest, bytes) =>
+        withBoundJob(ada, org, "native", nativeRepository, nativeDirectory, nativeKey, fn(_pkg, bound, job) => {
+                let signed = registry::Bytes::canonicalUuid(job)
+                let steps = listConcat([bound, signed, (collectAs(digest, bytes, "7201") ?: "error") == job],
+                    listConcat(approvedCollection(rex, job, digest, bytes), [
+                            staleSource(job, digest, bytes), queuedRelease() == "",
+                            Ownership::answers("SELECT count(*) FROM registry.releases WHERE id='${job}'", "0"), stageExpired(job),
+                            publishing(job, digest, bytes) == job, CatalogWriter::refreshed(),
+                            Consume::fromPublished(fn() => Success { value: CatalogWriter::readerBody() }, nativeKey, "e1.r1", digest, unknownDigest())
+                ]))
+                eachStep("a package in a second repository's subdirectory reaches each publication step", steps)
+    }))
     /// `@atlas/app` publishes through a scanner whose docs are real: the pinned released compiler builds them against the
     /// published `@atlas/native`, and the real API serves the app's pages beside the dependency's [PACKAGE-HOSTED-API-DOCS] (#161).
-    fn documentedApp(ada, rex, org) = match ReleaseFiles::assemble("${appKey}/1.1", appFiles()) {
-        Error => false
-        Success { value } => {
-            let digest = Release::digestOf(value)
-            let bytes = Bundle::encode(value) ?: ""
-            let pkg = packageOf(ada, org, "app")
-            let bound = bindDirectory(ada, pkg, appRepository, "main", "") == pkg
-            let job = signedJob(ada, pkg, appKey)
-            let page = fn(name) => Consume::apiGet(fn() => Success { value: CatalogWriter::readerBody() }, "/v1/releases/${digest}/docs/api/${name}")
-            let indexLinks = fn() => {
-                let index = page("index.html")
-                startsWith(index, "200|") && contains(index, "href=\"app-planner-opened.html\"") && contains(index, "href=\"hosts-hosts-window.html\"")
-            }
-            eachStep("a package importing a published dependency publishes with real API docs covering both (#161)", [
-                    bound, registry::Bytes::canonicalUuid(job), collect(digest, bytes) == job, scannedAs(job, digest, bytes), approval(rex, job, digest) == job,
-                    collect(digest, bytes) == job, (ScanWorkerTests::documenting(job, digest, bytes)(ScanJob::publish) ?: "") == job,
-                    Ownership::answers("SELECT state||':'||reason FROM registry.release_docs WHERE release_id='${job}'", "generated:"), CatalogWriter::refreshed(),
-                    indexLinks(),
-                    startsWith(page("app-planner-opened.html"), "200|") && contains(page("app-planner-opened.html"), "hosts::Hosts::Window"),
-                    startsWith(page("hosts-hosts-window.html"), "200|"), startsWith(page("hosts-hosts-open.html"), "200|"),
-                    startsWith(page("missing.html"), "404|")])
-        }
-    }
+    fn documentedApp(ada, rex, org) = FixtureJobs::frozenAs("${appKey}/1.1", appFiles(), fn(digest, bytes) =>
+        withBoundJob(ada, org, "app", appRepository, "", appKey, fn(_pkg, bound, job) => {
+                let page = fn(name) => Consume::apiGet(fn() => Success { value: CatalogWriter::readerBody() }, "/v1/releases/${digest}/docs/api/${name}")
+                let indexLinks = fn() => {
+                    let index = page("index.html")
+                    startsWith(index, "200|") && contains(index, "href=\"app-planner-opened.html\"") && contains(index, "href=\"hosts-hosts-window.html\"")
+                }
+                eachStep("a package importing a published dependency publishes with real API docs covering both (#161)",
+                    listConcat([bound, registry::Bytes::canonicalUuid(job), collect(digest, bytes) == job],
+                        listConcat(approvedCollection(rex, job, digest, bytes), [
+                                (ScanWorkerTests::documenting(job, digest, bytes)(ScanJob::publish) ?: "") == job,
+                                Ownership::answers("SELECT state||':'||reason FROM registry.release_docs WHERE release_id='${job}'", "generated:"), CatalogWriter::refreshed(),
+                                indexLinks(),
+                                startsWith(page("app-planner-opened.html"), "200|") && contains(page("app-planner-opened.html"), "hosts::Hosts::Window"),
+                                startsWith(page("hosts-hosts-window.html"), "200|"), startsWith(page("hosts-hosts-open.html"), "200|"),
+                                startsWith(page("missing.html"), "404|")
+                ])))
+    }))
     fn twinFrozen(ordinal) = ReleaseFiles::assemble("${twinKey}/1.${ordinal}", twinFiles())
 
     /// Two versions of one unchanged source, both frozen and approved before either publishes: an object-store outage
@@ -363,20 +376,19 @@ module Publication {
             let digest = Release::digestOf(first)
             let bytes = Bundle::encode(first) ?: ""
             let later = Bundle::encode(twinFrozen(2) ?: first) ?: ""
-            let pkg = packageOf(ada, org, "twin")
-            let bound = bindDirectory(ada, pkg, twinRepository, "main", "") == pkg
-            let job = signedJob(ada, pkg, twinKey)
-            let frozenFirst = collect(digest, bytes) == job
-            let twin = Ownership::asSession(ada, "registry.request_release('${pkg}','${commit}',1,2)")
-            let steps = [bound, frozenFirst, Passkeys::signAgain(ada, twin, twinKey), collect(digest, later) == twin,
-                scannedAs(job, digest, bytes), scannedAs(twin, digest, later), approval(rex, job, digest) == job, approval(rex, twin, digest) == twin,
-                collect(digest, bytes) == job, collect(digest, later) == twin, storeOutage(job, digest, bytes), queuedFirst(job),
-                Ownership::answers("SELECT count(*) FROM registry.releases WHERE package_id='${pkg}'", "0"), ScanWorkerTests::storeFlaky(job, digest, bytes) == "${job}|2",
-                scanner("registry.approved_release_job()") == "", publishing(twin, digest, later) == "idle",
-                Ownership::textAt(Ownership::asSession(ada, "registry.publication_receipt('${twin}')"), "status") == "unchanged",
-                Ownership::textAt(Ownership::asSession(ada, "registry.publication_receipt('${job}')"), "status") == "approved",
-                Ownership::answers("SELECT count(*) FROM registry.releases WHERE package_id='${pkg}'", "1")]
-            eachStep("an object-store outage leaves the approved version queued, a transient refusal is retried within the publish run (#153); its approved twin leaves the queue (#132)", steps)
+            withBoundJob(ada, org, "twin", twinRepository, "", twinKey, fn(pkg, bound, job) => {
+                    let frozenFirst = collect(digest, bytes) == job
+                    let twin = Ownership::asSession(ada, "registry.request_release('${pkg}','${commit}',1,2)")
+                    let steps = [bound, frozenFirst, Passkeys::signAgain(ada, twin, twinKey), collect(digest, later) == twin,
+                        scannedAs(job, digest, bytes), scannedAs(twin, digest, later), approval(rex, job, digest) == job, approval(rex, twin, digest) == twin,
+                        collect(digest, bytes) == job, collect(digest, later) == twin, storeOutage(job, digest, bytes), queuedFirst(job),
+                        Ownership::answers("SELECT count(*) FROM registry.releases WHERE package_id='${pkg}'", "0"), ScanWorkerTests::storeFlaky(job, digest, bytes) == "${job}|2",
+                        queuedRelease() == "", publishing(twin, digest, later) == "idle",
+                        Ownership::textAt(Ownership::asSession(ada, "registry.publication_receipt('${twin}')"), "status") == "unchanged",
+                        Ownership::textAt(Ownership::asSession(ada, "registry.publication_receipt('${job}')"), "status") == "approved",
+                        Ownership::answers("SELECT count(*) FROM registry.releases WHERE package_id='${pkg}'", "1")]
+                    eachStep("an object-store outage leaves the approved version queued, a transient refusal is retried within the publish run (#153); its approved twin leaves the queue (#132)", steps)
+            })
         }
     }
     /// A refused tree's log line names the bound subdirectory, the file count and the files the scan cannot classify.
@@ -410,14 +422,24 @@ module Publication {
     fn unknownDigest() = FixtureJobs::digestOf("0")
     fn approval(who, job, digest) = Ownership::asSession(who, "registry.approve_submission('${job}','${digest}')")
     fn scannedAs(job, digest, bytes) = (worker(job, digest, bytes, fn() => ScanWorkerTests::agent("accepted")(fn() => ScanJob::run(job))) ?: "") == job
-    fn publishing(job, digest, bytes) = worker(job, digest, bytes, ScanJob::publish) ?: ""
+    /// The GitHub admin of the repository the browser releases come from.
+    let browserAdmin = "421"
+    fn publishingAs(admin, job, digest, bytes) = workerAs(admin, job, digest, bytes, ScanJob::publish) ?: ""
+    fn publishing(job, digest, bytes) = publishingAs("7201", job, digest, bytes)
+    /// A woken collector that never rechecks: the stored, staged version waits out every poll unpublished, and its
+    /// stage keeps other scanners off it (#193).
+    fn staleSource(job, digest, bytes) = match ScanWorkerTests::waking(job, digest, bytes, fn() => Success { value: "" })(ScanJob::publish) {
+        Error { message } => message == "publication.source-stale"
+        Success => false
+    }
+    fn stageExpired(job) = Ownership::owner("UPDATE registry.publication_stages SET staged_at=staged_at-interval '16 minutes' WHERE intent_id='${job}'").status == 0
     /// The publish run fails on an object-store outage and says so, so the job retries at once rather than waiting for the hourly run (#153).
     fn storeOutage(job, digest, bytes) = match ScanWorkerTests::storeDown(job, digest, bytes)(ScanJob::publish) {
         Error { message } => message == ScanWorkerTests::storeOutage
         Success => false
     }
     /// `job` is still the next approved version to publish: an outage never retires it or needs a new source recheck.
-    fn queuedFirst(job) = contains(scanner("registry.approved_release_job()"), job)
+    fn queuedFirst(job) = contains(queuedRelease(), job)
     fn consumedVersion(version, digest) = Consume::fromPublished(fn() => Success { value: CatalogWriter::readerBody() }, "@atlas/net", version, digest, unknownDigest())
     fn consumed(digest) = consumedVersion("e1.r1", digest)
 
@@ -429,11 +451,11 @@ module Publication {
 
     /// Carry one signed browser release (`version`) through collection, scan, review, publication and `osprey-pkg` download.
     fn carryOne(review, version, digest, bytes) = {
-        let job = collectAs(digest, bytes, "421") ?: "error"
+        let job = collectAs(digest, bytes, browserAdmin) ?: "error"
         let scanned = scannedAs(job, digest, bytes)
         let approved = review(job, version, digest)
-        let verified = (collectAs(digest, bytes, "421") ?: "") == job
-        let published = publishing(job, digest, bytes) == job
+        let verified = (collectAs(digest, bytes, browserAdmin) ?: "") == job
+        let published = publishingAs(browserAdmin, job, digest, bytes) == job
         let listed = CatalogWriter::refreshed()
         let downloaded = consumedVersion(version, digest)
         eachStep("the browser release ${version} reaches each publication step",
@@ -454,16 +476,11 @@ module Publication {
 
     /// The intents a browser requested on `/packages/@atlas/net/release/` (`e1.r1` and one-tap `e1.r2`),
     /// carried by the real collector, scanner, reviewer and publisher to an `osprey-pkg` consumer.
-    export fn fromBrowser(review) = match frozen() {
-        Error => false
-        Success { value: first } => match frozen2() {
+    export fn fromBrowser(review) = withFrozen(fn() => false, fn(first) => match frozen2() {
             Error => false
             Success { value: second } => carried(review, Release::digestOf(first), Bundle::encode(first) ?: "", Release::digestOf(second), Bundle::encode(second) ?: "")
-        }
-    }
+    })
 
-    export fn check() = match frozen() {
-        Error => checkAll("the publication fixture assembles", [false])
-        Success { value } => chain(Release::digestOf(value), Bundle::encode(value) ?: "")
-    }
+    export fn check() = withFrozen(fn() => checkAll("the publication fixture assembles", [false]),
+        fn(value) => chain(Release::digestOf(value), Bundle::encode(value) ?: ""))
 }

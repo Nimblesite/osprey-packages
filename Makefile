@@ -57,7 +57,7 @@ canary: export OSPREY_E2E_MEMORY = $(CLI_MEMORY)
 canary: $(TOOLCHAIN)
 	$(if $(filter Windows_NT,$(OS)),,$(OSPREY) test src/manager/core/fixture-check --memory=$(CLI_MEMORY))
 	$(OSPREY) test src/manager/cli/tests --memory=$(CLI_MEMORY)
-	$(if $(filter Windows_NT,$(OS)),@echo "canary: fixture-check and e2e not run on Windows: the package tree walk needs POSIX find",$(OSPREY) test src/manager/cli/e2e --memory=$(CLI_MEMORY))
+	$(if $(filter Windows_NT,$(OS)),@echo "canary: fixture-check and e2e not run on Windows: the package tree walk needs POSIX find",OSPREY_E2E_PORT=$(E2E_PORT) $(OSPREY) test src/manager/cli/e2e --memory=$(CLI_MEMORY))
 
 ## ci: Every check this host can run: each suite once, under its app's memory strategy, with coverage, the hashing and
 ##     website checks, then the per-project coverage gate (scripts/coverage-thresholds.json).
@@ -118,7 +118,7 @@ _package-hashing: $(TOOLCHAIN)
 # fixture value is schema-valid and canonically ordered, and every registry
 # source cites only defined sections. src/manager/core/tests also runs the TOML
 # parser, manifest-rule and SAT resolver suites. src/manager/cli/e2e runs last: it starts the
-# server over src/manager/cli/e2e/sample-registry on 127.0.0.1:18797, compares every
+# server over src/manager/cli/e2e/sample-registry on a random loopback port, compares every
 # endpoint with the pure router, fetches every release, and builds and runs a
 # consumer project against the fetched sources. Each suite runs once, under the memory strategy of the
 # app it tests; the TAP runner propagates failed checks.
@@ -140,6 +140,8 @@ REGISTRY_COVERAGE ?=
 registry_coverage = $(if $(REGISTRY_COVERAGE),--coverage-json $(REGISTRY_COVERAGE)/$(1).json)
 .PHONY: _test_registry _test_cli _test_core _test_api _test_web
 _test_registry: _test_cli _test_core _test_api _test_web
+# A random e2e server port below the Linux ephemeral range, so concurrent runs in one tree never collide.
+E2E_PORT = $(shell od -An -N2 -tu2 /dev/urandom | awk 'NF {print 20000 + $$1 % 12000}')
 _test_cli _test_core _test_api _test_web: export OSPREY_E2E_COMPILER = $(OSPREY)
 _test_cli _test_core _test_api _test_web: export OSPREY_E2E_MEMORY = $(CLI_MEMORY)
 _test_cli:
@@ -151,7 +153,7 @@ _test_cli:
 	@echo "==> Registry CLI (package frontend) tests..."
 	$(OSPREY) test src/manager/cli/tests --memory=$(CLI_MEMORY) $(call registry_coverage,cli-tests)
 	@echo "==> Registry end-to-end: server, fetch and consumer build..."
-	$(OSPREY) test src/manager/cli/e2e --memory=$(CLI_MEMORY) $(call registry_coverage,cli-e2e)
+	OSPREY_E2E_PORT=$(E2E_PORT) $(OSPREY) test src/manager/cli/e2e --memory=$(CLI_MEMORY) $(call registry_coverage,cli-e2e)
 	@echo "==> Native publication and installed-source integrity regressions..."
 	OSPREY_PACKAGE_CLIENT="$${OSPREY_PACKAGE_CLIENT:-$(CURDIR)/target/osprey-pkg}" python3 scripts/packages/test-package-publication.py
 	OSPREY_PACKAGE_CLIENT="$${OSPREY_PACKAGE_CLIENT:-$(CURDIR)/target/osprey-pkg}" python3 scripts/packages/test-package-interruption.py

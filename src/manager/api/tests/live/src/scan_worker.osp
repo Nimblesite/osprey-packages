@@ -5,6 +5,7 @@ import registry::Bundle
 import registry::Canonical
 import registry::Digests
 import registry::Json
+import registry::JsonRead
 import registry::Release
 import registry::ReleaseFiles
 import registry_scan::ReleaseDocs
@@ -67,7 +68,19 @@ module ScanWorkerTests {
             ReleaseDocs::resolving(fn(script) => FixtureJobs::answered("registry_scan_worker", script), readPublished)),
         fn(docs) => FixtureObjects::storeDocs("target/live-published", pinned, docs))
 
-    fn mountedStore(id, digest, bytes, config, failingClaim, stored, published, docs) = handler ScanJob::Inputs {
+    let collectorRole = "registry_publication_collector"
+    fn collectorSays(statement) = FixtureJobs::answered(collectorRole, statement)
+    fn verifiedClaim(doc) = collectorSays("SELECT registry.verify_publication_source('" + JsonRead::textOf(doc, "id") + "','"
+        + JsonRead::textOf(doc, "ticket") + "'," + JsonRead::textOf(doc, "ownerId") + "," + JsonRead::textOf(doc, "installationId") + ")")
+
+    /// The woken collector's source recheck as the restricted collector role: it claims the staged version's check and
+    /// records the GitHub identity it collected, as a GitHub that still vouches for the source would (#193).
+    export fn rechecked() = andThen(collectorSays("SELECT registry.claim_publication_source_check()"), fn(raw) =>
+        if raw == "" { Success { value: "" } } else { andThen(JsonRead::parsed(raw, "fixture.recheck"), verifiedClaim) })
+
+    fn mountedStore(id, digest, bytes, config, failingClaim, stored, published, docs) = mountedWaking(id, digest, bytes, config, failingClaim, stored, published, docs, rechecked)
+
+    fn mountedWaking(id, digest, bytes, config, failingClaim, stored, published, docs, wake: fn() -> Result<string, string>) = handler ScanJob::Inputs {
         query script => if failingClaim && contains(script, "registry.claim_pending_scan") { Error { message: claimOutage } }
         else { FixtureJobs::answered("registry_scan_worker", script) }
         bundle requested pinned => if requested == id && pinned == digest { Success { value: bytes } } else { Error { message: "fixture.missing-bundle" } }
@@ -77,10 +90,14 @@ module ScanWorkerTests {
         // An unclaimed run fails differently, so every recorded outcome also proves the claim came first.
         docs pinned frozen => if claimed(pinned) { docs(pinned, frozen) } else { Error { message: "fixture.docs-unclaimed" } }
         published pinned => published(pinned)
+        wake => wake()
+        pause => Success { value: "" }
     }
     fn storedFixture(pinned, frozen) = FixtureObjects::store("target/live-published", pinned, frozen)
     fn mounted(id, digest, bytes, config, failingClaim) = mountedStore(id, digest, bytes, config, failingClaim, storedFixture, readPublished, fixtureDocs)
     export fn mounts(id, digest, bytes) = mounted(id, digest, bytes, agentSettings, false)
+    /// A scanner whose collector wake runs `wake`: the real collector job, or one that never rechecks.
+    export fn waking(id, digest, bytes, wake: fn() -> Result<string, string>) = mountedWaking(id, digest, bytes, agentSettings, false, storedFixture, readPublished, fixtureDocs, wake)
 
     /// Cloud Storage still refusing after every in-run retry: the publish run fails, as it does in production (#153).
     export let storeOutage = "publication.object-store"

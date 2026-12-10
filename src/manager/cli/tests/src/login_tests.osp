@@ -132,7 +132,9 @@ module LoginTests {
             ["code=a%20b&state=${stateToken()}", stateRefused],
             ["code=a b&state=${stateToken()}", stateRefused],
             ["error=access_denied&state=${stateToken()}", "auth.cli-denied"],
-            ["state=${stateToken()}x&code=${code}", stateRefused]
+            ["state=${stateToken()}x&code=${code}", stateRefused],
+            ["code=${code}&state=${stateToken()}&state=dup", stateRefused],
+            ["code=${code}&code=other&state=${stateToken()}", stateRefused]
         ]
         let elsewhere = withCallback(Success { value: "/other?code=${code}&state=${stateToken()}" })
         let bare = withCallback(Success { value: "/callback" })
@@ -181,11 +183,16 @@ module LoginTests {
     fn commandLine() = {
         let fallback = runOn(healthy(), [])
         let bogus = runOn(healthy(), ["--bogus"])
+        let badOrigins = ["http://api.example.test", "file:///etc/passwd", "javascript:alert(1)", "https://api.example.test/path", "https://api.example.test\ndump-keychain", "https://a b.test", "https://"]
         checkAll("login's command line", [
                 fallback.report.status == 0,
                 line(fallback, 0) == "logged in to ${Login::defaultOrigin}",
                 startsWith(listGet(fallback.posted, 0) ?: "", "${Login::defaultOrigin}/v1/auth/cli/token|"),
-                failed(bogus, 2, "login.usage") && isEmpty(bogus.ran)
+                failed(bogus, 2, "login.usage") && isEmpty(bogus.ran),
+                foldList(badOrigins, true, fn(ok, bad) => ok && {
+                        let r = runOn(healthy(), ["--registry", bad])
+                        refusedWith(r, "auth.cli-origin") && isEmpty(r.ran) && isEmpty(r.posted)
+                })
         ])
     }
 

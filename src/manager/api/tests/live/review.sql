@@ -51,7 +51,7 @@ BEGIN
       VALUES(pkg,42,'main','library',md5('alice')::uuid,now());
     INSERT INTO registry.workflow_publishers VALUES(gen_random_uuid(),pkg,wf,'workflow',42,'example/library',
       '.github/workflows/release.yml','refs/heads/main',NULL,md5('alice')::uuid,md5('alice-key')::uuid,
-      repeat('A',50),repeat('A',20),repeat('A',8),now(),now()+interval '1 day',NULL);
+      repeat('A',50),md5(gen_random_uuid()::text),md5(gen_random_uuid()::text),now(),now()+interval '1 day',NULL);
     -- @osprey workflow intents are held for a cosignature instead [PACKAGE-HOSTED-PUBLISH-CI-COSIGN] (cosign.sql).
     IF NOT registry.can_submit_version(wf,pkg) OR NOT registry.can_submit_version(md5('alice')::uuid,pkg) THEN
       RAISE EXCEPTION 'incorrect workflow or human publication authority for %',handle;
@@ -63,6 +63,43 @@ ROLLBACK TO workflow_scope;
 \ir quarantine_clear.sql
 INSERT INTO package_repositories(package_id,repository_id,branch,subdirectory,bound_by,bound_at)
 VALUES(md5('pkg')::uuid,42,'main','',md5('alice')::uuid,now()-interval '1 day');
+-- #129: no role, the owner included, moves a package's source without a new check and a full 24-hour quarantine.
+CREATE FUNCTION pg_temp.require_rebind_refused(change text) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+  EXECUTE 'UPDATE package_repositories SET ' || change || ' WHERE package_id=md5(''pkg'')::uuid';
+  RAISE EXCEPTION 'a rebind without quarantine succeeded: %',change;
+EXCEPTION WHEN raise_exception THEN
+  IF SQLERRM <> 'a rebind needs a new binding check and a 24-hour quarantine' THEN RAISE; END IF;
+END $$;
+SELECT pg_temp.require_rebind_refused(change) FROM (VALUES
+  ('repository_id=43'),('branch=''release'''),('subdirectory=''moved'''),
+  ('repository_id=43,bound_at=statement_timestamp(),quarantine_until=statement_timestamp()+interval ''24 hours'''),
+  ('subdirectory=''moved'',bound_at=statement_timestamp(),quarantine_until=statement_timestamp()+interval ''23 hours'',binding_check_id=gen_random_uuid()'),
+  ('branch=''release'',bound_at=now()-interval ''1 hour'',quarantine_until=statement_timestamp()+interval ''24 hours'',binding_check_id=gen_random_uuid()')
+) moves(change);
+-- #130: a workflow grant whose passkey assertion was copied from another grant is refused, the owner's insert included.
+SAVEPOINT copied_grant_assertion;
+DO $$
+DECLARE wf uuid := gen_random_uuid(); copy text := md5('copied-signature'); seen text;
+BEGIN
+  INSERT INTO registry.principals VALUES (wf,'workflow','active',1,now());
+  INSERT INTO registry.workflow_publishers VALUES(gen_random_uuid(),md5('pkg')::uuid,wf,'workflow',42,'example/library',
+    '.github/workflows/release.yml','refs/heads/main',NULL,md5('alice')::uuid,md5('alice-key')::uuid,
+    repeat('A',50),md5('first-client-data'),copy,now()-interval '1 hour',now()+interval '1 day',NULL);
+  FOREACH seen IN ARRAY ARRAY['signature','client data'] LOOP
+    BEGIN
+      INSERT INTO registry.workflow_publishers VALUES(gen_random_uuid(),md5('pkg')::uuid,wf,'workflow',42,'example/library',
+        '.github/workflows/other.yml','refs/heads/main',NULL,md5('alice')::uuid,md5('alice-key')::uuid,repeat('A',50),
+        CASE WHEN seen='signature' THEN md5('second-client-data') ELSE md5('first-client-data') END,
+        CASE WHEN seen='signature' THEN copy ELSE md5('second-signature') END,now(),now()+interval '1 day',NULL);
+      RAISE EXCEPTION 'a grant reusing another grant''s % was stored',seen;
+    EXCEPTION WHEN raise_exception THEN
+      IF SQLERRM <> 'a workflow grant''s passkey assertion must be its own' THEN RAISE; END IF;
+    END;
+  END LOOP;
+END $$;
+ROLLBACK TO copied_grant_assertion;
+RELEASE SAVEPOINT copied_grant_assertion;
 INSERT INTO release_intents(id,package_id,publisher_id,repository_id,commit_sha,epoch,ordinal,requested_at,authorized_at,credential_id,authenticator_data,client_data_json,signature) SELECT md5(n::text)::uuid,md5('pkg')::uuid,md5('alice')::uuid,42,repeat('a',40),1,n,now(),now(),md5('alice-key')::uuid,repeat('A',50),repeat('A',20),repeat('A',8) FROM generate_series(1,3) n;
 SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
 SELECT pg_temp.require_denied('SELECT registry.submit_frozen_version(md5(''1'')::uuid,md5(''pkg'')::uuid,1,1,''sha256:''||repeat(''1'',64),md5(''alice'')::uuid,''MIT'',''Test package'',''[]'',''[]'')');
@@ -527,12 +564,71 @@ BEGIN
     RAISE EXCEPTION 'the source check accepted a changed identity or replay'; END IF;
 END $$;
 RESET SESSION AUTHORIZATION;
+-- #193: a source check verified before the scanner staged the version never publishes it; only a recheck that
+-- started after the stage, verified within two minutes, does. For 15 minutes the stage keeps other scanners off it.
+SAVEPOINT staged_source_check;
+SET LOCAL SESSION AUTHORIZATION registry_scan_worker;
+DO $$ BEGIN
+  IF registry.publication_ready(md5('1')::uuid) OR registry.stage_publication(md5('2')::uuid) IS NOT NULL THEN
+    RAISE EXCEPTION 'an unstaged or unapproved version could be staged or published'; END IF;
+  IF registry.stage_publication(md5('1')::uuid) IS DISTINCT FROM md5('1')::uuid THEN RAISE EXCEPTION 'an approved version could not be staged'; END IF;
+  IF registry.stage_publication(md5('1')::uuid) IS NOT NULL THEN RAISE EXCEPTION 'a live stage was taken twice'; END IF;
+  IF registry.approved_release_job() IS NOT NULL THEN RAISE EXCEPTION 'a staged version stayed queued for another scanner'; END IF;
+  IF registry.publication_ready(md5('1')::uuid) THEN RAISE EXCEPTION 'a check from before the stage made the version publishable'; END IF;
+  UPDATE registry.publication_stages SET staged_at=statement_timestamp()-interval '1 hour';
+  IF FOUND THEN RAISE EXCEPTION 'a scanner backdated its stage'; END IF;
+END $$;
+SELECT pg_temp.require_denied('SELECT registry.publish_approved_release(md5(''1'')::uuid,''MIT'',''Test package'',''[]'',''[]'')');
+SELECT pg_temp.require_denied('UPDATE registry.publication_source_authorities SET verified_at=statement_timestamp()');
+SELECT pg_temp.require_denied($q$INSERT INTO registry.publication_stages VALUES(md5('1')::uuid,statement_timestamp()-interval '1 hour')$q$);
+SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
+SELECT pg_temp.require_denied('SELECT registry.stage_publication(md5(''1'')::uuid)');
+DO $$
+DECLARE ticket uuid := (registry.claim_publication_source_check()::jsonb->>'ticket')::uuid;
+BEGIN
+  IF ticket IS NULL OR registry.claim_publication_source_check() IS NOT NULL
+     OR registry.verify_publication_source(md5('1')::uuid,ticket,98,88) IS DISTINCT FROM md5('1')::uuid THEN
+    RAISE EXCEPTION 'a staged version waiting on its recheck was not claimed at once, or was claimed twice'; END IF;
+END $$;
+SET LOCAL SESSION AUTHORIZATION registry_scan_worker;
+DO $$ BEGIN
+  IF NOT registry.publication_ready(md5('1')::uuid) THEN RAISE EXCEPTION 'a recheck after the stage did not make it ready'; END IF;
+END $$;
+RESET SESSION AUTHORIZATION;
+UPDATE publication_stages SET staged_at=staged_at-interval '16 minutes';
+SET LOCAL SESSION AUTHORIZATION registry_scan_worker;
+DO $$ BEGIN
+  IF registry.approved_release_job()::jsonb->>'id' IS DISTINCT FROM md5('1')::uuid::text THEN RAISE EXCEPTION 'an expired stage kept its version off the queue'; END IF;
+  IF registry.stage_publication(md5('1')::uuid) IS DISTINCT FROM md5('1')::uuid THEN RAISE EXCEPTION 'an expired stage could not be renewed'; END IF;
+  IF registry.publication_ready(md5('1')::uuid) THEN RAISE EXCEPTION 'a check from before the renewed stage published'; END IF;
+END $$;
+-- The two-minute window: the whole timeline moves back, then the recheck is verified 121 s ago, then 100 s ago.
+RESET SESSION AUTHORIZATION;
+UPDATE release_approvals SET approved_at=approved_at-interval '5 minutes' WHERE submission_id=md5('1')::uuid;
+UPDATE publication_stages SET staged_at=statement_timestamp()-interval '4 minutes';
+UPDATE publication_source_authorities SET check_started_at=statement_timestamp()-interval '3 minutes',verified_at=NULL WHERE intent_id=md5('1')::uuid;
+UPDATE publication_source_authorities SET verified_at=statement_timestamp()-interval '121 seconds' WHERE intent_id=md5('1')::uuid;
+SET LOCAL SESSION AUTHORIZATION registry_scan_worker;
+DO $$ BEGIN
+  IF registry.publication_ready(md5('1')::uuid) THEN RAISE EXCEPTION 'a recheck older than two minutes published'; END IF;
+END $$;
+SELECT pg_temp.require_denied('SELECT registry.publish_approved_release(md5(''1'')::uuid,''MIT'',''Test package'',''[]'',''[]'')');
+RESET SESSION AUTHORIZATION;
+UPDATE publication_source_authorities SET verified_at=NULL WHERE intent_id=md5('1')::uuid;
+UPDATE publication_source_authorities SET verified_at=statement_timestamp()-interval '100 seconds' WHERE intent_id=md5('1')::uuid;
+SET LOCAL SESSION AUTHORIZATION registry_scan_worker;
+DO $$ BEGIN
+  IF NOT registry.publication_ready(md5('1')::uuid) THEN RAISE EXCEPTION 'a recheck inside two minutes did not publish'; END IF;
+END $$;
+ROLLBACK TO staged_source_check;
+RELEASE SAVEPOINT staged_source_check;
 SAVEPOINT expired_source_check;
 UPDATE publication_source_authorities SET check_started_at=statement_timestamp()-interval '12 minutes',verified_at=NULL WHERE intent_id=md5('1')::uuid;
 UPDATE publication_source_authorities SET verified_at=statement_timestamp()-interval '11 minutes' WHERE intent_id=md5('1')::uuid;
 SET LOCAL SESSION AUTHORIZATION registry_scan_worker;
 DO $$ BEGIN
-  IF registry.approved_release_job() IS NOT NULL THEN RAISE EXCEPTION 'an expired check reached the publication queue'; END IF;
+  IF registry.approved_release_job() IS NOT NULL OR registry.publication_ready(md5('1')::uuid) THEN
+    RAISE EXCEPTION 'a check from before the approval reached the publication queue'; END IF;
 END $$;
 SELECT pg_temp.require_denied('SELECT registry.publish_approved_release(md5(''1'')::uuid,''MIT'',''Test package'',''[]'',''[]'')');
 SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
@@ -629,6 +725,20 @@ SELECT pg_temp.require_denied($q$INSERT INTO registry.release_intents(id,package
   VALUES(gen_random_uuid(),md5('pkg')::uuid,md5('alice')::uuid,42,repeat('a',40),1,9,statement_timestamp())$q$);
 ROLLBACK TO final_binding_authority;
 RELEASE SAVEPOINT final_binding_authority;
+-- #193: the scanner stages the version, then the collector's recheck makes it publishable.
+SET LOCAL SESSION AUTHORIZATION registry_scan_worker;
+DO $$ BEGIN
+  IF registry.stage_publication(md5('1')::uuid) IS DISTINCT FROM md5('1')::uuid THEN
+    RAISE EXCEPTION 'the approved version could not be staged'; END IF;
+END $$;
+SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
+DO $$
+DECLARE ticket uuid := (registry.claim_publication_source_check()::jsonb->>'ticket')::uuid;
+BEGIN
+  IF registry.verify_publication_source(md5('1')::uuid,ticket,98,88) IS DISTINCT FROM md5('1')::uuid THEN
+    RAISE EXCEPTION 'the staged version was not rechecked'; END IF;
+END $$;
+RESET SESSION AUTHORIZATION;
 \if :{?commit_approved_fixture}
   -- Only the disposable upgrade database exposes the approved fixture to peer connections.
   SELECT current_database() = 'upgrade' AS race_database \gset

@@ -19,6 +19,7 @@ import registry::Sha256
 /// the terminal, and it authenticates API calls only: it never signs a release.
 module Login {
     let usageCode = "login.usage"
+    let originCode = "auth.cli-origin"
     let entropyCode = "auth.cli-entropy"
     let browserCode = "auth.cli-browser"
     let stateCode = "auth.cli-state"
@@ -86,12 +87,25 @@ module Login {
         Error => [part, ""]
     }
 
+    fn hostByte(b) = Bytes::isAlnum(b) || b == Bytes::dot || b == Bytes::hyphen || b == 58
+
+    /// An HTTPS origin (`https://<host[:port]>`) safe for browser launch and `security -i` / `secret-tool`.
+    export fn validOrigin(origin) = {
+        let host = drop(origin, 8)
+        startsWith(origin, "https://") && Bytes::sized(host, 1, 255)
+        && Bytes::everyByte(host, hostByte) && !startsWith(host, ".") && !endsWith(host, ".")
+        && !startsWith(host, "-") && !endsWith(host, "-") && !startsWith(host, ":") && !endsWith(host, ":")
+        && !contains(host, "..") && !contains(host, "::")
+    }
+
+    fn paramCount(query, name) = foldList(split(query, "&") ?: [], 0, fn(n, part) => if (listGet(pairOf(part), 0) ?: "") == name { n + 1 } else { n })
+
     fn paramIn(query, name) = foldList(split(query, "&") ?: [], "", fn(found, part) => if found == "" && (listGet(pairOf(part), 0) ?: "") == name { listGet(pairOf(part), 1) ?: "" } else { found })
 
     fn urlSafe(text) = byteLength(text) > 0 && byteLength(text) <= 512 && Folds::all(Bytes::ofString(text), fn(b) => Bytes::isAlnum(b) || b == 45 || b == 95 || b == 46 || b == 126)
 
     fn codeIn(query, a: Attempt) = if paramIn(query, "error") != "" { Error { message: deniedCode } }
-    else if paramIn(query, "state") != a.stateToken { Error { message: stateCode } }
+    else if paramCount(query, "state") != 1 || paramCount(query, "code") != 1 || !Bytes::equalToken(paramIn(query, "state"), a.stateToken) { Error { message: stateCode } }
     else if urlSafe(paramIn(query, "code")) { Success { value: paramIn(query, "code") } }
     else { Error { message: stateCode } }
 
@@ -160,7 +174,7 @@ module Login {
 
     fn report(origin, result) = Reports::checked(result, fn(t: Token) => Reports::success(["logged in to ${origin}", Reports::field("expires", t.expiresAt), Reports::field("credential", "${service} in the OS credential store")]))
 
-    fn withOrigin(origin) = report(origin, andThen(fresh(), fn(a) => withAttempt(origin, a)))
+    fn withOrigin(origin) = if !validOrigin(origin) { Reports::failure([originCode]) } else { report(origin, andThen(fresh(), fn(a) => withAttempt(origin, a))) }
 
     /// The whole command.
     export fn run(args) = Flags::dispatch(args, [registryFlag], [], usageCode, usageText, fn(parsed) => withOrigin(Flags::given(parsed, registryFlag, defaultOrigin)))

@@ -3,66 +3,265 @@ namespace registry;
 /// The structural gate of the `Mp4` asset kind: an ISO base media file whose
 /// top-level boxes exactly tile the file, starting with `ftyp`, holding one
 /// `moov` and at least one `mdat`, and otherwise only `free` or `skip`
-/// padding; at most 64 top-level boxes and 16 MiB. A box size, including a
-/// 64-bit `largesize`, must fit the file before it is used; a box that runs to
-/// the end of the file is size 0. Track and sample tables belong to the
-/// decoder. Implements the `Mp4` limits of [PACKAGE-PUBLISH].
+/// padding; at most 64 top-level boxes and 16 MiB. Inside `moov`, every nested
+/// container (`moov`, `trak`, `mdia`, `minf`, `dinf`, `stbl`, `edts`, `mvex`)
+/// is walked iteratively up to depth 8 and 512 total boxes: unknown/metadata
+/// boxes are refused, `dref` entries must be self-contained with no external
+/// URLs, and sample tables (`stsd`, `stts`, `ctts`, `stsc`, `stsz`, `stco`,
+/// `co64`, `stss`) are bounded to their exact box sizes and file length.
+/// A box size, including a 64-bit `largesize`, must fit before it is used;
+/// a top-level box running to EOF is size 0. Implements the `Mp4` limits of
+/// [PACKAGE-PUBLISH] (#164).
 module Mp4 {
     let maxBytes = 16777216
     let maxBoxes = 64
+    let maxNestedBoxes = 512
+    let maxDepth = 8
+    let maxTracks = 16
+    let maxEntries = 1000000
+    let maxRefs = 16
     let header = 8
     let largeHeader = 16
+    let fullHeader = 12
+    let truncErr = "asset.mp4-truncated"
+    let boxErr = "asset.mp4-box"
+    let boxesErr = "asset.mp4-boxes"
+    let drefErr = "asset.mp4-dref"
+    let tableErr = "asset.mp4-sample-table"
 
-    /// The walk so far: the next box's offset, the `moov` and `mdat` counts,
-    /// and the verdict once the boxes reach the end or one is refused.
-    type Walk = { at: int, moov: int, mdat: int, code: string, done: bool }
+    /// Top-level walk: next box offset, `moov` range and count, `mdat` count, verdict.
+    type Walk = { at: int, moov: int, moovStart: int, moovEnd: int, mdat: int, code: string, done: bool }
+
+    /// One open container frame on the explicit `moov` walk stack.
+    type Frame = { kind: string, at: int, end: int, children: List<string> }
+
+    /// Explicit-stack walk state for nested `moov` boxes.
+    type Nested = { stack: List<Frame>, boxes: int, tracks: int, code: string, done: bool }
+
+    /// Child-entry cursor for `dref` and `stsd`.
+    type EntryWalk = { at: int, code: string }
+
+    /// Parsed header of one ISO box at an offset.
+    type BoxHead = { size: int, hdr: int, kind: string }
+
+    fn boxHead(bytes, at, allowZero) = BoxHead { size: sizeAt(bytes, at, allowZero), hdr: headerAt(bytes, at), kind: Bytes::tagAt(bytes, at + 4) }
+
+    fn oneIf(cond) = if cond { 1 } else { 0 }
 
     fn tag(name) = Bytes::tagOf(name)
 
     fn padding(kind) = kind == tag("free") || kind == tag("skip")
 
+    fn inTags(kind, names) = Order::anyString(names, fn(name) => kind == tag(name))
+
     /// A `largesize` above 32 bits cannot fit a 16 MiB file, so it is refused
     /// before any arithmetic could overflow.
-    fn sizeAt(bytes, at) = {
+    fn sizeAt(bytes, at, allowZero) = {
         let size = Bytes::u32At(bytes, at)
-        if size == 0 { length(bytes) - at }
+        if size == 0 { if allowZero { length(bytes) - at } else { -1 } }
         else if size != 1 { size }
-        else if Bytes::u32At(bytes, at + 8) != 0 { -1 }
+        else if at + largeHeader > length(bytes) || Bytes::u32At(bytes, at + 8) != 0 { -1 }
         else { Bytes::u32At(bytes, at + 12) }
     }
 
     fn headerAt(bytes, at) = if Bytes::u32At(bytes, at) == 1 { largeHeader } else { header }
 
+    // ---- nested `moov` validation ----
+
+    fn isContainer(kind) = inTags(kind, ["moov", "trak", "edts", "mvex", "mdia", "minf", "dinf", "stbl"])
+
+    fn allowedChild(parent, child) = if padding(child) { true }
+    else if parent == tag("moov") { inTags(child, ["mvhd", "trak", "iods", "mvex"]) }
+    else if parent == tag("trak") { inTags(child, ["tkhd", "tref", "edts", "mdia"]) }
+    else if parent == tag("edts") { inTags(child, ["elst"]) }
+    else if parent == tag("mvex") { inTags(child, ["mehd", "trex"]) }
+    else if parent == tag("mdia") { inTags(child, ["mdhd", "hdlr", "minf"]) }
+    else if parent == tag("minf") { inTags(child, ["vmhd", "smhd", "hmhd", "nmhd", "sthd", "dinf", "stbl"]) }
+    else if parent == tag("dinf") { inTags(child, ["dref"]) }
+    else if parent == tag("stbl") { inTags(child, ["stsd", "stts", "ctts", "stsc", "stsz", "stco", "co64", "stss", "sdtp", "sgpd", "sbgp", "cslg"]) }
+    else { false }
+
+    fn allTags(children, names) = foldList(names, true, fn(ok, name) => ok && listContains(children, tag(name)))
+
+    fn frameComplete(f: Frame) = if f.kind == tag("moov") { allTags(f.children, ["mvhd", "trak"]) }
+    else if f.kind == tag("trak") { allTags(f.children, ["tkhd", "mdia"]) }
+    else if f.kind == tag("mdia") { allTags(f.children, ["mdhd", "hdlr", "minf"]) }
+    else if f.kind == tag("minf") { allTags(f.children, ["dinf", "stbl"]) }
+    else if f.kind == tag("dinf") { allTags(f.children, ["dref"]) }
+    else if f.kind == tag("stbl") { allTags(f.children, ["stsd", "stts", "stsc", "stsz"]) && (listContains(f.children, tag("stco")) || listContains(f.children, tag("co64"))) }
+    else { true }
+
+    fn versionedMin(bytes, body, bodyLen, v0, v1) = {
+        let ver = Bytes::byteOr(bytes, body)
+        if bodyLen < 4 { truncErr }
+        else if (ver == 0 && bodyLen >= v0) || (ver == 1 && bodyLen >= v1) { "" }
+        else { truncErr }
+    }
+
+    fn walkEntries(count, start, end, err, step) = {
+        let last = Checked::walk(count, EntryWalk { at: start, code: "" }, fn(w: EntryWalk) => w.code != "", fn(w, _i) => step(w))
+        if last.code != "" { last.code } else if last.at != end { err } else { "" }
+    }
+
+    fn boxListChecked(bytes, body, bodyLen, err, entry) = {
+        let count = Bytes::u32At(bytes, body + 4)
+        let end = body + bodyLen
+        if count < 1 || count > maxRefs { err }
+        else { walkEntries(count, body + 8, end, err, fn(w) => entry(bytes, end, w)) }
+    }
+
+    fn boxListCode(bytes, body, bodyLen, err, entry) = if bodyLen < 8 { truncErr } else { boxListChecked(bytes, body, bodyLen, err, entry) }
+
+    fn drefEntry(bytes, end, w: EntryWalk) = {
+        let size = sizeAt(bytes, w.at, false)
+        let kind = Bytes::tagAt(bytes, w.at + 4)
+        let flags = Bytes::byteOr(bytes, w.at + 11)
+        if w.at + fullHeader > end || size != fullHeader || w.at + size > end { w { code: drefErr } }
+        else if !inTags(kind, ["url ", "urn "]) || flags % 2 != 1 { w { code: drefErr } }
+        else { w { at: w.at + size } }
+    }
+
+    fn stsdEntry(bytes, end, w: EntryWalk) = {
+        let size = sizeAt(bytes, w.at, false)
+        if w.at + largeHeader > end || size < largeHeader || w.at + size > end { w { code: tableErr } }
+        else { w { at: w.at + size } }
+    }
+
+    fn tableCountOk(bytes, body, bodyLen, entrySize) = {
+        let count = Bytes::u32At(bytes, body + 4)
+        if count > maxEntries || bodyLen != 8 + count * entrySize { tableErr } else { "" }
+    }
+
+    fn tableExact(bytes, body, bodyLen, entrySize) = if bodyLen < 8 { truncErr } else { tableCountOk(bytes, body, bodyLen, entrySize) }
+
+    fn stszChecked(bytes, body, bodyLen) = {
+        let sampleSize = Bytes::u32At(bytes, body + 4)
+        let count = Bytes::u32At(bytes, body + 8)
+        if count > maxEntries { tableErr }
+        else if (sampleSize == 0 && bodyLen == 12 + count * 4) || (sampleSize > 0 && bodyLen == 12) { "" }
+        else { tableErr }
+    }
+
+    fn stszCode(bytes, body, bodyLen) = if bodyLen < 12 { truncErr } else { stszChecked(bytes, body, bodyLen) }
+
+    fn offsetOk(bytes, at, fileLen, wide) = if wide { Bytes::u32At(bytes, at) == 0 && Bytes::u32At(bytes, at + 4) < fileLen }
+    else { Bytes::u32At(bytes, at) < fileLen }
+
+    fn offsetsValid(bytes, start, count, wide) = {
+        let stride = if wide { 8 } else { 4 }
+        let fileLen = length(bytes)
+        Checked::walk(count, true, fn(ok) => !ok, fn(_ok, i) => offsetOk(bytes, start + i * stride, fileLen, wide))
+    }
+
+    fn chunkOffsetsCode(bytes, body, bodyLen, wide) = {
+        let exact = tableExact(bytes, body, bodyLen, if wide { 8 } else { 4 })
+        if exact != "" { exact }
+        else if offsetsValid(bytes, body + 8, Bytes::u32At(bytes, body + 4), wide) { "" }
+        else { tableErr }
+    }
+
+    fn leafCode(bytes, kind, body, bodyLen) = if kind == tag("mvhd") { versionedMin(bytes, body, bodyLen, 100, 112) }
+    else if kind == tag("tkhd") { versionedMin(bytes, body, bodyLen, 84, 96) }
+    else if kind == tag("mdhd") { versionedMin(bytes, body, bodyLen, 24, 36) }
+    else if kind == tag("hdlr") { if bodyLen >= 24 && Bytes::byteOr(bytes, body) == 0 { "" } else { truncErr } }
+    else if kind == tag("dref") { boxListCode(bytes, body, bodyLen, drefErr, drefEntry) }
+    else if kind == tag("stsd") { boxListCode(bytes, body, bodyLen, tableErr, stsdEntry) }
+    else if kind == tag("stts") || kind == tag("ctts") { tableExact(bytes, body, bodyLen, 8) }
+    else if kind == tag("stsc") || kind == tag("stss") { tableExact(bytes, body, bodyLen, if kind == tag("stsc") { 12 } else { 4 }) }
+    else if kind == tag("stsz") { stszCode(bytes, body, bodyLen) }
+    else if kind == tag("stco") || kind == tag("co64") { chunkOffsetsCode(bytes, body, bodyLen, kind == tag("co64")) }
+    else { "" }
+
+    fn nestedFail(n: Nested, code) = n { code: code, done: true }
+
+    fn tailStack(stack) = fold(range(1, length(stack)), [], fn(acc, i) => match listGet(stack, i) {
+            Success { value } => listAppend(acc, value)
+            Error => acc
+    })
+
+    fn popRest(n: Nested) = {
+        let rest = tailStack(n.stack)
+        if isEmpty(rest) { n { stack: [], done: true } } else { n { stack: rest } }
+    }
+
+    fn popFrame(n: Nested, top: Frame) = if !frameComplete(top) { nestedFail(n, "asset.mp4-structure") } else { popRest(n) }
+
+    fn applyContainer(n: Nested, base, kind, body, nextAt, tracks) = if length(base) >= maxDepth { nestedFail(n, "asset.mp4-depth") }
+    else { n { stack: listPrepend(base, Frame { kind: kind, at: body, end: nextAt, children: [] }), boxes: n.boxes + 1, tracks: tracks } }
+
+    fn applyLeaf(bytes, n: Nested, base, kind, body, bodyLen, tracks) = {
+        let err = leafCode(bytes, kind, body, bodyLen)
+        if err != "" { nestedFail(n, err) } else { n { stack: base, boxes: n.boxes + 1, tracks: tracks } }
+    }
+
+    fn applyChild(bytes, n: Nested, top: Frame, kind, body, bodyLen, nextAt, tracks) = {
+        let advanced = Frame { kind: top.kind, at: nextAt, end: top.end, children: listAppend(top.children, kind) }
+        let base = listPrepend(tailStack(n.stack), advanced)
+        if isContainer(kind) { applyContainer(n, base, kind, body, nextAt, tracks) }
+        else { applyLeaf(bytes, n, base, kind, body, bodyLen, tracks) }
+    }
+
+    fn nestedChild(bytes, n: Nested, top: Frame) = {
+        let b = boxHead(bytes, top.at, false)
+        let nextAt = top.at + b.size
+        let tracks = n.tracks + oneIf(b.kind == tag("trak"))
+        if top.at + header > top.end || b.size < b.hdr || nextAt > top.end { nestedFail(n, truncErr) }
+        else if !allowedChild(top.kind, b.kind) { nestedFail(n, boxErr) }
+        else if tracks > maxTracks { nestedFail(n, boxesErr) }
+        else { applyChild(bytes, n, top, b.kind, top.at + b.hdr, b.size - b.hdr, nextAt, tracks) }
+    }
+
+    fn nestedStep(bytes, n: Nested) = match listGet(n.stack, 0) {
+        Error => n { done: true }
+        Success { value: top } => if top.at == top.end { popFrame(n, top) }
+        else if n.boxes >= maxNestedBoxes { nestedFail(n, boxesErr) }
+        else { nestedChild(bytes, n, top) }
+    }
+
+    fn walkMoov(bytes, start, end) = {
+        let init = Nested { stack: [Frame { kind: tag("moov"), at: start, end: end, children: [] }], boxes: 0, tracks: 0, code: "", done: false }
+        let last = Checked::walk(maxNestedBoxes * 2 + maxDepth + 4, init, fn(n: Nested) => n.done, fn(n, _i) => nestedStep(bytes, n))
+        if last.done { last.code } else { boxesErr }
+    }
+
+    // ---- top-level walk ----
+
     fn kindCode(kind, size, index) = if index == 0 { if kind == tag("ftyp") && size >= largeHeader { "" } else { "asset.mp4-ftyp" } }
     else if kind == tag("moov") || kind == tag("mdat") || padding(kind) { "" }
-    else { "asset.mp4-box" }
+    else { boxErr }
 
-    fn counted(w: Walk, kind, next) = w {
-        at: next,
-        moov: w.moov + (if kind == tag("moov") { 1 } else { 0 }),
-        mdat: w.mdat + (if kind == tag("mdat") { 1 } else { 0 })
+    fn counted(w: Walk, kind, body, next) = {
+        let isMoov = kind == tag("moov")
+        w {
+            at: next,
+            moov: w.moov + oneIf(isMoov),
+            moovStart: if isMoov { body } else { w.moovStart },
+            moovEnd: if isMoov { next } else { w.moovEnd },
+            mdat: w.mdat + oneIf(kind == tag("mdat"))
+        }
     }
 
-    fn endCode(w: Walk) = if w.moov != 1 { "asset.mp4-moov" } else if w.mdat == 0 { "asset.mp4-mdat" } else { "" }
+    fn endCode(bytes, w: Walk) = if w.moov != 1 { "asset.mp4-moov" }
+    else if w.mdat == 0 { "asset.mp4-mdat" }
+    else { walkMoov(bytes, w.moovStart, w.moovEnd) }
 
     fn box(bytes, w: Walk, index) = {
-        let size = sizeAt(bytes, w.at)
-        let kind = Bytes::tagAt(bytes, w.at + 4)
-        let code = if w.at + header > length(bytes) || size < headerAt(bytes, w.at) || w.at + size > length(bytes) { "asset.mp4-truncated" } else { kindCode(kind, size, index) }
-        if code != "" { w { code: code, done: true } } else { counted(w, kind, w.at + size) }
+        let b = boxHead(bytes, w.at, true)
+        let code = if w.at + header > length(bytes) || b.size < b.hdr || w.at + b.size > length(bytes) { truncErr } else { kindCode(b.kind, b.size, index) }
+        if code != "" { w { code: code, done: true } } else { counted(w, b.kind, w.at + b.hdr, w.at + b.size) }
     }
 
-    fn step(bytes, w: Walk, index) = if w.at == length(bytes) { w { code: endCode(w), done: true } }
+    fn step(bytes, w: Walk, index) = if w.at == length(bytes) { w { code: endCode(bytes, w), done: true } }
     else { box(bytes, w, index) }
 
     fn walk(bytes) = {
-        let start = Walk { at: 0, moov: 0, mdat: 0, code: "", done: false }
+        let start = Walk { at: 0, moov: 0, moovStart: 0, moovEnd: 0, mdat: 0, code: "", done: false }
         let last = Checked::walk(maxBoxes + 1, start, fn(w: Walk) => w.done, fn(w, index) => step(bytes, w, index))
-        if last.done { last.code } else { "asset.mp4-boxes" }
+        if last.done { last.code } else { boxesErr }
     }
 
     /// "" for a structurally valid MP4, else the first refusal code.
     export fn structureCode(bytes) = if length(bytes) > maxBytes { "asset.mp4-too-large" }
-    else if length(bytes) < largeHeader { "asset.mp4-truncated" }
+    else if length(bytes) < largeHeader { truncErr }
     else { walk(bytes) }
 }

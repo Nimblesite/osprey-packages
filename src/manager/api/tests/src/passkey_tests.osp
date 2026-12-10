@@ -147,13 +147,16 @@ module PasskeyTests {
     fn enrolStartCode(access) = code(withProvider(fn() => Supabase::passkeyEnrollment(config(), access)))
     fn listAnswered(status, body) = answering(status, body, fn() => Supabase::passkeyList(config(), knownAccess))
 
+    fn deniedAccess(codeOf, run) =
+    (mapList([strangerAccess, "", "two words"], codeOf) |> structuralEquals([unavailable, unavailable, unavailable]))
+    && code(offline(run)) == unavailable
+
     fn enrolments() = checkAll("a signed-in person's new passkey is registered with Supabase under their own token only", [
             match withProvider(fn() => HostedLogin::enrollmentStart(config(), knownAccess)) {
                 Success { value } => value.body == creation && value.cookie == "__Host-registry-passkey=${challenge}${cookieSuffix}"
                 Error => false
             },
-            mapList([strangerAccess, "", "two words"], enrolStartCode) |> structuralEquals([unavailable, unavailable, unavailable]),
-            code(offline(fn() => Supabase::passkeyEnrollment(config(), knownAccess))) == unavailable,
+            deniedAccess(enrolStartCode, fn() => Supabase::passkeyEnrollment(config(), knownAccess)),
             match withProvider(fn() => enrolCall(knownAccess, challenge, fresh)) {
                 Success { value } => value == "enrolled"
                 Error => false
@@ -167,8 +170,7 @@ module PasskeyTests {
             code(offline(fn() => enrolCall(knownAccess, challenge, fresh))) == providerDown,
             (withProvider(fn() => Supabase::passkeyList(config(), knownAccess)) ?: "") == listedJson,
             (listAnswered(200, "[]") ?: "") == "{\"passkeys\":[]}",
-            mapList([strangerAccess, "", "two words"], listCode) |> structuralEquals([unavailable, unavailable, unavailable]),
-            code(offline(fn() => Supabase::passkeyList(config(), knownAccess))) == unavailable,
+            deniedAccess(listCode, fn() => Supabase::passkeyList(config(), knownAccess)),
             code(listAnswered(200, "not json")) == unavailable,
             code(listAnswered(503, "[]")) == unavailable
     ])

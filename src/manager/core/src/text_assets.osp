@@ -1,98 +1,62 @@
 namespace registry;
 
-/// The structural gates of the `Svg`, `Css` and `Vtt` asset kinds: UTF-8 text
-/// of at most 1 MiB that a consumer renders, so each gate refuses whatever
-/// could run code or reach past the package. SVG: one `<svg>` document with no
-/// scripts, event handlers, foreign objects, document type or entity
-/// declarations, embedded documents, images, animations or style elements,
-/// and every `href` and `url()` a same-document `#` fragment. CSS: no
-/// escapes, markup, legacy script hooks, `image-set()` or `@import` except of
-/// a `url()`, and every `url()` a relative path inside the package. WebVTT:
-/// the `WEBVTT` signature line first. NDJSON: at most 8 MiB, every line one
-/// strict JSON value; trailing blank lines are ignored. Implements the `Svg`,
-/// `Css`, `Vtt` and `Ndjson` limits of [PACKAGE-PUBLISH].
+/// Shared scan helpers and structural gates of the text asset kinds (`Svg`,
+/// `Css`, `Vtt`, `Ndjson`, `Json`, `Utf8Text`): UTF-8 text without NUL,
+/// bounded in size. `Svg` and `Css` delegate to their strict allowlist parsers.
+/// Implements [PACKAGE-PUBLISH] (#164).
 module TextAssets {
     let maxBytes = 1048576
-    let urlOpen = "url("
-    let svgDenied = ["<script", "<foreignobject", "<!doctype", "<!entity", "<iframe", "<embed", "<object", "<image", "<animate", "<set", "<style", "<?xml-stylesheet", "javascript:"]
-    let cssDenied = ["\\", "<", "expression(", "javascript:", "-moz-binding", "behavior", "image-set("]
+    let maxNdjsonBytes = 8388608
+    let deniedSchemes = ["javascript:", "vbscript:", "data:"]
 
-    fn anyContains(text, needles) = Order::anyString(needles, fn(needle) => contains(text, needle))
+    /// Scan forward from `start` while `i < n` and `!stop(i)`.
+    export fn scanUntil(n, start, stop) = Checked::walk(n - start, start, fn(i) => i >= n || stop(i), fn(i, _k) => i + 1)
 
-    /// The text after each occurrence of `separator`.
-    fn after(text, separator) = match split(text, separator) {
-        Success { value } => match value { [_first, ...rest] => rest _ => [] }
-        Error => []
+    /// True when `bytes[i] == first` and `bytes[i + 1] == second` within `n`.
+    export fn pairAt(bytes, n, i, first, second) = i + 1 < n && Bytes::byteOr(bytes, i) == first && Bytes::byteOr(bytes, i + 1) == second
+
+    /// Scan forward from `start` until the two-byte pair `(first, second)` appears.
+    export fn scanPair(bytes, n, start, first, second) = scanUntil(n, start, fn(i) => pairAt(bytes, n, i, first, second))
+
+    /// Bounded walk over the bytes of `text`, returning the final state's verdict or `fallback`.
+    export fn walkCode(text, init, isDone, step, readCode, fallback) = {
+        let bytes = Bytes::ofString(text)
+        let n = length(bytes)
+        let last = Checked::walk(n + 1, init, isDone, fn(s, _i) => step(text, bytes, n, s))
+        if isDone(last) { readCode(last) } else { fallback }
+    }
+
+    /// ASCII whitespace byte (` `, `\t`, `\n`, `\r`, or `\f` when `formFeed` is true).
+    export fn blank(b, formFeed) = b == 32 || b == 9 || b == 10 || b == 13 || (formFeed && b == 12)
+
+    /// Skip ASCII whitespace starting at `start`.
+    export fn skipBlanks(bytes, n, start, formFeed) = scanUntil(n, start, fn(i) => !blank(Bytes::byteOr(bytes, i), formFeed))
+
+    /// Scan a contiguous byte run matching `keep`.
+    export fn scanWord(bytes, n, start, keep) = scanUntil(n, start, fn(i) => !keep(Bytes::byteOr(bytes, i)))
+
+    /// Drop the first item of a list (used by explicit parser stacks).
+    export fn tailOf(items, fallback) = fold(range(1, length(items)), [], fn(acc, i) => listAppend(acc, listGet(items, i) ?: fallback))
+
+    /// True when `text` starts with `prefix` followed by at least one byte matching `keep`.
+    export fn prefixedWord(text, prefix, keep) = {
+        let rest = drop(text, byteLength(prefix))
+        startsWith(text, prefix) && byteLength(rest) > 0 && Bytes::everyByte(rest, keep)
+    }
+
+    /// True if lowercased `text` contains a dangerous URI scheme.
+    export fn hasDeniedScheme(text) = {
+        let lower = toLowerCase(text)
+        Order::anyString(deniedSchemes, fn(scheme) => contains(lower, scheme))
     }
 
     fn startsWithAny(text, prefixes) = Order::anyString(prefixes, fn(prefix) => startsWith(text, prefix))
 
-    fn unquoted(text) = {
-        let trimmed = trimStart(text)
-        if startsWithAny(trimmed, ["\"", "'"]) { drop(trimmed, 1) } else { trimmed }
-    }
+    /// "" for an SVG document the allowlist parser admits, else the first refusal code.
+    export fn svgCode(text) = Svg::code(text)
 
-    /// The value after an attribute name: `=`, optional blanks and quote.
-    fn assigned(text) = {
-        let trimmed = trimStart(text)
-        if startsWith(trimmed, "=") { unquoted(drop(trimmed, 1)) } else { "" }
-    }
-
-    fn fragmentsOnly(values) = foldList(values, true, fn(ok, value) => ok && startsWith(value, "#"))
-
-    fn nameByte(b) = Bytes::isAlnumIn(b, [Bytes::hyphen, Bytes::underscore, Bytes::dot])
-
-    fn blank(b) = b == 32 || b == 9 || b == 10 || b == 13 || b == 12
-
-    /// The end of the run from `i` of bytes satisfying `keep`, looking at most 64 bytes ahead.
-    fn runFrom(bytes, i, keep) = fold(range(i, i + 64), i, fn(end, k) => if end == k && keep(Bytes::byteOr(bytes, k)) { end + 1 } else { end })
-
-    /// An `on…=` attribute starting at `i`: `on`, a letter run, blanks, `=`.
-    fn handlerAt(bytes, i) = {
-        let letters = runFrom(bytes, i + 2, Bytes::isLetter)
-        Bytes::byteOr(bytes, i) == 111 && Bytes::byteOr(bytes, i + 1) == 110 && !nameByte(Bytes::byteOr(bytes, i - 1))
-        && letters > i + 2 && Bytes::byteOr(bytes, runFrom(bytes, letters, blank)) == 61
-    }
-
-    fn handlers(lower) = {
-        let bytes = Bytes::ofString(lower)
-        fold(range(0, length(bytes)), false, fn(found, i) => found || handlerAt(bytes, i))
-    }
-
-    fn svgShape(lower) = {
-        let trimmed = trim(lower)
-        startsWithAny(trimmed, ["<svg", "<?xml "]) && endsWith(trimmed, "</svg>")
-    }
-
-    fn svgLower(lower) = if !svgShape(lower) { "asset.svg-shape" }
-    else if anyContains(lower, svgDenied) { "asset.svg-active" }
-    else if !fragmentsOnly(mapList(after(lower, "href"), assigned)) || !fragmentsOnly(mapList(after(lower, urlOpen), unquoted)) { "asset.svg-reference" }
-    else if handlers(lower) { "asset.svg-handler" }
-    else { "" }
-
-    /// "" for an SVG document the gate admits, else the first refusal code.
-    export fn svgCode(text) = if byteLength(text) > maxBytes { "asset.svg-too-large" } else { svgLower(toLowerCase(text)) }
-
-    fn pathByte(b) = Bytes::isLowerDigitIn(b, [Bytes::hyphen, Bytes::underscore, Bytes::dot, Bytes::slash])
-
-    /// A `url()` target: a relative path of lowercase letters, digits and
-    /// `-_./`, never rooted and never climbing with `..`.
-    fn relativeTarget(rest) = {
-        let path = trimEnd(Bytes::before(Bytes::before(Bytes::before(unquoted(rest), ")"), "\""), "'"))
-        byteLength(path) > 0 && Bytes::everyByte(path, pathByte) && !startsWith(path, "/") && !contains(path, "..")
-    }
-
-    fn importsUrl(rest) = startsWith(trimStart(rest), urlOpen)
-
-    fn cssLower(lower) = if anyContains(lower, cssDenied) { "asset.css-active" }
-    else if !foldList(after(lower, "@import"), true, fn(ok, rest) => ok && importsUrl(rest)) { "asset.css-import" }
-    else if !foldList(after(lower, urlOpen), true, fn(ok, rest) => ok && relativeTarget(rest)) { "asset.css-reference" }
-    else { "" }
-
-    /// "" for a stylesheet the gate admits, else the first refusal code.
-    export fn cssCode(text) = if byteLength(text) > maxBytes { "asset.css-too-large" } else { cssLower(toLowerCase(text)) }
-
-    let maxNdjsonBytes = 8388608
+    /// "" for a stylesheet the allowlist parser admits, else the first refusal code.
+    export fn cssCode(text) = Css::code(text)
 
     /// "" when `text` is one strict JSON value (RFC 8259, no duplicate keys, depth at most 64), else `code`.
     /// Assets keep RFC 8259 numbers (fractions, exponents, any magnitude): only signed registry JSON is integer-only.
@@ -112,6 +76,422 @@ module TextAssets {
 
     /// "" for a WebVTT file: the `WEBVTT` signature, then a blank or the end.
     export fn vttCode(text) = if byteLength(text) > maxBytes { "asset.vtt-too-large" }
-    else if text == "WEBVTT" || startsWithAny(text, mapList([" ", "\t", "\n", "\r"], fn(blank) => "WEBVTT" + blank)) { "" }
+    else if text == "WEBVTT" || startsWithAny(text, mapList([" ", "\t", "\n", "\r"], fn(b) => "WEBVTT" + b)) { "" }
     else { "asset.vtt-signature" }
+}
+
+/// Strict allowlist tokenizer and structural parser for the `Css` asset kind
+/// (and inline SVG `style="..."` attributes): bounded single-pass walk with no
+/// recursion. Refuses CSS escapes, markup (`<`), control bytes, unterminated
+/// strings or comments, unbalanced delimiters (max depth 16), unlisted `@`
+/// at-rules, `@import` without `url(...)`, unlisted CSS functions, legacy
+/// script properties (`-moz-binding`, `behavior`), and scheme URIs
+/// (`javascript:`, `vbscript:`, `data:`). Every `url()` must be a relative
+/// package path of `[A-Za-z0-9._/-]` without leading `/` or `..` (or, inside
+/// inline SVG `style`, strictly a `#fragment`). Implements [PACKAGE-PUBLISH] (#164).
+module Css {
+    let maxBytes = 1048576
+    let maxDepth = 16
+    let activeCode = "asset.css-active"
+    let importCode = "asset.css-import"
+    let refCode = "asset.css-reference"
+    let syntaxCode = "asset.css-syntax"
+    let svgActive = "asset.svg-active"
+    let svgRef = "asset.svg-reference"
+
+    let allowedAtRules = [
+        "import", "font-face", "media", "supports", "layer", "keyframes",
+        "container", "page", "property", "scope", "starting-style",
+        "counter-style", "charset"
+    ]
+
+    let allowedFunctions = [
+        "calc", "min", "max", "clamp", "var", "env", "attr",
+        "rgb", "rgba", "hsl", "hsla", "hwb", "lab", "lch", "oklab", "oklch",
+        "color", "color-mix", "light-dark",
+        "linear-gradient", "radial-gradient", "conic-gradient",
+        "repeating-linear-gradient", "repeating-radial-gradient", "repeating-conic-gradient",
+        "translate", "translatex", "translatey", "translatez", "translate3d",
+        "scale", "scalex", "scaley", "scalez", "scale3d",
+        "rotate", "rotatex", "rotatey", "rotatez", "rotate3d",
+        "skew", "skewx", "skewy", "matrix", "matrix3d", "perspective",
+        "blur", "brightness", "contrast", "drop-shadow", "grayscale",
+        "hue-rotate", "invert", "opacity", "saturate", "sepia",
+        "cubic-bezier", "steps", "linear",
+        "fit-content", "minmax", "repeat", "format", "local", "tech",
+        "counter", "counters", "symbols",
+        "rect", "inset", "circle", "ellipse", "polygon", "path", "ray",
+        "not", "is", "where", "has", "nth-child", "nth-last-child",
+        "nth-of-type", "nth-last-of-type", "lang", "dir", "part",
+        "slotted", "host", "host-context", "selector", "font-tech",
+        "font-format", "style", "scroll", "view",
+        "abs", "sign", "round", "mod", "rem", "sin", "cos", "tan",
+        "asin", "acos", "atan", "atan2", "pow", "sqrt", "hypot", "log", "exp"
+    ]
+
+    let deniedProps = ["-moz-binding", "behavior", "-ms-behavior"]
+
+    type State = { at: int, stack: List<int>, expectImportUrl: bool, svgInline: bool, code: string, done: bool }
+
+    fn fail(s: State, code) = s { code: code, done: true }
+
+    fn activeErr(s: State) = if s.svgInline { svgActive } else { activeCode }
+
+    fn controlBad(b) = (b < 32 && !TextAssets::blank(b, true)) || b == 127
+
+    fn identChar(b) = Bytes::isAlnumIn(b, [Bytes::hyphen, Bytes::underscore])
+
+    fn fragChar(b) = identChar(b) || b == Bytes::dot
+
+    fn pathChar(b) = fragChar(b) || b == Bytes::slash
+
+    /// True for a same-document `#fragment` reference.
+    export fn validFragment(value) = TextAssets::prefixedWord(value, "#", fragChar)
+
+    /// True for a relative in-package path of `[A-Za-z0-9._/-]` without leading `/` or `..`.
+    fn validRelativePath(path) = byteLength(path) > 0 && Bytes::everyByte(path, pathChar) && !startsWith(path, "/") && !contains(path, "..")
+
+    fn commentEnd(bytes, n, start) = {
+        let stop = TextAssets::scanPair(bytes, n, start + 2, 42, 47)
+        if TextAssets::pairAt(bytes, n, stop, 42, 47) { stop + 2 } else { -1 }
+    }
+
+    fn stringStopByte(b, quote) = b == quote || b == 10 || b == 13 || b == 92 || b == 60 || controlBad(b)
+
+    fn stringStop(bytes, n, start, quote) = TextAssets::scanUntil(n, start + 1, fn(i) => stringStopByte(Bytes::byteOr(bytes, i), quote))
+
+    fn stringEnd(bytes, n, start, quote) = {
+        let stop = stringStop(bytes, n, start, quote)
+        if stop < n && Bytes::byteOr(bytes, stop) == quote { stop + 1 } else { -1 }
+    }
+
+    fn badStringCode(bytes, n, s: State, quote) = {
+        let stop = stringStop(bytes, n, s.at, quote)
+        let bad = Bytes::byteOr(bytes, stop)
+        if stop < n && (bad == 92 || bad == 60 || controlBad(bad)) { activeErr(s) } else { syntaxCode }
+    }
+
+    fn readString(text, bytes, n, s: State, quote) = {
+        let end = stringEnd(bytes, n, s.at, quote)
+        if end < 0 { fail(s, badStringCode(bytes, n, s, quote)) }
+        else if s.expectImportUrl { fail(s, importCode) }
+        else if TextAssets::hasDeniedScheme(Bytes::between(text, s.at + 1, end - 1)) { fail(s, activeErr(s)) }
+        else { s { at: end } }
+    }
+
+    fn unquotedUrlStop(b) = b == 41 || TextAssets::blank(b, true) || b == 34 || b == 39 || b == 40 || b == 92 || b == 60 || controlBad(b)
+
+    fn quotedUrlEnd(bytes, n, ws, first) = {
+        let close = stringEnd(bytes, n, ws, first)
+        if close < 0 { -1 } else { close - 1 }
+    }
+
+    fn urlTargetEnd(bytes, n, ws, first, quoted) = if quoted { quotedUrlEnd(bytes, n, ws, first) }
+    else { TextAssets::scanUntil(n, ws, fn(i) => unquotedUrlStop(Bytes::byteOr(bytes, i))) }
+
+    /// Parse `url( ... )` starting right after `(` at `openAfter`.
+    fn parseUrl(text, bytes, n, s: State, openAfter) = {
+        let ws = TextAssets::skipBlanks(bytes, n, openAfter, true)
+        let first = Bytes::byteOr(bytes, ws)
+        let quoted = first == 34 || first == 39
+        let targetStart = if quoted { ws + 1 } else { ws }
+        let targetEnd = urlTargetEnd(bytes, n, ws, first, quoted)
+        let afterTarget = if targetEnd < 0 { -1 } else if quoted { targetEnd + 1 } else { targetEnd }
+        let afterWs = if afterTarget < 0 { -1 } else { TextAssets::skipBlanks(bytes, n, afterTarget, true) }
+        let target = if targetEnd < 0 { "" } else { Bytes::between(text, targetStart, targetEnd) }
+        let errRef = if s.svgInline { svgRef } else { refCode }
+        let okTarget = if s.svgInline { validFragment(target) } else { validRelativePath(target) }
+        if afterWs < 0 || afterWs >= n || Bytes::byteOr(bytes, afterWs) != 41 || !okTarget { fail(s, errRef) }
+        else { s { at: afterWs + 1, expectImportUrl: false } }
+    }
+
+    fn pushDelim(s: State, delim, nextAt) = if length(s.stack) >= maxDepth { fail(s, syntaxCode) }
+    else { s { at: nextAt, stack: listPrepend(s.stack, delim), expectImportUrl: false } }
+
+    fn popDelim(s: State, expected, nextAt) = match listGet(s.stack, 0) {
+        Success { value } => if value != expected { fail(s, syntaxCode) } else { s { at: nextAt, stack: TextAssets::tailOf(s.stack, 0) } }
+        Error => fail(s, syntaxCode)
+    }
+
+    fn handleAtRule(text, bytes, n, s: State) = {
+        let end = TextAssets::scanWord(bytes, n, s.at + 1, identChar)
+        let name = toLowerCase(Bytes::between(text, s.at + 1, end))
+        if s.svgInline { fail(s, svgActive) }
+        else if name == "" || !listContains(allowedAtRules, name) { fail(s, activeCode) }
+        else { s { at: end, expectImportUrl: name == "import" } }
+    }
+
+    fn handleCall(text, bytes, n, s: State, name, end) = if name == "url" { parseUrl(text, bytes, n, s, end + 1) }
+    else if listContains(allowedFunctions, name) { pushDelim(s, 41, end + 1) }
+    else { fail(s, activeErr(s)) }
+
+    fn handleIdent(text, bytes, n, s: State) = {
+        let end = TextAssets::scanWord(bytes, n, s.at, identChar)
+        let name = toLowerCase(Bytes::between(text, s.at, end))
+        let next = Bytes::byteOr(bytes, end)
+        let afterWs = TextAssets::skipBlanks(bytes, n, end, true)
+        if s.expectImportUrl {
+            if name == "url" && next == 40 { parseUrl(text, bytes, n, s, end + 1) } else { fail(s, importCode) }
+        } else if next == 40 { handleCall(text, bytes, n, s, name, end) }
+        else if listContains(deniedProps, name) { fail(s, activeErr(s)) }
+        else if (name == "javascript" || name == "vbscript" || name == "data") && Bytes::byteOr(bytes, afterWs) == 58 { fail(s, activeErr(s)) }
+        else { s { at: end } }
+    }
+
+    fn handleComment(bytes, n, s: State) = {
+        let end = commentEnd(bytes, n, s.at)
+        if end < 0 { fail(s, syntaxCode) } else { s { at: end } }
+    }
+
+    fn closerFor(b) = if b == 40 { 41 } else if b == 91 { 93 } else { 0 }
+
+    fn stepAt(text, bytes, n, s: State) = {
+        let b = Bytes::byteOr(bytes, s.at)
+        let openClose = closerFor(b)
+        if TextAssets::blank(b, true) { s { at: TextAssets::skipBlanks(bytes, n, s.at, true) } }
+        else if b == 92 || b == 60 || controlBad(b) { fail(s, activeErr(s)) }
+        else if b == 47 && Bytes::byteOr(bytes, s.at + 1) == 42 { handleComment(bytes, n, s) }
+        else if b == 34 || b == 39 { readString(text, bytes, n, s, b) }
+        else if b == 64 { handleAtRule(text, bytes, n, s) }
+        else if identChar(b) { handleIdent(text, bytes, n, s) }
+        else if s.expectImportUrl { fail(s, importCode) }
+        else if b == 123 { if s.svgInline { fail(s, svgActive) } else { pushDelim(s, 125, s.at + 1) } }
+        else if openClose > 0 { pushDelim(s, openClose, s.at + 1) }
+        else if b == 125 || b == 41 || b == 93 { popDelim(s, b, s.at + 1) }
+        else { s { at: s.at + 1 } }
+    }
+
+    fn step(text, bytes, n, s: State) = if s.at >= n {
+        if s.expectImportUrl { fail(s, importCode) }
+        else if !isEmpty(s.stack) { fail(s, syntaxCode) }
+        else { s { done: true } }
+    } else { stepAt(text, bytes, n, s) }
+
+    fn run(text, svgInline) = TextAssets::walkCode(text, State { at: 0, stack: [], expectImportUrl: false, svgInline: svgInline, code: "", done: false },
+        fn(s: State) => s.done, step, fn(s: State) => s.code, syntaxCode)
+
+    /// "" for a stylesheet the allowlist parser admits, else the first refusal code.
+    export fn code(text) = if byteLength(text) > maxBytes { "asset.css-too-large" } else { run(text, false) }
+
+    /// "" for an inline SVG `style="..."` attribute value, else an `asset.svg-*` refusal code.
+    export fn inlineSvgStyle(text) = run(text, true)
+}
+
+/// Strict allowlist XML/SVG parser for the `Svg` asset kind: bounded
+/// single-pass walk with an explicit tag stack (max depth 32), no recursion.
+/// Requires one root `<svg>` element (optional single `<?xml ...?>` prolog),
+/// balanced open/close tags, no DOCTYPE/ENTITY/CDATA or other processing
+/// instructions, no namespace-prefixed element names (blocks `<svg:script>`),
+/// no unlisted elements, no event handlers (`on*`), no unlisted or duplicate
+/// attributes, no unquoted attributes, no numeric or custom XML entities, exact
+/// `xmlns`/`xmlns:xlink` URIs, `#fragment`-only `href`/`xlink:href`/`url(...)`,
+/// and inline `style="..."` validated by `Css::inlineSvgStyle`.
+/// Implements the `Svg` limits of [PACKAGE-PUBLISH] (#164).
+module Svg {
+    let maxBytes = 1048576
+    let maxDepth = 32
+    let shapeCode = "asset.svg-shape"
+    let activeCode = "asset.svg-active"
+    let refCode = "asset.svg-reference"
+    let handlerCode = "asset.svg-handler"
+
+    let allowedElements = [
+        "svg", "g", "defs", "symbol", "use", "title", "desc",
+        "clipPath", "mask", "pattern", "marker", "a",
+        "path", "rect", "circle", "ellipse", "line", "polyline", "polygon",
+        "text", "tspan",
+        "linearGradient", "radialGradient", "stop",
+        "filter", "feGaussianBlur", "feOffset", "feBlend", "feColorMatrix",
+        "feComposite", "feFlood", "feMerge", "feMergeNode", "feDropShadow"
+    ]
+
+    let allowedAttrs = [
+        "xmlns", "xmlns:xlink", "version", "id", "class", "viewBox",
+        "width", "height", "x", "y", "x1", "y1", "x2", "y2", "cx", "cy", "r", "rx", "ry",
+        "d", "points", "dx", "dy", "rotate", "preserveAspectRatio", "transform",
+        "role", "tabindex", "focusable", "lang", "xml:space",
+        "fill", "fill-opacity", "fill-rule", "stroke", "stroke-width",
+        "stroke-linecap", "stroke-linejoin", "stroke-miterlimit",
+        "stroke-dasharray", "stroke-dashoffset", "stroke-opacity",
+        "opacity", "color", "display", "visibility", "overflow",
+        "vector-effect", "paint-order", "shape-rendering", "text-rendering",
+        "color-interpolation", "color-interpolation-filters", "mix-blend-mode", "isolation",
+        "font-family", "font-size", "font-weight", "font-style", "font-variant",
+        "letter-spacing", "word-spacing", "text-anchor", "dominant-baseline",
+        "alignment-baseline", "text-decoration",
+        "gradientUnits", "gradientTransform", "spreadMethod", "offset",
+        "stop-color", "stop-opacity", "fx", "fy", "fr",
+        "clip-path", "clip-rule", "mask", "maskUnits", "maskContentUnits",
+        "patternUnits", "patternContentUnits", "patternTransform",
+        "marker-start", "marker-mid", "marker-end", "markerWidth", "markerHeight",
+        "markerUnits", "refX", "refY", "orient",
+        "filter", "filterUnits", "primitiveUnits", "in", "in2", "result",
+        "stdDeviation", "mode", "type", "values", "operator", "k1", "k2", "k3", "k4",
+        "flood-color", "flood-opacity",
+        "href", "xlink:href", "style"
+    ]
+
+    let urlAttrs = ["fill", "stroke", "clip-path", "mask", "filter", "marker-start", "marker-mid", "marker-end"]
+    let hrefElements = ["use", "a", "linearGradient", "radialGradient", "pattern"]
+    let predefinedEntities = ["amp", "lt", "gt", "quot", "apos"]
+
+    type State = { at: int, stack: List<string>, roots: int, seenProlog: bool, code: string, done: bool }
+    type AttrWalk = { at: int, seen: List<string>, selfClose: bool, code: string, done: bool }
+    type NameSpan = { name: string, end: int }
+
+    fn fail(s: State, code) = s { code: code, done: true }
+
+    fn tagNameByte(b) = Bytes::isAlnumIn(b, [Bytes::hyphen, Bytes::underscore, Bytes::dot, 58])
+
+    fn nameAt(text, bytes, n, start) = {
+        let end = TextAssets::scanWord(bytes, n, start, tagNameByte)
+        NameSpan { name: Bytes::between(text, start, end), end: end }
+    }
+
+    fn isDataOrAria(name) = {
+        let keep = fn(b) => Bytes::isLowerDigitIn(b, [Bytes::hyphen])
+        TextAssets::prefixedWord(name, "data-", keep) || TextAssets::prefixedWord(name, "aria-", keep)
+    }
+
+    fn isHandlerName(name) = TextAssets::prefixedWord(toLowerCase(name), "on", Bytes::isLetter)
+
+    fn entityPartOk(part) = contains(part, ";") && listContains(predefinedEntities, Bytes::before(part, ";"))
+
+    /// Check that any `&...;` inside text/attribute value uses only the 5 predefined XML entities.
+    fn entitiesOk(value) = match split(value, "&") ?: [] {
+        [_head, ...rest] => foldList(rest, true, fn(ok, part) => ok && entityPartOk(part))
+        _ => true
+    }
+
+    fn paintValueCode(value) = if !contains(toLowerCase(value), "url(") { "" }
+    else { Css::inlineSvgStyle("fill:" + value) }
+
+    fn hrefCode(tagName, value) = if !listContains(hrefElements, tagName) { activeCode }
+    else if Css::validFragment(value) { "" }
+    else { refCode }
+
+    fn attrValueCode(tagName, name, value) = if !entitiesOk(value) { activeCode }
+    else if name == "href" || name == "xlink:href" { hrefCode(tagName, value) }
+    else if TextAssets::hasDeniedScheme(value) { activeCode }
+    else if name == "xmlns" { if value == "http://www.w3.org/2000/svg" { "" } else { refCode } }
+    else if name == "xmlns:xlink" { if value == "http://www.w3.org/1999/xlink" { "" } else { refCode } }
+    else if name == "style" { Css::inlineSvgStyle(value) }
+    else if listContains(urlAttrs, name) { paintValueCode(value) }
+    else if contains(toLowerCase(value), "url(") { refCode }
+    else { "" }
+
+    fn readAttrValue(text, bytes, n, at, quote) = {
+        let end = TextAssets::scanUntil(n, at + 1, fn(i) => Bytes::byteOr(bytes, i) == quote || Bytes::byteOr(bytes, i) == 60)
+        if end < n && Bytes::byteOr(bytes, end) == quote { [toString(end + 1), Bytes::between(text, at + 1, end)] } else { [] }
+    }
+
+    fn slashAttr(text, bytes, n, i, a: AttrWalk) = {
+        let span = nameAt(text, bytes, n, i + 1)
+        a { code: if isHandlerName(span.name) { handlerCode } else { shapeCode }, done: true }
+    }
+
+    fn applyAttrVal(tagName, name, a: AttrWalk, parsed) = {
+        let nextPos = parseInt(listGet(parsed, 0) ?: "-1") ?: -1
+        let val = listGet(parsed, 1) ?: ""
+        let err = attrValueCode(tagName, name, val)
+        if nextPos < 0 { a { code: shapeCode, done: true } }
+        else if err != "" { a { code: err, done: true } }
+        else { a { at: nextPos, seen: listAppend(a.seen, name) } }
+    }
+
+    fn namedAttr(text, bytes, n, tagName, i, a: AttrWalk) = {
+        let span = nameAt(text, bytes, n, i)
+        let eq = TextAssets::skipBlanks(bytes, n, span.end, false)
+        let valAt = TextAssets::skipBlanks(bytes, n, eq + 1, false)
+        let quote = Bytes::byteOr(bytes, valAt)
+        if span.name == "" || Bytes::byteOr(bytes, eq) != 61 { a { code: shapeCode, done: true } }
+        else if isHandlerName(span.name) { a { code: handlerCode, done: true } }
+        else if !listContains(allowedAttrs, span.name) && !isDataOrAria(span.name) { a { code: activeCode, done: true } }
+        else if listContains(a.seen, span.name) || (quote != 34 && quote != 39) { a { code: shapeCode, done: true } }
+        else { applyAttrVal(tagName, span.name, a, readAttrValue(text, bytes, n, valAt, quote)) }
+    }
+
+    fn attrStep(text, bytes, n, tagName, a: AttrWalk) = {
+        let i = TextAssets::skipBlanks(bytes, n, a.at, false)
+        let b = Bytes::byteOr(bytes, i)
+        if i >= n { a { code: shapeCode, done: true } }
+        else if b == 62 { a { at: i + 1, selfClose: false, done: true } }
+        else if b == 47 && Bytes::byteOr(bytes, i + 1) == 62 { a { at: i + 2, selfClose: true, done: true } }
+        else if b == 47 { slashAttr(text, bytes, n, i, a) }
+        else { namedAttr(text, bytes, n, tagName, i, a) }
+    }
+
+    fn parseAttrs(text, bytes, n, tagName, start) = Checked::walk(n - start + 1, AttrWalk { at: start, seen: [], selfClose: false, code: "", done: false },
+        fn(a: AttrWalk) => a.done, fn(a, _k) => attrStep(text, bytes, n, tagName, a))
+
+    fn finishOpen(s: State, name, attrs: AttrWalk) = {
+        let roots = if isEmpty(s.stack) { s.roots + 1 } else { s.roots }
+        if !attrs.done || attrs.code != "" { fail(s, if attrs.code != "" { attrs.code } else { shapeCode }) }
+        else if attrs.selfClose { s { at: attrs.at, roots: roots } }
+        else if length(s.stack) >= maxDepth { fail(s, shapeCode) }
+        else { s { at: attrs.at, stack: listPrepend(s.stack, name), roots: roots } }
+    }
+
+    fn openTag(text, bytes, n, s: State, span: NameSpan) = {
+        let next = Bytes::byteOr(bytes, span.end)
+        if span.name == "" || (isEmpty(s.stack) && s.roots > 0) { fail(s, shapeCode) }
+        else if isEmpty(s.stack) && span.name != "svg" { fail(s, if listContains(["script", "foreignobject", "iframe", "embed", "object", "style"], toLowerCase(span.name)) { activeCode } else { shapeCode }) }
+        else if !listContains(allowedElements, span.name) { fail(s, activeCode) }
+        else if next != 62 && next != 47 && !TextAssets::blank(next, false) { fail(s, shapeCode) }
+        else { finishOpen(s, span.name, parseAttrs(text, bytes, n, span.name, span.end)) }
+    }
+
+    fn closeTag(bytes, n, s: State, span: NameSpan) = {
+        let end = TextAssets::skipBlanks(bytes, n, span.end, false)
+        if span.name == "" || end >= n || Bytes::byteOr(bytes, end) != 62 { fail(s, shapeCode) }
+        else { match listGet(s.stack, 0) {
+                Success { value } => if value != span.name { fail(s, shapeCode) } else { s { at: end + 1, stack: TextAssets::tailOf(s.stack, "") } }
+                Error => fail(s, shapeCode)
+            } }
+    }
+
+    /// Optional single `<?xml ...?>` prolog before `<svg>`; every other `<?` PI is refused.
+    fn prolog(bytes, n, s: State, span: NameSpan) = {
+        let close = TextAssets::scanUntil(n, span.end, fn(i) => Bytes::byteOr(bytes, i) == 60 || TextAssets::pairAt(bytes, n, i, 63, 62))
+        if span.name != "xml" || s.seenProlog || s.roots > 0 || !isEmpty(s.stack) { fail(s, activeCode) }
+        else if !TextAssets::pairAt(bytes, n, close, 63, 62) { fail(s, shapeCode) }
+        else { s { at: close + 2, seenProlog: true } }
+    }
+
+    fn commentTag(bytes, n, s: State) = {
+        let end = TextAssets::scanPair(bytes, n, s.at + 4, 45, 45)
+        if TextAssets::pairAt(bytes, n, end, 45, 45) && Bytes::byteOr(bytes, end + 2) == 62 { s { at: end + 3 } }
+        else { fail(s, shapeCode) }
+    }
+
+    /// Strict XML comment `<!-- ... -->` with no `--` inside; DOCTYPE/ENTITY/CDATA refused.
+    fn bang(bytes, n, s: State) = if Bytes::byteOr(bytes, s.at + 2) != 45 || Bytes::byteOr(bytes, s.at + 3) != 45 { fail(s, activeCode) }
+    else { commentTag(bytes, n, s) }
+
+    fn textRun(text, bytes, n, s: State) = {
+        let next = TextAssets::scanUntil(n, s.at, fn(i) => Bytes::byteOr(bytes, i) == 60)
+        let chunk = Bytes::between(text, s.at, next)
+        if isEmpty(s.stack) {
+            if trim(chunk) == "" { s { at: next } } else { fail(s, shapeCode) }
+        } else if contains(chunk, ">") || !entitiesOk(chunk) { fail(s, activeCode) }
+        else { s { at: next } }
+    }
+
+    fn tagAt(text, bytes, n, s: State) = {
+        let next = Bytes::byteOr(bytes, s.at + 1)
+        let span = nameAt(text, bytes, n, s.at + (if next == 63 || next == 47 { 2 } else { 1 }))
+        if next == 33 { bang(bytes, n, s) }
+        else if next == 63 { prolog(bytes, n, s, span) }
+        else if next == 47 { closeTag(bytes, n, s, span) }
+        else { openTag(text, bytes, n, s, span) }
+    }
+
+    fn step(text, bytes, n, s: State) = if s.at >= n {
+        if s.roots != 1 || !isEmpty(s.stack) { fail(s, shapeCode) } else { s { done: true } }
+    } else if Bytes::byteOr(bytes, s.at) != 60 { textRun(text, bytes, n, s) }
+    else { tagAt(text, bytes, n, s) }
+
+    /// "" for an SVG document the allowlist parser admits, else the first refusal code.
+    export fn code(text) = if byteLength(text) > maxBytes { "asset.svg-too-large" }
+    else { TextAssets::walkCode(text, State { at: 0, stack: [], roots: 0, seenProlog: false, code: "", done: false }, fn(s: State) => s.done, step, fn(s: State) => s.code, shapeCode) }
 }

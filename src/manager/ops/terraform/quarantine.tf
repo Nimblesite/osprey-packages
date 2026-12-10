@@ -116,15 +116,22 @@ resource "google_cloud_run_v2_job" "scan" {
     parallelism = 1
     template {
       service_account = google_service_account.publication["scanner"].email
-      # Retried at once, never left for the hourly run [PLAN-PUBLISH-ON-APPROVAL] (#153).
+      # Retried at once, never left for the hourly run [PLAN-PUBLISH-ON-APPROVAL] (#153). A publish run verifies and
+      # stores a bundle of up to 25 MiB, then waits up to four minutes for the collector's source recheck (#193).
       max_retries = 2
-      timeout     = "280s"
+      timeout     = "600s"
       containers {
         image   = var.image
         command = ["/usr/local/bin/registry-scan-once"]
         env {
           name  = "REGISTRY_OBJECT_BUCKET"
           value = google_storage_bucket.published_source.name
+        }
+        # A staged version wakes the collector for its source recheck (#193). Named, not referenced: the
+        # collector's own job already references this one.
+        env {
+          name  = "REGISTRY_COLLECT_RESOURCE"
+          value = "projects/${var.project_id}/locations/${var.region}/jobs/${local.name}-collect"
         }
         resources {
           limits = { cpu = "1", memory = "1Gi" }

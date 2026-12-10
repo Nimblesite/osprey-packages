@@ -1,70 +1,13 @@
 namespace registry_web;
-import registry::Governance
 import registry::Json
 import registry::JsonRead
 import registry::Checked
 import registry::PublicCatalog
 
-/// The shared page shell and the package page's lifecycle, severity and
-/// evidence projections: every lifecycle status renders its spec label,
-/// warnings order worst first, and hostile notice and license text stays
-/// inert. Implements [PACKAGE-HOSTED-ROUTES] and
-/// [PACKAGE-OWNERSHIP-MAINTENANCE] for the package surface.
+/// The shared page shell, docs pages and hosted package pages: navigation and
+/// metadata, worst-case notice and license text kept inert, the versions page
+/// and API documentation outcomes. Implements [PACKAGE-HOSTED-ROUTES].
 module PresentationTests {
-    fn atStatus(status) = {
-        let clean = WebFixtures::cleanAtlasUtil()
-        clean { pkg: Governance::Package { id: "pkg-9", key: clean.pkg.key, org: clean.pkg.org, admin: clean.pkg.admin, status: status, authorityEpoch: 1 } }
-    }
-
-    fn statusShown(status, label) = WebFixtures::showing(PackageView::render(atStatus(status), WebFixtures::anonymous(), WebFixtures::now()),
-        fn(html) => contains(html, "${label}, maintained"))
-
-    fn lifecycleLabels() = checkAll("web: package page names every lifecycle status", [
-            statusShown(Governance::Active, "active"),
-            statusShown(Governance::Draft, "draft"),
-            statusShown(Governance::WriteFrozen, "write-frozen"),
-            statusShown(Governance::Deprecated, "deprecated"),
-            statusShown(Governance::Tombstoned, "tombstoned")
-    ])
-
-    fn warn(code, severity) = Model::Warning { code: code, summary: "summary of ${code}", severity: severity }
-
-    fn mixedWarnings() = {
-        let clean = WebFixtures::cleanAtlasUtil()
-        clean { evidence: Model::Verified { warnings: [warn("OSA-3", Model::Low), warn("OSA-2", Model::Moderate), warn("OSA-1", Model::High), warn("OSA-0", Model::Low)], reviewDigest: "sha256:review" } }
-    }
-
-    fn before(html, first, second) = match indexOf(html, first) {
-        Success { value } => match indexOf(html, second) {
-            Success { value: later } => value < later
-            Error => false
-        }
-        Error => false
-    }
-
-    /// Warnings sort worst severity first, then by code within one severity.
-    fn severityOrder() = WebFixtures::shows("web: warnings sort worst first", PackageView::render(mixedWarnings(), WebFixtures::anonymous(), WebFixtures::now()),
-        fn(html) => before(html, "OSA-1", "OSA-2") && before(html, "OSA-2", "OSA-0") && before(html, "OSA-0", "OSA-3") &&
-        contains(html, "warning high") && contains(html, "warning moderate") && contains(html, "warning low") && contains(html, "sha256:review"))
-
-    /// Two listings without evidence: the first names itself and the gate stops there.
-    fn firstMissingEvidenceWins() = {
-        let second = WebFixtures::orphanWithoutEvidence()
-        WebFixtures::hidesEvidence("web: browse names the first package without evidence",
-            Browse::render([WebFixtures::cleanAtlasUtil(), WebFixtures::orphanWithoutEvidence(), second { evidence: Model::Unavailable { reason: "registry.second" } }], ""),
-            "@atlas/orphan", "registry.status-service-unreachable")
-    }
-
-    fn unavailable() = Model::Unavailable { reason: "registry.down" }
-
-    fn projections() = checkAll("web: evidence and viewer projections", [
-            isEmpty(Model::warningsOf(unavailable())),
-            Model::reviewOf(unavailable()) == "unavailable",
-            !Model::holdsNow(WebFixtures::anonymous(), WebFixtures::cleanAtlasUtil().pkg, Governance::PublishRelease, WebFixtures::now()),
-            Model::permissionsOf(WebFixtures::anonymous(), WebFixtures::cleanAtlasUtil().pkg, WebFixtures::now()) == "none",
-            Model::viewerOrgHandle(WebFixtures::anonymous().viewer) == ""
-    ])
-
     fn notice(source) = match Json::parse(source) {
         Success { value } => [value]
         Error => []
@@ -248,10 +191,6 @@ module PresentationTests {
 
     /// The suite.
     export fn run() = {
-        test("web: lifecycle labels", lifecycleLabels)
-        test("web: severity order", severityOrder)
-        test("web: first missing evidence", firstMissingEvidenceWins)
-        test("web: projections", projections)
         test("web: shell notices", noticesSection)
         test("web: shell fragments", fragments)
         test("web: shell page", page)
