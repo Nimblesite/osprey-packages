@@ -179,6 +179,20 @@ for (const [suffix, method] of [['/source', 'GET'], ['/license', 'GET'], ['/read
   await worker.fetch(contentReq, env, ctx);
   assert.equal(lastOriginHeaders.get('Cookie'), null, `edge must strip Cookie on content ${method} ${suffix}`);
 }
+// #162: fail closed even when CONTENT_HOST is omitted (content-only Worker update with API_HOST set):
+// any non-API host still strips Cookie and serves cookied GETs from cache, while API_HOST keeps Cookie.
+const envNoContentHost = { ...env, API_HOST: 'packages-api.ospreylang.dev' };
+delete envNoContentHost.CONTENT_HOST;
+const fallbackDocsUrl = `https://packages-content.ospreylang.dev/v1/releases/sha256:${'d'.repeat(64)}/readme`;
+await worker.fetch(req(fallbackDocsUrl, { Cookie: '__Host-registry=abc' }), envNoContentHost, ctx);
+assert.equal(lastOriginHeaders.get('Cookie'), null, 'content host must strip Cookie even without CONTENT_HOST binding (#162)');
+const fallbackHits = originHits;
+allowLimit = false;
+assert.equal((await worker.fetch(req(fallbackDocsUrl, { Cookie: '__Host-registry=other' }), envNoContentHost, ctx)).status, 200);
+assert.equal(originHits, fallbackHits, 'cookied GET on content host must still hit edge cache without CONTENT_HOST (#162)');
+allowLimit = true;
+await worker.fetch(req('https://packages-api.ospreylang.dev/v1/packages', { Cookie: '__Host-registry=abc' }), envNoContentHost, ctx);
+assert.equal(lastOriginHeaders.get('Cookie'), '__Host-registry=abc', 'API_HOST must still forward Cookie without CONTENT_HOST');
 
 // [PACKAGE-HOSTED-EDGE] #141: old cache entries are isolated and new release hits expire before origin refusal.
 const releaseUrl = `https://packages-api.ospreylang.dev/v1/releases/sha256:${'b'.repeat(64)}/source`;

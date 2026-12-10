@@ -86,7 +86,7 @@ openssl ca -batch -notext -config "$ca/root.cnf" -extensions intermediate_ext \
   -cert "$out/root.pem" -keyfile "$out/root.key" -in "$ca/intermediate.csr" \
   -out "$out/intermediate.pem" -startdate 20200101000000Z -enddate 20400101000000Z
 
-leaf_names=(good issuer signer repoid ref digest trigger expired foreign wrong-run wrong-attempt wrong-environment no-invocation no-environment)
+leaf_names=(good issuer signer repoid ref digest trigger expired foreign wrong-run wrong-attempt wrong-environment no-invocation no-environment no-codesign)
 fixture_run=https://github.com/acme/net/actions/runs/7654/attempts/3
 make_leaf() {
   local name=$1 start=20261201000000Z end=20261201001000Z
@@ -94,7 +94,7 @@ make_leaf() {
   local signer=https://github.com/acme/net/.github/workflows/release.yml@refs/heads/main
   local digest=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
   local ref=refs/heads/main repoid=4242 trigger=push
-  local invocation=$fixture_run environment=prod
+  local invocation=$fixture_run environment=prod eku=codeSigning
   local ca_cert="$out/intermediate.pem" ca_key="$out/intermediate.key"
   case "$name" in
     good) ;;
@@ -111,6 +111,7 @@ make_leaf() {
     no-environment) environment='' ;;
     expired) start=20251201000000Z; end=20251201001000Z ;;
     foreign) ca_cert="$out/foreign-root.pem"; ca_key="$out/foreign-root.key" ;;
+    no-codesign) eku=serverAuth ;;
     *) echo "unknown leaf: $name" >&2; return 2 ;;
   esac
   openssl ecparam -name prime256v1 -genkey -noout -out "$out/leaf-$name.key"
@@ -130,7 +131,7 @@ commonName = supplied
 [leaf_ext]
 basicConstraints = critical,CA:false
 keyUsage = critical,digitalSignature
-extendedKeyUsage = codeSigning
+extendedKeyUsage = $eku
 subjectAltName = URI:https://github.com/acme/net/.github/workflows/release.yml@refs/heads/main
 1.3.6.1.4.1.57264.1.8 = ASN1:UTF8String:$issuer
 1.3.6.1.4.1.57264.1.9 = ASN1:UTF8String:$signer
@@ -160,12 +161,14 @@ printf '%s' "${payload%?}X" > "$out/payload.tampered.bin"
 openssl dgst -sha256 -sign "$out/leaf-good.key" -out "$out/payload.good.sig" "$out/payload.bin"
 
 # 1796083260 is 2026-12-01 00:01:00 UTC, leaf-good's start time plus 60 seconds.
-openssl verify -attime 1796083260 -CAfile "$out/root.pem" \
+openssl verify -no-CAfile -no-CApath -no-CAstore -purpose codesign -attime 1796083260 -trusted "$out/root.pem" \
   -untrusted "$out/intermediate.pem" "$out/leaf-good.pem"
-if openssl verify -attime 1796083260 -CAfile "$out/root.pem" \
-  -untrusted "$out/intermediate.pem" "$out/leaf-foreign.pem" >/dev/null 2>&1; then
-  echo "foreign leaf unexpectedly verified" >&2; exit 1
-fi
+for bad in foreign no-codesign; do
+  if openssl verify -no-CAfile -no-CApath -no-CAstore -purpose codesign -attime 1796083260 -trusted "$out/root.pem" \
+    -untrusted "$out/intermediate.pem" "$out/leaf-$bad.pem" >/dev/null 2>&1; then
+    echo "$bad leaf unexpectedly verified" >&2; exit 1
+  fi
+done
 openssl x509 -in "$out/leaf-good.pem" -pubkey -noout > "$ca/leaf-good.pub"
 openssl dgst -sha256 -verify "$ca/leaf-good.pub" -signature "$out/payload.good.sig" "$out/payload.bin"
 if openssl dgst -sha256 -verify "$ca/leaf-good.pub" -signature "$out/payload.good.sig" \

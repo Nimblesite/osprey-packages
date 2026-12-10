@@ -124,7 +124,10 @@ async function route(request, env, ctx) {
   if (url.origin === env.WEBSITE_ORIGIN) return websitePackage(request, url, env);
   // [PACKAGE-HOSTED-API-DOCS] (#162) The content host is cookieless: strip Cookie before the origin
   // and let cookied GETs hit the edge cache; Authorization stays unstripped and uncached.
-  const contentHost = Boolean(env.CONTENT_HOST && url.hostname === env.CONTENT_HOST);
+  // Fail closed if CONTENT_HOST is absent while API_HOST is known: every other host reaching this path is content.
+  const contentHost = env.CONTENT_HOST
+    ? url.hostname === env.CONTENT_HOST
+    : Boolean(env.API_HOST && url.hostname !== env.API_HOST);
   const hasCreds = (!contentHost && request.headers.has("Cookie")) || request.headers.has("Authorization");
   const foreignOrigin = request.headers.has("Origin") && request.headers.get("Origin") !== env.WEBSITE_ORIGIN;
   const cacheableReq = request.method === "GET" && !hasCreds && !foreignOrigin;
