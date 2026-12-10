@@ -693,6 +693,12 @@ capability = "sqlite/c-api"
 min_revision = 3045000
 ```
 
+`[analysis]` holds one key, `diagnostics`, a boolean that turns the project's
+editor diagnostics off when `false` (the compiler's `[LSP-DIAGNOSTICS-MANIFEST]`).
+It defaults to `true` and only the editor reads it. The client refuses any other key
+(`manifest.analysis.unknown-key`) and a value that is not a boolean
+(`manifest.analysis.diagnostics`).
+
 `[project].python_sources` names the project's Osprey Python-flavor files
 (the Osprey Python-flavor spec: extension `.py`, first line `# osprey: flavor=python`) as
 root-confined relative paths; the list is part of the canonical manifest and
