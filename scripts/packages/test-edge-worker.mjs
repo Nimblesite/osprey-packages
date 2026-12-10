@@ -59,6 +59,9 @@ assert.equal((await worker.fetch(req('http://packages-api.ospreylang.dev/v1/pack
 assert.equal((await worker.fetch(req('https://packages-api.ospreylang.dev/v1/packages', {}, 'TLSv1.1'), env, ctx)).status, 426);
 // #206: every edge answer pins HTTPS, whatever path produced it.
 const HSTS = 'max-age=63072000';
+const plainSite = await worker.fetch(req(env.WEBSITE_ORIGIN.replace('https:', 'http:') + '/docs/'), env, ctx);
+assert.equal(plainSite.status, 308);
+assert.equal(plainSite.headers.get('location'), env.WEBSITE_ORIGIN + '/docs/');
 for (const [url, tls] of [['http://packages-api.ospreylang.dev/v1/packages', 'TLSv1.3'], ['https://packages-api.ospreylang.dev/v1/packages', 'TLSv1.1']]) {
   assert.equal((await worker.fetch(req(url, {}, tls), env, ctx)).headers.get('Strict-Transport-Security'), HSTS);
 }
