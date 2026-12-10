@@ -57,6 +57,14 @@ const websiteRead = async path => {
 // 1. HTTP redirect and TLS floor
 assert.equal((await worker.fetch(req('http://packages-api.ospreylang.dev/v1/packages'), env, ctx)).status, 308);
 assert.equal((await worker.fetch(req('https://packages-api.ospreylang.dev/v1/packages', {}, 'TLSv1.1'), env, ctx)).status, 426);
+// #206: every edge answer pins HTTPS, whatever path produced it.
+const HSTS = 'max-age=63072000';
+const plainSite = await worker.fetch(req(env.WEBSITE_ORIGIN.replace('https:', 'http:') + '/docs/'), env, ctx);
+assert.equal(plainSite.status, 308);
+assert.equal(plainSite.headers.get('location'), env.WEBSITE_ORIGIN + '/docs/');
+for (const [url, tls] of [['http://packages-api.ospreylang.dev/v1/packages', 'TLSv1.3'], ['https://packages-api.ospreylang.dev/v1/packages', 'TLSv1.1']]) {
+  assert.equal((await worker.fetch(req(url, {}, tls), env, ctx)).headers.get('Strict-Transport-Security'), HSTS);
+}
 
 for (const path of ['/', '/release/?from=home', '//another.example/path']) {
   const res = await worker.fetch(req('https://' + env.WEBSITE_ALIAS + path), env, ctx);
@@ -77,6 +85,8 @@ assert.equal(lastOriginHeaders.get('X-Edge-Host'), 'packages-api.ospreylang.dev'
 allowLimit = false;
 const cached = await worker.fetch(req('https://packages-api.ospreylang.dev/v1/packages'), env, ctx);
 assert.equal(cached.status, 200);
+assert.equal(first.headers.get('Strict-Transport-Security'), HSTS);
+assert.equal(cached.headers.get('Strict-Transport-Security'), HSTS);
 // A hit reaches the browser with the API's own browser lifetime, never the zone's 4-hour override, so an approved
 // version is not hidden in a visitor's browser for hours (#156); the stored copy's bookkeeping header never leaks.
 assert.equal(first.headers.get('Cache-Control'), 'public, max-age=60, s-maxage=300');

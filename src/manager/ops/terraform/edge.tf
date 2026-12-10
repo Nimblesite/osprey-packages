@@ -54,10 +54,11 @@ resource "cloudflare_dns_record" "website" {
   ttl     = 1
 }
 
-# Public catalog package paths use the Pages shell with the status of their public API lookup.
+# The whole website passes through the Worker: plain HTTP 308s to HTTPS and every answer carries HSTS (#206);
+# package paths use the Pages shell with the status of their public API lookup, the rest pass straight to Pages.
 resource "cloudflare_workers_route" "website_packages" {
   zone_id    = var.cloudflare_zone_id
-  pattern    = "${var.website_hostname}/packages/@*"
+  pattern    = "${var.website_hostname}/*"
   script     = cloudflare_workers_script.edge.script_name
   depends_on = [cloudflare_dns_record.website]
 }

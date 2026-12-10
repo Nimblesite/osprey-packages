@@ -94,44 +94,58 @@ async function websitePackage(request, url, env) {
   return new Response(request.method === "HEAD" ? null : shell.body, { status, headers });
 }
 
+// [PACKAGE-HOSTED-EDGE] (#206) Every edge answer pins HTTPS for two years, so a network attacker cannot strip TLS
+// from a returning visitor's sign-in or publish console. No includeSubDomains: the registry owns no zone-wide policy.
+const HSTS = "max-age=63072000";
+
+function pinned(response) {
+  const headers = new Headers(response.headers);
+  headers.set("Strict-Transport-Security", HSTS);
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+}
+
 export default {
   async fetch(request, env, ctx) {
-    const url = new URL(request.url);
-    if (url.protocol !== "https:") {
-      url.protocol = "https:";
-      return Response.redirect(url.href, 308);
-    }
-    if (!TLS_FLOOR.has(request.cf?.tlsVersion)) return new Response("TLS 1.2 or later required\n", { status: 426 });
-    if (url.hostname === env.WEBSITE_ALIAS) {
-      if (!["GET", "HEAD"].includes(request.method)) return new Response(null, { status: 405, headers: { Allow: "GET, HEAD" } });
-      return Response.redirect(env.WEBSITE_ORIGIN + url.pathname + url.search, 308);
-    }
-    if (url.origin === env.WEBSITE_ORIGIN) return websitePackage(request, url, env);
-    // [PACKAGE-HOSTED-API-DOCS] (#162) The content host is cookieless: strip Cookie before the origin
-    // and let cookied GETs hit the edge cache; Authorization stays unstripped and uncached.
-    const contentHost = Boolean(env.CONTENT_HOST && url.hostname === env.CONTENT_HOST);
-    const hasCreds = (!contentHost && request.headers.has("Cookie")) || request.headers.has("Authorization");
-    const foreignOrigin = request.headers.has("Origin") && request.headers.get("Origin") !== env.WEBSITE_ORIGIN;
-    const cacheableReq = request.method === "GET" && !hasCreds && !foreignOrigin;
-    const cache = typeof caches !== "undefined" ? caches.default : null;
-    const releaseRead = request.method === "GET" && url.pathname.startsWith("/v1/releases/");
-    const cacheKey = cacheableReq && cache ? cacheKeyFor(request, env, releaseRead) : null;
-    if (cacheKey) {
-      const hit = await cache.match(cacheKey);
-      if (hit && (!releaseRead || hit.headers.get(ORIGIN_CACHE_CONTROL) === RELEASE_CACHE_CONTROL)) return served(hit);
-    }
-    if (!(await allowed(request, env)).success) return rateLimited(request, env);
-    const headers = new Headers(request.headers);
-    if (contentHost) headers.delete("Cookie");
-    headers.set("X-Edge-Secret", env.EDGE_SECRET);
-    headers.set("X-Edge-Host", url.hostname);
-    url.hostname = env.RUN_HOST;
-    const origin = await fetch(url, { method: request.method, headers, body: request.body, redirect: "manual" });
-    const response = releaseRead ? revalidateRelease(origin) : origin;
-    if (cacheKey && response.status === 200 && isPublicResponse(response)) {
-      const put = cache.put(cacheKey, stored(response));
-      if (ctx?.waitUntil) ctx.waitUntil(put); else await put;
-    }
-    return response;
+    return pinned(await route(request, env, ctx));
   },
 };
+
+async function route(request, env, ctx) {
+  const url = new URL(request.url);
+  if (url.protocol !== "https:") {
+    url.protocol = "https:";
+    return Response.redirect(url.href, 308);
+  }
+  if (!TLS_FLOOR.has(request.cf?.tlsVersion)) return new Response("TLS 1.2 or later required\n", { status: 426 });
+  if (url.hostname === env.WEBSITE_ALIAS) {
+    if (!["GET", "HEAD"].includes(request.method)) return new Response(null, { status: 405, headers: { Allow: "GET, HEAD" } });
+    return Response.redirect(env.WEBSITE_ORIGIN + url.pathname + url.search, 308);
+  }
+  if (url.origin === env.WEBSITE_ORIGIN) return websitePackage(request, url, env);
+  // [PACKAGE-HOSTED-API-DOCS] (#162) The content host is cookieless: strip Cookie before the origin
+  // and let cookied GETs hit the edge cache; Authorization stays unstripped and uncached.
+  const contentHost = Boolean(env.CONTENT_HOST && url.hostname === env.CONTENT_HOST);
+  const hasCreds = (!contentHost && request.headers.has("Cookie")) || request.headers.has("Authorization");
+  const foreignOrigin = request.headers.has("Origin") && request.headers.get("Origin") !== env.WEBSITE_ORIGIN;
+  const cacheableReq = request.method === "GET" && !hasCreds && !foreignOrigin;
+  const cache = typeof caches !== "undefined" ? caches.default : null;
+  const releaseRead = request.method === "GET" && url.pathname.startsWith("/v1/releases/");
+  const cacheKey = cacheableReq && cache ? cacheKeyFor(request, env, releaseRead) : null;
+  if (cacheKey) {
+    const hit = await cache.match(cacheKey);
+    if (hit && (!releaseRead || hit.headers.get(ORIGIN_CACHE_CONTROL) === RELEASE_CACHE_CONTROL)) return served(hit);
+  }
+  if (!(await allowed(request, env)).success) return rateLimited(request, env);
+  const headers = new Headers(request.headers);
+  if (contentHost) headers.delete("Cookie");
+  headers.set("X-Edge-Secret", env.EDGE_SECRET);
+  headers.set("X-Edge-Host", url.hostname);
+  url.hostname = env.RUN_HOST;
+  const origin = await fetch(url, { method: request.method, headers, body: request.body, redirect: "manual" });
+  const response = releaseRead ? revalidateRelease(origin) : origin;
+  if (cacheKey && response.status === 200 && isPublicResponse(response)) {
+    const put = cache.put(cacheKey, stored(response));
+    if (ctx?.waitUntil) ctx.waitUntil(put); else await put;
+  }
+  return response;
+}
