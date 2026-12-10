@@ -9,6 +9,9 @@ namespace registry;
 /// boxes are refused, `dref` entries must be self-contained with no external
 /// URLs, and sample tables (`stsd`, `stts`, `ctts`, `stsc`, `stsz`, `stco`,
 /// `co64`, `stss`) are bounded to their exact box sizes and file length.
+/// The only metadata admitted is one `moov/udta` holding exactly the encoder tag
+/// ffmpeg writes: `meta` (v0) → `hdlr` `mdir` + `ilst` → one `©too` → one UTF-8
+/// `data` of 1..255 printable ASCII bytes, the whole `udta` at most 512 bytes (#209).
 /// A box size, including a 64-bit `largesize`, must fit before it is used;
 /// a top-level box running to EOF is size 0. Implements the `Mp4` limits of
 /// [PACKAGE-PUBLISH] (#164).
@@ -71,7 +74,7 @@ module Mp4 {
     fn isContainer(kind) = inTags(kind, ["moov", "trak", "edts", "mvex", "mdia", "minf", "dinf", "stbl"])
 
     fn allowedChild(parent, child) = if padding(child) { true }
-    else if parent == tag("moov") { inTags(child, ["mvhd", "trak", "iods", "mvex"]) }
+    else if parent == tag("moov") { inTags(child, ["mvhd", "trak", "iods", "mvex", "udta"]) }
     else if parent == tag("trak") { inTags(child, ["tkhd", "tref", "edts", "mdia"]) }
     else if parent == tag("edts") { inTags(child, ["elst"]) }
     else if parent == tag("mvex") { inTags(child, ["mehd", "trex"]) }
@@ -160,7 +163,53 @@ module Mp4 {
         else { tableErr }
     }
 
-    fn leafCode(bytes, kind, body, bodyLen) = if kind == tag("mvhd") { versionedMin(bytes, body, bodyLen, 100, 112) }
+    // ---- `moov/udta`: the ffmpeg encoder tag and nothing else (#209) ----
+
+    let metaErr = "asset.mp4-metadata"
+    let maxUdta = 512
+    let maxEncoder = 255
+    /// `©too`: the 0xA9 byte is not ASCII, so the tag is spelled in hex.
+    let encoderTag = "a9746f6f"
+
+    /// The box at `at` is `kind`, spans exactly to `end` and its header fits.
+    fn spans(bytes, at, end, kind) = at + header <= end && Bytes::u32At(bytes, at) == end - at && Bytes::tagAt(bytes, at + 4) == kind
+
+    /// Every listed word after `at` reads `value`.
+    fn wordsAre(bytes, at, offsets, value) = foldList(offsets, true, fn(ok, off) => ok && Bytes::u32At(bytes, at + off) == value)
+
+    fn printable(bytes, from, count) = foldList(Bytes::slice(bytes, from, count), true, fn(ok, b) => ok && Bytes::inRange(b, 32, 126))
+
+    /// `data`: type 1 (UTF-8), locale 0, then 1..255 printable ASCII bytes.
+    fn encoderData(bytes, at, end) = {
+        let text = end - at - largeHeader
+        if spans(bytes, at, end, tag("data")) && wordsAre(bytes, at, [8], 1) && wordsAre(bytes, at, [12], 0) && Bytes::inRange(text, 1, maxEncoder) && printable(bytes, at + largeHeader, text) { "" }
+        else { metaErr }
+    }
+
+    /// `ilst` → one `©too` → one `data`, each spanning its parent exactly.
+    fn encoderList(bytes, at, end) = if spans(bytes, at, end, tag("ilst")) && spans(bytes, at + header, end, encoderTag) { encoderData(bytes, at + 2 * header, end) }
+    else { metaErr }
+
+    let mdirHandler = 33
+
+    /// The 33-byte `mdir` handler box exactly as encoders write it: v0, no
+    /// pre-defined value, reserved `appl` or zero then zeros, empty name. No
+    /// byte of it can carry a payload.
+    fn mdirHandlerOk(bytes, at) = spans(bytes, at, at + mdirHandler, tag("hdlr")) && wordsAre(bytes, at, [8, 12, 24, 28], 0)
+    && Bytes::tagAt(bytes, at + 16) == tag("mdir") && (wordsAre(bytes, at, [20], 0) || Bytes::tagAt(bytes, at + 20) == tag("appl"))
+    && Bytes::byteOr(bytes, at + 32) == 0
+
+    /// `meta` v0: the `mdir` handler, then the `ilst` to the end.
+    fn encoderMeta(bytes, at, end) = {
+        let hdlr = at + fullHeader
+        if spans(bytes, at, end, tag("meta")) && wordsAre(bytes, at, [header], 0) && hdlr + mdirHandler <= end && mdirHandlerOk(bytes, hdlr) { encoderList(bytes, hdlr + mdirHandler, end) }
+        else { metaErr }
+    }
+
+    fn udtaCode(bytes, body, bodyLen) = if bodyLen + header > maxUdta { metaErr } else { encoderMeta(bytes, body, body + bodyLen) }
+
+    fn leafCode(bytes, kind, body, bodyLen) = if kind == tag("udta") { udtaCode(bytes, body, bodyLen) }
+    else if kind == tag("mvhd") { versionedMin(bytes, body, bodyLen, 100, 112) }
     else if kind == tag("tkhd") { versionedMin(bytes, body, bodyLen, 84, 96) }
     else if kind == tag("mdhd") { versionedMin(bytes, body, bodyLen, 24, 36) }
     else if kind == tag("hdlr") { if bodyLen >= 24 && Bytes::byteOr(bytes, body) == 0 { "" } else { truncErr } }
@@ -207,6 +256,7 @@ module Mp4 {
         let tracks = n.tracks + oneIf(b.kind == tag("trak"))
         if top.at + header > top.end || b.size < b.hdr || nextAt > top.end { nestedFail(n, truncErr) }
         else if !allowedChild(top.kind, b.kind) { nestedFail(n, boxErr) }
+        else if b.kind == tag("udta") && listContains(top.children, b.kind) { nestedFail(n, metaErr) }
         else if tracks > maxTracks { nestedFail(n, boxesErr) }
         else { applyChild(bytes, n, top, b.kind, top.at + b.hdr, b.size - b.hdr, nextAt, tracks) }
     }
