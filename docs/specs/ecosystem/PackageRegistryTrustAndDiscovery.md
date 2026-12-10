@@ -140,7 +140,7 @@ headers and lengths before trusting them and never inflates or decodes content
 | `css` (`Css`) | `.css` | no escapes, `<`, `expression(`, `javascript:`, `-moz-binding`, `behavior` or `image-set(`; `@import` only of a `url()`; every `url()` a relative path of `[a-z0-9._/-]` without `..` | 1 MiB |
 | `vtt` (`Vtt`) | `.vtt` | starts with `WEBVTT` then a blank or the end | 1 MiB |
 | `png` (`Png`) | `.png` | signature, 13-byte IHDR first, only IHDR/PLTE/tRNS/IDAT/IEND, an IDAT, nothing after IEND, at most 4,096 by 4,096 and 16 million pixels | 8 MiB |
-| `jpeg` (`Jpeg`) | `.jpg`, `.jpeg` | SOI; only APPn, COM, DQT, DHT, DRI, one SOF0/1/2 frame and its scans; EOI ends the file; at most 8,192 by 8,192 and 16 million pixels | 8 MiB |
+| `jpeg` (`Jpeg`) | `.jpg`, `.jpeg` | SOI; only DQT, DHT, DRI, a bare 16-byte JFIF APP0 (no thumbnail), the 14-byte Adobe APP14 colour-transform marker, one SOF0/1/2 frame and its scans; EOI ends the file; at most 8,192 by 8,192 and 16 million pixels. As in PNG, no metadata: COM and every other APPn (Exif, XMP, ICC, Photoshop) are refused | 8 MiB |
 | `woff2` (`Woff2`) | `.woff2` | `wOF2` with a TrueType or CFF flavor, length equal to the file, 1 to 64 tables, zero reserved field, compressed data inside the file, no metadata or private block, decoded size at most 16 MiB | 4 MiB |
 | `ttf` (`Ttf`) | `.ttf` | TrueType sfnt version, 1 to 64 tables in strictly ascending printable tags, each 4-byte aligned after the directory and inside the file, `head`, `maxp` and `cmap` present | 4 MiB |
 | `mp4` (`Mp4`) | `.mp4` | top-level boxes tile the file: `ftyp` first, one `moov`, at least one `mdat`, otherwise `free`/`skip`; at most 64 boxes; a 64-bit size above 32 bits refused | 16 MiB |
