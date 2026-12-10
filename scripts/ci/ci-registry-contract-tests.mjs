@@ -146,7 +146,7 @@ function withRegistryFixture(body) {
     assert.match(job('ci'), /if: always\(\)/)
   })
 
-  test('phase 1 gates analysis: warnings are errors, sources are formatted, duplication stays under 3%', () => {
+  test('phase 1 gates analysis: warnings are errors, sources are formatted, duplication stays under 2.5%', () => {
     const analysis = job('analysis')
     assert.ok(analysis.includes('run: make _lint'), 'phase 1 analysis gates lint')
     assert.doesNotMatch(analysis, /needs:/, 'analysis runs beside the build in phase 1')
@@ -156,7 +156,7 @@ function withRegistryFixture(body) {
     const project = readFileSync(recipes, 'utf8').match(/^LINT_PROJECT = (.*)$/m)?.[1] ?? ''
     for (const mode of ['--check --warnings-as-errors', '[ -z "$$out" ]']) assert.ok(project.includes(mode), `every project fails on any diagnostic: ${mode}`)
     assert.doesNotMatch(lint + project, /-d "?\$\$1\/src/, 'no project is skipped')
-    assert.match(readFileSync('.deslop.toml', 'utf8'), /max_duplication_percent = 3\.0/)
+    assert.match(readFileSync('.deslop.toml', 'utf8'), /max_duplication_percent = 2\.5/)
     assert.doesNotMatch(readFileSync('Makefile', 'utf8'), /--no-warnings/, 'no build silences warnings')
   })
 
