@@ -118,26 +118,22 @@ function withRegistryFixture(body) {
 
 {
   test('hosted registry browser and database tests gate CI on prebuilt inputs', () => {
-    const build = job('build')
-    const site = job('build-site')
-    const editor = job('build-editor')
-    const policy = job('test-policy')
-    const hosted = job('test-hosted')
-    assert.match(build, /make target\/osprey-pkg target\/osprey-registry _registry-migration-tool/)
-    assert.doesNotMatch(build, /setup-wasm|_registry-website-fixture|package-workspace\.wasm/)
-    assert.match(site, /make _registry-website-fixture/)
-    assert.match(site, /target\/registry-site-build\/hosted-fixture\//)
-    assert.doesNotMatch(site, /needs:|package-workspace\.wasm/)
-    assert.match(editor, /needs: \[build\]/)
-    assert.match(editor, /make -o target\/osprey-pkg target\/package-workspace\.wasm/)
-    assert.match(policy, /needs: \[build\]/)
-    assert.match(policy, /make _registry-policy-verify/)
-    assert.doesNotMatch(policy, /website-fixture|playwright|setup-wasm/)
-    assert.match(hosted, /needs: \[build, build-site\]\n/)
-    assert.match(hosted, /name: website-fixture\s+path: target\/registry-site-build\/hosted-fixture/)
+    const build = job('build'), site = job('build-site'), editor = job('build-editor'), policy = job('test-policy'), hosted = job('test-hosted')
+    for (const [text, pattern] of [
+      [build, /make target\/osprey-pkg target\/osprey-registry _registry-migration-tool/],
+      [site, /make _registry-website-fixture/], [site, /target\/registry-site-build\/hosted-fixture\//],
+      [editor, /needs: \[build\]/], [editor, /make -o target\/osprey-pkg target\/package-workspace\.wasm/],
+      [policy, /needs: \[build\]/], [policy, /make _registry-policy-verify/],
+      [hosted, /needs: \[build, build-site\]\n/], [hosted, /name: website-fixture\s+path: target\/registry-site-build\/hosted-fixture/]
+    ]) assert.match(text, pattern)
+    for (const [text, pattern] of [
+      [build, /setup-wasm|_registry-website-fixture|package-workspace\.wasm/],
+      [site, /needs:|package-workspace\.wasm/],
+      [policy, /website-fixture|playwright|setup-wasm/],
+      [hosted, /make _registry-(?:website-fixture|migration-tool|policy-verify)/]
+    ]) assert.doesNotMatch(text, pattern)
     const restoreBinaries = hosted.indexOf('chmod u+x target/osprey-pkg target/registry-tools/*/bin/DataProviderMigrate')
     assert.ok(restoreBinaries >= 0 && restoreBinaries < hosted.indexOf('make _registry-integration-verify'))
-    assert.doesNotMatch(hosted, /make _registry-(?:website-fixture|migration-tool|policy-verify)/)
     assert.match(makeRecipe('_registry-integration-verify').join('\n'), /REGISTRY_BROWSER_CHECK=1 \$\(MAKE\) _registry-live-db-verify/)
     assert.match(job('ci'), /needs: \[analysis, build, build-site, build-editor, test, test-web, test-policy, proofs, test-hosted, coverage\]/)
     for (const required of ['build-site', 'build-editor', 'test-web', 'test-policy']) {
