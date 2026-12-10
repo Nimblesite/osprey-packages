@@ -16,6 +16,12 @@ case "$2 $3" in
       orphan) echo registry-collect ;;
       *) printf '%s\n' unrelated registry-collect registry-scan ;;
     esac ;;
+  "jobs describe") echo registry-scanner@project.iam.gserviceaccount.com ;;
+  "jobs get-iam-policy")
+    case "$SCANNER_STATUS" in
+      unwired) echo "serviceAccount:registry-api@project.iam.gserviceaccount.com" ;;
+      *) echo "serviceAccount:registry-api@project.iam.gserviceaccount.com;serviceAccount:registry-scanner@project.iam.gserviceaccount.com" ;;
+    esac ;;
   "jobs update")
     [[ "$SCANNER_STATUS" != failed && ( "$SCANNER_STATUS" != collect-failed || "$4" != registry-collect ) ]] ;;
 esac
@@ -27,13 +33,19 @@ roll() { : > "$ROLLOUT_LOG"; SCANNER_STATUS="$1" bash "$root/scripts/packages/ro
 inventory="run jobs list --region=region --project=project --format=value(metadata.name)"
 update="--region=region --project=project --image=$image --quiet"
 service="run services update registry $update --timeout=300 --memory=2Gi"
-scan="run jobs update registry-scan $update --max-retries=2"
+scan="run jobs update registry-scan $update --max-retries=2 --update-env-vars=REGISTRY_COLLECT_RESOURCE=projects/project/locations/region/jobs/registry-collect --task-timeout=600s"
+scanAlone="run jobs update registry-scan $update --max-retries=2"
+describe="run jobs describe registry-scan --region=region --project=project --format=value(spec.template.spec.template.spec.serviceAccountName)"
+policy="run jobs get-iam-policy registry-collect --region=region --project=project --flatten=bindings --filter=bindings.role=roles/run.invoker --format=value(bindings.members)"
 collect="run jobs update registry-collect $update --max-retries=2"
 expect_calls() { printf '%s\n' "$@" | diff - "$ROLLOUT_LOG"; }
 roll ok "$image"
-expect_calls "$inventory" "$scan" "$collect" "$service"
+expect_calls "$inventory" "$describe" "$policy" "$scan" "$collect" "$service"
 roll scan-only "$image"
-expect_calls "$inventory" "$scan" "$service"
+expect_calls "$inventory" "$scanAlone" "$service"
+# #193: without the scanner's invoker binding on the collector nothing rolls.
+if roll unwired "$image"; then exit 1; fi
+expect_calls "$inventory" "$describe" "$policy"
 roll absent "$image"
 expect_calls "$inventory" "$service"
 for state in orphan inventory-failed; do
@@ -41,9 +53,9 @@ for state in orphan inventory-failed; do
   expect_calls "$inventory"
 done
 if roll failed "$image"; then exit 1; fi
-expect_calls "$inventory" "$scan"
+expect_calls "$inventory" "$describe" "$policy" "$scan"
 if roll collect-failed "$image"; then exit 1; fi
-expect_calls "$inventory" "$scan" "$collect"
+expect_calls "$inventory" "$describe" "$policy" "$scan" "$collect"
 if roll ok registry.example/repo/api:latest; then exit 1; fi
 [[ ! -s "$ROLLOUT_LOG" ]]
 

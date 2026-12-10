@@ -17,13 +17,28 @@ if present collect && ! present scan; then
   echo "The collector requires a configured scanner" >&2
   exit 1
 fi
+# A staged version's scanner wakes the collector for its source recheck (#193). That needs the scanner's
+# invoker binding on the collector, which only `deploy.sh production infra` grants: refuse to roll until it exists,
+# so production never runs a scanner that cannot publish.
+scan_options=()
+if present scan && present collect; then
+  scanner=$(gcloud run jobs describe "$service-scan" --region="$region" --project="$project" \
+    --format='value(spec.template.spec.template.spec.serviceAccountName)')
+  [[ "$scanner" =~ ^[a-z0-9-]+@[a-z0-9-]+\.iam\.gserviceaccount\.com$ ]] || { echo "The scanner job has no service account" >&2; exit 1; }
+  gcloud run jobs get-iam-policy "$service-collect" --region="$region" --project="$project" \
+    --flatten=bindings --filter=bindings.role=roles/run.invoker --format='value(bindings.members)' | tr ';,' '\n\n' |
+    grep -Fxq "serviceAccount:$scanner" || { echo "The scanner cannot wake the collector: apply infra first (#193)" >&2; exit 1; }
+  # Keep both equal to the scan job's env and timeout in quarantine.tf.
+  scan_options=("--update-env-vars=REGISTRY_COLLECT_RESOURCE=projects/$project/locations/$region/jobs/$service-collect" --task-timeout=600s)
+fi
 # A failed worker run is retried at once rather than waiting for the hourly schedule: both workers are
 # idempotent, and an approved release goes live without delay [PLAN-PUBLISH-ON-APPROVAL] (#153).
-for worker in scan collect; do
-  if present "$worker"; then
-    gcloud run jobs update "$service-$worker" "${options[@]}" --max-retries=2
-  fi
-done
+if present scan; then
+  gcloud run jobs update "$service-scan" "${options[@]}" --max-retries=2 "${scan_options[@]}"
+fi
+if present collect; then
+  gcloud run jobs update "$service-collect" "${options[@]}" --max-retries=2
+fi
 # The rollout owns the request timeout and memory too (terraform is not applied here): a 24 MB release takes
 # over 90 s of one vCPU to verify cold (#146), and 512Mi OOM-killed that verification.
 # Keep both equal to `timeout` and `memory` in gcp.tf.
