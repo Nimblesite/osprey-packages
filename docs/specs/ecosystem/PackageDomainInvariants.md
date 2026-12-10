@@ -144,6 +144,9 @@ Normative constraints for the [canonical domain model](PackageDomainModel.md). T
   (never `.d.ts`) under the same rooting rule
   (`manifest.typescript-source-unrooted`); the canonical manifest carries
   `typescriptSources` only when the list is non-empty.
+  `[project].dart_sources` lists Dart-flavor files ending in `.dart` under the
+  same rooting rule (`manifest.dart-source-unrooted`); the canonical manifest
+  carries `dartSources` only when the list is non-empty.
 - `RelativePath` is root-confined, normalized, and rejects absolute paths,
   traversal and symlinks. `LocalPath` is development-only: `use` resolves it
   once against the selected workspace root to a canonical physical path,

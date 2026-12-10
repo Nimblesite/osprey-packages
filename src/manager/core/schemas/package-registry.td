@@ -201,6 +201,7 @@ type PackageManifest {
   testRoots: List<RelativePath>
   pythonSources: List<RelativePath>
   typescriptSources: Option<List<RelativePath>>
+  dartSources: Option<List<RelativePath>>
   dependencies: List<DependencyEdge>
   grants: List<DependencyGrant>
   systemRequirements: List<SystemRequirement>

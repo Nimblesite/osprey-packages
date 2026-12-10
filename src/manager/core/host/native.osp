@@ -75,13 +75,33 @@ module Native {
     /// A failed shell command's error: `code` and its trimmed stderr.
     fn failure(code, run) = Error { message: "${code}: ${trim(run.stderr)}" }
 
-    fn fileExists(path) = {
-        let word = Host::shellWord(path)
-        let run = capture("parent=$(dirname -- ${word}); if test -e ${word} || test -L ${word}; then printf present; elif test -r \"$parent\" && test -x \"$parent\"; then printf absent; else false; fi")
-        if run.status != 0 { failure("host.exists", run) }
-        else if run.stdout == "present" { Success { value: true } }
-        else if run.stdout == "absent" { Success { value: false } }
-        else { Error { message: "host.exists: unexpected response" } }
+    /// `path` with Windows separators as `/` on Windows (on POSIX a backslash is an ordinary
+    /// filename byte) and no trailing separator.
+    fn normal(path) = {
+        let slashed = if onWindows() { replace(path, "\\", "/") ?: path } else { path }
+        if endsWith(slashed, "/") && slashed != "/" { take(slashed, byteLength(slashed) - 1) } else { slashed }
+    }
+
+    fn lastPart(parts) = listGet(parts, listLength(parts) - 1) ?: ""
+
+    /// The final segment of `path`, as `basename` names it.
+    fn baseName(path) = lastPart(split(normal(path), "/") ?: [])
+
+    /// The directory holding `path`, as `dirname` names it.
+    fn parentOf(path) = {
+        let whole = normal(path)
+        let cut = byteLength(whole) - byteLength(baseName(whole)) - 1
+        if cut < 0 { "." } else if cut == 0 { "/" } else { take(whole, cut) }
+    }
+
+    /// Present when the parent lists `path` (a dangling symlink included), absent when it
+    /// does not or when the parent itself is absent, and an error naming the OS reason when
+    /// an existing parent cannot be listed. No shell, so it works on Windows too
+    /// (Nimblesite/osprey#519).
+    fn fileExists(path) = match listDir(parentOf(path)) {
+        Success { value } => Success { value: listContains(mapList(value, baseName), baseName(path)) }
+        Error { message } => if parentOf(path) == normal(path) { Error { message: "host.exists: ${message}" } }
+        else { andThen(fileExists(parentOf(path)), fn(present) => if present { Error { message: "host.exists: ${message}" } } else { Success { value: false } }) }
     }
 
     /// Run `command` over the shell-quoted `path`: status 0 is `0`, anything
@@ -97,9 +117,37 @@ module Native {
 
     fn found(root, test) = capture("cd ${Host::shellWord(root)} && find . ${test}")
 
-    /// The walk, or `host.tree.unreadable` with the OS reason. Osprey has no
-    /// directory builtin yet (`files.directory`), so `find` lists the entries.
-    fn walked(root) = {
+    fn joinRel(rel, name) = if rel == "" { name } else { rel + "/" + name }
+
+    fn withFile(w: Host::Walk, kind, path) = if kind == "file" {
+        Host::Walk { regular: listAppend(w.regular, path), executable: w.executable, special: w.special }
+    } else { Host::Walk { regular: w.regular, executable: w.executable, special: listAppend(w.special, path) } }
+
+    fn entryInto(root, rel, walk, entry) = andThen(walk, fn(w) => {
+            let path = joinRel(rel, baseName(entry))
+            if endsWith(replace(entry, "\\", "/") ?: entry, "/") { listedInto(root, path, w) }
+            else { andThen(kindOf(entry), fn(kind) => Success { value: withFile(w, kind, path) }) }
+    })
+
+    fn listedInto(root, rel, w) = andThen(listDir(if rel == "" { root } else { root + "/" + rel }), fn(entries) =>
+        foldList(entries, Success { value: w }, fn(walk, entry) => entryInto(root, rel, walk, entry)))
+
+    /// The walk by `listDir` and `kindOf`, with no shell: Windows has no executable bit
+    /// and the released runtime no link count, so every file is regular or special.
+    fn listedWalk(root) = match listedInto(root, "", Host::Walk { regular: [], executable: [], special: [] }) {
+        Success { value } => Success { value: Host::Walk { regular: listSort(value.regular), executable: [], special: listSort(value.special) } }
+        Error { message } => Error { message: "host.tree.unreadable: ${message}" }
+    }
+
+    /// SYSTEMROOT, which every Windows process needs and MSYS2 keeps; `OS` is cleared by a login shell.
+    fn onWindows() = (env("SYSTEMROOT") ?: "") != ""
+
+    /// The walk, or `host.tree.unreadable` with the OS reason: `listDir` on Windows, where
+    /// cmd.exe has no `find`; `find` elsewhere, for the executable bit and link count the
+    /// released runtime cannot state yet (Nimblesite/osprey#519).
+    fn walked(root) = if onWindows() { listedWalk(root) } else { foundWalk(root) }
+
+    fn foundWalk(root) = {
         let regular = found(root, "-type f -links 1 ! -perm -u+x")
         let executable = found(root, "-type f -links 1 -perm -u+x")
         let special = found(root, "! -type d ! -type f -o -type f ! -links 1")

@@ -25,8 +25,8 @@ module Surface {
     /// The builtin-to-capability map of [PACKAGE-CAPABILITY-CONFINEMENT];
     /// every `http*` and `websocket*` builtin is `io/network` by prefix.
     export fn table() = [
-        named("readFile", files), named("readFileBytes", files), named("fileSize", files), named("writeFile", files), named("writeFileBytes", files), named("gpuLoad", files), named("gpuMapFile", files), named("gpuLoadTensor", files), named("loadTensor", files), named("listDir", files), named("kindOf", files), named("makeDir", files),
-        named("spawnProcess", process), named("awaitProcess", process), named("cleanupProcess", process),
+        named("readFile", files), named("readFileBytes", files), named("fileSize", files), named("writeFile", files), named("writeFileBytes", files), named("gpuLoad", files), named("gpuMapFile", files), named("gpuLoadTensor", files), named("loadTensor", files), named("listDir", files), named("kindOf", files), named("makeDir", files), named("pathKind", files), named("fileMode", files), named("linkCount", files), named("removeFile", files), named("removeTree", files), named("renamePath", files), named("makeDirExclusive", files), named("tempDir", files), named("findOnPath", files),
+        named("spawnProcess", process), named("awaitProcess", process), named("cleanupProcess", process), named("runArgv", process), named("runStatus", process), named("runStdout", process), named("runStderr", process), named("runFree", process),
         named("httpGet", network), named("httpPost", network), named("httpPostResponse", network), named("httpPut", network), named("httpDelete", network),
         named("httpListen", network), named("httpKeepAlive", network), named("httpStopServer", network), named("httpCloseClient", network), named("httpClientGone", network), named("httpResponseFree", network),
         named("websocketClose", network),
@@ -67,24 +67,27 @@ module Surface {
     let commentMode = 1
     let blockCommentMode = 2
     let flatCommentMode = 3
+    let dartIdentMode = 4
     let tripleOffset = 100
     let formattedOffset = 200
+    let rawOffset = 400
     let declarers = ["fn", "let", "mut", "def"]
     let typescriptDeclarers = ["function", "const", "var"]
+    let dartDeclarers = ["var", "final", "const", "late", "void", "dynamic"]
 
     // Default syntax also permits identifiers named extern; classify declarations, not references.
     let nativeDeclaration = "<extern>"
     let continuation = "<expression>"
     let expressionDelimiters = [61, 62, 60, 43, 45, 42, 47, 37, 38, 124, 94, 33, 63, 40, 91, 44, 58]
-    type Scan = { mode: int, start: int, previous: string, found: List<string>, unknown: List<string>, declared: List<string>, frames: List<int>, skip: int, python: bool, ml: bool, typescript: bool, boundary: bool }
+    type Scan = { mode: int, start: int, previous: string, found: List<string>, unknown: List<string>, declared: List<string>, frames: List<int>, skip: int, python: bool, ml: bool, typescript: bool, dart: bool, boundary: bool }
 
-    fn begin(text) = Scan { mode: codeMode, start: -1, previous: "", found: [], unknown: [], declared: [], frames: [], skip: if startsWith(text, bom) { byteLength(bom) } else { 0 }, python: startsWith(text, pythonMarker) || startsWith(text, bom + pythonMarker), ml: false, typescript: false, boundary: true }
+    fn begin(text) = Scan { mode: codeMode, start: -1, previous: "", found: [], unknown: [], declared: [], frames: [], skip: if startsWith(text, bom) { byteLength(bom) } else { 0 }, python: startsWith(text, pythonMarker) || startsWith(text, bom + pythonMarker), ml: false, typescript: false, dart: false, boundary: true }
 
     fn identByte(s, b) = Bytes::isAlnum(b) || b == 95 || ((s.ml || s.python) && b >= 128)
 
     fn lineBreak(b) = b == newline || b == carriageReturn
 
-    fn declares(s: Scan, capability) = capability != "" && (listContains(declarers, s.previous) || (s.typescript && listContains(typescriptDeclarers, s.previous)))
+    fn declares(s: Scan, capability) = capability != "" && (listContains(declarers, s.previous) || (s.typescript && listContains(typescriptDeclarers, s.previous)) || (s.dart && listContains(dartDeclarers, s.previous)))
 
     fn closedWord(s, word) = {
         // Implements [PACKAGE-CAPABILITY-CONFINEMENT]: native calls have no classified grant.
@@ -145,11 +148,14 @@ module Surface {
         fold(range(0, byteLength(prefix)), true, fn(valid, i) => valid && listContains([102, 114, 117], byte(prefix, i)))
     }
 
+    fn dartRaw(text, s: Scan, i) = s.dart && s.start == i - 1 && byte(text, i - 1) == 114
+
     fn stringStart(text, s, i, delimiter) = {
         let c = separated(text, s, i, delimiter)
+        let raw = dartRaw(text, s, i)
         let formatted = s.python && s.start >= 0 && formattedPrefix(c.previous)
-        let wide = s.python && triple(text, i, delimiter)
-        pushed(c, delimiter + (if wide { tripleOffset } else { 0 }) + (if formatted { formattedOffset } else { 0 }), if wide { 2 } else { 0 })
+        let wide = (s.python || s.dart) && triple(text, i, delimiter)
+        pushed(c, delimiter + (if wide { tripleOffset } else { 0 }) + (if formatted { formattedOffset } else { 0 }) + (if raw { rawOffset } else { 0 }), if wide { 2 } else { 0 })
     }
 
     fn inCode(text, s, i, b) = if s.python && pythonSpaceAt(text, i) { moved(closed(text, s, i), codeMode, -1, s.frames, 2) }
@@ -157,14 +163,14 @@ module Surface {
     else if s.python && b == 64 { closedWord(closed(text, s, i), "@") }
     else if s.ml && pairAt(text, i, b, 40, 42) { pushed(closed(text, s, i), blockCommentMode, 1) }
     else if s.typescript && b == backslash { unclassified(closed(text, s, i)) }
-    else if s.typescript && pairAt(text, i, b, slash, star) { pushed(closed(text, s, i), flatCommentMode, 1) }
-    else if b == quote || ((s.python || s.typescript) && b == apostrophe) || (s.typescript && b == backtick) { stringStart(text, s, i, b) }
+    else if (s.typescript || s.dart) && pairAt(text, i, b, slash, star) { pushed(closed(text, s, i), flatCommentMode, 1) }
+    else if b == quote || ((s.python || s.typescript || s.dart) && b == apostrophe) || (s.typescript && b == backtick) { stringStart(text, s, i, b) }
     else if pairAt(text, i, b, slash, slash) || (s.python && b == 35) { pushed(closed(text, s, i), commentMode, 0) }
     else if b == 123 { pushed(separated(text, s, i, b), codeMode, 0) }
     else if b == 125 { popped(separated(text, s, i, b), 0) }
     else { separated(text, s, i, b) }
 
-    // Default strings interpolate `${}`; TypeScript only in backticks; Python
+    // Default and Dart strings interpolate `${}`; TypeScript only in backticks; Python
     // through its own formatted prefixes.
     fn interpolates(s: Scan, delimiter) = if s.typescript { delimiter == backtick } else { !s.python }
 
@@ -172,15 +178,23 @@ module Surface {
     // whole-word match cannot read, so any code backslash is unclassifiable.
     fn unclassified(s: Scan) = s { found: listAppend(s.found, "io/unknown"), unknown: listAppend(s.unknown, "\\u") }
 
+    fn dartIdentStart(b) = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+
+    fn inDartIdent(text, s, i, b) = if Bytes::isAlnum(b) || b == 95 { moved(s, dartIdentMode, if s.start < 0 { i } else { s.start }, s.frames, 0) }
+    else { inString(text, popped(closed(text, s, i), 0), i, b) }
+
     fn inString(text, s, i, b) = {
         let delimiter = s.mode % tripleOffset
         let wide = s.mode % formattedOffset >= tripleOffset
-        let formatted = s.mode >= formattedOffset
+        let formatted = s.mode % rawOffset >= formattedOffset
+        let raw = s.mode >= rawOffset
         if b == delimiter && (!wide || triple(text, i, delimiter)) { popped(s, if wide { 2 } else { 0 }) }
-        else if b == backslash && !(formatted && byte(text, i + 1) == 123) && !(interpolates(s, delimiter) && byte(text, i + 1) == 36) { skipped(s) }
+        else if raw { s }
+        else if b == backslash && !(formatted && byte(text, i + 1) == 123) && !(!s.dart && interpolates(s, delimiter) && byte(text, i + 1) == 36) { skipped(s) }
         else if formatted && pairAt(text, i, b, 123, 123) { skipped(s) }
         else if formatted && b == 123 { pushed(s, codeMode, 0) }
         else if interpolates(s, delimiter) && pairAt(text, i, b, 36, 123) { pushed(s, codeMode, 1) }
+        else if s.dart && b == 36 && dartIdentStart(byte(text, i + 1)) { pushed(s, dartIdentMode, 0) }
         else { s }
     }
 
@@ -198,6 +212,7 @@ module Surface {
         else if s.mode == commentMode { if lineBreak(b) { atBoundary(popped(s, 0)) } else { s } }
         else if s.mode == blockCommentMode { inBlockComment(text, s, i, b) }
         else if s.mode == flatCommentMode { inComment(s, b, pairAt(text, i, b, star, slash)) }
+        else if s.mode == dartIdentMode { inDartIdent(text, s, i, b) }
         else if s.mode == codeMode { inCode(text, s, i, b) }
         else { inString(text, s, i, b) }
     }
@@ -219,7 +234,7 @@ module Surface {
     // Valid file markers agree with the extension, as the compiler selects a flavour.
     fn fileStart(f) = {
         let first = begin(contentOf(f))
-        first { python: endsWith(pathOf(f), ".py"), ml: endsWith(pathOf(f), ".ospml"), typescript: typescriptSource(pathOf(f)) }
+        first { python: endsWith(pathOf(f), ".py"), ml: endsWith(pathOf(f), ".ospml"), typescript: typescriptSource(pathOf(f)), dart: endsWith(pathOf(f), ".dart") }
     }
 
     fn scannedFile(f) = scanFrom(contentOf(f), fileStart(f))
@@ -251,7 +266,7 @@ module Surface {
     // A `.d.ts` file declares types only and is never compiled (the Osprey TypeScript-flavor spec).
     fn typescriptSource(path) = endsWith(path, ".ts") && !endsWith(path, ".d.ts")
 
-    fn isSource(path) = endsWith(path, ".osp") || endsWith(path, ".ospml") || endsWith(path, ".py") || typescriptSource(path)
+    fn isSource(path) = endsWith(path, ".osp") || endsWith(path, ".ospml") || endsWith(path, ".py") || typescriptSource(path) || endsWith(path, ".dart")
 
     // `Release::File` shares no field name, but the receiver is typed like the
     // other readers (issue #273).

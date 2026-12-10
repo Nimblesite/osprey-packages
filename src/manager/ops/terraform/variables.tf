@@ -47,9 +47,9 @@ variable "image" {
 }
 
 variable "max_instances" {
-  description = "Cost ceiling, not a performance knob."
+  description = "Cost ceiling, not a performance knob. Two: one instance verifying a cold 24 MB release must not 429 every other request."
   type        = number
-  default     = 1
+  default     = 2
   validation {
     condition     = var.max_instances >= 1 && var.max_instances <= 2 && floor(var.max_instances) == var.max_instances
     error_message = "Use an explicit integer instance cap between one and fifty."
