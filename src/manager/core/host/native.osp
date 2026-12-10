@@ -132,15 +132,32 @@ module Native {
     fn listedInto(root, rel, w) = andThen(listDir(if rel == "" { root } else { root + "/" + rel }), fn(entries) =>
         foldList(entries, Success { value: w }, fn(walk, entry) => entryInto(root, rel, walk, entry)))
 
-    /// The walk by `listDir` and `kindOf`, with no shell: Windows has no executable bit
-    /// and the released runtime no link count, so every file is regular or special.
-    fn listedWalk(root) = match listedInto(root, "", Host::Walk { regular: [], executable: [], special: [] }) {
+    /// The walk by `listDir` and `kindOf`: Windows has no executable bit, and the released runtime
+    /// no link count, so PowerShell names the hard links and they become special (#200).
+    fn listedWalk(root) = match andThen(listedInto(root, "", Host::Walk { regular: [], executable: [], special: [] }), fn(value) => linksMarked(root, value)) {
         Success { value } => Success { value: Host::Walk { regular: listSort(value.regular), executable: [], special: listSort(value.special) } }
         Error { message } => Error { message: "host.tree.unreadable: ${message}" }
     }
 
-    /// SYSTEMROOT, which every Windows process needs and MSYS2 keeps; `OS` is cleared by a login shell.
-    fn onWindows() = (env("SYSTEMROOT") ?: "") != ""
+    /// `walk` with PowerShell's hard links marked special, or an error whenever PowerShell cannot answer.
+    fn linksMarked(root, walk) = if !WindowsLinks::quotable(root) { Error { message: "host.links: unquotable root" } }
+    else { andThen(ensured(scratch), fn(_made) => linksFrom(root, walk, "${scratch}/${random()}.links")) }
+
+    fn linksFrom(root, walk, out) = {
+        let code = status(spawnProcess(WindowsLinks::command(root, out), quiet))
+        let text = readFile(out) ?: ""
+        let _removed = status(spawnProcess("del /q \"${out}\"", quiet))
+        if code != 0 { Error { message: "host.links: PowerShell exited ${code}" } }
+        else { Success { value: WindowsLinks::marked(walk, WindowsLinks::listed(text)) } }
+    }
+
+    /// SYSTEMROOT, which every Windows process needs and MSYS2 keeps (`OS` is cleared by a login shell),
+    /// and no `/dev`, which every POSIX system has: an environment variable alone never turns off the
+    /// POSIX executable-bit and link-count checks.
+    fn onWindows() = (env("SYSTEMROOT") ?: "") != "" && match listDir("/dev") {
+        Success => false
+        Error => true
+    }
 
     /// The walk, or `host.tree.unreadable` with the OS reason: `listDir` on Windows, where
     /// cmd.exe has no `find`; `find` elsewhere, for the executable bit and link count the
