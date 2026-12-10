@@ -113,6 +113,8 @@ module Publication {
     }
     fn collect(digest, bytes) = collectAs(digest, bytes, "7201") ?: "error"
     fn scanner(call) = Ownership::selectAs("registry_scan_worker", call)
+    /// The next approved version the scanner would publish, or "".
+    fn queuedRelease() = scanner("registry.approved_release_job()")
     let cleanup = "DELETE FROM registry.public_catalog; DELETE FROM registry.release_docs; DELETE FROM registry.release_checks; DELETE FROM registry.releases; DELETE FROM registry.release_approvals; DELETE FROM registry.release_reviewers; DELETE FROM registry.review_scans; DELETE FROM registry.scan_claims; DELETE FROM registry.review_submissions; DELETE FROM registry.publication_source_authorities; DELETE FROM registry.release_intents; DELETE FROM registry.repository_binding_events; DELETE FROM registry.package_repositories; DELETE FROM registry.repository_binding_checks; DELETE FROM registry.package_permissions; DELETE FROM registry.packages; DELETE FROM registry.invitations; DELETE FROM registry.memberships; DELETE FROM registry.organizations; DELETE FROM registry.browser_sessions; DELETE FROM registry.auth_bindings WHERE provider_subject IN ('7201','7202','7203'); DELETE FROM registry.principals p WHERE NOT EXISTS (SELECT FROM registry.auth_bindings b WHERE b.principal_id=p.id);"
 
     fn listedEntry(entry, digest, adaId, docs) = CatalogReleases::atlasNet(entry, "HTTP tools", "http,web") && match PublicCatalog::field(entry, "releases") {
@@ -333,7 +335,7 @@ module Publication {
                 let signed = registry::Bytes::canonicalUuid(job)
                 let steps = listConcat([bound, signed, (collectAs(digest, bytes, "7201") ?: "error") == job],
                     listConcat(approvedCollection(rex, job, digest, bytes), [
-                            staleSource(job, digest, bytes), scanner("registry.approved_release_job()") == "",
+                            staleSource(job, digest, bytes), queuedRelease() == "",
                             Ownership::answers("SELECT count(*) FROM registry.releases WHERE id='${job}'", "0"), stageExpired(job),
                             publishing(job, digest, bytes) == job, CatalogWriter::refreshed(),
                             Consume::fromPublished(fn() => Success { value: CatalogWriter::readerBody() }, nativeKey, "e1.r1", digest, unknownDigest())
@@ -379,7 +381,7 @@ module Publication {
                         scannedAs(job, digest, bytes), scannedAs(twin, digest, later), approval(rex, job, digest) == job, approval(rex, twin, digest) == twin,
                         collect(digest, bytes) == job, collect(digest, later) == twin, storeOutage(job, digest, bytes), queuedFirst(job),
                         Ownership::answers("SELECT count(*) FROM registry.releases WHERE package_id='${pkg}'", "0"), ScanWorkerTests::storeFlaky(job, digest, bytes) == "${job}|2",
-                        scanner("registry.approved_release_job()") == "", publishing(twin, digest, later) == "idle",
+                        queuedRelease() == "", publishing(twin, digest, later) == "idle",
                         Ownership::textAt(Ownership::asSession(ada, "registry.publication_receipt('${twin}')"), "status") == "unchanged",
                         Ownership::textAt(Ownership::asSession(ada, "registry.publication_receipt('${job}')"), "status") == "approved",
                         Ownership::answers("SELECT count(*) FROM registry.releases WHERE package_id='${pkg}'", "1")]
@@ -432,7 +434,7 @@ module Publication {
         Success => false
     }
     /// `job` is still the next approved version to publish: an outage never retires it or needs a new source recheck.
-    fn queuedFirst(job) = contains(scanner("registry.approved_release_job()"), job)
+    fn queuedFirst(job) = contains(queuedRelease(), job)
     fn consumedVersion(version, digest) = Consume::fromPublished(fn() => Success { value: CatalogWriter::readerBody() }, "@atlas/net", version, digest, unknownDigest())
     fn consumed(digest) = consumedVersion("e1.r1", digest)
 
