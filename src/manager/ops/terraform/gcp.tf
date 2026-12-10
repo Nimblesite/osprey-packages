@@ -107,9 +107,10 @@ resource "google_cloud_run_v2_service" "api" {
     }
   }
   template {
-    # Request timeout: A 24 MB release takes about a minute of one vCPU to verify before it is served (#146); the edge waits 100 s.
+    # Request timeout: a 24 MB release takes over 90 s of one vCPU to verify cold (#146). The edge gives up at 100 s,
+    # but the listener keeps verifying to fill the release memo, so the client's retry is answered at once.
     service_account                  = google_service_account.runtime.email
-    timeout                          = "90s"
+    timeout                          = "300s"
     max_instance_request_concurrency = 16
     scaling {
       min_instance_count = 0
@@ -128,8 +129,10 @@ resource "google_cloud_run_v2_service" "api" {
           value = env.value
         }
       }
+      # A cold download verifies the whole stored bundle: the 24 MB @osprey/workbench bundle
+      # was OOM-killed at 512Mi, and two concurrent cold reads must still fit.
       resources {
-        limits            = { cpu = "1", memory = "512Mi" }
+        limits            = { cpu = "1", memory = "2Gi" }
         cpu_idle          = true
         startup_cpu_boost = false
       }
