@@ -39,13 +39,14 @@ def read_only(path, permissions=0o444):
         path.chmod(mode)
 
 
-def run(*words, directory=None):
-    return subprocess.run([client(), *map(str, words)], cwd=directory, text=True, capture_output=True, timeout=30)
+def run(*words, directory=None, env=None):
+    return subprocess.run([client(), *map(str, words)], cwd=directory, text=True, capture_output=True, timeout=30,
+                          env=None if env is None else {**os.environ, **env})
 
 
-def command(*words, directory=None):
+def command(*words, directory=None, env=None):
     """Run with --json; the process exit status is always the report's status (#85)."""
-    result = run("--json", *words, directory=directory)
+    result = run("--json", *words, directory=directory, env=env)
     report = json.loads(result.stdout.splitlines()[0])
     if result.returncode != report["status"]:
         raise AssertionError(f"exit {result.returncode} != status {report['status']}: {result.stdout}")
@@ -231,6 +232,26 @@ class PackageFetchIntegrityTests(unittest.TestCase):
 
 class ExitStatusTests(unittest.TestCase):
     """A refused command exits non-zero, in plain and --json mode, and the exit equals the reported status (#85)."""
+
+    def test_executable_and_linked_sources_are_refused_whatever_the_environment(self):
+        """A POSIX host keeps its executable-bit and link-count checks even when SYSTEMROOT says Windows."""
+        environments = [{}, {"SYSTEMROOT": "C:\\Windows"}, {"SYSTEMROOT": "C:\\Windows", "OS": "Windows_NT"}]
+        for kind in ("executable", "hardlink"):
+            for env in environments:
+                with self.subTest(kind=kind, env=env), tempfile.TemporaryDirectory(prefix="osprey publish kind ") as path:
+                    project, registry = Path(path) / "project", Path(path) / "registry"
+                    prepare(project)
+                    registry.mkdir()
+                    extra = project / "src/extra.osp"
+                    if kind == "executable":
+                        extra.write_text("fn extra() = 1\n")
+                        extra.chmod(0o755)
+                    else:
+                        os.link(project / "src/main.osp", extra)
+                    report = command("publish", "--folder", registry, "--project", project, env=env)
+                    assert_refused(self, report)
+                    self.assertIn(f"source.kind.{'executable' if kind == 'executable' else 'special'}", json.dumps(report))
+                    self.assertFalse((registry / "@demo/proof").exists(), report)
 
     def test_refusals_exit_non_zero(self):
         with tempfile.TemporaryDirectory() as work:
