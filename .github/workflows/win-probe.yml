@@ -1,0 +1,35 @@
+name: Windows fetch probe (temporary, #199)
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  probe:
+    if: github.head_ref == 'windows-fetch-199'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      OSPREY_PLATFORM: win32-x64
+    defaults:
+      run:
+        shell: "msys2 {0}"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/osprey
+          key: osprey-${{ runner.os }}-${{ hashFiles('scripts/osprey-toolchain.sh') }}
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
+        with:
+          msystem: UCRT64
+          path-type: inherit
+          install: make mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-clang mingw-w64-ucrt-x86_64-llvm mingw-w64-ucrt-x86_64-openssl
+      - run: echo "OSPREY_CC=$(cygpath -m /ucrt64/bin/clang.exe)" >> "$GITHUB_ENV"
+      - run: make _toolchain
+      - run: make target/osprey-pkg
+      - run: |
+          set -euo pipefail
+          mkdir -p stage && cp "$(ls target/osprey-pkg.exe 2>/dev/null || echo target/osprey-pkg)" stage/osprey-pkg.exe
+          bash scripts/release/stage-windows-runtime.sh stage /ucrt64 "$(cygpath -u "$SYSTEMROOT")/System32"
+          bash scripts/release/check-fetch.sh stage/osprey-pkg.exe
