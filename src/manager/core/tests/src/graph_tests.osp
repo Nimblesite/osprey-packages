@@ -2,8 +2,7 @@ namespace registry_tests;
 import registry::JsonRead
 import registry::Json
 import registry::Canonical
-import registry::Identity
-import registry::Names
+import registry::ManifestJson
 import registry::Resolve
 import registry::Resolution
 
@@ -15,20 +14,11 @@ import registry::Resolution
 /// [PACKAGE-RESOLUTION].
 module GraphTests {
 
-    fn keyJson(k: Names::Key) = Json::obj([Json::strMember("scope", k.scope), Json::strMember("name", k.name)])
-
-    fn releaseJson(r: Identity::ReleaseId) = Json::obj([
-            Json::member("package", keyJson(r.key)),
-            Json::numMember("epoch", r.epoch),
-            Json::numMember("ordinal", r.ordinal),
-            Json::strMember("digest", r.digest)
-    ])
-
-    fn lockJson(releases) = Json::arr(mapList(releases, releaseJson))
+    fn lockJson(releases) = Json::arr(mapList(releases, ManifestJson::releaseJson))
 
     fn explainJson(code, packages) = Json::obj([
             Json::strMember("code", code),
-            Json::member("packages", Json::arr(mapList(packages, keyJson)))
+            Json::member("packages", Json::arr(mapList(packages, ManifestJson::key)))
     ])
 
     fn canonEq(a, b) = (Canonical::serialize(a) ?: "left-error") == (Canonical::serialize(b) ?: "right-error")
@@ -131,19 +121,18 @@ module GraphTests {
     /// The first generated graph failing `holds`, or -1 when none does.
     fn firstFailing(holds) = listGet(failing(holds), 0) ?: -1
 
-    /// The first disagreement in full: the oracle's outcome against the resolver's.
-    fn generatedDetail() = {
-        let n = firstFailing(agreesOn)
-        if n < 0 { check("generated graphs: first disagreement", "none", "none") }
-        else { check("generated graph ${n}: oracle vs resolver", outcomeText(GraphOracle::solve(GraphGen::graph(n))), resolverOutcome(n)) }
+    /// The first generated graph failing `holds` in full: `none`/`none` when
+    /// none does, else its number and `actual` against `expected`.
+    fn firstDetail(holds, noneTitle, pairTitle, actual, expected) = {
+        let n = firstFailing(holds)
+        if n < 0 { check(noneTitle, "none", "none") } else { check("generated graph ${n}: ${pairTitle}", actual(n), expected(n)) }
     }
 
+    /// The first disagreement in full: the oracle's outcome against the resolver's.
+    fn generatedDetail() = firstDetail(agreesOn, "generated graphs: first disagreement", "oracle vs resolver", fn(n) => outcomeText(GraphOracle::solve(GraphGen::graph(n))), resolverOutcome)
+
     /// The first permutation-sensitive graph in full: plain against permuted.
-    fn permutationDetail() = {
-        let n = firstFailing(permutationInvariant)
-        if n < 0 { check("generated graphs: first permutation change", "none", "none") }
-        else { check("generated graph ${n}: plain vs permuted", resolverOutcome(n), permutedResolverOutcome(n)) }
-    }
+    fn permutationDetail() = firstDetail(permutationInvariant, "generated graphs: first permutation change", "plain vs permuted", resolverOutcome, permutedResolverOutcome)
 
     /// One test per fixture case, `solver`ed, passing while `holds` of the case.
     fn caseTests(solver, holds) = forEachList(expectedCases(), fn(name) => test("graphs ${solver}: ${name}", fn() => expectTrue(holds(name))))

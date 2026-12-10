@@ -77,22 +77,5 @@ type PackageManifest {
   assets: List<PackageAsset>
 }
 
-# Release status, TUF role state and build plans
+# Resolver graph activation state
 union ActivationState { Eligible {} Yanked {} Revoked {} }
-type ReleaseStatus { release: ReleaseId sequence: Int state: ActivationState effectiveAt: DateTime reasonDigest: Option<Digest> previousStatus: Option<Digest> roleMetadataVersion: Int }
-type TufRoleState { role: String version: Int expiresAt: DateTime metadataDigest: Digest }
-union DependencySelectionRef { Release { selectionDigest: Digest } Development { developmentLockDigest: Digest } }
-type BuildPlan {
-  format: Int
-  package: Option<PackageKey>
-  sourceDigest: Digest
-  manifestDigest: Digest
-  resolutionContextDigest: Digest
-  dependencySelection: DependencySelectionRef
-  moduleGraphDigest: Digest
-  compilerInvocationDigest: Digest
-  testPlanDigest: Digest
-  outputLayoutDigest: Digest
-  inferredCapabilities: List<String>
-}
-type ReleaseIdentityEnvelope { package: PackageKey epoch: CompatibilityEpoch sourceDigest: Digest manifestDigest: Digest buildPlanDigest: Digest }
