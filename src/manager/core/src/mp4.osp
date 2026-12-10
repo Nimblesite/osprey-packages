@@ -174,36 +174,36 @@ module Mp4 {
     /// The box at `at` is `kind`, spans exactly to `end` and its header fits.
     fn spans(bytes, at, end, kind) = at + header <= end && Bytes::u32At(bytes, at) == end - at && Bytes::tagAt(bytes, at + 4) == kind
 
-    fn printable(bytes, from, count) = Checked::walk(count, true, fn(ok) => !ok, fn(_ok, i) => Bytes::inRange(Bytes::byteOr(bytes, from + i), 32, 126))
+    /// Every listed word after `at` reads `value`.
+    fn wordsAre(bytes, at, offsets, value) = foldList(offsets, true, fn(ok, off) => ok && Bytes::u32At(bytes, at + off) == value)
 
-    /// `data`: type 1 (UTF-8), locale 0, then the encoder text.
+    fn printable(bytes, from, count) = foldList(Bytes::slice(bytes, from, count), true, fn(ok, b) => ok && Bytes::inRange(b, 32, 126))
+
+    /// `data`: type 1 (UTF-8), locale 0, then 1..255 printable ASCII bytes.
     fn encoderData(bytes, at, end) = {
         let text = end - at - largeHeader
-        if !spans(bytes, at, end, tag("data")) || Bytes::u32At(bytes, at + 8) != 1 || Bytes::u32At(bytes, at + 12) != 0 { metaErr }
-        else if text < 1 || text > maxEncoder || !printable(bytes, at + largeHeader, text) { metaErr }
-        else { "" }
+        if spans(bytes, at, end, tag("data")) && wordsAre(bytes, at, [8], 1) && wordsAre(bytes, at, [12], 0) && Bytes::inRange(text, 1, maxEncoder) && printable(bytes, at + largeHeader, text) { "" }
+        else { metaErr }
     }
 
     /// `ilst` → one `©too` → one `data`, each spanning its parent exactly.
-    fn encoderList(bytes, at, end) = if !spans(bytes, at, end, tag("ilst")) || !spans(bytes, at + header, end, encoderTag) { metaErr }
-    else { encoderData(bytes, at + 2 * header, end) }
+    fn encoderList(bytes, at, end) = if spans(bytes, at, end, tag("ilst")) && spans(bytes, at + header, end, encoderTag) { encoderData(bytes, at + 2 * header, end) }
+    else { metaErr }
 
     let mdirHandler = 33
 
     /// The 33-byte `mdir` handler box exactly as encoders write it: v0, no
     /// pre-defined value, reserved `appl` or zero then zeros, empty name. No
     /// byte of it can carry a payload.
-    fn mdirHandlerOk(bytes, at) = Bytes::u32At(bytes, at) == mdirHandler && Bytes::tagAt(bytes, at + 4) == tag("hdlr")
-        && Bytes::u32At(bytes, at + 8) == 0 && Bytes::u32At(bytes, at + 12) == 0 && Bytes::tagAt(bytes, at + 16) == tag("mdir")
-        && (Bytes::u32At(bytes, at + 20) == 0 || Bytes::tagAt(bytes, at + 20) == tag("appl"))
-        && Bytes::u32At(bytes, at + 24) == 0 && Bytes::u32At(bytes, at + 28) == 0 && Bytes::byteOr(bytes, at + 32) == 0
+    fn mdirHandlerOk(bytes, at) = spans(bytes, at, at + mdirHandler, tag("hdlr")) && wordsAre(bytes, at, [8, 12, 24, 28], 0)
+    && Bytes::tagAt(bytes, at + 16) == tag("mdir") && (wordsAre(bytes, at, [20], 0) || Bytes::tagAt(bytes, at + 20) == tag("appl"))
+    && Bytes::byteOr(bytes, at + 32) == 0
 
     /// `meta` v0: the `mdir` handler, then the `ilst` to the end.
     fn encoderMeta(bytes, at, end) = {
         let hdlr = at + fullHeader
-        if !spans(bytes, at, end, tag("meta")) || Bytes::u32At(bytes, at + header) != 0 { metaErr }
-        else if hdlr + mdirHandler > end || !mdirHandlerOk(bytes, hdlr) { metaErr }
-        else { encoderList(bytes, hdlr + mdirHandler, end) }
+        if spans(bytes, at, end, tag("meta")) && wordsAre(bytes, at, [header], 0) && hdlr + mdirHandler <= end && mdirHandlerOk(bytes, hdlr) { encoderList(bytes, hdlr + mdirHandler, end) }
+        else { metaErr }
     }
 
     fn udtaCode(bytes, body, bodyLen) = if bodyLen + header > maxUdta { metaErr } else { encoderMeta(bytes, body, body + bodyLen) }
