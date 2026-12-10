@@ -102,12 +102,19 @@ def native_registry(work, registry):
 
 
 @contextmanager
-def installed_package():
-    with tempfile.TemporaryDirectory(prefix="osprey fetch integrity ") as path:
-        work = Path(path)
-        project, registry, consumer = (work / name for name in ("project", "registry", "consumer"))
+def staged(prefix):
+    """A prepared project and an empty folder registry beside it."""
+    with tempfile.TemporaryDirectory(prefix=prefix) as path:
+        project, registry = Path(path) / "project", Path(path) / "registry"
         prepare(project)
         registry.mkdir()
+        yield project, registry
+
+
+@contextmanager
+def installed_package():
+    with staged("osprey fetch integrity ") as (project, registry):
+        work, consumer = project.parent, project.parent / "consumer"
         assert command("publish", "--folder", registry, "--project", project)["status"] == 0
         consumer.mkdir()
         (consumer / "src").mkdir()
@@ -121,10 +128,7 @@ def installed_package():
 
 class PackagePublicationTests(unittest.TestCase):
     def test_generated_caches_are_excluded_before_reading(self):
-        with tempfile.TemporaryDirectory(prefix="osprey publish proof ") as path:
-            project, registry = Path(path) / "project", Path(path) / "registry"
-            prepare(project)
-            registry.mkdir()
+        with staged("osprey publish proof ") as (project, registry):
             report = command("publish", "--folder", registry, "--project", project)
             self.assertEqual(report["status"], 0, report)
             release = registry / "@demo/proof/1.1"
@@ -238,10 +242,7 @@ class ExitStatusTests(unittest.TestCase):
         environments = [{}, {"SYSTEMROOT": "C:\\Windows"}, {"SYSTEMROOT": "C:\\Windows", "OS": "Windows_NT"}]
         for kind in ("executable", "hardlink"):
             for env in environments:
-                with self.subTest(kind=kind, env=env), tempfile.TemporaryDirectory(prefix="osprey publish kind ") as path:
-                    project, registry = Path(path) / "project", Path(path) / "registry"
-                    prepare(project)
-                    registry.mkdir()
+                with self.subTest(kind=kind, env=env), staged("osprey publish kind ") as (project, registry):
                     extra = project / "src/extra.osp"
                     if kind == "executable":
                         extra.write_text("fn extra() = 1\n")
