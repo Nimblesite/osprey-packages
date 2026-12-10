@@ -96,10 +96,6 @@ jobs:
             version=$(./stage/osprey-pkg --version | sed -n 1p)
           fi
           test "${version%$'\r'}" = "osprey-pkg ${GITHUB_REF_NAME#v}" || { echo "--version printed '$version', not the tag" >&2; exit 1; }
-      # #200: on this platform's real file system the shipped client refuses hard-linked sources (and executable
-      # ones where there is an executable bit), with SYSTEMROOT spoofed on POSIX, and publishes a clean package.
-      - name: The client refuses hard-linked and executable sources
-        run: bash scripts/release/check-link-refusal.sh "stage/osprey-pkg${{ matrix.exe }}"
       - name: Archive
         id: archive
         run: |
@@ -111,6 +107,19 @@ jobs:
           find "dist/$name" -print | bash scripts/osprey-toolchain.sh --verify-host-paths
           if [ "${{ runner.os }}" = Windows ]; then (cd dist && 7z a "$name.zip" "$name" >/dev/null); echo "file=dist/$name.zip" >> "$GITHUB_OUTPUT"
           else tar -czf "dist/$name.tar.gz" -C dist "$name"; echo "file=dist/$name.tar.gz" >> "$GITHUB_OUTPUT"; fi
+      # #200: the archive about to ship, unpacked fresh, refuses hard-linked sources on this platform's real file
+      # system (and executable ones where there is an executable bit), with SYSTEMROOT spoofed on POSIX, and
+      # publishes a clean package. Testing the archive itself, not the staging copy, proves the bytes users download.
+      - name: The archived client refuses hard-linked and executable sources
+        env:
+          ARCHIVE: ${{ steps.archive.outputs.file }}
+        run: |
+          set -euo pipefail
+          # A relative directory: 7-Zip on Windows reads no MSYS2 path.
+          proof=archive-proof
+          rm -rf "$proof" && mkdir "$proof"
+          if [ "${{ runner.os }}" = Windows ]; then 7z x -o"$proof" "$ARCHIVE" >/dev/null; else tar -xzf "$ARCHIVE" -C "$proof"; fi
+          bash scripts/release/check-link-refusal.sh "$proof/osprey-pkg-${GITHUB_REF_NAME}-${{ matrix.platform }}/osprey-pkg${{ matrix.exe }}"
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: ${{ steps.archive.outputs.file }}
