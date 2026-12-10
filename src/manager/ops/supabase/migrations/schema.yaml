@@ -373,6 +373,15 @@ tables:
             or new.binding_check_id <> old.binding_check_id or (new.binding_check_id is null) <> (old.binding_check_id is null)
             or not registry.quarantine_clear_authorized(new.package_id, old.binding_check_id, old.quarantine_until))
         errorMessage: quarantine cannot be cleared early without a passkey-signed quarantine_clear_events record
+      # #129: a source move, by any role including the owner, carries a new binding check and a full 24-hour quarantine.
+      - name: require_rebind_quarantine
+        events: [Update]
+        raiseWhen: >-
+          (new.repository_id <> old.repository_id or new.branch <> old.branch or new.subdirectory <> old.subdirectory)
+          and (new.binding_check_id is null or (old.binding_check_id is not null and new.binding_check_id = old.binding_check_id)
+            or new.bound_at <> statement_timestamp() or new.quarantine_until is null
+            or new.quarantine_until < statement_timestamp() + interval '24 hours')
+        errorMessage: a rebind needs a new binding check and a 24-hour quarantine
     rowLevelSecurity:
       enabled: true
       forced: true
@@ -571,6 +580,12 @@ tables:
         events: [Update]
         raiseWhen: "old.id <> new.id or old.package_id <> new.package_id or old.principal_id <> new.principal_id or old.principal_kind <> new.principal_kind or old.repository_id <> new.repository_id or old.repository_full_name <> new.repository_full_name or old.workflow_path <> new.workflow_path or old.ref_pattern <> new.ref_pattern or old.environment <> new.environment or (old.environment is null) <> (new.environment is null) or old.granted_by <> new.granted_by or old.credential_id <> new.credential_id or old.authenticator_data <> new.authenticator_data or old.client_data_json <> new.client_data_json or old.signature <> new.signature or old.created_at <> new.created_at or old.expires_at <> new.expires_at"
         errorMessage: workflow publisher grant identity is immutable
+      # #130: a passkey assertion signs one grant's own challenge (one tap may grant several packages at once); an
+      # assertion copied from an earlier grant is refused, by any role.
+      - name: refuse_copied_grant_assertion
+        events: [Insert]
+        raiseWhen: "registry.grant_assertion_reused(new.id, new.signature, new.client_data_json, new.created_at, new.granted_by, new.credential_id)"
+        errorMessage: a workflow grant's passkey assertion must be its own
       - *serialize_publication_authority
     rowLevelSecurity:
       enabled: true
@@ -3364,6 +3379,17 @@ functions:
     body: >-
       SELECT EXISTS (SELECT 1 FROM registry.quarantine_clear_events e WHERE e.package_id=pkg
       AND e.binding_check_id IS NOT DISTINCT FROM chk AND e.previous_quarantine_until=prev_until AND e.cleared_at=statement_timestamp())
+
+  # #130: a grant other than the one signed together with this row (same moment, signer and credential) already
+  # carries this passkey signature or client data.
+  - schema: registry
+    name: grant_assertion_reused
+    arguments: [{name: grant_id, type: uuid}, {name: sig, type: text}, {name: client, type: text}, {name: created, type: timestamp with time zone}, {name: signer, type: uuid}, {name: credential, type: uuid}]
+    returns: boolean
+    executeRoles: [registry_session_runtime]
+    body: >-
+      SELECT EXISTS (SELECT 1 FROM registry.workflow_publishers w WHERE w.id<>grant_id AND (w.signature=sig OR w.client_data_json=client)
+      AND (w.created_at<>created OR w.granted_by<>signer OR w.credential_id<>credential))
 
   # [PACKAGE-HOSTED-PUBLISH-FLOW] Active quarantine details for a package administrator requesting an early clear (#109, #124).
   - schema: registry

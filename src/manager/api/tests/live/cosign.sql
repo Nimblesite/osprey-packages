@@ -21,7 +21,7 @@ BEGIN
     INSERT INTO registry.repository_binding_accounts VALUES (pkg,'123');
     INSERT INTO registry.workflow_publishers VALUES(grant_id,pkg,wf,'workflow',42,'example/library',
       '.github/workflows/release.yml','refs/heads/main','prod',md5('alice')::uuid,md5('alice-key')::uuid,
-      repeat('A',50),repeat('A',20),repeat('A',8),now(),now()+interval '1 day',NULL);
+      repeat('A',50),md5(gen_random_uuid()::text),md5(gen_random_uuid()::text),now(),now()+interval '1 day',NULL);
     -- The osprey intent is older, so the collector would take it first if the threshold did not hold it back.
     INSERT INTO registry.release_intents(id,package_id,publisher_id,repository_id,commit_sha,epoch,ordinal,requested_at,authorized_at,workflow_grant_id,workflow_invocation,sigstore_bundle)
       VALUES (intent,pkg,wf,42,repeat('b',40),1,1,now()-CASE WHEN handle='osprey' THEN interval '1 hour' ELSE interval '0' END,now(),grant_id,

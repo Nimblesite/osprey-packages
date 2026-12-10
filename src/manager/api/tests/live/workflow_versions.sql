@@ -15,7 +15,7 @@ BEGIN
     INSERT INTO registry.workflow_publishers VALUES (
       md5('versions-grant-'||n)::uuid,pkg,wf,'workflow',44,'example/library',
       '.github/workflows/version-'||n||'.yml','refs/heads/main',NULL,
-      md5('alice')::uuid,md5('alice-key')::uuid,repeat('A',50),repeat('A',20),repeat('A',8),
+      md5('alice')::uuid,md5('alice-key')::uuid,repeat('A',50),md5(gen_random_uuid()::text),md5(gen_random_uuid()::text),
       now(),now()+interval '1 day',CASE WHEN n=3 THEN now() ELSE NULL END);
   END LOOP;
   INSERT INTO registry.release_intents(id,package_id,publisher_id,repository_id,commit_sha,epoch,ordinal,requested_at)

@@ -51,7 +51,7 @@ BEGIN
       VALUES(pkg,42,'main','library',md5('alice')::uuid,now());
     INSERT INTO registry.workflow_publishers VALUES(gen_random_uuid(),pkg,wf,'workflow',42,'example/library',
       '.github/workflows/release.yml','refs/heads/main',NULL,md5('alice')::uuid,md5('alice-key')::uuid,
-      repeat('A',50),repeat('A',20),repeat('A',8),now(),now()+interval '1 day',NULL);
+      repeat('A',50),md5(gen_random_uuid()::text),md5(gen_random_uuid()::text),now(),now()+interval '1 day',NULL);
     -- @osprey workflow intents are held for a cosignature instead [PACKAGE-HOSTED-PUBLISH-CI-COSIGN] (cosign.sql).
     IF NOT registry.can_submit_version(wf,pkg) OR NOT registry.can_submit_version(md5('alice')::uuid,pkg) THEN
       RAISE EXCEPTION 'incorrect workflow or human publication authority for %',handle;
@@ -63,6 +63,43 @@ ROLLBACK TO workflow_scope;
 \ir quarantine_clear.sql
 INSERT INTO package_repositories(package_id,repository_id,branch,subdirectory,bound_by,bound_at)
 VALUES(md5('pkg')::uuid,42,'main','',md5('alice')::uuid,now()-interval '1 day');
+-- #129: no role, the owner included, moves a package's source without a new check and a full 24-hour quarantine.
+CREATE FUNCTION pg_temp.require_rebind_refused(change text) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+  EXECUTE 'UPDATE package_repositories SET ' || change || ' WHERE package_id=md5(''pkg'')::uuid';
+  RAISE EXCEPTION 'a rebind without quarantine succeeded: %',change;
+EXCEPTION WHEN raise_exception THEN
+  IF SQLERRM <> 'a rebind needs a new binding check and a 24-hour quarantine' THEN RAISE; END IF;
+END $$;
+SELECT pg_temp.require_rebind_refused(change) FROM (VALUES
+  ('repository_id=43'),('branch=''release'''),('subdirectory=''moved'''),
+  ('repository_id=43,bound_at=statement_timestamp(),quarantine_until=statement_timestamp()+interval ''24 hours'''),
+  ('subdirectory=''moved'',bound_at=statement_timestamp(),quarantine_until=statement_timestamp()+interval ''23 hours'',binding_check_id=gen_random_uuid()'),
+  ('branch=''release'',bound_at=now()-interval ''1 hour'',quarantine_until=statement_timestamp()+interval ''24 hours'',binding_check_id=gen_random_uuid()')
+) moves(change);
+-- #130: a workflow grant whose passkey assertion was copied from another grant is refused, the owner's insert included.
+SAVEPOINT copied_grant_assertion;
+DO $$
+DECLARE wf uuid := gen_random_uuid(); copy text := md5('copied-signature'); seen text;
+BEGIN
+  INSERT INTO registry.principals VALUES (wf,'workflow','active',1,now());
+  INSERT INTO registry.workflow_publishers VALUES(gen_random_uuid(),md5('pkg')::uuid,wf,'workflow',42,'example/library',
+    '.github/workflows/release.yml','refs/heads/main',NULL,md5('alice')::uuid,md5('alice-key')::uuid,
+    repeat('A',50),md5('first-client-data'),copy,now()-interval '1 hour',now()+interval '1 day',NULL);
+  FOREACH seen IN ARRAY ARRAY['signature','client data'] LOOP
+    BEGIN
+      INSERT INTO registry.workflow_publishers VALUES(gen_random_uuid(),md5('pkg')::uuid,wf,'workflow',42,'example/library',
+        '.github/workflows/other.yml','refs/heads/main',NULL,md5('alice')::uuid,md5('alice-key')::uuid,repeat('A',50),
+        CASE WHEN seen='signature' THEN md5('second-client-data') ELSE md5('first-client-data') END,
+        CASE WHEN seen='signature' THEN copy ELSE md5('second-signature') END,now(),now()+interval '1 day',NULL);
+      RAISE EXCEPTION 'a grant reusing another grant''s % was stored',seen;
+    EXCEPTION WHEN raise_exception THEN
+      IF SQLERRM <> 'a workflow grant''s passkey assertion must be its own' THEN RAISE; END IF;
+    END;
+  END LOOP;
+END $$;
+ROLLBACK TO copied_grant_assertion;
+RELEASE SAVEPOINT copied_grant_assertion;
 INSERT INTO release_intents(id,package_id,publisher_id,repository_id,commit_sha,epoch,ordinal,requested_at,authorized_at,credential_id,authenticator_data,client_data_json,signature) SELECT md5(n::text)::uuid,md5('pkg')::uuid,md5('alice')::uuid,42,repeat('a',40),1,n,now(),now(),md5('alice-key')::uuid,repeat('A',50),repeat('A',20),repeat('A',8) FROM generate_series(1,3) n;
 SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
 SELECT pg_temp.require_denied('SELECT registry.submit_frozen_version(md5(''1'')::uuid,md5(''pkg'')::uuid,1,1,''sha256:''||repeat(''1'',64),md5(''alice'')::uuid,''MIT'',''Test package'',''[]'',''[]'')');
