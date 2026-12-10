@@ -371,6 +371,29 @@ module PublishTests {
         ])
     }
 
+    /// [PACKAGE-MANIFEST] A Dart-flavor package with `dart_sources` and `[analysis]` publishes cleanly and its `.dart` source is scanned (#198).
+    fn dartPackage() = {
+        let mf = "[project]\nname = \"url_launcher\"\nsource_roots = [\"src\"]\ndart_sources = [\"src/link.dart\"]\ndefault_namespace = \"url_launcher\"\n\n[package]\nname = \"@osprey/url-launcher\"\nlicense = \"MIT AND BSD-3-Clause\"\nsummary = \"URL launcher Link widget\"\nkeywords = [\"dart\", \"flutter\", \"url-launcher\"]\n\n[modules]\nallow_wildcard_imports = true\n\n[analysis]\ndiagnostics = false\n"
+        let goodLink = "class Link { final String uri; const Link(this.uri); }\n"
+        let badLink = "void readFile() {}\n"
+        let runDart = fn(body) => {
+            let tree = [Fixture::file("osprey.toml", mf), Fixture::file("src/link.dart", body)]
+            RegistryFixture::runWith(RegistryFixture::readRoutesAt(project, tree), [Fixture::walkRoute(project, ["osprey.toml", "src/link.dart"])], [],
+                ["publish", "--folder", folder, "--project", project])
+        }
+        let ok = runDart(goodLink)
+        let bad = runDart(badLink)
+        checkAll("Dart package with dart_sources + [analysis] publishes and scans .dart sources", [
+                RegistryFixture::statusOf(ok) == 0,
+                RegistryFixture::writtenTo(ok, "${folder}/@osprey/url-launcher/1.1/osprey.toml") == mf,
+                RegistryFixture::writtenTo(ok, "${folder}/@osprey/url-launcher/1.1/src/link.dart") == goodLink,
+                startsWith(RegistryFixture::lineOf(ok, 0), "published @osprey/url-launcher e1.r1 sha256:"),
+                RegistryFixture::statusOf(bad) == 1,
+                RegistryFixture::lineOf(bad, 0) == "source.shadowed-builtin src/link.dart readFile",
+                RegistryFixture::writesTo(bad, "${folder}/@osprey/url-launcher/1.1/osprey.toml") == 0
+        ])
+    }
+
     /// Every publish test.
     export fn run() = testCases([
             { name: "publish: the next ordinal", work: nextOrdinal },
@@ -379,6 +402,7 @@ module PublishTests {
             { name: "publish: rejects unclassified raw native externs", work: rejectsRawExtern },
             { name: "publish: licenses survive publication", work: licenses },
             { name: "publish: host_roots ships scanned host sources only", work: hostRoots },
+            { name: "publish: Dart package with dart_sources and [analysis]", work: dartPackage },
             { name: "publish: hosted --commit, --tag and --branch", work: hostedSources },
             { name: "publish: hosted refusals", work: hostedRefusals },
             { name: "publish: --ci OIDC + cosign workflow release", work: ciPublish },
