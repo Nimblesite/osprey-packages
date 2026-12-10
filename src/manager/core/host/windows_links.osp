@@ -1,0 +1,35 @@
+namespace registry_host;
+
+/// Hard links under a package tree on Windows, where the released runtime has no link count
+/// (osprey-packages#200, Nimblesite/osprey#519). The runtime starts every `spawnProcess` command as
+/// `cmd.exe /c`, and PowerShell, which every Windows ships, reports a file whose link count exceeds
+/// one as `LinkType` `HardLink`. Every failure is a refusal: no PowerShell, an unreadable tree or a
+/// root `cmd.exe` cannot quote all leave the walk unreadable, never silently link-free.
+module WindowsLinks {
+    /// `cmd.exe` expands `%` and ends a quoted word at `"` even inside quotes; a root holding
+    /// either, or a line break, cannot be passed safely and is refused.
+    export fn quotable(root) = !contains(root, "%") && !contains(root, "\"") && !contains(root, "\n") && !contains(root, "\r")
+
+    fn psLiteral(text) = "'" + (replace(text, "'", "''") ?: text) + "'"
+
+    /// The `cmd.exe` line that writes each hard-linked file under `root`, relative to it, one per
+    /// line, into `out`. `-ErrorAction Stop` makes an unreadable entry a non-zero exit.
+    export fn command(root, out) = {
+        let script = join([
+                "$r = (Resolve-Path -LiteralPath ${psLiteral(root)}).ProviderPath.TrimEnd('\\');",
+                "Get-ChildItem -LiteralPath $r -Recurse -File -Force -ErrorAction Stop |",
+                "Where-Object { $_.LinkType -eq 'HardLink' } | ForEach-Object { $_.FullName.Substring($r.Length + 1) }"], " ")
+        "powershell -NoProfile -NonInteractive -Command \"${script}\" > \"${out}\""
+    }
+
+    /// The hard-linked paths PowerShell listed, with `/` separators and no blank lines.
+    export fn listed(stdout) = filterList(mapList(split(stdout, "\n") ?: [], fn(line) => replace(trim(line), "\\", "/") ?: trim(line)), fn(line) => line != "")
+
+    /// `walk` with every hard-linked path moved to `special`: a linked path the walk did not list
+    /// as regular is added to `special` too, so a mismatch refuses rather than passes.
+    export fn marked(walk: Host::Walk, linked) = Host::Walk {
+        regular: filterList(walk.regular, fn(path) => !listContains(linked, path)),
+        executable: walk.executable,
+        special: listSort(listConcat(walk.special, filterList(linked, fn(path) => !listContains(walk.special, path))))
+    }
+}

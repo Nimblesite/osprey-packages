@@ -8,6 +8,7 @@ import registry::Sha256
 import registry::Paths
 import registry_host::Host
 import registry_host::Native
+import registry_host::WindowsLinks
 
 /// The language gate over the checked-in tree. Directory listing is a blocked
 /// capability (`files.directory`), so the live walk goes through the native
@@ -118,6 +119,34 @@ module ConformanceTests {
         ])
     }
 
+    fn walkOf(regular, special) = Host::Walk { regular: regular, executable: [], special: special }
+
+    fn renders(walk: Host::Walk) = "${join(walk.regular, ",")}|${join(walk.executable, ",")}|${join(walk.special, ",")}"
+
+    /// Windows has no link count in the released runtime: PowerShell names the hard links, every
+    /// listed one becomes special, and a root cmd.exe cannot quote is refused (osprey-packages#200).
+    fn windowsHardLinks() = {
+        let walk = walkOf(["src/a.osp", "src/b.osp", "src/c.osp", "LICENSE"], ["src/pipe"])
+        let cmd = WindowsLinks::command("C:\\pkgs\\it's here", ".osprey/scratch/9.links")
+        checkAll("Windows walks mark every PowerShell-listed hard link special, fail closed", [
+                renders(WindowsLinks::marked(walk, [])) == "src/a.osp,src/b.osp,src/c.osp,LICENSE||src/pipe",
+                renders(WindowsLinks::marked(walk, ["src/b.osp"])) == "src/a.osp,src/c.osp,LICENSE||src/b.osp,src/pipe",
+                renders(WindowsLinks::marked(walk, ["src/a.osp", "LICENSE", "src/c.osp"])) == "src/b.osp||LICENSE,src/a.osp,src/c.osp,src/pipe",
+                renders(WindowsLinks::marked(walk, ["src/unlisted.osp"])) == "src/a.osp,src/b.osp,src/c.osp,LICENSE||src/pipe,src/unlisted.osp",
+                renders(WindowsLinks::marked(walk, ["src/pipe"])) == "src/a.osp,src/b.osp,src/c.osp,LICENSE||src/pipe",
+                renders(WindowsLinks::marked(walkOf([], []), ["x"])) == "||x",
+                join(WindowsLinks::listed("src\\b.osp\r\nsrc\\deep\\c.osp\r\n\r\n  \r\n"), ",") == "src/b.osp,src/deep/c.osp",
+                isEmpty(WindowsLinks::listed("")), isEmpty(WindowsLinks::listed("\r\n\n")), join(WindowsLinks::listed("LICENSE"), ",") == "LICENSE",
+                WindowsLinks::quotable("C:\\Users\\me\\proj\\.osprey\\packages\\@demo\\one\\1.1"), WindowsLinks::quotable("rel/dir with space"),
+                WindowsLinks::quotable("it's"), !WindowsLinks::quotable("C:\\%PATH%"), !WindowsLinks::quotable("a\"b"),
+                !WindowsLinks::quotable("a\nb"), !WindowsLinks::quotable("a\rb"), !WindowsLinks::quotable("100%"),
+                startsWith(cmd, "powershell -NoProfile -NonInteractive -Command \""), endsWith(cmd, "\" > \".osprey/scratch/9.links\""),
+                contains(cmd, "-LiteralPath 'C:\\pkgs\\it''s here'"), contains(cmd, "-ErrorAction Stop"),
+                contains(cmd, "$_.LinkType -eq 'HardLink'"), contains(cmd, "-Recurse -File -Force"),
+                length(split(cmd, "\"") ?: []) == 5
+        ])
+    }
+
     /// The language gate: classification by extension, the doctor inventory
     /// of word builtins, and a live walk of the checked-in package system.
     export fn run() = {
@@ -127,5 +156,6 @@ module ConformanceTests {
         test("native host: ensure creates directories without a shell", nativeEnsure)
         test("native host: unanswered GETs end in http.transport", nativeRetries)
         test("native host: large reads walk in linear time (#146)", nativeLargeReads)
+        test("native host: Windows hard links are special (#200)", windowsHardLinks)
     }
 }
