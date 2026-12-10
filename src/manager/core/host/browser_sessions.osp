@@ -43,19 +43,15 @@ module BrowserSessions {
 
     /// The routine's single text result, or `code` when it is "".
     fn present(code) = fn(body) => if body == "" { Error { message: code } } else { Success { value: body } }
-    /// The routine's single text result once it is exactly `expected`, or `code`.
-    fn echoed(expected, code) = fn(row: string) => if row == expected { Success { value: row } } else { Error { message: code } }
 
     /// A script run by the session runtime role, or the script's refusal.
     fn runtime(script) = andThen(script, Database::sessionRuntime)
 
     /// Bind values through the extended protocol before an authenticated session exists.
-    fn loginOk(login) = Bytes::sized(login, 1, 39) && !startsWith(login, "-") && !endsWith(login, "-")
-    && Bytes::everyByte(login, fn(b) => Bytes::isAlnum(b) || b == Bytes::hyphen)
 
     export fn issueScript(cookie, issuer, subject, github, login, envelope) = match Digests::parse(cookie) {
         Error { message } => Error { message: message }
-        Success => if !validIdentity(issuer, subject, github) || !loginOk(login) || byteLength(envelope) < 1 || byteLength(envelope) > 65536 {
+        Success => if !validIdentity(issuer, subject, github) || !Bytes::githubLogin(login) || byteLength(envelope) < 1 || byteLength(envelope) > 65536 {
             Error { message: invalidIdentity }
         } else { boundInsert(cookie, issuer, subject, github, login, envelope) }
     }
@@ -94,7 +90,7 @@ module BrowserSessions {
     fn approvalStatement() = Database::routine("approve_submission", ["uuid", ""])
 
     export fn approve(cookie, issuer, subject, github, id, digest) =
-    asSession(cookie, issuer, subject, github, approvalStatement(), [id, digest], echoed(id, "publication.review-denied"))
+    asSession(cookie, issuer, subject, github, approvalStatement(), [id, digest], Database::confirmedRow(id, "publication.review-denied"))
 
     /// `statement` on `values` as the live session; the id it creates, or the ownership refusal [PACKAGE-OWNERSHIP-RLS].
     fn created(cookie, issuer, subject, github, statement, values) = asSession(cookie, issuer, subject, github, statement, values, fn(row) =>
@@ -129,7 +125,7 @@ module BrowserSessions {
 
     /// Current package administration for the exact scoped org/package pair, without exposing other bindings.
     export fn repositoryAdmin(cookie, issuer, subject, github, org, pkg) = asSession(cookie, issuer, subject, github,
-        Database::routine("repository_admin", ["uuid", "uuid"]), [org, pkg], echoed(pkg, repositoryAdminRequired))
+        Database::routine("repository_admin", ["uuid", "uuid"]), [org, pkg], Database::confirmedRow(pkg, repositoryAdminRequired))
 
     /// The bound source only while the caller holds the same live publish grant as `request_release`.
     export fn releaseSource(cookie, issuer, subject, github, pkg) =

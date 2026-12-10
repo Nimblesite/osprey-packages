@@ -163,6 +163,9 @@ module PublishTests {
 
     fn createdIntentReply() = registry_host::Host::Reply { status: 201, etag: "", body: "{\"id\":\"${intentId}\"}" }
 
+    /// The refusal of a CI intent whose ref lives outside the release branch.
+    fn outsideBranch() = "source.outside-branch"
+
     fn ciIntentReply(framing, acknowledgment) = fn(path) =>
     if endsWith(path, "/intents") { registry_host::Host::Reply { status: 201, etag: "", body: "{\"grantId\":\"${grantId}\",\"intent\":\"${intentId}\",\"paeBase64\":\"${framing}\",\"payload\":${signedIntent}}" } }
     else { registry_host::Host::Reply { status: 200, etag: "", body: acknowledgment } }
@@ -209,11 +212,15 @@ module PublishTests {
 
     fn hostedWith(args, command, replyTo, webRoutes) = hostedProject(args, files(), command, replyTo, webRoutes)
 
-    /// A run's report lines joined by `|`, and its `i`th POST.
+    /// A run's report lines joined by `|`, its `i`th POST and its `i`th command.
     fn linesOf(run) = join(run.report.lines, "|")
     fn postOf(run, i) = listGet(run.posted, i) ?: ""
+    fn commandOf(run, i) = listGet(run.commands, i) ?: ""
     /// The run failed with exactly `code` and posted nothing it should not have.
-    fn refusedWith(run, code) = run.report.status == 1 && linesOf(run) == code
+    fn refusedWith(run, code) = RegistryFixture::reportRefusedOnly(run.report, code)
+
+    /// `flags` between the hosted registry and project every hosted case passes.
+    fn hostedFlags(flags) = listConcat(["--registry", apiOrigin], listConcat(flags, ["--project", project]))
 
     fn hostedRun(args, tokenStatus, tokenOut, webRoutes, reply) = hostedWith(args, fn(cmd) =>
         if cmd == "uname -s" { registry_host::Host::Run { status: 0, stdout: "Darwin\n", stderr: "" } }
@@ -222,9 +229,9 @@ module PublishTests {
     /// `--commit`, `--tag` and `--branch` post canonical `{epoch,ordinal,ref}` intents [PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE].
     fn hostedSources() = {
         let ok = createdIntentReply()
-        let byCommit = hostedRun(["--registry", apiOrigin, "--commit", commitHash, "--project", project], 0, "tok-1\n", [], ok)
-        let byTag = hostedRun(["--registry", apiOrigin, "--tag", "v1.2.0", "--project", project], 0, "tok-1\n", [], ok)
-        let byBranch = hostedRun(["--registry", apiOrigin, "--branch", "release/1", "--breaking", "--project", project], 0, "tok-1\n", [], ok)
+        let byCommit = hostedRun(hostedFlags(["--commit", commitHash]), 0, "tok-1\n", [], ok)
+        let byTag = hostedRun(hostedFlags(["--tag", "v1.2.0"]), 0, "tok-1\n", [], ok)
+        let byBranch = hostedRun(hostedFlags(["--branch", "release/1", "--breaking"]), 0, "tok-1\n", [], ok)
         let commitPost = postOf(byCommit, 0)
         checkAll("hosted publish accepts --commit, --tag and --branch", [
                 structuralEquals([byCommit.report.status, byTag.report.status, byBranch.report.status], [0, 0, 0]),
@@ -242,20 +249,20 @@ module PublishTests {
         let ok = createdIntentReply()
         let badCases = [
             ["--folder", folder, "--registry", apiOrigin, "--branch", "main", "--project", project],
-            ["--registry", apiOrigin, "--tag", "v1", "--branch", "main", "--project", project],
-            ["--registry", apiOrigin, "--project", project],
-            ["--registry", apiOrigin, "--commit", "not-a-sha", "--project", project],
-            ["--registry", apiOrigin, "--tag", "HEAD", "--project", project],
-            ["--registry", apiOrigin, "--branch", "bad..ref", "--project", project]
+            hostedFlags(["--tag", "v1", "--branch", "main"]),
+            hostedFlags([]),
+            hostedFlags(["--commit", "not-a-sha"]),
+            hostedFlags(["--tag", "HEAD"]),
+            hostedFlags(["--branch", "bad..ref"])
         ]
         let badRuns = mapList(badCases, fn(args) => hostedRun(args, 0, "tok-1\n", [], ok))
-        let noLogin = hostedRun(["--registry", apiOrigin, "--branch", "main", "--project", project], 1, "", [], ok)
-        let outside = hostedRun(["--registry", apiOrigin, "--tag", "outside", "--project", project], 0, "tok-1\n", [],
-            registry_host::Host::Reply { status: 409, etag: "", body: "{\"code\":\"source.outside-branch\",\"status\":409}" })
+        let noLogin = hostedRun(hostedFlags(["--branch", "main"]), 1, "", [], ok)
+        let outside = hostedRun(hostedFlags(["--tag", "outside"]), 0, "tok-1\n", [],
+            registry_host::Host::Reply { status: 409, etag: "", body: ciBody(409, outsideBranch()) })
         checkAll("hosted publish refuses bad flags, bad refs, missing login and outside-branch tags", [
                 foldList(badRuns, true, fn(all, r) => all && r.report.status == 2 && isEmpty(r.posted)),
                 refusedWith(noLogin, "publish.login-required") && isEmpty(noLogin.posted),
-                refusedWith(outside, "source.outside-branch")
+                refusedWith(outside, outsideBranch())
         ])
     }
 
@@ -268,8 +275,14 @@ module PublishTests {
     else { runResult(signOk, "{\"mediaType\":\"application/vnd.dev.sigstore.bundle.v0.3+json\"}", "cosign failed") }
 
     /// A run the registry refuses with `body` and `status` when it asks for an intent.
-    fn ciRefused(status, body) = hostedWith(["--ci", "--registry", apiOrigin, "--project", project], ciCommands(true, true, commitHash),
+    fn ciRefused(status, body) = hostedWith(hostedFlags(["--ci"]), ciCommands(true, true, commitHash),
         fn(_path) => registry_host::Host::Reply { status: status, etag: "", body: body }, [])
+
+    /// The bare `{"code","status"}` refusal body naming `code`.
+    fn ciBody(status, code) = "{\"code\":\"${code}\",\"status\":${status}}"
+
+    /// A run the registry refuses with the body naming `code`.
+    fn ciCode(status, code) = ciRefused(status, ciBody(status, code))
 
     /// A missing or ended workflow grant says what to do; other refusals stay a bare code.
     fn ciRefusals() = {
@@ -278,8 +291,8 @@ module PublishTests {
                 ungranted.report.status == 1, (listGet(ungranted.report.lines, 0) ?: "") == "ci.grant",
                 contains(listGet(ungranted.report.lines, 1) ?: "", "Grant this workflow under Release from GitHub Actions in the package's settings"),
                 length(ungranted.posted) == 1,
-                refusedWith(ciRefused(401, "{\"code\":\"ci.oidc-invalid\",\"status\":401}"), "ci.oidc-invalid"),
-                refusedWith(ciRefused(409, "{\"code\":\"source.outside-branch\",\"status\":409}"), "source.outside-branch"),
+                refusedWith(ciCode(401, "ci.oidc-invalid"), "ci.oidc-invalid"),
+                refusedWith(ciCode(409, outsideBranch()), outsideBranch()),
                 refusedWith(ciRefused(503, "not json"), "publish.reply 503")
         ])
     }
@@ -319,11 +332,11 @@ module PublishTests {
                 refusedWith(noRunnerCommit, "publish.ci-commit") && isEmpty(noRunnerCommit.posted)
         ])
         checkAll("publish --ci uses the same HTTPS authority for GitHub audience and registry POST", [
-                contains(listGet(ok.commands, 1) ?: "", "--proto =https"),
-                contains(listGet(ok.commands, 1) ?: "", "-H @-"),
-                !contains(listGet(ok.commands, 1) ?: "", "-H \"Authorization: Bearer"),
+                contains(commandOf(ok, 1), "--proto =https"),
+                contains(commandOf(ok, 1), "-H @-"),
+                !contains(commandOf(ok, 1), "-H \"Authorization: Bearer"),
                 alternate.report.status == 0,
-                contains(listGet(alternate.commands, 1) ?: "", "audience=staging.example.test:8443"),
+                contains(commandOf(alternate, 1), "audience=staging.example.test:8443"),
                 contains(postOf(alternate, 0), "https://staging.example.test:8443/v1/ci/packages/")
         ])
         forEachList(["{}", "[]", "{\"status\":\"authorized\"}", "{\"id\":\"${intentId}\"}",
