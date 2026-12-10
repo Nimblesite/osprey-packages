@@ -61,7 +61,8 @@ module Publication {
                 ["build-kit.sh", "#!/bin/sh\ncp -R src osprey.toml LICENSE NOTICE.md \"$1\"\n"],
                 ["src/.osprey/cache.osp", "extern fn cached() -> string\n"], ["tests/main_test.osp", "extern fn probe() -> int\n"]
             ], fn(pair) => Release::File { relPath: listGet(pair, 0) ?: "", content: listGet(pair, 1) ?: "" }))
-    fn worker(job, digest, bytes, work) = ScanWorkerTests::mounts(job, digest, bytes)(work)
+    /// The scanner as production runs it: its collector wake runs the real collector job against the fixture GitHub (#193).
+    fn worker(job, digest, bytes, work) = ScanWorkerTests::waking(job, digest, bytes, fn() => collectAs(digest, bytes, "7201"))(work)
     let evidenceOwner = "7201"
     let evidenceInstallation = "8800"
     fn sourceRead(files) = Forge::SourceRead { files: files, ownerId: evidenceOwner, installationId: evidenceInstallation }
@@ -332,6 +333,8 @@ module Publication {
                 let signed = registry::Bytes::canonicalUuid(job)
                 let steps = listConcat([bound, signed, (collectAs(digest, bytes, "7201") ?: "error") == job],
                     listConcat(approvedCollection(rex, job, digest, bytes), [
+                            staleSource(job, digest, bytes), scanner("registry.approved_release_job()") == "",
+                            Ownership::answers("SELECT count(*) FROM registry.releases WHERE id='${job}'", "0"), stageExpired(job),
                             publishing(job, digest, bytes) == job, CatalogWriter::refreshed(),
                             Consume::fromPublished(fn() => Success { value: CatalogWriter::readerBody() }, nativeKey, "e1.r1", digest, unknownDigest())
                 ]))
@@ -416,6 +419,13 @@ module Publication {
     fn approval(who, job, digest) = Ownership::asSession(who, "registry.approve_submission('${job}','${digest}')")
     fn scannedAs(job, digest, bytes) = (worker(job, digest, bytes, fn() => ScanWorkerTests::agent("accepted")(fn() => ScanJob::run(job))) ?: "") == job
     fn publishing(job, digest, bytes) = worker(job, digest, bytes, ScanJob::publish) ?: ""
+    /// A woken collector that never rechecks: the stored, staged version waits out every poll unpublished, and its
+    /// stage keeps other scanners off it (#193).
+    fn staleSource(job, digest, bytes) = match ScanWorkerTests::waking(job, digest, bytes, fn() => Success { value: "" })(ScanJob::publish) {
+        Error { message } => message == "publication.source-stale"
+        Success => false
+    }
+    fn stageExpired(job) = Ownership::owner("UPDATE registry.publication_stages SET staged_at=staged_at-interval '16 minutes' WHERE intent_id='${job}'").status == 0
     /// The publish run fails on an object-store outage and says so, so the job retries at once rather than waiting for the hourly run (#153).
     fn storeOutage(job, digest, bytes) = match ScanWorkerTests::storeDown(job, digest, bytes)(ScanJob::publish) {
         Error { message } => message == ScanWorkerTests::storeOutage

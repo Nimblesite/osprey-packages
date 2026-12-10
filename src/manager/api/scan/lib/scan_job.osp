@@ -16,6 +16,8 @@ module ScanJob {
         store: fn(string, string) -> Result<string, string>
         docs: fn(string, string) -> Result<string, string>
         published: fn(string) -> Result<string, string>
+        wake: fn() -> Result<string, string>
+        pause: fn() -> Result<string, string>
     }
 
     fn query(statement, values) = perform Inputs.query(Database::scanScript(statement, values))
@@ -93,7 +95,7 @@ module ScanJob {
         }
     }
 
-    /// Docs are slow for large packages, so they follow the publication: the insert must land within ten minutes
+    /// Docs are slow for large packages, so they follow the publication: the insert must land within two minutes
     /// of the source re-check, and a docs failure never unpublishes or blocks a release.
     fn documented(digest, bytes, id) = {
         let _docs = documentedAs(digest, bytes)
@@ -125,9 +127,22 @@ module ScanJob {
                     Error { message } => judged(digest, "unreadable", message)
             }) })
 
-    /// Store the canonical bundle, publish `id` with the listing its frozen files yield, then build its docs.
+    /// Polls of `publication_ready`, `pause` apart: the woken collector cold-starts and rechecks GitHub between them (#193).
+    let readinessPolls = 24
+
+    fn ready(id, polls) = andThen(query(Database::routine("publication_ready", ["uuid"]), [id]), fn(row) =>
+        if row == "t" { Success { value: id } } else if polls <= 1 { Error { message: "publication.source-stale" } }
+        else { andThen(perform Inputs.pause(), fn(_) => ready(id, polls - 1)) })
+
+    /// The bundle is verified and stored: stage `id`, wake the collector and wait for a GitHub source recheck that
+    /// started after the stage, so the slow work never sits inside the two-minute freshness window (#193).
+    fn fresh(id) = andThen(andThen(byId("stage_publication", id), Database::confirmedRow(id, "publication.stage-lease")),
+        fn(_) => andThen(perform Inputs.wake(), fn(_) => ready(id, readinessPolls)))
+
+    /// Store the canonical bundle, stage it, publish `id` with the listing its frozen files yield, then build its docs.
     fn released(id) = fn(dir, digest, bytes) => andThen(PublicationScan::listed(dir, digest, bytes), fn(found) =>
-        andThen(perform Inputs.store(digest, bytes), fn(_stored) => andThen(published(id, found), fn(done) => documented(digest, bytes, done))))
+        andThen(perform Inputs.store(digest, bytes), fn(_stored) => andThen(fresh(id),
+                fn(_) => andThen(published(id, found), fn(done) => documented(digest, bytes, done)))))
 
     fn release(doc) = {
         let id = JsonRead::textOf(doc, "id")

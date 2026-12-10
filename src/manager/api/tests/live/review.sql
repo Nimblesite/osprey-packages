@@ -527,12 +527,71 @@ BEGIN
     RAISE EXCEPTION 'the source check accepted a changed identity or replay'; END IF;
 END $$;
 RESET SESSION AUTHORIZATION;
+-- #193: a source check verified before the scanner staged the version never publishes it; only a recheck that
+-- started after the stage, verified within two minutes, does. For 15 minutes the stage keeps other scanners off it.
+SAVEPOINT staged_source_check;
+SET LOCAL SESSION AUTHORIZATION registry_scan_worker;
+DO $$ BEGIN
+  IF registry.publication_ready(md5('1')::uuid) OR registry.stage_publication(md5('2')::uuid) IS NOT NULL THEN
+    RAISE EXCEPTION 'an unstaged or unapproved version could be staged or published'; END IF;
+  IF registry.stage_publication(md5('1')::uuid) IS DISTINCT FROM md5('1')::uuid THEN RAISE EXCEPTION 'an approved version could not be staged'; END IF;
+  IF registry.stage_publication(md5('1')::uuid) IS NOT NULL THEN RAISE EXCEPTION 'a live stage was taken twice'; END IF;
+  IF registry.approved_release_job() IS NOT NULL THEN RAISE EXCEPTION 'a staged version stayed queued for another scanner'; END IF;
+  IF registry.publication_ready(md5('1')::uuid) THEN RAISE EXCEPTION 'a check from before the stage made the version publishable'; END IF;
+  UPDATE registry.publication_stages SET staged_at=statement_timestamp()-interval '1 hour';
+  IF FOUND THEN RAISE EXCEPTION 'a scanner backdated its stage'; END IF;
+END $$;
+SELECT pg_temp.require_denied('SELECT registry.publish_approved_release(md5(''1'')::uuid,''MIT'',''Test package'',''[]'',''[]'')');
+SELECT pg_temp.require_denied('UPDATE registry.publication_source_authorities SET verified_at=statement_timestamp()');
+SELECT pg_temp.require_denied($q$INSERT INTO registry.publication_stages VALUES(md5('1')::uuid,statement_timestamp()-interval '1 hour')$q$);
+SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
+SELECT pg_temp.require_denied('SELECT registry.stage_publication(md5(''1'')::uuid)');
+DO $$
+DECLARE ticket uuid := (registry.claim_publication_source_check()::jsonb->>'ticket')::uuid;
+BEGIN
+  IF ticket IS NULL OR registry.claim_publication_source_check() IS NOT NULL
+     OR registry.verify_publication_source(md5('1')::uuid,ticket,98,88) IS DISTINCT FROM md5('1')::uuid THEN
+    RAISE EXCEPTION 'a staged version waiting on its recheck was not claimed at once, or was claimed twice'; END IF;
+END $$;
+SET LOCAL SESSION AUTHORIZATION registry_scan_worker;
+DO $$ BEGIN
+  IF NOT registry.publication_ready(md5('1')::uuid) THEN RAISE EXCEPTION 'a recheck after the stage did not make it ready'; END IF;
+END $$;
+RESET SESSION AUTHORIZATION;
+UPDATE publication_stages SET staged_at=staged_at-interval '16 minutes';
+SET LOCAL SESSION AUTHORIZATION registry_scan_worker;
+DO $$ BEGIN
+  IF registry.approved_release_job()::jsonb->>'id' IS DISTINCT FROM md5('1')::uuid::text THEN RAISE EXCEPTION 'an expired stage kept its version off the queue'; END IF;
+  IF registry.stage_publication(md5('1')::uuid) IS DISTINCT FROM md5('1')::uuid THEN RAISE EXCEPTION 'an expired stage could not be renewed'; END IF;
+  IF registry.publication_ready(md5('1')::uuid) THEN RAISE EXCEPTION 'a check from before the renewed stage published'; END IF;
+END $$;
+-- The two-minute window: the whole timeline moves back, then the recheck is verified 121 s ago, then 100 s ago.
+RESET SESSION AUTHORIZATION;
+UPDATE release_approvals SET approved_at=approved_at-interval '5 minutes' WHERE submission_id=md5('1')::uuid;
+UPDATE publication_stages SET staged_at=statement_timestamp()-interval '4 minutes';
+UPDATE publication_source_authorities SET check_started_at=statement_timestamp()-interval '3 minutes',verified_at=NULL WHERE intent_id=md5('1')::uuid;
+UPDATE publication_source_authorities SET verified_at=statement_timestamp()-interval '121 seconds' WHERE intent_id=md5('1')::uuid;
+SET LOCAL SESSION AUTHORIZATION registry_scan_worker;
+DO $$ BEGIN
+  IF registry.publication_ready(md5('1')::uuid) THEN RAISE EXCEPTION 'a recheck older than two minutes published'; END IF;
+END $$;
+SELECT pg_temp.require_denied('SELECT registry.publish_approved_release(md5(''1'')::uuid,''MIT'',''Test package'',''[]'',''[]'')');
+RESET SESSION AUTHORIZATION;
+UPDATE publication_source_authorities SET verified_at=NULL WHERE intent_id=md5('1')::uuid;
+UPDATE publication_source_authorities SET verified_at=statement_timestamp()-interval '100 seconds' WHERE intent_id=md5('1')::uuid;
+SET LOCAL SESSION AUTHORIZATION registry_scan_worker;
+DO $$ BEGIN
+  IF NOT registry.publication_ready(md5('1')::uuid) THEN RAISE EXCEPTION 'a recheck inside two minutes did not publish'; END IF;
+END $$;
+ROLLBACK TO staged_source_check;
+RELEASE SAVEPOINT staged_source_check;
 SAVEPOINT expired_source_check;
 UPDATE publication_source_authorities SET check_started_at=statement_timestamp()-interval '12 minutes',verified_at=NULL WHERE intent_id=md5('1')::uuid;
 UPDATE publication_source_authorities SET verified_at=statement_timestamp()-interval '11 minutes' WHERE intent_id=md5('1')::uuid;
 SET LOCAL SESSION AUTHORIZATION registry_scan_worker;
 DO $$ BEGIN
-  IF registry.approved_release_job() IS NOT NULL THEN RAISE EXCEPTION 'an expired check reached the publication queue'; END IF;
+  IF registry.approved_release_job() IS NOT NULL OR registry.publication_ready(md5('1')::uuid) THEN
+    RAISE EXCEPTION 'a check from before the approval reached the publication queue'; END IF;
 END $$;
 SELECT pg_temp.require_denied('SELECT registry.publish_approved_release(md5(''1'')::uuid,''MIT'',''Test package'',''[]'',''[]'')');
 SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
@@ -629,6 +688,20 @@ SELECT pg_temp.require_denied($q$INSERT INTO registry.release_intents(id,package
   VALUES(gen_random_uuid(),md5('pkg')::uuid,md5('alice')::uuid,42,repeat('a',40),1,9,statement_timestamp())$q$);
 ROLLBACK TO final_binding_authority;
 RELEASE SAVEPOINT final_binding_authority;
+-- #193: the scanner stages the version, then the collector's recheck makes it publishable.
+SET LOCAL SESSION AUTHORIZATION registry_scan_worker;
+DO $$ BEGIN
+  IF registry.stage_publication(md5('1')::uuid) IS DISTINCT FROM md5('1')::uuid THEN
+    RAISE EXCEPTION 'the approved version could not be staged'; END IF;
+END $$;
+SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
+DO $$
+DECLARE ticket uuid := (registry.claim_publication_source_check()::jsonb->>'ticket')::uuid;
+BEGIN
+  IF registry.verify_publication_source(md5('1')::uuid,ticket,98,88) IS DISTINCT FROM md5('1')::uuid THEN
+    RAISE EXCEPTION 'the staged version was not rechecked'; END IF;
+END $$;
+RESET SESSION AUTHORIZATION;
 \if :{?commit_approved_fixture}
   -- Only the disposable upgrade database exposes the approved fixture to peer connections.
   SELECT current_database() = 'upgrade' AS race_database \gset
