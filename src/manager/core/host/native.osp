@@ -125,8 +125,8 @@ module Native {
 
     fn entryInto(root, rel, walk, entry) = andThen(walk, fn(w) => {
             let path = joinRel(rel, baseName(entry))
-            if endsWith(replace(entry, "\\", "/") ?: entry, "/") { listedInto(root, path, w) }
-            else { andThen(kindOf(entry), fn(kind) => Success { value: withFile(w, kind, path) }) }
+            let target = normal(entry)
+            andThen(kindOf(target), fn(kind) => if kind == "dir" { listedInto(root, path, w) } else { Success { value: withFile(w, kind, path) } })
     })
 
     fn listedInto(root, rel, w) = andThen(listDir(if rel == "" { root } else { root + "/" + rel }), fn(entries) =>
@@ -145,10 +145,14 @@ module Native {
 
     fn linksFrom(root, walk, out) = {
         let code = status(spawnProcess(WindowsLinks::command(root, out), quiet))
-        let text = readFile(out) ?: ""
-        let _removed = status(spawnProcess("del /q \"${out}\"", quiet))
+        let read = readFile(out)
+        let winOut = replace(out, "/", "\\") ?: out
+        let _removed = status(spawnProcess("del /q \"${winOut}\"", quiet))
         if code != 0 { Error { message: "host.links: PowerShell exited ${code}" } }
-        else { Success { value: WindowsLinks::marked(walk, WindowsLinks::listed(text)) } }
+        else { match read {
+                Success { value } => Success { value: WindowsLinks::marked(walk, WindowsLinks::listed(value)) }
+                Error { message } => Error { message: "host.links: unreadable output: ${message}" }
+            } }
     }
 
     /// SYSTEMROOT, which every Windows process needs and MSYS2 keeps (`OS` is cleared by a login shell),
