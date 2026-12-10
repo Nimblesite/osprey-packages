@@ -97,6 +97,21 @@ BEGIN
       IF SQLERRM <> 'a workflow grant''s passkey assertion must be its own' THEN RAISE; END IF;
     END;
   END LOOP;
+  -- Traversal/normalization paths and malformed refs are refused by DB check constraints, owner included.
+  FOR seen IN SELECT v FROM (VALUES
+    ('.github/workflows/../evil.yml|refs/heads/main'),
+    ('.github/workflows/a//b.yml|refs/heads/main'),
+    ('.github/workflows/good.yml|refs/heads/a..b'),
+    ('.github/workflows/good.yml|refs/heads/a b')
+  ) t(v) LOOP
+    BEGIN
+      INSERT INTO registry.workflow_publishers VALUES(gen_random_uuid(),md5('pkg')::uuid,wf,'workflow',42,'example/library',
+        split_part(seen,'|',1),split_part(seen,'|',2),NULL,md5('alice')::uuid,md5('alice-key')::uuid,repeat('A',50),
+        md5(gen_random_uuid()::text),md5(gen_random_uuid()::text),now(),now()+interval '1 day',NULL);
+      RAISE EXCEPTION 'malformed workflow grant % was stored',seen;
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+  END LOOP;
 END $$;
 ROLLBACK TO copied_grant_assertion;
 RELEASE SAVEPOINT copied_grant_assertion;
