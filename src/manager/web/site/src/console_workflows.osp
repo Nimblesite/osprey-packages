@@ -31,18 +31,18 @@ module ConsoleWorkflows {
 
     /// The account's other packages bound to the same GitHub repository as `pkg`: one passkey signature can grant them all.
     fn siblings(account, pkg) = filterList(ConsoleData::packages(account), fn(other) => ConsoleData::bool(other, "bound")
-        && ConsoleData::text(other, repositoryIdKey) == ConsoleData::text(pkg, repositoryIdKey) && ConsoleData::text(other, "id") != ConsoleData::text(pkg, "id"))
+        && JsonRead::textOf(other, repositoryIdKey) == JsonRead::textOf(pkg, repositoryIdKey) && JsonRead::textOf(other, "id") != JsonRead::textOf(pkg, "id"))
 
     /// Checked by default: grant the same workflow to every other package of this repository in the same signature.
     fn everyChoice(others) = if isEmpty(others) { "" } else {
         "<label><input type=\"checkbox\" name=\"everyPackage\" value=\"${everyValue}\" checked> Also grant the ${length(others)} other " +
-        "package${if length(others) == 1 { "" } else { "s" }} bound to this repository: ${esc(join(mapList(others, fn(o) => ConsoleData::text(o, "key")), ", "))}</label>"
+        "package${if length(others) == 1 { "" } else { "s" }} bound to this repository: ${esc(join(mapList(others, fn(o) => JsonRead::textOf(o, "key")), ", "))}</label>"
     }
 
     /// The section for a bound package: its grants, then the form that adds one.
     export fn section(pkg, account) = {
-        let branch = ConsoleData::text(pkg, "branch")
-        let repository = esc(ConsoleData::text(pkg, repositoryIdKey))
+        let branch = JsonRead::textOf(pkg, "branch")
+        let repository = esc(JsonRead::textOf(pkg, repositoryIdKey))
         "<section><h2>Release from GitHub Actions</h2><p>A workflow in the bound repository (GitHub ID ${repository}) can release the exact commit it runs on, without a person present. " +
         "The registry names that repository in the grant as GitHub spells it; to release from another repository, change the source repository first. " +
         "It may release only from the ref you name here, and only while this grant is active.</p>" +
@@ -65,15 +65,15 @@ module ConsoleWorkflows {
                 && (startsWith(ConsoleData::field(fields, 1), "refs/heads/") || startsWith(ConsoleData::field(fields, 1), "refs/tags/"))), fn(_ok) => Success { value: n }))
 
     /// The other packages the grant covers: the repository's siblings when the box is ticked, else none.
-    fn others(account, pkg, fields) = if ConsoleData::field(fields, 4) == everyValue { mapList(siblings(account, pkg), fn(o) => Json::str(ConsoleData::text(o, "id"))) } else { [] }
+    fn others(account, pkg, fields) = if ConsoleData::field(fields, 4) == everyValue { mapList(siblings(account, pkg), fn(o) => Json::str(JsonRead::textOf(o, "id"))) } else { [] }
 
     /// The canonical grant request for `pkg` from the form fields; the API adds the repository's GitHub name.
     fn grantOf(pkg, fields, account) = andThen(checked(fields), fn(n) => Canonical::serialize(Json::obj([
                     Json::strMember("environment", ConsoleData::field(fields, 2)),
                     Json::numMember("expiresDays", n),
-                    Json::member("packageIds", Json::arr(listPrepend(others(account, pkg, fields), Json::str(ConsoleData::text(pkg, "id"))))),
+                    Json::member("packageIds", Json::arr(listPrepend(others(account, pkg, fields), Json::str(JsonRead::textOf(pkg, "id"))))),
                     Json::strMember("refPattern", ConsoleData::field(fields, 1)),
-                    Json::strMember(repositoryIdKey, ConsoleData::text(pkg, repositoryIdKey)),
+                    Json::strMember(repositoryIdKey, JsonRead::textOf(pkg, repositoryIdKey)),
                     Json::strMember(pathKey, ConsoleData::field(fields, 0))
     ])))
 
@@ -93,7 +93,7 @@ module ConsoleWorkflows {
 
     fn signedClear(reason, credential) = signedWith(credential, "reason", Json::str(reason))
 
-    fn postAt(pkg, base, rest, body) = "POST\n/v1/packages/${ConsoleData::text(pkg, "id")}${base}${rest}\n${body}"
+    fn postAt(pkg, base, rest, body) = "POST\n/v1/packages/${JsonRead::textOf(pkg, "id")}${base}${rest}\n${body}"
     fn post(pkg, rest, body) = postAt(pkg, suffix, rest, body)
 
     fn sentAt(result, pkg, base, rest, refusal) = match result {
@@ -106,7 +106,7 @@ module ConsoleWorkflows {
 
     fn revoke(pkg, id) = if ConsoleData::uuid(id) { post(pkg, "/${id}/revoke", "") } else { ConsoleMessage::invalid("Choose a grant to revoke.") }
 
-    fn forPackage(pkg, action, fields, account) = if action == listAction { "GET\n/v1/packages/${ConsoleData::text(pkg, "id")}${suffix}\n" }
+    fn forPackage(pkg, action, fields, account) = if action == listAction { "GET\n/v1/packages/${JsonRead::textOf(pkg, "id")}${suffix}\n" }
     else if action == grantAction { sent(grantOf(pkg, fields, account), pkg, "/challenges", badGrant) }
     else if action == grantedAction { sentSigned(signed(ConsoleData::field(fields, 0), ConsoleData::field(fields, 1)), pkg, suffix) }
     else if action == clearAction { sentAt(clearRequest(fields), pkg, clearSuffix, "/challenges", badReason) }
@@ -120,16 +120,16 @@ module ConsoleWorkflows {
     }
 
     fn row(g) = {
-        let id = ConsoleData::text(g, "id")
-        let env = ConsoleData::text(g, "environment")
-        let status = if ConsoleData::bool(g, "active") { "active until ${esc(ConsoleData::text(g, "expiresAt"))}" }
-        else if ConsoleData::text(g, "revokedAt") != "" { "revoked" } else { "expired" }
+        let id = JsonRead::textOf(g, "id")
+        let env = JsonRead::textOf(g, "environment")
+        let status = if ConsoleData::bool(g, "active") { "active until ${esc(JsonRead::textOf(g, "expiresAt"))}" }
+        else if JsonRead::textOf(g, "revokedAt") != "" { "revoked" } else { "expired" }
         let revoke = if ConsoleData::bool(g, "active") && ConsoleData::uuid(id) { ConsolePages::form(revokeAction, ConsolePages::hidden("grant", id), "Revoke") } else { "" }
-        "<article class=\"console-grant\"><p><strong>${esc(ConsoleData::text(g, "repositoryFullName"))}/${esc(ConsoleData::text(g, pathKey))}</strong> · " +
-        "${esc(ConsoleData::text(g, "refPattern"))}${if env == "" { "" } else { " · environment ${esc(env)}" }} · ${status}</p>${revoke}</article>"
+        "<article class=\"console-grant\"><p><strong>${esc(JsonRead::textOf(g, "repositoryFullName"))}/${esc(JsonRead::textOf(g, pathKey))}</strong> · " +
+        "${esc(JsonRead::textOf(g, "refPattern"))}${if env == "" { "" } else { " · environment ${esc(env)}" }} · ${status}</p>${revoke}</article>"
     }
 
-    fn listed(body) = ConsoleMessage::fromJson(body, fn(value) => ConsoleMessage::ok("", "", ConsolePages::listed(ConsoleData::items(value, "workflows"), "<p>No workflow can release this package yet.</p>", row)))
+    fn listed(body) = ConsoleMessage::fromJson(body, fn(value) => ConsoleMessage::ok("", "", ConsolePages::listed(JsonRead::itemsOf(value, "workflows"), "<p>No workflow can release this package yet.</p>", row)))
 
     fn runCeremony(value, next, fieldName, asText) = {
         let carried = if asText { JsonRead::textOf(JsonRead::field(value, fieldName), "reason") }

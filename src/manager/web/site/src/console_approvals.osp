@@ -2,6 +2,7 @@ namespace registry_web;
 import registry::Digests
 import registry::Names
 import registry::Json
+import registry::JsonRead
 
 /// The approvals dashboard at `/approvals/`: every version awaiting the reviewer, one row each, with what is
 /// being approved (version, digest, how it was signed and when it was scanned) and a link to approve it on
@@ -20,9 +21,9 @@ module ConsoleApprovals {
     "<p>Every release whose security scan passed and that waits for your approval. Approving publishes it at once.</p></header>"
 
     /// How the version was signed: a GitHub Actions run (linked when the registry recorded it) or a passkey.
-    fn signing(item) = match ConsoleData::text(item, "signedBy") {
+    fn signing(item) = match JsonRead::textOf(item, "signedBy") {
         "workflow" => {
-            let run = ConsoleData::text(item, "run")
+            let run = JsonRead::textOf(item, "run")
             if startsWith(run, runPrefix) { "Signed by <a href=\"${esc(run)}\">a GitHub Actions run</a>" } else { "Signed by GitHub Actions" }
         }
         "passkey" => "Signed with a passkey"
@@ -30,11 +31,11 @@ module ConsoleApprovals {
     }
 
     fn scanned(item) = {
-        let at = ConsoleData::text(item, "scannedAt")
+        let at = JsonRead::textOf(item, "scannedAt")
         if at == "" { "" } else { "<span>Scanned <time datetime=\"${esc(at)}\">${esc(at)}</time></span>" }
     }
 
-    fn digestOf(item) = match Digests::parse(ConsoleData::text(item, "digest")) {
+    fn digestOf(item) = match Digests::parse(JsonRead::textOf(item, "digest")) {
         Success { value } => "<span><code>${esc(value)}</code></span>"
         Error => ""
     }
@@ -45,9 +46,9 @@ module ConsoleApprovals {
 
     /// `render(key, version, id)` for a pending version, or nothing when its id, version or key is malformed.
     export fn validated(item, render) = {
-        let id = ConsoleData::text(item, "id")
+        let id = JsonRead::textOf(item, "id")
         let version = ConsoleData::versionOf(item, "ordinal")
-        match Names::parse(ConsoleData::text(item, "key")) {
+        match Names::parse(JsonRead::textOf(item, "key")) {
             Success { value } => if ConsoleData::uuid(id) && ConsoleData::versionOk(version) { render(Names::display(value), version, id) } else { "" }
             Error => ""
         }
@@ -56,7 +57,7 @@ module ConsoleApprovals {
     fn pending(item) = validated(item, fn(key, version, id) => row(item, key, version, id))
 
     /// The id and digest of a well-formed pending version, the pair the "Approve all" form sends.
-    fn pairOf(item) = hiddenPair(pending(item) != "", ConsoleData::text(item, "id"), ConsoleData::text(item, "digest"))
+    fn pairOf(item) = hiddenPair(pending(item) != "", JsonRead::textOf(item, "id"), JsonRead::textOf(item, "digest"))
     fn hiddenPair(shown, id, digest) =
     if shown && Digests::isValid(digest) { ConsoleReview::fields(id, digest) } else { "" }
 
@@ -69,7 +70,7 @@ module ConsoleApprovals {
 
     /// The whole dashboard for the signed-in account.
     export fn page(account) = {
-        let items = ConsoleData::items(account, "readyReviews")
+        let items = JsonRead::itemsOf(account, "readyReviews")
         let rows = join(mapList(items, pending), "")
         heading() + if rows == "" { "<p role=\"status\">No releases are waiting for your approval.</p>" }
         else { approveAll(items) + "<ul class=\"console-rows\" aria-label=\"Releases awaiting approval\">${rows}</ul>" }
@@ -93,7 +94,7 @@ module ConsoleApprovals {
 
     let reload = "Reload the approvals, then approve again."
 
-    fn counts(doc, key) = length(ConsoleData::items(doc, key))
+    fn counts(doc, key) = length(JsonRead::itemsOf(doc, key))
 
     fn counted(doc) = {
         let approved = counts(doc, "approved")

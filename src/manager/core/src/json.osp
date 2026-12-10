@@ -248,15 +248,17 @@ module Json {
     fn objectBlock(text, start, depth, seen, budget) -> Result<ObjectChunk, string> = if budget <= 1 { objectLeaf(text, start, depth, seen) }
     else { splitObject(text, start, depth, seen, budget, intDiv(budget, 2)) }
 
-    fn readObject(text, first, next) = andThen(objectBlock(text, first, next, Map(), intDiv(byteLength(text) - first, containerLeaf * 4) + 2), fn(chunk) =>
-        if chunk.done { Success { value: Step { value: Obj { members: chunk.members }, next: chunk.next } } } else { endErr(text) })
+    fn readObject(text, first, next) = if (byteAt(text, first) ?: 0) == closeObject { closedObject(first, []) }
+    else { andThen(objectBlock(text, first, next, Map(), intDiv(byteLength(text) - first, containerLeaf * 4) + 2), fn(chunk) =>
+            if chunk.done { Success { value: Step { value: Obj { members: chunk.members }, next: chunk.next } } } else { endErr(text) }) }
 
-    fn parseObject(text, i, depth) = nested(depth, i, fn(next) => {
+    /// Any container at `i`: one level deeper, then whatever `read` makes of the text from its first byte.
+    fn parseContainer(text, i, depth, read) = nested(depth, i, fn(next) => {
             let first = skipWs(text, i + 1)
-            if first >= byteLength(text) { endErr(text) }
-            else if (byteAt(text, first) ?: 0) == closeObject { closedObject(first, []) }
-            else { readObject(text, first, next) }
+            if first >= byteLength(text) { endErr(text) } else { read(text, first, next) }
     })
+
+    fn parseObject(text, i, depth) = parseContainer(text, i, depth, readObject)
 
     fn arrayStep(text, depth, acc: Result<ArrayChunk, string>) = match acc {
         Error => acc
@@ -278,15 +280,11 @@ module Json {
     fn arrayBlock(text, start, depth, budget) -> Result<ArrayChunk, string> = if budget <= 1 { arrayLeaf(text, start, depth) }
     else { splitArray(text, start, depth, budget, intDiv(budget, 2)) }
 
-    fn readArray(text, first, next) = andThen(arrayBlock(text, first, next, intDiv(byteLength(text) - first, containerLeaf * 2) + 2), fn(chunk) =>
-        if chunk.done { Success { value: Step { value: Arr { items: chunk.items }, next: chunk.next } } } else { endErr(text) })
+    fn readArray(text, first, next) = if (byteAt(text, first) ?: 0) == closeArray { closedArray(first, []) }
+    else { andThen(arrayBlock(text, first, next, intDiv(byteLength(text) - first, containerLeaf * 2) + 2), fn(chunk) =>
+            if chunk.done { Success { value: Step { value: Arr { items: chunk.items }, next: chunk.next } } } else { endErr(text) }) }
 
-    fn parseArray(text, i, depth) = nested(depth, i, fn(next) => {
-            let first = skipWs(text, i + 1)
-            if first >= byteLength(text) { endErr(text) }
-            else if (byteAt(text, first) ?: 0) == closeArray { closedArray(first, []) }
-            else { readArray(text, first, next) }
-    })
+    fn parseArray(text, i, depth) = parseContainer(text, i, depth, readArray)
 
     /// The strict RFC 8259 parse of `text`, or the code and byte offset of
     /// its first problem. Implements [PACKAGE-PUBLISH].
