@@ -62,7 +62,9 @@ module Publication {
                 ["src/.osprey/cache.osp", "extern fn cached() -> string\n"], ["tests/main_test.osp", "extern fn probe() -> int\n"]
             ], fn(pair) => Release::File { relPath: listGet(pair, 0) ?: "", content: listGet(pair, 1) ?: "" }))
     /// The scanner as production runs it: its collector wake runs the real collector job against the fixture GitHub (#193).
-    fn worker(job, digest, bytes, work) = ScanWorkerTests::waking(job, digest, bytes, fn() => collectAs(digest, bytes, "7201"))(work)
+    /// The scanner wakes the real collector, which rechecks GitHub as the repository's admin (`admin`).
+    fn workerAs(admin, job, digest, bytes, work) = ScanWorkerTests::waking(job, digest, bytes, fn() => collectAs(digest, bytes, admin))(work)
+    fn worker(job, digest, bytes, work) = workerAs("7201", job, digest, bytes, work)
     let evidenceOwner = "7201"
     let evidenceInstallation = "8800"
     fn sourceRead(files) = Forge::SourceRead { files: files, ownerId: evidenceOwner, installationId: evidenceInstallation }
@@ -420,7 +422,10 @@ module Publication {
     fn unknownDigest() = FixtureJobs::digestOf("0")
     fn approval(who, job, digest) = Ownership::asSession(who, "registry.approve_submission('${job}','${digest}')")
     fn scannedAs(job, digest, bytes) = (worker(job, digest, bytes, fn() => ScanWorkerTests::agent("accepted")(fn() => ScanJob::run(job))) ?: "") == job
-    fn publishing(job, digest, bytes) = worker(job, digest, bytes, ScanJob::publish) ?: ""
+    /// The GitHub admin of the repository the browser releases come from.
+    let browserAdmin = "421"
+    fn publishingAs(admin, job, digest, bytes) = workerAs(admin, job, digest, bytes, ScanJob::publish) ?: ""
+    fn publishing(job, digest, bytes) = publishingAs("7201", job, digest, bytes)
     /// A woken collector that never rechecks: the stored, staged version waits out every poll unpublished, and its
     /// stage keeps other scanners off it (#193).
     fn staleSource(job, digest, bytes) = match ScanWorkerTests::waking(job, digest, bytes, fn() => Success { value: "" })(ScanJob::publish) {
@@ -446,11 +451,11 @@ module Publication {
 
     /// Carry one signed browser release (`version`) through collection, scan, review, publication and `osprey-pkg` download.
     fn carryOne(review, version, digest, bytes) = {
-        let job = collectAs(digest, bytes, "421") ?: "error"
+        let job = collectAs(digest, bytes, browserAdmin) ?: "error"
         let scanned = scannedAs(job, digest, bytes)
         let approved = review(job, version, digest)
-        let verified = (collectAs(digest, bytes, "421") ?: "") == job
-        let published = publishing(job, digest, bytes) == job
+        let verified = (collectAs(digest, bytes, browserAdmin) ?: "") == job
+        let published = publishingAs(browserAdmin, job, digest, bytes) == job
         let listed = CatalogWriter::refreshed()
         let downloaded = consumedVersion(version, digest)
         eachStep("the browser release ${version} reaches each publication step",

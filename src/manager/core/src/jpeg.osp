@@ -1,15 +1,18 @@
 namespace registry;
 
 /// The structural gate of the `Jpeg` asset kind: SOI first; only DQT, DHT,
-/// DRI, a bare JFIF APP0, the Adobe APP14 colour-transform marker, one
-/// baseline, extended or progressive frame header and its
+/// DRI, COM, a bare JFIF APP0, an `ICC_PROFILE` APP2, the Adobe APP14
+/// colour-transform marker, one baseline, extended or progressive frame
+/// header and its
 /// scans; at most 8,192 by 8,192 and 16 million pixels; at most 8 MiB; and
 /// EOI as the last two bytes, so nothing rides after the image. Every segment
 /// length must fit the file before it is used, and the walk is one fold over
 /// the bytes, so neither a forged length nor a flood of tiny scans costs more
-/// than one pass. As in PNG, no metadata rides along: COM and every other
-/// APPn (Exif, XMP, ICC, Photoshop) are refused (#164). Decoding belongs to
-/// the consumer. Implements the `Jpeg` limits of [PACKAGE-PUBLISH].
+/// than one pass. Metadata that leaks data or needs its own parser never
+/// rides along: Exif, XMP, Photoshop and every other APPn are refused (#164);
+/// a published release's encoder comments and colour profile stay readable.
+/// Decoding belongs to the consumer. Implements the `Jpeg` limits of
+/// [PACKAGE-PUBLISH].
 module Jpeg {
     let maxSide = 8192
     let maxBytes = 8388608
@@ -17,6 +20,7 @@ module Jpeg {
     let startOfScan = 218
     let endOfImage = 217
     let jfifApp = 224
+    let iccApp = 226
     let adobeApp = 238
 
     /// The walk so far: where the next marker must start, whether the bytes
@@ -37,12 +41,14 @@ module Jpeg {
 
     fn refused(w: Walk, code) = w { code: code }
 
-    fn metadataMarker(m) = m == 254 || (m >= 224 && m <= 239)
+    fn metadataMarker(m) = m >= 224 && m <= 239
 
     fn labelled(bytes, i, label) = Bytes::hex(Bytes::slice(bytes, i + 4, length(label))) == Bytes::tagOf(label)
 
-    /// A 16-byte JFIF APP0 with a zero-by-zero thumbnail, or the 14-byte Adobe APP14 colour-transform marker.
+    /// A 16-byte JFIF APP0 with a zero-by-zero thumbnail, an `ICC_PROFILE` APP2 chunk, or the 14-byte Adobe APP14
+    /// colour-transform marker.
     fn pixelsOnly(bytes, i, m, size) = if m == jfifApp { size == 16 && labelled(bytes, i, "JFIF") && Bytes::byteOr(bytes, i + 8) == 0 && Bytes::u16At(bytes, i + 16) == 0 }
+    else if m == iccApp { size > 16 && labelled(bytes, i, "ICC_PROFILE") && Bytes::byteOr(bytes, i + 15) == 0 }
     else { m == adobeApp && size == 14 && labelled(bytes, i, "Adobe") }
 
     fn frame(bytes, w: Walk, i, size) = {
