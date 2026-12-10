@@ -445,3 +445,24 @@ test('the release action emits links only for a successful, unambiguous intent [
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('no workflow step can read a persisted GitHub token: every checkout sets persist-credentials: false', () => {
+  const dirs = ['.github/workflows', ...readdirSync('.github/actions').map((name) => join('.github/actions', name))]
+  const files = dirs.flatMap((dir) => readdirSync(dir).filter((f) => /\.ya?ml$/.test(f)).map((f) => join(dir, f)))
+  let checkouts = 0
+  for (const file of files) {
+    const lines = readFileSync(file, 'utf8').replaceAll('\r\n', '\n').split('\n')
+    lines.forEach((line, i) => {
+      if (!/uses: actions\/checkout@/.test(line)) return
+      checkouts += 1
+      const indent = line.search(/\S/) + (line.trimStart().startsWith('- ') ? 2 : 0)
+      const block = []
+      for (const next of lines.slice(i + 1)) {
+        if (next.trim() !== '' && next.search(/\S/) <= indent - (next.trimStart().startsWith('- ') ? 0 : 1)) break
+        block.push(next)
+      }
+      assert.ok(block.some((l) => /^\s*persist-credentials: false\s*$/.test(l)), `${file}:${i + 1} checks out with a persisted token`)
+    })
+  }
+  assert.ok(checkouts >= 10, `expected every workflow checkout to be inspected, saw ${checkouts}`)
+})
