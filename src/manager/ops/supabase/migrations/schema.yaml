@@ -2225,12 +2225,17 @@ functions:
     volatility: volatile
     executeRoles: [registry_scan_worker]
     body: >-
-      INSERT INTO registry.publication_stages(intent_id,staged_at)
-      SELECT a.submission_id,statement_timestamp() FROM registry.release_approvals a
-      WHERE a.submission_id=job AND NOT EXISTS (SELECT FROM registry.releases r WHERE r.id=job)
-      ON CONFLICT (intent_id) DO UPDATE SET staged_at=excluded.staged_at
-      WHERE registry.publication_stages.staged_at<=statement_timestamp()-interval '15 minutes'
-      RETURNING intent_id
+      WITH renewed AS (
+        UPDATE registry.publication_stages g SET staged_at=statement_timestamp()
+        WHERE g.intent_id=job AND g.staged_at<=statement_timestamp()-interval '15 minutes'
+        AND NOT EXISTS (SELECT FROM registry.releases r WHERE r.id=job) RETURNING g.intent_id),
+      fresh AS (
+        INSERT INTO registry.publication_stages(intent_id,staged_at)
+        SELECT a.submission_id,statement_timestamp() FROM registry.release_approvals a
+        WHERE a.submission_id=job AND NOT EXISTS (SELECT FROM registry.releases r WHERE r.id=job)
+        AND NOT EXISTS (SELECT FROM registry.publication_stages g WHERE g.intent_id=job)
+        ON CONFLICT (intent_id) DO NOTHING RETURNING intent_id)
+      SELECT intent_id FROM renewed UNION ALL SELECT intent_id FROM fresh
 
   - schema: registry
     name: submit_frozen_version
