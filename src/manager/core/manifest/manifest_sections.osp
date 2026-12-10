@@ -145,9 +145,10 @@ module ManifestSections {
     fn flavorSources(pairs, span, key, suffix, code) = rootsWith(fn(value) => foldList(value, true, fn(ok, path) => ok && flavorPath(path, suffix)), pairs, key, [], code, span)
 
     fn sourcesOf(pairs, span) = {
-        use python <- andThen(flavorSources(pairs, span, "python_sources", ".py", "manifest.project.python-sources"))
-        use typescript <- andThen(flavorSources(pairs, span, "typescript_sources", ".ts", "manifest.project.typescript-sources"))
-        use dart <- andThen(flavorSources(pairs, span, "dart_sources", ".dart", "manifest.project.dart-sources"))
+        let read = fn(name, ext) => flavorSources(pairs, span, "${name}_sources", ext, "manifest.project.${name}-sources")
+        use python <- andThen(read("python", ".py"))
+        use typescript <- andThen(read("typescript", ".ts"))
+        use dart <- andThen(read("dart", ".dart"))
         Success { value: FlavorSources { python: python, typescript: typescript, dart: dart } }
     }
 
@@ -225,18 +226,15 @@ module ManifestSections {
         Error { message } => fail(message, span)
     }
 
-    fn parsedKey(text, span) = located(Names::parse(text), span)
-
-    fn packageName(pairs, span) = {
-        use text <- andThen(requiredString(pairs, "name", "manifest.package.name", span))
-        parsedKey(text, spanOf(pairs, "name", span))
+    fn validatedField(pairs, span, key, missingCode, check) = {
+        use text <- andThen(requiredString(pairs, key, missingCode, span))
+        located(check(text), spanOf(pairs, key, span))
     }
+
+    fn packageName(pairs, span) = validatedField(pairs, span, "name", "manifest.package.name", Names::parse)
 
     /// The SPDX `license` expression, validated; its own refusal is located at the pair.
-    fn license(pairs, span) = {
-        use text <- andThen(requiredString(pairs, "license", "manifest.license", span))
-        located(Spdx::validate(text), spanOf(pairs, "license", span))
-    }
+    fn license(pairs, span) = validatedField(pairs, span, "license", "manifest.license", Spdx::validate)
 
     fn keywords(pairs, span) = if !has(pairs, "keywords") { fail("manifest.keywords.missing", span) }
     else { andThen(stringList(pairs, "keywords", [], "manifest.keyword.grammar"), fn(value) => keywordsOk(value, spanOf(pairs, "keywords", span))) }

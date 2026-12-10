@@ -24,6 +24,9 @@ module DisabledLoginTests {
         ])
     }
 
+    fn enrolUnavailable(passkeys: HostedLogin::Passkeys) =
+    Fixture::code(passkeys.enroll(session)) == unavailable && Fixture::code(passkeys.enrolled(session, id, "{}")) == unavailable
+
     fn identity(config) = {
         let start = HostedLogin::native(config)
         let passkeys = HostedLogin::nativePasskeys(config)
@@ -33,22 +36,17 @@ module DisabledLoginTests {
                 Fixture::code(HostedLogin::nativeSession(config, "GET", session)) == unavailable,
                 Fixture::code(passkeys.options()) == unavailable,
                 Fixture::code(passkeys.verify(id, "{}")) == unavailable,
-                Fixture::code(passkeys.enroll(session)) == unavailable,
-                Fixture::code(passkeys.enrolled(session, id, "{}")) == unavailable
+                enrolUnavailable(passkeys)
         ])
         let configured = config { key: "configured-test-key" }
         let configuredPasskeys = HostedLogin::nativePasskeys(configured)
         let cb = fn(q, h) => Fixture::code(HostedLogin::nativeCallback(configured, "/v1/auth/github/callback" + q, h))
         let flowCookie = HostedHeaders::headers(HostedHeaders::parse("Cookie: other=1; __Host-registry-flow=one-token"))
         checkAll("malformed callbacks and assertions fail before contacting identity providers", [
-                cb("", []) == HostedLogin::refused + ".code",
-                cb("?code=", []) == HostedLogin::refused + ".code",
-                cb("?code=a&code=b", []) == HostedLogin::refused + ".code",
-                cb("?code=fixture-code", []) == HostedLogin::refused + ".cookie",
-                cb("?code=fixture-code", flowCookie) == HostedLogin::refused + ".cookie",
+                RequestTests::allHold(["", "?code=", "?code=a&code=b"], fn(q) => cb(q, []) == HostedLogin::refused + ".code"),
+                RequestTests::allHold([[], flowCookie], fn(h) => cb("?code=fixture-code", h) == HostedLogin::refused + ".cookie"),
                 Fixture::code(configuredPasskeys.verify(id, "[]")) == "auth.passkey-rejected",
-                Fixture::code(configuredPasskeys.enroll(session)) == unavailable,
-                Fixture::code(configuredPasskeys.enrolled(session, id, "{}")) == unavailable
+                enrolUnavailable(configuredPasskeys)
         ])
         operations(config)
         sealed(config)
@@ -60,12 +58,13 @@ module DisabledLoginTests {
         let settings = config { sessionKey: sessionKey }
         let review = HostedLogin::reviewOperations(settings)
         let storeFailed = "database.transaction-failed"
-        let asked = fn(run) => [
-            Fixture::code(run(fn() => HostedLogin::nativeSession(settings, "GET", session))),
-            Fixture::code(run(fn() => review.account(session))),
-            Fixture::code(run(fn() => review.releaseRef(session, id, "tag:v1", "1", "1"))),
-            Fixture::code(run(fn() => review.bind(session, id, "42", "main", "src")))
-        ]
+        let runCode = fn(run, work) => Fixture::code(run(work))
+        let asked = fn(run) => mapList([
+                fn() => HostedLogin::nativeSession(settings, "GET", session),
+                fn() => review.account(session),
+                fn() => review.releaseRef(session, id, "tag:v1", "1", "1"),
+                fn() => review.bind(session, id, "42", "main", "src")
+            ], fn(work) => runCode(run, work))
         let empty = handler Host::Process {
             run _command => Host::Run { status: 0, stdout: "", stderr: "" }
         }
@@ -73,9 +72,9 @@ module DisabledLoginTests {
                 structuralEquals(asked(Fixture::clock(0, 1)), [storeFailed, storeFailed, storeFailed, storeFailed]),
                 structuralEquals(asked(fn(work) => empty(work)), [HostedLogin::sessionRequired, HostedLogin::sessionRequired,
                         HostedLogin::sessionRequired, HostedLogin::sessionRequired]),
-                Fixture::code(Fixture::clock(0, 1)(fn() => HostedLogin::nativePasskeys(settings).enroll(session))) == unavailable,
-                Fixture::code(empty(fn() => HostedLogin::nativePasskeys(settings).enrolled(session, id, "{}"))) == unavailable,
-                Fixture::code(empty(fn() => HostedLogin::nativeSession(settings, "POST", session))) == ""
+                runCode(Fixture::clock(0, 1), fn() => HostedLogin::nativePasskeys(settings).enroll(session)) == unavailable,
+                runCode(fn(work) => empty(work), fn() => HostedLogin::nativePasskeys(settings).enrolled(session, id, "{}")) == unavailable,
+                runCode(fn(work) => empty(work), fn() => HostedLogin::nativeSession(settings, "POST", session)) == ""
         ])
     }
 
