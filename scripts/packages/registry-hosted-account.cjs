@@ -317,7 +317,7 @@ const footerColumns = {
   Packages: [['Browse packages', '/'], ['By publisher', '/publishers/'], ['By tag', '/tags/'], ['Release a package', '/packages/mine/']],
   Docs: [['All docs', '/docs/'], ['Package guide', '/docs/packages/'], ['Publishing guide', '/docs/publishing/'], ['Package manager docs', '/docs/package-manager/']],
   Osprey: [['Website', 'https://www.ospreylang.dev/'], ['Install', 'https://www.ospreylang.dev/docs/installation/'], ['Documentation', 'https://www.ospreylang.dev/docs/'], ['Specification', 'https://www.ospreylang.dev/spec/']],
-  Community: [['Discord', 'https://discord.gg/EGk3XhcGyy'], ['GitHub', 'https://github.com/Nimblesite/osprey-packages'], ['Issues', 'https://github.com/Nimblesite/osprey-packages/issues']],
+  Community: [['Discord', 'https://discord.gg/VvFk7kuBNE'], ['GitHub', 'https://github.com/Nimblesite/osprey-packages'], ['Issues', 'https://github.com/Nimblesite/osprey-packages/issues']],
 };
 
 // The footer [PACKAGE-HOSTED-ROUTES]: four labelled link columns side by side on a desktop, stacked on a phone, then the copyright line.
