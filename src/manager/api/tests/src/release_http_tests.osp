@@ -6,7 +6,9 @@ import registry::Digests
 import registry::Release
 import registry::ReleaseFiles
 import registry::Sha256
+import registry_api::Budget
 import registry_api::HostedLogin
+import registry_api::MemoCell
 import registry_api::HostedPublishers
 import registry_api::HostedRepositories
 import registry_api::HostedService
@@ -192,10 +194,9 @@ module ReleaseHttpTests {
 
     /// Each step's `status|type|body@reads` on its own line, `reads` counting the object reads made by then, through one fresh memo of
     /// `budget` bytes whose `n`th read answers `answer(n, digest)`.
-    fn memoRun(policy, budget, answer: fn(int, string) -> Result<string, string>, steps) = match Channel(1) {
+    fn memoRun(policy, budget, answer: fn(int, string) -> Result<string, string>, steps) = match MemoCell::holding(0) {
         Error { message } => message
         Success { value: count } => {
-            send(count, 0)
             match SourceMemo::create() {
                 Error { message } => message
                 Success { value: cell } => {
@@ -283,10 +284,32 @@ module ReleaseHttpTests {
     && second == plainOk(licenseText)
     && third == plainOk(readmeText)
 
+    let flightMs = 60000
+    let flightTimeout = "flight.timeout"
+
+    fn arrived(channel) = select {
+        entered = recv(channel) => entered
+        timeout(flightMs) => 0
+    }
+
+    fn released(channel) = select {
+        send(channel, 1) => 1
+        timeout(flightMs) => 0
+    }
+
     /// Concurrent cold reads for the same digest share one verification while independent digests proceed unblocked.
+    /// Each read runs on its own budgeted fiber and answers on its own channel.
     fn singleFlightCase(policy, both, objects, s, o, dl, download, otherDownload, failFirst, edited) =
-    andThen(Channel(1), fn(countCh) => andThen(Channel(1), fn(enteredCh) => andThen(Channel(1), fn(gateCh) => andThen(SourceMemo::create(), fn(memo) => {
-                        send(countCh, 0)
+    flightOutcome(policy, both, objects, s, o, dl, download, otherDownload, failFirst, edited) ?: false
+
+    fn flightOutcome(policy, both, objects, s, o, dl, download, otherDownload, failFirst, edited) = {
+                        use countCh <- andThen(MemoCell::holding(0))
+                        use enteredCh <- andThen(Channel(1))
+                        use gateCh <- andThen(Channel(1))
+                        use leaderCh <- andThen(Channel(1))
+                        use oneCh <- andThen(Channel(1))
+                        use twoCh <- andThen(Channel(1))
+                        use memo <- andThen(SourceMemo::create())
                         let source = SourceMemo::source(memo, SourceMemo::budgetBytes, fn(digest) => {
                                 MemoTests::bump(countCh)
                                 if digest == s && MemoTests::seen(countCh) == 1 { heldLoad(enteredCh, gateCh, failFirst, edited, objects, digest) }
@@ -294,25 +317,25 @@ module ReleaseHttpTests {
                         })
                         let ask = fn(suffix) => line(request(policy, fn() => Success { value: both }, source, HostedLogin::noPasskeys(), noSession,
                                 ReviewHttpTests::operations(), "GET", HostedSource::prefix + suffix, "", ""))
-                        let leader = spawn ask(s + dl)
-                        let _arrived = recv(enteredCh)
+                        let _leader = spawn(deadline: flightMs) { send(leaderCh, Budget::settled(try Success { value: ask(s + dl) })) }
+                        let _arrived = arrived(enteredCh)
                         let independent = if failFirst { otherDownload } else { ask(o + dl) }
-                        let followerOne = spawn ask(s + HostedSource::licenseSuffix)
-                        let followerTwo = spawn ask(s + HostedSource::readmeSuffix)
+                        let _followerOne = spawn(deadline: flightMs) { send(oneCh, Budget::settled(try Success { value: ask(s + HostedSource::licenseSuffix) })) }
+                        let _followerTwo = spawn(deadline: flightMs) { send(twoCh, Budget::settled(try Success { value: ask(s + HostedSource::readmeSuffix) })) }
                         let limit = if failFirst { 1 } else { 2 }
                         let _queued = waitUntil(memo, s, 2, countCh, limit)
                         let queued = SourceMemo::waiters(memo, s)
                         let beforeRelease = MemoTests::seen(countCh)
-                        send(gateCh, 1)
-                        let first = await(leader)
-                        let second = await(followerOne)
-                        let third = await(followerTwo)
+                        let _released = released(gateCh)
+                        let first = Budget::awaited(leaderCh, flightMs) ?: flightTimeout
+                        let second = Budget::awaited(oneCh, flightMs) ?: flightTimeout
+                        let third = Budget::awaited(twoCh, flightMs) ?: flightTimeout
                         let afterRelease = MemoTests::seen(countCh)
                         let cleared = SourceMemo::waiters(memo, s)
                         let ok = if failFirst { flightFailureOk(ask, s, dl, countCh, download, queued, beforeRelease, afterRelease, cleared, first, second, third) }
                         else { flightSuccessOk(independent, otherDownload, download, queued, beforeRelease, afterRelease, cleared, first, second, third) }
                         Success { value: ok }
-    })))) ?: false
+    }
 
     fn singleFlightReplies(policy, s, o, dl, both, objects, download, otherDownload, edited) =
     check("concurrent cold reads share one verification per digest and never block other digests (#146)", true,

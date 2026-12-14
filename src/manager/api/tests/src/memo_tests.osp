@@ -1,5 +1,6 @@
 namespace registry_api_tests;
 import registry_api::CatalogMemo
+import registry_api::MemoCell
 
 /// The in-process public catalog memo [PACKAGE-HOSTED-ROUTES-CATALOG] [PLAN-ROLLOUT-EDGE]: one
 /// database read per refresh interval, never past the row's expires_at, a direct read when the
@@ -17,22 +18,23 @@ module MemoTests {
     /// reads in order (a clock moment, or `blindRead`) and the trace each read must leave.
     type Case = { name: string, rows: fn(int) -> Result<string, string>, renew: fn() -> Result<string, string>, reads: List<int>, expected: string }
 
+    /// The counter `count` raised by one; a counter that stays locked fails the case that reads it.
     export fn bump(count) = {
-        let n = recv(count)
-        send(count, n + 1)
-    }
-    export fn seen(count) = {
-        let n = recv(count)
-        send(count, n)
-        n
+        let _raised = match MemoCell::take(count) {
+            Success { value } => MemoCell::put(count, value + 1, 0)
+            Error { message: _ } => -1
+        }
     }
 
-    export fn counter(run) = match Channel(1) {
+    /// The counter's value, or -1 when it stayed locked.
+    export fn seen(count) = match MemoCell::take(count) {
+        Success { value } => MemoCell::put(count, value, value)
+        Error { message: _ } => -1
+    }
+
+    export fn counter(run) = match MemoCell::holding(0) {
         Error { message } => check("counter", "", message)
-        Success { value } => {
-            send(value, 0)
-            run(value)
-        }
+        Success { value } => run(value)
     }
 
     fn tally(renewed, renew) = {

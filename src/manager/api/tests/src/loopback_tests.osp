@@ -1,6 +1,7 @@
 namespace registry_api_tests;
 import registry_host::Host
 import registry_host::Native
+import registry_api::Budget
 
 /// The CLI's browser handoff accepts its own redirect on loopback [PACKAGE-HOSTED-CLI-LOGIN].
 module LoopbackTests {
@@ -21,16 +22,29 @@ module LoopbackTests {
             if status == 0 { received } else { Error { message: "browser redirect failed" } }
     })
 
-    fn roundTrips() = {
+    let loginMs = 30000
+
+    fn login(port, redirect) = Native::auth()(fn() => observed(port, redirect))
+
+    /// Each login runs on its own budgeted fiber with its own handlers; its outcome comes back on `channel`.
+    fn launched(port, redirect, channel) = spawn(deadline: loginMs) { send(channel, Budget::settled(try login(port, redirect))) }
+
+    fn roundTrips(first, second) = {
         // Below every OS's ephemeral range (Linux 32768+, macOS 49152+) and the other suites' 15000..31999:
         // an outgoing connection elsewhere in the run can never hold the port this listener needs.
         let port = 10000 + (random() ?: 0) % 4999
-        let second = path + "-second"
-        let firstAttempt = spawn observed(port, path)
-        let secondAttempt = spawn observed(port + 1, second)
-        check("first login receives only its own redirect", path, await(firstAttempt) ?: "refused")
-        check("second login receives only its own redirect", second, await(secondAttempt) ?: "refused")
+        let secondPath = path + "-second"
+        let _firstAttempt = launched(port, path, first)
+        let _secondAttempt = launched(port + 1, secondPath, second)
+        check("first login receives only its own redirect", path, Budget::awaited(first, loginMs) ?: "refused")
+        check("second login receives only its own redirect", secondPath, Budget::awaited(second, loginMs) ?: "refused")
     }
 
-    export fn exercise() = Native::auth()(roundTrips)
+    export fn exercise() = match Channel(1) {
+        Error { message } => check("login channels open", "", message)
+        Success { value: first } => match Channel(1) {
+            Error { message } => check("login channels open", "", message)
+            Success { value: second } => roundTrips(first, second)
+        }
+    }
 }
