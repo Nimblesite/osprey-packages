@@ -723,7 +723,7 @@ tables:
             AND registry.can_submit_version(publisher_id,package_id) AND authorized_at IS NULL AND credential_id IS NULL AND invalidated_at IS NULL
             AND EXISTS (SELECT 1 FROM registry.package_repositories r WHERE r.package_id = release_intents.package_id AND r.repository_id = release_intents.repository_id
             AND (r.binding_check_id = release_intents.binding_check_id OR (r.binding_check_id IS NULL AND release_intents.binding_check_id IS NULL))
-            AND (r.quarantine_until IS NULL OR r.quarantine_until <= statement_timestamp()))
+            AND (NOT registry.osprey_extra_security() OR r.quarantine_until IS NULL OR r.quarantine_until<=statement_timestamp()))
         - { name: member_sees_intent, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = release_intents.package_id)" }
         - { name: workflow_sees_intent, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND workflow_grant_id IS NOT NULL AND workflow_grant_id = registry.context_uuid('registry.workflow_grant')" }
         - name: workflow_requests_release
@@ -741,7 +741,7 @@ tables:
             AND starts_with(release_intents.workflow_invocation,'https://github.com/'||wp.repository_full_name||'/actions/runs/'))
             AND EXISTS (SELECT 1 FROM registry.package_repositories r WHERE r.package_id = release_intents.package_id AND r.repository_id = release_intents.repository_id
             AND (r.binding_check_id = release_intents.binding_check_id OR (r.binding_check_id IS NULL AND release_intents.binding_check_id IS NULL))
-            AND (r.quarantine_until IS NULL OR r.quarantine_until <= statement_timestamp()))
+            AND (NOT registry.osprey_extra_security() OR r.quarantine_until IS NULL OR r.quarantine_until<=statement_timestamp()))
         - name: workflow_authorizes_release
           permissive: true
           operations: [Update]
@@ -2123,6 +2123,18 @@ functions:
     executeRoles: [registry_session_runtime, registry_publication_collector, registry_scan_worker]
     body: SELECT registry.can_submit_version_at(publisher,pkg,'infinity',NULL)
 
+  # [PACKAGE-HOSTED-PUBLISH-CI-EXTRA-SECURITY] The `osprey-extra-security` flag: true requires the two-person
+  # rule, a roster passkey cosignature on every @osprey workflow release, and enforces the 24-hour rebind
+  # quarantine (#129; rebinds still record it). Off for now (docs/plans/osprey-extra-security.md); turning it
+  # back on is this one-line change.
+  - schema: registry
+    name: osprey_extra_security
+    returns: boolean
+    volatility: stable
+    executeRoles: [registry_session_runtime, registry_publication_collector, registry_scan_worker]
+    body: >-
+      SELECT false
+
   - schema: registry
     name: can_submit_intent
     arguments: [{ name: job, type: uuid }, { name: publisher, type: uuid }, { name: pkg, type: uuid }]
@@ -2134,7 +2146,7 @@ functions:
       WHERE i.id=job AND i.publisher_id=publisher AND i.package_id=pkg
       AND i.authorized_at IS NOT NULL AND i.invalidated_at IS NULL
       AND (i.binding_check_id IS NOT NULL OR r.bound_at<=i.requested_at)
-      AND (r.quarantine_until IS NULL OR r.quarantine_until<=statement_timestamp())
+      AND (NOT registry.osprey_extra_security() OR r.quarantine_until IS NULL OR r.quarantine_until<=statement_timestamp())
       AND registry.can_submit_version_at(publisher,pkg,i.authorized_at,i.workflow_grant_id))
 
   - schema: registry
@@ -2594,13 +2606,13 @@ functions:
         WHERE i.package_id=pkg AND i.publisher_id=me AND i.commit_sha=sha AND i.epoch=release_epoch
         AND i.binding_check_id IS NOT DISTINCT FROM r.binding_check_id
         AND i.authorized_at IS NULL AND i.invalidated_at IS NULL AND registry.can_submit_version(me,pkg)
-        AND (r.quarantine_until IS NULL OR r.quarantine_until<=statement_timestamp()) ORDER BY i.ordinal DESC LIMIT 1;
+        AND (NOT registry.osprey_extra_security() OR r.quarantine_until IS NULL OR r.quarantine_until<=statement_timestamp()) ORDER BY i.ordinal DESC LIMIT 1;
         IF made IS NOT NULL THEN RETURN made; END IF;
         SELECT COALESCE(max(i.ordinal),0)+1 INTO free FROM registry.release_intents i WHERE i.package_id=pkg AND i.epoch=release_epoch;
         release_ordinal := GREATEST(release_ordinal,free);
         INSERT INTO registry.release_intents(id,package_id,publisher_id,repository_id,commit_sha,epoch,ordinal,requested_at,binding_check_id)
         SELECT gen_random_uuid(),r.package_id,me,r.repository_id,sha,release_epoch,release_ordinal,statement_timestamp(),r.binding_check_id
-        FROM registry.package_repositories r WHERE r.package_id=pkg AND (r.quarantine_until IS NULL OR r.quarantine_until<=statement_timestamp()) RETURNING id INTO made;
+        FROM registry.package_repositories r WHERE r.package_id=pkg AND (NOT registry.osprey_extra_security() OR r.quarantine_until IS NULL OR r.quarantine_until<=statement_timestamp()) RETURNING id INTO made;
         RETURN made;
       EXCEPTION WHEN unique_violation THEN RETURN NULL;
       END
@@ -2676,16 +2688,6 @@ functions:
     executeRoles: [registry_publication_collector]
     body: INSERT INTO registry.scan_dispatches(submission_id) VALUES(job_id) ON CONFLICT DO NOTHING
 
-  # [PACKAGE-HOSTED-PUBLISH-CI-EXTRA-SECURITY] The `osprey-extra-security` flag: true requires the two-person
-  # rule, a roster passkey cosignature on every @osprey workflow release. Off for now
-  # (docs/plans/osprey-extra-security.md); turning it back on is this one-line change.
-  - schema: registry
-    name: osprey_extra_security
-    returns: boolean
-    volatility: stable
-    executeRoles: [registry_session_runtime, registry_publication_collector]
-    body: >-
-      SELECT false
 
   # The oldest release intent not yet frozen whose publisher still holds the grant, with its bound repository and release directory, or NULL.
   - schema: registry
@@ -3043,7 +3045,7 @@ functions:
       FROM registry.organizations o WHERE o.state='active'),'[]'::json),
       'packages',COALESCE((SELECT json_agg(json_build_object('id',p.id,'key','@'||o.handle||'/'||p.name,'organizationId',o.id,
       'epoch',v.epoch,'nextOrdinal',COALESCE((SELECT max(i.ordinal) FROM registry.release_intents i WHERE i.package_id=p.id AND i.epoch=v.epoch),0)+1,
-      'bound',r.package_id IS NOT NULL AND (r.bound_by<>registry.review_session_principal() OR EXISTS (SELECT FROM registry.repository_binding_accounts b WHERE b.package_id=r.package_id)),'repositoryId',r.repository_id::text,'branch',r.branch,'subdirectory',r.subdirectory,'quarantineUntil',CASE WHEN r.quarantine_until>statement_timestamp() THEN to_char(r.quarantine_until AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"') ELSE NULL END,
+      'bound',r.package_id IS NOT NULL AND (r.bound_by<>registry.review_session_principal() OR EXISTS (SELECT FROM registry.repository_binding_accounts b WHERE b.package_id=r.package_id)),'repositoryId',r.repository_id::text,'branch',r.branch,'subdirectory',r.subdirectory,'quarantineUntil',CASE WHEN registry.osprey_extra_security() AND r.quarantine_until>statement_timestamp() THEN to_char(r.quarantine_until AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"') ELSE NULL END,
       'inFlight',(SELECT json_build_object('id',i.id,'version','e'||i.epoch||'.r'||i.ordinal) FROM registry.release_intents i
       WHERE i.package_id=p.id AND i.authorized_at IS NOT NULL AND i.invalidated_at IS NULL
       AND NOT EXISTS (SELECT FROM registry.collection_rejections rejected WHERE rejected.intent_id=i.id)
@@ -3292,7 +3294,7 @@ functions:
         FROM registry.workflow_publishers wp JOIN registry.packages p ON p.id=wp.package_id JOIN registry.organizations o ON o.id=p.organization_id
         JOIN registry.package_repositories r ON r.package_id=p.id AND r.repository_id=wp.repository_id
         WHERE wp.repository_id=repo AND o.handle=org_handle AND p.name=pkg_name AND wp.revoked_at IS NULL AND wp.expires_at>statement_timestamp()
-        AND (r.quarantine_until IS NULL OR r.quarantine_until<=statement_timestamp());
+        AND (NOT registry.osprey_extra_security() OR r.quarantine_until IS NULL OR r.quarantine_until<=statement_timestamp());
         RETURN result;
       END
 

@@ -58,8 +58,9 @@ stable forge repository ID, and release branch. Enrollment requires both a scope
 publication credential and forge-admin attestation over the same one-use
 registry nonce and ten-minute enrollment expiry. Once accepted and logged, that
 expiry no longer limits the binding. Rebinding requires both authorities, is
-publicly logged, and suspends
-publication for 24 hours.
+publicly logged, and records a 24-hour publication suspension that the
+registry enforces only while `osprey-extra-security` is on
+(`[PACKAGE-HOSTED-PUBLISH-CI-EXTRA-SECURITY]`).
 
 `ReleaseIntent` contains the package key, stable forge repository ID,
 subdirectory, full commit ID, forge hash algorithm, publisher-computed canonical

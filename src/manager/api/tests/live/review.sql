@@ -675,7 +675,11 @@ END $$;
 ROLLBACK TO final_publish_authority;
 RELEASE SAVEPOINT final_publish_authority;
 -- [PACKAGE-HOSTED-PUBLISH-FLOW] A frozen approval still depends on the exact source binding.
+-- The rebind quarantine is enforced only while `osprey-extra-security` is on [PACKAGE-HOSTED-PUBLISH-CI-EXTRA-SECURITY]:
+-- this block turns it on (rolled back with the savepoint); `quarantine_flag_off` checks the shipped off state.
 SAVEPOINT final_binding_authority;
+RESET SESSION AUTHORIZATION;
+CREATE OR REPLACE FUNCTION registry.osprey_extra_security() RETURNS boolean LANGUAGE sql STABLE AS 'SELECT true';
 SET LOCAL SESSION AUTHORIZATION registry_scan_worker;
 DO $$ BEGIN
   IF registry.approved_release_job()::jsonb->>'id' IS DISTINCT FROM md5('1')::uuid::text THEN
@@ -740,6 +744,31 @@ SELECT pg_temp.require_denied($q$INSERT INTO registry.release_intents(id,package
   VALUES(gen_random_uuid(),md5('pkg')::uuid,md5('alice')::uuid,42,repeat('a',40),1,9,statement_timestamp())$q$);
 ROLLBACK TO final_binding_authority;
 RELEASE SAVEPOINT final_binding_authority;
+-- With `osprey-extra-security` off, a rebind still records its 24-hour quarantine for the audit trail, but the
+-- new source releases at once: no early clear, no wait.
+SAVEPOINT quarantine_flag_off;
+SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
+SELECT registry.request_binding_check(md5('pkg')::uuid,42,'main','replacement');
+SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
+SELECT registry.decide_binding_check((registry.pending_binding_check()::jsonb->>'id')::uuid,true);
+SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
+DO $$
+DECLARE fresh uuid;
+BEGIN
+  IF registry.bind_repository(md5('pkg')::uuid,42,'main','replacement') IS DISTINCT FROM md5('pkg')::uuid THEN
+    RAISE EXCEPTION 'flag off: the rebind did not apply'; END IF;
+  IF NOT EXISTS (SELECT FROM registry.package_repositories r WHERE r.package_id=md5('pkg')::uuid
+    AND r.subdirectory='replacement' AND r.quarantine_until > statement_timestamp() + interval '23 hours') THEN
+    RAISE EXCEPTION 'flag off: the rebind did not record its quarantine'; END IF;
+  fresh := registry.request_release(md5('pkg')::uuid,repeat('a',40),1,9);
+  IF fresh IS NULL OR NOT EXISTS (SELECT FROM registry.release_intents i JOIN registry.package_repositories r
+    ON r.package_id=i.package_id AND r.binding_check_id=i.binding_check_id WHERE i.id=fresh AND r.subdirectory='replacement') THEN
+    RAISE EXCEPTION 'flag off: a rebound package could not release from its new source at once'; END IF;
+  IF registry.account_listing()::jsonb @? '$.** ? (@.quarantineUntil != null)' THEN
+    RAISE EXCEPTION 'flag off: the console still shows an unenforced quarantine'; END IF;
+END $$;
+ROLLBACK TO quarantine_flag_off;
+RELEASE SAVEPOINT quarantine_flag_off;
 -- #193: the scanner stages the version, then the collector's recheck makes it publishable.
 SET LOCAL SESSION AUTHORIZATION registry_scan_worker;
 DO $$ BEGIN
