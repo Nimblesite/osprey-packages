@@ -275,11 +275,24 @@ module WorkflowCi {
 
     fn refusedGrant(who, pkg, repo) = startsWith(createGrant(who, pkg, repo, "prod"), "!")
 
+    /// [PACKAGE-HOSTED-PUBLISH-CI-GRANT]: renewing a grant revokes the identical grant it renews, so the
+    /// workflow still matches exactly one grant and releases instead of being refused as ambiguous.
+    fn verifyRenewal(cell, count, ada, pkg, grantProd) = {
+        let renewed = prodGrant(ada, pkg)
+        let listed = grantsOf(ada, pkg)
+        let released = ordinalOf(autoIntent(cell, count, true, "renewed")) == 2
+        let superseded = !revokeGrant(ada, pkg, grantProd)
+        if Bytes::canonicalUuid(renewed) && renewed != grantProd && released && superseded
+        && Ownership::textAt(listed, "workflows/0/id") == renewed && Ownership::textAt(listed, "workflows/0/revokedAt") == ""
+        && Ownership::textAt(listed, "workflows/1/id") == grantProd && Ownership::textAt(listed, "workflows/1/revokedAt") != "" { renewed } else { "" }
+    }
+
     fn verifyRevokeAndBump(cell, count, ada, pkg, grantProd) = {
+        let renewed = verifyRenewal(cell, count, ada, pkg, grantProd)
         let grantOpen = Ownership::textAt(createGrant(ada, pkg, "4242", ""), "id")
         let created2 = autoIntent(cell, count, true, "listed")
-        let version2 = Bytes::canonicalUuid(Ownership::textAt(created2, "intent")) && ordinalOf(created2) == 2
-        revokeGrant(ada, pkg, grantProd) && Bytes::canonicalUuid(grantOpen)
+        let version2 = Bytes::canonicalUuid(Ownership::textAt(created2, "intent")) && ordinalOf(created2) == 3
+        renewed != "" && revokeGrant(ada, pkg, renewed) && Bytes::canonicalUuid(grantOpen)
         && autoIntent(cell, count, false, "same-job") == "!" + HostedRepositories::outsideBranch
         && version2 && revokeGrant(ada, pkg, grantOpen)
         && autoIntent(cell, count, true, "revoked") == "!" + WorkflowOidc::grantRefused
