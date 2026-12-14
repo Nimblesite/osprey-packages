@@ -5,6 +5,8 @@ import {
   bindNavigate,
   collectTableTypes,
   extractTypeRefs,
+  htmlEl,
+  mountTypeDiagram,
   parseTypeFromArticle,
   renderTypeDiagram,
   shortTypeName,
@@ -165,7 +167,16 @@ export function highlightCodeElement(doc, codeEl) {
  * Rewrites doc-relative links into in-site package docs URLs and drops all scripts,
  * styles, event handlers, images, and unsafe schemes.
  */
-export function sanitizeNode(doc, node, { currentRelPath, basePath, onNavigate }) {
+function appendSanitizedChildren(doc, source, target, ctx) {
+  for (const child of source.childNodes) {
+    const clean = sanitizeNode(doc, child, ctx);
+    if (clean) target.append(clean);
+  }
+  return target;
+}
+
+export function sanitizeNode(doc, node, ctx) {
+  const { currentRelPath, basePath, onNavigate } = ctx;
   if (!node) return null;
   if (node.nodeType === 3) return doc.createTextNode(node.nodeValue ?? '');
   if (node.nodeType !== 1) return null;
@@ -176,12 +187,7 @@ export function sanitizeNode(doc, node, { currentRelPath, basePath, onNavigate }
   }
 
   if (!SAFE_TAGS.has(tag)) {
-    const frag = doc.createDocumentFragment();
-    for (const child of node.childNodes) {
-      const clean = sanitizeNode(doc, child, { currentRelPath, basePath, onNavigate });
-      if (clean) frag.append(clean);
-    }
-    return frag;
+    return appendSanitizedChildren(doc, node, doc.createDocumentFragment(), ctx);
   }
 
   const out = doc.createElement(tag.toLowerCase());
@@ -216,22 +222,12 @@ export function sanitizeNode(doc, node, { currentRelPath, basePath, onNavigate }
         out.setAttribute('href', ext);
         out.setAttribute('rel', 'noopener noreferrer');
       } else {
-        // Unsafe href -> downgrade to plain span so text stays readable without linking.
-        const span = doc.createElement('span');
-        for (const child of node.childNodes) {
-          const clean = sanitizeNode(doc, child, { currentRelPath, basePath, onNavigate });
-          if (clean) span.append(clean);
-        }
-        return span;
+        return appendSanitizedChildren(doc, node, doc.createElement('span'), ctx);
       }
     }
   }
 
-  for (const child of node.childNodes) {
-    const clean = sanitizeNode(doc, child, { currentRelPath, basePath, onNavigate });
-    if (clean) out.append(clean);
-  }
-  return out;
+  return appendSanitizedChildren(doc, node, out, ctx);
 }
 
 function addCopyButtons(doc, container) {
@@ -463,17 +459,13 @@ export function createDocsSession({
         nodes.push(decl ?? stubTypeNode(entry.fullName, entry.shortName, entry.relPath, entry.summary || 'Click to inspect type'));
       });
 
-      const diagram = renderTypeDiagram(doc, {
+      mountTypeDiagram(doc, article, {
         types: nodes,
         focusName: currentType.shortName,
         resolveHref,
         onNavigate: navigate,
         heading: `${currentType.shortName} · typeDiagram`,
-      });
-      if (diagram) {
-        const anchor = article.querySelector('.signature-panel') ?? article.querySelector('h1');
-        anchor?.insertAdjacentElement('afterend', diagram);
-      }
+      }, false);
       return;
     }
 
@@ -491,52 +483,27 @@ export function createDocsSession({
     const hydrated = await Promise.all(slice.slice(0, 8).map(fetchTypeDecl));
     const nodes = slice.map((entry, idx) => hydrated[idx] ?? stubTypeNode(entry.fullName, entry.shortName, entry.relPath, entry.summary || 'Click to inspect type'));
 
-    const diagram = renderTypeDiagram(doc, {
+    mountTypeDiagram(doc, article, {
       types: nodes,
       resolveHref,
       onNavigate: navigate,
       heading: `Types in ${pkgKey} · typeDiagram`,
       includeSource: hydrated.some(Boolean),
-    });
-    if (diagram) {
-      const firstTable = article.querySelector('table');
-      if (firstTable) firstTable.insertAdjacentElement('beforebegin', diagram);
-      else article.append(diagram);
-    }
+    }, true);
   }
 
   function buildBreadcrumb(navigate) {
-    const trail = doc.createElement('nav');
-    trail.className = 'prose-doc-trail';
-    trail.setAttribute('aria-label', 'Breadcrumb');
-
-    const aHome = doc.createElement('a');
-    aHome.href = '/';
-    aHome.textContent = 'Packages';
-
-    const aPkg = doc.createElement('a');
-    aPkg.href = `/packages/${pkgKey}/`;
-    aPkg.textContent = pkgKey;
-
-    const aRef = doc.createElement('a');
-    aRef.href = `${basePath}/api/index.html`;
-    aRef.textContent = 'API Reference';
+    const aRef = htmlEl(doc, 'a', { href: `${basePath}/api/index.html`, textContent: 'API Reference' });
     bindNavigate(aRef, `${basePath}/api/index.html`, navigate);
-
-    const verCode = doc.createElement('code');
-    verCode.textContent = version;
-
-    const aVers = doc.createElement('a');
-    aVers.className = 'prose-doc-versions';
-    aVers.href = `/packages/${pkgKey}/versions/`;
-    aVers.textContent = 'All versions';
-
-    trail.append(
-      aHome, doc.createTextNode(' / '),
-      aPkg, doc.createTextNode(' / '),
-      aRef, verCode, aVers,
-    );
-    return trail;
+    return htmlEl(doc, 'nav', { className: 'prose-doc-trail', 'aria-label': 'Breadcrumb' }, [
+      htmlEl(doc, 'a', { href: '/', textContent: 'Packages' }),
+      doc.createTextNode(' / '),
+      htmlEl(doc, 'a', { href: `/packages/${pkgKey}/`, textContent: pkgKey }),
+      doc.createTextNode(' / '),
+      aRef,
+      htmlEl(doc, 'code', { textContent: version }),
+      htmlEl(doc, 'a', { className: 'prose-doc-versions', href: `/packages/${pkgKey}/versions/`, textContent: 'All versions' }),
+    ]);
   }
 
   async function renderPage(relPath, hash = '', push = false) {

@@ -9,6 +9,19 @@ const BUILTINS = new Set([
   'ArithFault', 'DeadlineExceeded',
 ]);
 
+export function htmlEl(doc, tag, attrs = {}, children = []) {
+  const el = doc.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v === null || v === undefined) continue;
+    if (k === 'className' || k === 'textContent' || k === 'href' || k === 'id' || k === 'type' || k === 'placeholder' || k === 'autocomplete' || k === 'htmlFor') el[k] = v;
+    else el.setAttribute(k, String(v));
+  }
+  for (const c of children) {
+    if (c !== null && c !== undefined) el.append(c);
+  }
+  return el;
+}
+
 function svgEl(doc, tag, attrs = {}, text = null) {
   const el = doc.createElementNS(SVG_NS, tag);
   for (const [k, v] of Object.entries(attrs)) {
@@ -386,40 +399,32 @@ export function collectTableTypes(article) {
   return found;
 }
 
+export function mountTypeDiagram(doc, article, opts, beforeTable = false) {
+  const diagram = renderTypeDiagram(doc, opts);
+  if (!diagram) return null;
+  if (beforeTable) {
+    const firstTable = article.querySelector('table');
+    if (firstTable) firstTable.insertAdjacentElement('beforebegin', diagram);
+    else article.append(diagram);
+  } else {
+    const anchor = article.querySelector('.signature-panel') ?? article.querySelector('h1');
+    anchor?.insertAdjacentElement('afterend', diagram);
+  }
+  return diagram;
+}
+
 function buildEdgePath(doc, edge) {
   const g = svgEl(doc, 'g', { class: 'prose-td-edge-group' });
-  let d;
-  let labelX;
-  let labelY;
-
-  if (edge.selfLoop) {
-    const sx = edge.from.x + edge.from.width;
-    const sy = edge.fromY;
-    const tx = edge.from.x + edge.from.width;
-    const ty = edge.from.y + 18;
-    const loopX = sx + 38;
-    d = `M ${sx} ${sy} C ${loopX} ${sy}, ${loopX} ${ty}, ${tx + 2} ${ty}`;
-    labelX = loopX - 4;
-    labelY = (sy + ty) / 2;
-  } else if (edge.to.x >= edge.from.x + edge.from.width) {
-    const sx = edge.from.x + edge.from.width;
-    const sy = edge.fromY;
-    const tx = edge.to.x;
-    const ty = edge.to.y + 18;
-    const midX = sx + (tx - sx) / 2;
-    d = `M ${sx} ${sy} C ${midX} ${sy}, ${midX} ${ty}, ${tx - 2} ${ty}`;
-    labelX = midX;
-    labelY = (sy + ty) / 2 - 6;
-  } else {
-    const sx = edge.from.x;
-    const sy = edge.fromY;
-    const tx = edge.to.x + edge.to.width;
-    const ty = edge.to.y + 18;
-    const midX = (sx + tx) / 2;
-    d = `M ${sx} ${sy} C ${midX} ${sy}, ${midX} ${ty}, ${tx + 2} ${ty}`;
-    labelX = midX;
-    labelY = (sy + ty) / 2 - 6;
-  }
+  const sy = edge.fromY;
+  const ty = (edge.selfLoop ? edge.from.y : edge.to.y) + 18;
+  const rightward = edge.selfLoop || edge.to.x >= edge.from.x + edge.from.width;
+  const sx = rightward ? edge.from.x + edge.from.width : edge.from.x;
+  const tx = edge.selfLoop ? sx : (rightward ? edge.to.x : edge.to.x + edge.to.width);
+  const ctrlX = edge.selfLoop ? sx + 38 : (sx + tx) / 2;
+  const endOffset = edge.selfLoop || !rightward ? 2 : -2;
+  const d = `M ${sx} ${sy} C ${ctrlX} ${sy}, ${ctrlX} ${ty}, ${tx + endOffset} ${ty}`;
+  const labelX = edge.selfLoop ? ctrlX - 4 : ctrlX;
+  const labelY = (sy + ty) / 2 - (edge.selfLoop ? 0 : 6);
 
   g.append(svgEl(doc, 'path', { d, class: 'prose-td-edge', 'marker-end': 'url(#prose-td-arrow)' }));
   if (edge.card) {
@@ -540,20 +545,13 @@ export function renderTypeDiagram(doc, {
   if (!types || types.length === 0) return null;
   const { placed, edges, width, height } = layoutGraph(types, focusName);
 
-  const figure = doc.createElement('figure');
-  figure.className = 'prose-td';
-
-  const cap = doc.createElement('figcaption');
-  cap.className = 'prose-td-caption';
-  const titleEl = doc.createElement('strong');
-  titleEl.textContent = heading;
-  const hintEl = doc.createElement('span');
-  hintEl.textContent = 'Click any type to open its reference';
-  cap.append(titleEl, hintEl);
-  figure.append(cap);
-
-  const stage = doc.createElement('div');
-  stage.className = 'prose-td-stage';
+  const figure = htmlEl(doc, 'figure', { className: 'prose-td' }, [
+    htmlEl(doc, 'figcaption', { className: 'prose-td-caption' }, [
+      htmlEl(doc, 'strong', { textContent: heading }),
+      htmlEl(doc, 'span', { textContent: 'Click any type to open its reference' }),
+    ]),
+  ]);
+  const stage = htmlEl(doc, 'div', { className: 'prose-td-stage' });
 
   const svg = svgEl(doc, 'svg', {
     class: 'prose-td-svg',
@@ -593,16 +591,10 @@ export function renderTypeDiagram(doc, {
   figure.append(stage);
 
   if (includeSource && types.some(t => t.fields.length > 0 || t.variants.length > 0 || t.aliasTarget)) {
-    const details = doc.createElement('details');
-    details.className = 'prose-td-source';
-    const summary = doc.createElement('summary');
-    summary.textContent = 'typeDiagram source';
-    const pre = doc.createElement('pre');
-    const code = doc.createElement('code');
-    code.textContent = formatTypeDiagramDsl(types);
-    pre.append(code);
-    details.append(summary, pre);
-    figure.append(details);
+    figure.append(htmlEl(doc, 'details', { className: 'prose-td-source' }, [
+      htmlEl(doc, 'summary', { textContent: 'typeDiagram source' }),
+      htmlEl(doc, 'pre', {}, [htmlEl(doc, 'code', { textContent: formatTypeDiagramDsl(types) })]),
+    ]));
   }
 
   return figure;
@@ -641,16 +633,12 @@ export function enhanceStaticDocPage(doc = document) {
       seen.add(ref.name);
       nodes.push(stubTypeNode(target.fullName, target.shortName, target.slug));
     }
-    const diagram = renderTypeDiagram(doc, {
+    mountTypeDiagram(doc, article, {
       types: nodes,
       focusName: parsed.shortName,
       resolveHref,
       heading: `${parsed.shortName} typeDiagram`,
-    });
-    if (diagram) {
-      const anchor = article.querySelector('.signature-panel') ?? article.querySelector('h1');
-      anchor?.insertAdjacentElement('afterend', diagram);
-    }
+    }, false);
     return;
   }
 
@@ -660,16 +648,12 @@ export function enhanceStaticDocPage(doc = document) {
     return stubTypeNode(item.shortName, item.shortName, '', item.summary);
   });
   if (listedTypes.length > 0) {
-    const diagram = renderTypeDiagram(doc, {
+    mountTypeDiagram(doc, article, {
       types: listedTypes.slice(0, 18),
       resolveHref,
       heading: 'Types (typeDiagram)',
       includeSource: false,
-    });
-    if (diagram) {
-      const table = article.querySelector('table');
-      table?.insertAdjacentElement('beforebegin', diagram);
-    }
+    }, true);
   }
 }
 
