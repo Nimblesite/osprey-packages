@@ -77,84 +77,99 @@ module Json {
 
     fn err(code, offset) = JsonScan::failure(code, offset)
 
+    fn byteOf(bytes, i) = listGet(bytes, i) ?: 0
+
     /// The failure for text that ended in the middle of a value.
-    fn endErr(text) = err(unexpectedEnd, byteLength(text))
+    fn endErr(n) = err(unexpectedEnd, n)
 
     fn isWs(b) = b == 32 || b == 9 || b == 13 || b == 10
     fn exponentMarker(b) = b == letterE || b == letterBigE
 
-    fn skipWs(text, i) = Bytes::runAll(text, i, isWs)
+    fn scanWindow(bytes, n, start, width, keep) = {
+        let stop = if start + width < n { start + width } else { n }
+        fold(range(start, stop), start, fn(cur, k) => if cur == k && keep(byteOf(bytes, k)) { cur + 1 } else { cur })
+    }
 
-    fn digitsEnd(text, k) = Bytes::runAll(text, k, Bytes::isDigit)
+    fn scanLong(bytes, n, start, keep) = fold(range(0, intDiv(n - start, 256) + 1), start, fn(cur, b) =>
+        if cur == start + b * 256 { scanWindow(bytes, n, cur, 256, keep) } else { cur })
+
+    fn scanMore(bytes, n, start, keep) = {
+        let end = scanWindow(bytes, n, start, 16, keep)
+        if end < start + 16 { end } else { scanLong(bytes, n, end, keep) }
+    }
+
+    fn scanByteRun(bytes, n, i, keep) = if i >= n || !keep(byteOf(bytes, i)) { i }
+    else if i + 1 >= n || !keep(byteOf(bytes, i + 1)) { i + 1 }
+    else { scanMore(bytes, n, i + 2, keep) }
+
+    fn skipWs(bytes, n, i) = scanByteRun(bytes, n, i, isWs)
+
+    fn digitsEnd(bytes, n, k) = scanByteRun(bytes, n, k, Bytes::isDigit)
 
     /// One decimal step; negative numbers fold to the negated magnitude so
     /// -9223372036854775808 itself stays in range.
     fn digitStep(neg, acc, d) = andThen(checkedMul(acc, 10), fn(value) => if neg { checkedSub(value, d) } else { checkedAdd(value, d) })
 
-    fn foldDigits(text, from, to, neg) = fold(range(from, to), Success { value: 0 }, fn(acc, k) =>
-        andThen(acc, fn(value) => digitStep(neg, value, (byteAt(text, k) ?: 0) - digitZero)))
+    fn foldDigits(bytes, from, to, neg) = fold(range(from, to), Success { value: 0 }, fn(acc, k) =>
+        andThen(acc, fn(value) => digitStep(neg, value, byteOf(bytes, k) - digitZero)))
 
-    fn digitRun(text, from) = {
-        let end = digitsEnd(text, from)
+    fn digitRun(bytes, n, from) = {
+        let end = digitsEnd(bytes, n, from)
         if end == from { err(unexpectedToken, from) } else { Success { value: end } }
     }
 
-    fn exponentEnd(text, i) = {
-        let b = byteAt(text, i) ?: 0
-        let sign = byteAt(text, i + 1) ?: 0
+    fn exponentEnd(bytes, n, i) = {
+        let b = byteOf(bytes, i)
+        let sign = byteOf(bytes, i + 1)
         if !exponentMarker(b) { Success { value: i } }
-        else { digitRun(text, if sign == minusByte || sign == 43 { i + 2 } else { i + 1 }) }
+        else { digitRun(bytes, n, if sign == minusByte || sign == 43 { i + 2 } else { i + 1 }) }
     }
 
-    fn externalNumber(text, start, wholeEnd) = {
-        let fraction = if (byteAt(text, wholeEnd) ?: 0) == dotByte { digitRun(text, wholeEnd + 1) } else { Success { value: wholeEnd } }
-        andThen(fraction, fn(next) => andThen(exponentEnd(text, next), fn(end) =>
-                andThen(substring(text, start, end), fn(spelling) => Success { value: Step { value: ProviderNumber { spelling: spelling }, next: end } })))
+    fn externalNumber(bytes, n, start, wholeEnd) = {
+        let fraction = if byteOf(bytes, wholeEnd) == dotByte { digitRun(bytes, n, wholeEnd + 1) } else { Success { value: wholeEnd } }
+        andThen(fraction, fn(next) => andThen(exponentEnd(bytes, n, next), fn(end) =>
+                Success { value: Step { value: ProviderNumber { spelling: Bytes::ascii(Bytes::slice(bytes, start, end - start)) }, next: end } }))
     }
 
     /// Leading zeros and `-0` are non-integers; so is any fraction or exponent.
     fn badShape(first, count, neg) = (first == digitZero && count > 1) || (neg && first == digitZero)
 
-    fn scanNumber(text, i, provider) = {
-        let neg = (byteAt(text, i) ?: 0) == minusByte
+    fn scanNumber(bytes, n, i, provider) = {
+        let neg = byteOf(bytes, i) == minusByte
         let j = if neg { i + 1 } else { i }
-        let first = byteAt(text, j) ?: 0
-        let k = digitsEnd(text, j)
-        let tail = byteAt(text, k) ?: -1
-        if j >= byteLength(text) {
-            endErr(text)
+        let first = byteOf(bytes, j)
+        let k = digitsEnd(bytes, n, j)
+        let tail = if k < n { byteOf(bytes, k) } else { -1 }
+        if j >= n {
+            endErr(n)
         } else if !Bytes::isDigit(first) {
             err(unexpectedToken, j)
         } else if provider && !(first == digitZero && k - j > 1) {
-            externalNumber(text, i, k)
+            externalNumber(bytes, n, i, k)
         } else if badShape(first, k - j, neg) {
             err(nonInteger, i)
         } else if tail == dotByte || exponentMarker(tail) {
             err(nonInteger, i)
         } else {
-            finishNumber(text, i, j, k, neg)
+            finishNumber(bytes, i, j, k, neg)
         }
     }
 
-    fn finishNumber(text, i, j, k, neg) = match foldDigits(text, j, k, neg) {
+    fn finishNumber(bytes, i, j, k, neg) = match foldDigits(bytes, j, k, neg) {
         Success { value } => Success { value: Step { value: Num { value: value }, next: k } }
         Error { message: _ } => err(rangeCode, i)
     }
 
     /// A bare literal word: `true`, `false` or `null`.
-    fn expectWord(text, i, word, node) = {
-        let end = i + byteLength(word)
-        if byteLength(text) < end {
-            endErr(text)
+    fn expectWord(bytes, n, i, word, node) = {
+        let wlen = byteLength(word)
+        let end = i + wlen
+        if n < end {
+            endErr(n)
+        } else if fold(range(0, wlen), true, fn(ok, k) => ok && byteOf(bytes, i + k) == (byteAt(word, k) ?: 0)) {
+            Success { value: Step { value: node, next: end } }
         } else {
-            match substring(text, i, end) {
-                Success { value } => if value == word {
-                    Success { value: Step { value: node, next: end } }
-                } else {
-                    err(unexpectedToken, i)
-                }
-                Error { message: _ } => endErr(text)
-            }
+            err(unexpectedToken, i)
         }
     }
 
@@ -194,31 +209,35 @@ module Json {
         Error { message } => fail(m, message)
     }
 
+    fn atEnd(n, m: Machine) = problemAt(m, unexpectedEnd, n)
+
     /// A container one level deeper than the open ones, or `json.depth` when nesting is exhausted.
-    fn opened(text, m: Machine, j, frame, expect) = {
-        let first = skipWs(text, j + 1)
+    fn opened(bytes, n, m: Machine, j, frame, expect) = {
+        let first = skipWs(bytes, n, j + 1)
         if length(m.stack) + 1 > depthMax { problemAt(m, depthCode, j) }
-        else if first >= byteLength(text) { problemAt(m, unexpectedEnd, byteLength(text)) }
+        else if first >= n { atEnd(n, m) }
         else { m { pos: first, expect: expect, stack: listPrepend(m.stack, frame) } }
     }
 
+    fn keywordStep(bytes, n, m: Machine, j, word, value) = stepped(m, expectWord(bytes, n, j, word, value))
+
     /// Any value at `pos`, after whitespace.
-    fn valueAt(text, m: Machine) = {
-        let j = skipWs(text, m.pos)
-        let b = byteAt(text, j) ?: 0
-        if j >= byteLength(text) { problemAt(m, unexpectedEnd, byteLength(text)) }
-        else if b == openObject { opened(text, m, j, ObjFrame { members: [], seen: Map(), key: "", keyAt: 0 }, expectFirstKey) }
-        else if b == openArray { opened(text, m, j, ArrFrame { items: [] }, expectFirstItem) }
+    fn valueAt(text, bytes, n, m: Machine) = {
+        let j = skipWs(bytes, n, m.pos)
+        let b = byteOf(bytes, j)
+        if j >= n { atEnd(n, m) }
+        else if b == openObject { opened(bytes, n, m, j, ObjFrame { members: [], seen: Map(), key: "", keyAt: 0 }, expectFirstKey) }
+        else if b == openArray { opened(bytes, n, m, j, ArrFrame { items: [] }, expectFirstItem) }
         else if b == quote { scanned(m, JsonScan::scan(text, j + 1)) }
-        else if b == minusByte || Bytes::isDigit(b) { stepped(m, scanNumber(text, j, m.provider)) }
-        else if b == letterT { stepped(m, expectWord(text, j, "true", Bool { flag: true })) }
-        else if b == letterF { stepped(m, expectWord(text, j, "false", Bool { flag: false })) }
-        else if b == letterN { stepped(m, expectWord(text, j, "null", Null)) }
+        else if b == minusByte || Bytes::isDigit(b) { stepped(m, scanNumber(bytes, n, j, m.provider)) }
+        else if b == letterT { keywordStep(bytes, n, m, j, "true", Bool { flag: true }) }
+        else if b == letterF { keywordStep(bytes, n, m, j, "false", Bool { flag: false }) }
+        else if b == letterN { keywordStep(bytes, n, m, j, "null", Null) }
         else { problemAt(m, unexpectedToken, j) }
     }
 
     /// The first element of a container, or its immediate close.
-    fn firstAt(text, m: Machine, close, expect) = if (byteAt(text, m.pos) ?: 0) == close { closed(m, m.pos + 1) } else { m { expect: expect } }
+    fn firstAt(bytes, m: Machine, close, expect) = if byteOf(bytes, m.pos) == close { closed(m, m.pos + 1) } else { m { expect: expect } }
 
     fn withKey(stack, key, keyAt) = match stack {
         [frame, ...rest] => match frame {
@@ -228,20 +247,20 @@ module Json {
         _ => stack
     }
 
-    fn colonAfter(text, m: Machine, keyAt, scan: JsonScan::Scan) = {
-        let colon = skipWs(text, scan.next)
-        if colon >= byteLength(text) { problemAt(m, unexpectedEnd, byteLength(text)) }
-        else if (byteAt(text, colon) ?: 0) != colonByte { problemAt(m, unexpectedToken, colon) }
+    fn colonAfter(bytes, n, m: Machine, keyAt, scan: JsonScan::Scan) = {
+        let colon = skipWs(bytes, n, scan.next)
+        if colon >= n { atEnd(n, m) }
+        else if byteOf(bytes, colon) != colonByte { problemAt(m, unexpectedToken, colon) }
         else { m { pos: colon + 1, expect: expectValue, stack: withKey(m.stack, scan.text, keyAt) } }
     }
 
     /// An object member's key and colon at `pos`; the value follows.
-    fn keyAt(text, m: Machine) = if m.pos >= byteLength(text) { problemAt(m, unexpectedEnd, byteLength(text)) }
-    else if (byteAt(text, m.pos) ?: 0) != quote { problemAt(m, unexpectedToken, m.pos) }
+    fn keyAt(text, bytes, n, m: Machine) = if m.pos >= n { atEnd(n, m) }
+    else if byteOf(bytes, m.pos) != quote { problemAt(m, unexpectedToken, m.pos) }
     else { match JsonScan::scan(text, m.pos + 1) {
-            Success { value } => colonAfter(text, m, m.pos, value)
+            Success { value } => colonAfter(bytes, n, m, m.pos, value)
             Error { message } => fail(m, message)
-    } }
+        } }
 
     fn inArray(stack) = match stack {
         [frame, ..._rest] => match frame {
@@ -252,26 +271,26 @@ module Json {
     }
 
     /// The byte after an element: the container's close, or a comma and the next element. Trailing commas never parse.
-    fn delimiterAt(text, m: Machine) = {
-        let sep = skipWs(text, m.pos)
-        let b = byteAt(text, sep) ?: 0
+    fn delimiterAt(bytes, n, m: Machine) = {
+        let sep = skipWs(bytes, n, m.pos)
+        let b = byteOf(bytes, sep)
         let array = inArray(m.stack)
-        if sep >= byteLength(text) { problemAt(m, unexpectedEnd, byteLength(text)) }
+        if sep >= n { atEnd(n, m) }
         else if b == (if array { closeArray } else { closeObject }) { closed(m, sep + 1) }
-        else if b == commaByte { m { pos: skipWs(text, sep + 1), expect: if array { expectValue } else { expectKey } } }
+        else if b == commaByte { m { pos: skipWs(bytes, n, sep + 1), expect: if array { expectValue } else { expectKey } } }
         else { problemAt(m, unexpectedToken, sep) }
     }
 
-    fn step(text, m: Machine) = if m.done { m }
-    else if m.expect == expectValue { valueAt(text, m) }
-    else if m.expect == expectFirstItem { firstAt(text, m, closeArray, expectValue) }
-    else if m.expect == expectFirstKey { firstAt(text, m, closeObject, expectKey) }
-    else if m.expect == expectKey { keyAt(text, m) }
-    else { delimiterAt(text, m) }
+    fn step(text, bytes, n, m: Machine) = if m.done { m }
+    else if m.expect == expectValue { valueAt(text, bytes, n, m) }
+    else if m.expect == expectFirstItem { firstAt(bytes, m, closeArray, expectValue) }
+    else if m.expect == expectFirstKey { firstAt(bytes, m, closeObject, expectKey) }
+    else if m.expect == expectKey { keyAt(text, bytes, n, m) }
+    else { delimiterAt(bytes, n, m) }
 
     /// Every step consumes a byte except entering a container's first element, so twice the text bounds the run.
-    fn run(text, start: Machine) = fold(range(0, intDiv(2 * byteLength(text) + 4, blockSteps) + 1), start, fn(m, _block) =>
-        if m.done { m } else { fold(range(0, blockSteps), m, fn(inner, _s) => step(text, inner)) })
+    fn run(text, bytes, n, start: Machine) = fold(range(0, intDiv(2 * n + 4, blockSteps) + 1), start, fn(m, _block) =>
+        if m.done { m } else { fold(range(0, blockSteps), m, fn(inner, _s) => step(text, bytes, n, inner)) })
 
     /// The strict RFC 8259 parse of `text`, or the code and byte offset of
     /// its first problem. Implements [PACKAGE-PUBLISH].
@@ -281,11 +300,13 @@ module Json {
     export fn parseProvider(text) = document(text, true)
 
     fn document(text, provider) = {
-        let m = run(text, Machine { pos: 0, expect: expectValue, stack: [], value: Null, failed: "", done: false, provider: provider })
-        let tail = skipWs(text, m.pos)
-        if !m.done { endErr(text) }
+        let bytes = Bytes::ofString(text)
+        let n = length(bytes)
+        let m = run(text, bytes, n, Machine { pos: 0, expect: expectValue, stack: [], value: Null, failed: "", done: false, provider: provider })
+        let tail = skipWs(bytes, n, m.pos)
+        if !m.done { endErr(n) }
         else if m.failed != "" { Error { message: m.failed } }
-        else if tail < byteLength(text) { err(trailingText, tail) }
+        else if tail < n { err(trailingText, tail) }
         else { Success { value: m.value } }
     }
 

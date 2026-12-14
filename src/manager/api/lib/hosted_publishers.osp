@@ -89,11 +89,15 @@ module HostedPublishers {
             else { invoke(token, "change_membership_role", ["uuid", "uuid", ""], [org, member, value], call, false) }
     })
 
+    fn expiryOk(doc, expiry) = !has(doc, "expiresAt") || timestampOk(expiry)
+
+    fn emptyAction(token, body, routine, casts, values, call) = andThen(emptyBody(body), fn(_) => invoke(token, routine, casts, values, call, false))
+
     fn permissionBody(doc) = {
         let member = JsonRead::textOf(doc, "membershipId")
         let permission = JsonRead::textOf(doc, "permission")
         let expiry = JsonRead::textOf(doc, "expiresAt")
-        if !onlyKeys(doc, ["membershipId", "permission", "expiresAt"]) || !uuid(member) || permission != "publish-release" || (has(doc, "expiresAt") && !timestampOk(expiry)) { Error { message: badRequest } }
+        if !onlyKeys(doc, ["membershipId", "permission", "expiresAt"]) || !uuid(member) || permission != "publish-release" || !expiryOk(doc, expiry) { bad() }
         else { Success { value: [member, permission, expiry] } }
     }
 
@@ -103,7 +107,7 @@ module HostedPublishers {
     /// `{"expiresAt"}` for the renewed grant; an absent expiry renews it without one.
     fn renew(token, ids, body, call) = andThen(objectOf(body, 0, 1), fn(doc) => {
             let expiry = JsonRead::textOf(doc, "expiresAt")
-            if !onlyKeys(doc, ["expiresAt"]) || (has(doc, "expiresAt") && !timestampOk(expiry)) { bad() }
+            if !onlyKeys(doc, ["expiresAt"]) || !expiryOk(doc, expiry) { bad() }
             else { invoke(token, "renew_package_permission", ["uuid", "uuid", "uuid", ""], listAppend(ids, expiry), call, false) }
     })
 
@@ -117,8 +121,7 @@ module HostedPublishers {
         let action = part(parts, 4)
         if exact(parts, method, 3, "GET") { invoke(token, "pending_invitations", [], [], call, true) }
         else if !exact(parts, method, 5, "POST") || !uuid(id) || !listContains(["accept", "decline"], action) { bad() }
-        else { andThen(emptyBody(body), fn(_) => invoke(token, "answer_invitation", ["uuid", ""],
-                    [id, if action == "accept" { "accepted" } else { "declined" }], call, false)) }
+        else { emptyAction(token, body, "answer_invitation", ["uuid", ""], [id, if action == "accept" { "accepted" } else { "declined" }], call) }
     }
 
     fn membershipRoute(parts, token, body, call) = {
@@ -127,7 +130,7 @@ module HostedPublishers {
         let action = part(parts, 6)
         if length(parts) != 7 || !uuid(org) || !uuid(member) { bad() }
         else if action == "role" { role(token, org, member, body, call) }
-        else if action == "revoke" { andThen(emptyBody(body), fn(_) => invoke(token, "revoke_membership", ["uuid", "uuid"], [org, member], call, false)) }
+        else if action == "revoke" { emptyAction(token, body, "revoke_membership", ["uuid", "uuid"], [org, member], call) }
         else { bad() }
     }
 
@@ -138,9 +141,9 @@ module HostedPublishers {
         else if exact(parts, method, 7, "GET") { invoke(token, "package_permission_list", ["uuid", "uuid"], [org, pkg], call, true) }
         else if exact(parts, method, 7, "POST") { grant(token, org, pkg, body, call) }
         else if !exact(parts, method, 9, "POST") || !uuid(part(parts, 7)) { bad() }
-        else if part(parts, 8) == "revoke" {
-            andThen(emptyBody(body), fn(_) => invoke(token, "revoke_package_permission", ["uuid", "uuid", "uuid"], [org, pkg, part(parts, 7)], call, false))
-        } else if part(parts, 8) == "renew" { renew(token, [org, pkg, part(parts, 7)], body, call) } else { bad() }
+        else if part(parts, 8) == "revoke" { emptyAction(token, body, "revoke_package_permission", ["uuid", "uuid", "uuid"], [org, pkg, part(parts, 7)], call) }
+        else if part(parts, 8) == "renew" { renew(token, [org, pkg, part(parts, 7)], body, call) }
+        else { bad() }
     }
 
     fn organizationRoute(parts, method, token, body, call) = {

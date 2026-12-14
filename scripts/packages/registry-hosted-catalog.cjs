@@ -45,41 +45,39 @@ async function noGuideLinks(nav, where) {
   for (const name of ['Package guide', 'Publishing guide']) assert.equal(await nav.getByRole('link', {name}).count(), 0, `${where} has no ${name} link`);
 }
 
+async function assertLinkHrefs(container, pairs) {
+  for (const [name, href, exact] of pairs)
+    assert.equal(await container.getByRole('link', {name, ...(exact ? {exact:true} : {})}).getAttribute('href'), href);
+}
+
+async function mainTextAt(page, url, label, phrases) {
+  await page.goto(url);
+  const text = await page.locator('main').innerText();
+  for (const phrase of phrases) assert.ok(text.includes(phrase), `${label} names ${phrase}`);
+  return text;
+}
+
 async function checkGuides(page, website) {
-  await page.goto(website + '/docs/packages/');
-  const guide = await page.locator('main').innerText();
-  for (const text of ['Install Osprey', 'osprey-pkg', 'osprey-pkg add @osprey/json', 'osprey-pkg fetch', 'osprey-pkg verify --offline', 'https://packages-api.ospreylang.dev'])
-    assert.ok(guide.includes(text), `guide names ${text}`);
-  await page.goto(website + '/docs/publishing/');
-  const publishing = await page.locator('main').innerText();
+  const guide = await mainTextAt(page, website + '/docs/packages/', 'guide', ['Install Osprey', 'osprey-pkg', 'osprey-pkg add @osprey/json', 'osprey-pkg fetch', 'osprey-pkg verify --offline', 'https://packages-api.ospreylang.dev']);
+  const publishing = await mainTextAt(page, website + '/docs/publishing/', 'publishing guide', ['Request release', 'Another commit, tag or branch', 'license = "MIT"', 'summary =', 'keywords =', 'up to twelve tags']);
   // Each publishing step links to the page it happens on.
-  assert.equal(await page.locator('main').getByRole('link', {name:'Create a publisher and its package', exact:true}).getAttribute('href'), '/publishers/new/?next=package');
-  assert.equal(await page.locator('main').getByRole('link', {name:'Your packages', exact:true}).getAttribute('href'), '/packages/mine/');
+  await assertLinkHrefs(page.locator('main'), [['Create a publisher and its package', '/publishers/new/?next=package', true], ['Your packages', '/packages/mine/', true]]);
   // [PACKAGE-HOSTED-ROUTES-CONSOLE-NAV] The retired four-step form redirects into the console.
   await page.goto(website + '/release/');
   await page.waitForURL(website + '/packages/mine/');
-  for (const text of ['Request release', 'Another commit, tag or branch', 'license = "MIT"', 'summary =', 'keywords =', 'up to twelve tags'])
-    assert.ok(publishing.includes(text), `publishing guide names ${text}`);
   assert.ok(guide.includes('audit status unverified') && guide.includes('nobody has vouched for it'), 'guide explains audit unverified');
   for (const text of [guide, publishing]) for (const stale of ['127.0.0.1', 'make registry-serve', './target/osprey-pkg', 'in development'])
     assert.ok(!text.includes(stale), `guides drop ${stale}`);
   const primary = page.locator('.prose-desktop-nav');
   await noGuideLinks(primary, 'header');
-  assert.equal(await primary.getByRole('link', {name:'Sign in'}).getAttribute('href'), '/signin/');
+  await assertLinkHrefs(primary, [['Sign in', '/signin/'], ['Docs', '/docs/']]);
   const footer = page.locator('footer.prose-footer');
-  assert.equal(await footer.getByRole('link', {name:'Package guide'}).getAttribute('href'), '/docs/packages/');
-  assert.equal(await footer.getByRole('link', {name:'Package manager docs'}).getAttribute('href'), '/docs/package-manager/');
-  assert.equal(await primary.getByRole('link', {name:'Docs'}).getAttribute('href'), '/docs/');
+  await assertLinkHrefs(footer, [['Package guide', '/docs/packages/'], ['Package manager docs', '/docs/package-manager/'], ['Publishing guide', '/docs/publishing/'], ['For AI', '/docs/for-ai/']]);
   // The Docs sub-navigation belongs to Docs pages: it lists every guide and marks the open one.
   await page.goto(website + '/docs/publishing/');
   assert.deepEqual(await page.locator('nav.prose-doc-menu a').allTextContents(), ['Docs', 'Package guide', 'Publishing guide', 'Package manager reference', 'For AI agents']);
   assert.deepEqual(await page.locator('nav.prose-doc-menu [aria-current=page]').allTextContents(), ['Publishing guide']);
-  assert.equal(await footer.getByRole('link', {name:'Publishing guide'}).getAttribute('href'), '/docs/publishing/');
-  assert.equal(await footer.getByRole('link', {name:'For AI'}).getAttribute('href'), '/docs/for-ai/');
-  await page.goto(website + '/docs/for-ai/');
-  const forAi = await page.locator('main').innerText();
-  for (const text of ['For AI agents', 'osprey-pkg add @osprey/json', 'osprey-extra-security', '/approvals/', 'max-parallel: 1', 'ci.grant'])
-    assert.ok(forAi.includes(text), `For AI doc names ${text}`);
+  await mainTextAt(page, website + '/docs/for-ai/', 'For AI doc', ['For AI agents', 'osprey-pkg add @osprey/json', 'osprey-extra-security', '/approvals/', 'max-parallel: 1', 'ci.grant']);
   assert.equal(await page.locator('article img, article video').count(), 0, 'For AI doc has no images or videos');
   const llmsReply = await page.goto(website + '/llms.txt');
   assert.equal(llmsReply.status(), 200, 'llms.txt is served');

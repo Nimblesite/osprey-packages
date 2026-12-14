@@ -184,8 +184,7 @@ function renderReadme(section, markdown) {
     if (line.includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
       const headers = splitTableRow(line);
       i += 2;
-      const wrap = document.createElement('div');
-      wrap.className = 'prose-readme-table';
+      const wrap = Object.assign(document.createElement('div'), { className: 'prose-readme-table' });
       const table = document.createElement('table');
       const thead = document.createElement('thead');
       const headRow = document.createElement('tr');
@@ -342,16 +341,12 @@ async function enhancePackageWithDocsPreview(hasReadme) {
     if (!primary) return;
 
     if (!hasReadme && preview.modules.length > 0) {
-      const overview = document.createElement('section');
-      overview.className = 'prose-overview';
-      const h2 = document.createElement('h2');
-      h2.textContent = 'Overview';
+      const overview = Object.assign(document.createElement('section'), { className: 'prose-overview' });
+      const h2 = Object.assign(document.createElement('h2'), { textContent: 'Overview' });
       const cmd = document.createElement('pre');
-      const code = document.createElement('code');
-      code.textContent = `echo "add ${pkgKey}" | osprey-pkg`;
+      const code = Object.assign(document.createElement('code'), { textContent: `echo "add ${pkgKey}" | osprey-pkg` });
       cmd.append(code);
-      const list = document.createElement('ul');
-      list.className = 'prose-overview-modules';
+      const list = Object.assign(document.createElement('ul'), { className: 'prose-overview-modules' });
       for (const m of preview.modules.slice(0, 6)) {
         const li = document.createElement('li');
         const a = document.createElement('a');

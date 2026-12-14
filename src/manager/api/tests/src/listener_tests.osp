@@ -51,11 +51,12 @@ module ListenerTests {
 
     export fn receiptChecks(port, edge, cookie, id) = {
         let base = HostedReview::receipts
+        let checkReceipt = fn(suffix, headers, status) => serving(port, base + suffix, headers, status)
         checkAll("private receipt requires scoped session and origin", [
-                startsWith(fetch(port, base + id, edge), "401|"),
-                startsWith(fetch(port, base + id, cookie), "200|"),
-                startsWith(fetch(port, base + "unknown", cookie), "400|"),
-                startsWith(fetch(port, base + "11111111-1111-4111-8111-111111111112", cookie), "404|")
+                checkReceipt(id, edge, "401|"),
+                checkReceipt(id, cookie, "200|"),
+                checkReceipt("unknown", cookie, "400|"),
+                checkReceipt("11111111-1111-4111-8111-111111111112", cookie, "404|")
         ])
     }
 
@@ -193,19 +194,22 @@ module ListenerTests {
     fn opened(daemon, policy, session, address, publicPort, probePort, active) = RepositoryTests::fakeGateway("")(fn() => HostedService::withListeners(daemon,
             policy { allowedHost: "127.0.0.1" }, "content.example.test", address, publicPort, probePort, fn() => Success { value: projection }, HostedSource::direct(fn(_digest) => Error { message: "missing" }), HostedLogin::unavailable, fn(_path, _headers) => HostedLogin::unavailable(), session, PasskeyTests::passkeys(), ReviewHttpTests::operations(), active))
 
+    fn randomPort() = 20000 + (random() ?: 0) % 12000
+
     fn failedStartup(daemon, policy) = {
-        let port = 20000 + (random() ?: 0) % 12000
+        let port = randomPort()
         let ready = fn() => Success { value: "serving" }
+        let startAt = fn(address, probe) => opened(daemon, policy, unavailableSession, address, port, probe, ready)
         checkAll("failed startup releases the public listener and permits retry", [
-                Fixture::code(opened(daemon, policy, unavailableSession, "192.0.2.1", port, port + 1, ready)) == "hosted.public-listener",
-                Fixture::code(opened(daemon, policy, unavailableSession, "127.0.0.1", port, port, ready)) == "hosted.management-listener",
-                (opened(daemon, policy, unavailableSession, "127.0.0.1", port, port + 1, ready) ?: "refused") == "serving"
+                Fixture::code(startAt("192.0.2.1", port + 1)) == "hosted.public-listener",
+                Fixture::code(startAt("127.0.0.1", port)) == "hosted.management-listener",
+                (startAt("127.0.0.1", port + 1) ?: "refused") == "serving"
         ])
     }
 
     /// Two listeners on a random port pair; a pair another test still holds is retried on a fresh pair.
     fn started(daemon, source, session, exercise, tries) = {
-        let port = 20000 + (random() ?: 0) % 12000
+        let port = randomPort()
         let outcome = andThen(HostedService::config(source), fn(policy) => opened(daemon, policy, session, "127.0.0.1", port, port + 1, fn() => exercise(port)))
         match outcome {
             Error { message } => if tries > 1 && startsWith(message, "hosted.") && endsWith(message, "-listener") { started(daemon, source, session, exercise, tries - 1) } else { outcome }
