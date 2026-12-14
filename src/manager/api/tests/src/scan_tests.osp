@@ -21,6 +21,7 @@ module ScanTests {
     let reviewMarker = "REVIEW_THIS_BYTE"
     let apiIndex = "api/index.html"
     let themeCss = "assets/theme.css"
+    let refScript = "assets/reference.js"
 
     fn provider(text, stop, jobSession) = {
         let encoded = Canonical::serialize(Json::str(text)) ?: ""
@@ -181,15 +182,16 @@ module ScanTests {
         let sized = fn(kb) => Fixture::code(runSized(0, "", [apiIndex, themeCss], release.id.digest, bytes, none, "", kb))
         let sandbox = "/tmp/osprey-docs-" + drop(release.id.digest, 7) + "/pkg"
         let located = fn(stderr) => Fixture::code(runFull(1, stderr, [apiIndex], release.id.digest, bytes, none, ""))
+        let hasFile = fn(path, expected) => contains(HostedDocs::lookup(generated, path) ?: "", expected)
         checkAll("ReleaseDocs::generate extracts verified source, deduplicates nav, themes CSS and rejects broken output (#104)", [
-                startsWith(HostedDocs::lookup(generated, "assets/reference.js") ?: "", "initDocs();"),
-                contains(HostedDocs::lookup(generated, "assets/reference.js") ?: "", "assets/nav.html"),
+                startsWith(HostedDocs::lookup(generated, refScript) ?: "", "initDocs();"),
+                hasFile(refScript, "assets/nav.html"),
                 (HostedDocs::lookup(generated, "assets/nav.html") ?: "") == "<div id=\"tree\"><a class=\"overview-link\" href=\"../index.html\">Overview</a><details class=\"nav-group\" open><summary>Modules</summary><ul class=\"nav\"><li><a href=\"../api/index.html\">app</a></li></ul></details></div>",
-                !contains(HostedDocs::lookup(generated, apiIndex) ?: "", "Overview"),
-                contains(HostedDocs::lookup(generated, apiIndex) ?: "", "<div id=\"tree\"></div></details>\n<div class=\"side-footer\">"),
-                contains(HostedDocs::lookup(generated, "index.html") ?: "", "aria-current=\"page\" href=\"index.html\">Overview</a></div></details>"),
-                contains(HostedDocs::lookup(generated, "assets/reference.js") ?: "", "aria-current"),
-                contains(HostedDocs::lookup(generated, apiIndex) ?: "", "<script src=\"../assets/reference.js\"></script>"),
+                !hasFile(apiIndex, "Overview"),
+                hasFile(apiIndex, "<div id=\"tree\"></div></details>\n<div class=\"side-footer\">"),
+                hasFile("index.html", "aria-current=\"page\" href=\"index.html\">Overview</a></div></details>"),
+                hasFile(refScript, "aria-current"),
+                hasFile(apiIndex, "<script src=\"../assets/reference.js\"></script>"),
                 (HostedDocs::lookup(generated, themeCss) ?: "") == HostedDocs::packagesThemeCss,
                 Fixture::code(HostedDocs::lookup(generated, ".osprey-html-pages.json")) == HostedDocs::unavailable,
                 missingIndex == "docs.no-index: the compiler wrote no api/index.html",
@@ -201,19 +203,19 @@ module ScanTests {
         // large packages whose deduplicated bundle fits under 16 MB succeed (Nimblesite/osprey#494).
         let exited = fn(status, stderr) => Fixture::code(runFull(status, stderr, [apiIndex], release.id.digest, bytes, none, ""))
         checkAll("ReleaseDocs::generate names an oversized, timed-out or unmeasured docs run (#161)", [
-                isEmpty(filterList(["16384", "1", "168000", "524288"], fn(kb) => sized(kb) != "")),
-                isEmpty(filterList(["524289", "600000"], fn(kb) => sized(kb) != "docs.too-large: ${kb} KB exceeds the 524288 KB limit")),
-                isEmpty(filterList(["", "lots", "-1"], fn(kb) => sized(kb) != unmeasured)),
-                isEmpty(filterList(["1\n/tmp/x/out/api/big.html", "524288\n/tmp/x/out/assets/huge.js"], fn(kb) => sized(kb) != "docs.too-large: a page exceeds the 65536 KB page limit")),
+                RequestTests::allHold(["16384", "1", "168000", "524288"], fn(kb) => sized(kb) == ""),
+                RequestTests::allHold(["524289", "600000"], fn(kb) => sized(kb) == "docs.too-large: ${kb} KB exceeds the 524288 KB limit"),
+                RequestTests::allHold(["", "lots", "-1"], fn(kb) => sized(kb) == unmeasured),
+                RequestTests::allHold(["1\n/tmp/x/out/api/big.html", "524288\n/tmp/x/out/assets/huge.js"], fn(kb) => sized(kb) == "docs.too-large: a page exceeds the 65536 KB page limit"),
                 sized("168000\n\n") == "",
-                isEmpty(filterList(["", "partial\n"], fn(stderr) => exited(124, stderr) != "docs.timeout: the compiler ran past 120 s"))
+                RequestTests::allHold(["", "partial\n"], fn(stderr) => exited(124, stderr) == "docs.timeout: the compiler ran past 120 s")
         ])
         // A compiler that dies says how: a signal (137 is the kernel's out-of-memory kill), or a bare exit status.
         checkAll("ReleaseDocs::generate names a killed compiler and a silent exit (#161)", [
                 exited(137, "") == "docs.killed: the compiler was killed by signal 9",
                 exited(139, "partial\n") == "docs.killed: the compiler was killed by signal 11",
                 exited(143, "") == "docs.killed: the compiler was killed by signal 15",
-                isEmpty(filterList(["", " \n\n"], fn(stderr) => exited(2, stderr) != docsFailed + ": the compiler exited with status 2 and no diagnostic")),
+                RequestTests::allHold(["", " \n\n"], fn(stderr) => exited(2, stderr) == docsFailed + ": the compiler exited with status 2 and no diagnostic"),
                 exited(128, "") == docsFailed + ": the compiler exited with status 128 and no diagnostic",
                 exited(128, "x\n") == docsFailed + ": x"
         ])
