@@ -30,6 +30,13 @@ fn budgetedDocs(digest, bytes) = andThen(Channel(1), fn(channel) => {
 /// A published release's canonical bundle, from the published-source mount.
 fn published(digest) = andThen(Digests::parse(digest), fn(pin) => Bytes::ownedRead(readFile("/run/registry-source/" + Digests::hexOf(pin) + ".json")))
 
+/// The scanner's compiler as `osprey --version` names it, recorded with every docs outcome.
+fn compiler() = {
+    let run = perform Host::Process.run("/usr/local/bin/osprey --version")
+    let named = join(filterList(mapList(lines(run.stdout), trim), fn(line) => line != ""), " ")
+    if run.status == 0 && named != "" { Success { value: named } } else { Error { message: "docs.compiler-unknown" } }
+}
+
 fn mounted() = handler ScanJob::Inputs {
     query script => Database::scan(script)
     bundle id digest => frozen(id, digest)
@@ -39,6 +46,7 @@ fn mounted() = handler ScanJob::Inputs {
     published digest => published(digest)
     wake => ScanDispatch::collector()
     pause => if (perform Host::Process.run("sleep 10")).status == 0 { Success { value: "" } } else { Error { message: "publication.pause" } }
+    compiler => compiler()
 }
 
 fn main() = OneShot::run(fn(job) => mounted()(job), fn() => ScanJob::cycle(Bytes::line()))

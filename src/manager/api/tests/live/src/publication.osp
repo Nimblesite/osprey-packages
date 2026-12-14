@@ -147,11 +147,19 @@ module Publication {
     /// Every docs outcome, as if last attempted `days` ago.
     fn agedDocs(days) = CatalogWriter::sql("UPDATE registry.release_docs SET attempted_at = now() - interval '${toString(days)} days'").status == 0
 
+    /// A failure recorded by an older compiler is due at once, whatever its age, and is recorded again under this one.
+    fn olderCompiler(job, backfill) = [
+        CatalogWriter::sql("UPDATE registry.release_docs SET compiler = 'osprey 0.40.0'").status == 0, backfill() == "failed",
+        Ownership::answers("SELECT compiler FROM registry.release_docs WHERE release_id='${job}'", ScanWorkerTests::fixtureCompiler),
+        backfill() == "idle",
+        CatalogWriter::sql("UPDATE registry.release_docs SET compiler = ''").status == 0, backfill() == "failed", backfill() == "idle"
+    ]
+
     /// Recording a docs outcome marks the catalog for rebuild, and the rebuilt catalog carries it, so a package page
     /// follows its docs from a failure to a generated reference without waiting for the hourly rebuild (#161).
     fn docsListed(job, digest, adaId) = {
         let failed = CatalogWriter::refreshed() && catalogLists(digest, adaId, "Failed " + ScanWorkerTests::docsUnavailable)
-        let regenerated = scanner("registry.record_release_docs('${digest}','generated','')") == job && catalogDirty()
+        let regenerated = scanner("registry.record_release_docs('${digest}','generated','','${ScanWorkerTests::fixtureCompiler}')") == job && catalogDirty()
         eachStep("the public catalog carries each release's docs outcome (#161)",
             [failed, regenerated, CatalogWriter::refreshed(), catalogLists(digest, adaId, "Generated ")])
     }
@@ -222,15 +230,15 @@ module Publication {
         checkAll("a release's docs outcome is recorded, and the scanner backfills a release with none [PACKAGE-HOSTED-API-DOCS] (#161)", [
                 docsRecorded, nothingUndocumented, forgotten, backfilled, forgedDocs, docsStillFailed()])
         let failedAgedDocs = fn() => [agedDocs(8), backfill() == "failed", docsStillFailed()]
-        let docsRetried = eachStep("a failed docs outcome a week old is retried, so a fixed compiler documents it; a newer one is not, "
-            + "and an unreadable bundle is recorded instead of retried every cycle (#161)",
+        let docsRetried = eachStep("a failed docs outcome a week old, or from an older compiler, is retried, so a fixed compiler documents it; "
+            + "a newer one from this compiler is not, and an unreadable bundle is recorded instead of retried every cycle (#161)",
             listConcat([agedDocs(6), backfill() == "idle"], listConcat(failedAgedDocs(), listConcat([
                             Ownership::answers("SELECT attempted_at > now() - interval '1 hour' FROM registry.release_docs WHERE release_id='${job}'", "t"),
                             backfill() == "idle",
                             agedDocs(8), (ScanWorkerTests::publishedDown(job, digest, bytes)(ScanJob::backfill) ?: "") == "failed",
                             Ownership::answers(docsRow, "failed " + ScanWorkerTests::publishedOutage),
                             backfill() == "idle"
-                        ], failedAgedDocs()))))
+                        ], listConcat(failedAgedDocs(), olderCompiler(job, backfill))))))
         let replayed = unpublishable(job, digest, bytes, "Other")
         let listed = docsListed(job, digest, adaId)
         let withdrawn = eachStep("a release whose stored bundle is refused leaves the catalog until a check serves it again (#149)",
