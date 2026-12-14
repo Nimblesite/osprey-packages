@@ -63,7 +63,7 @@ module Supabase {
         "" => match bearerCode(token) {
             "" => match getAs(config, "/auth/v1/user", token) {
                 Success { value } => verifiedReply(value)
-                Error => Error { message: providerUnavailable }
+                Error { message: _ } => Error { message: providerUnavailable }
             }
             code => Error { message: code }
         }
@@ -92,7 +92,7 @@ module Supabase {
             ] })
 
     fn exchangeBody(config, grant, body) = match jsonRequest(config, "/auth/v1/token?grant_type=${grant}", body) {
-        Error => Error { message: providerUnavailable }
+        Error { message: _ } => Error { message: providerUnavailable }
         Success { value } => if grant == refreshGrant && listContains([400, 401, 403], value.status) {
             Error { message: "auth.refresh-rejected" }
         } else { exchangeReply(config, value) }
@@ -103,7 +103,7 @@ module Supabase {
     export fn exchange(config, code, verifier) = match OAuth::configCode(config) {
         "" => if code == "" || byteLength(code) > 1024 || OAuth::challengeCode(verifier) != "" { Error { message: "auth.callback" } }
         else { match payload(code, verifier) {
-                Error => Error { message: "auth.callback" }
+                Error { message: _ } => Error { message: "auth.callback" }
                 Success { value } => exchangeBody(config, "pkce", value)
             } }
         problem => Error { message: problem }
@@ -125,19 +125,19 @@ module Supabase {
         let options = JsonRead::field(document, "options")
         if !Bytes::canonicalUuid(id) || AuthText::field(options, "challenge") == "" { Error { message: passkeyUnavailable } }
         else { match Canonical::serialize(Json::obj([Json::member("publicKey", options)])) {
-                Error => Error { message: passkeyUnavailable }
+                Error { message: _ } => Error { message: passkeyUnavailable }
                 Success { value } => Success { value: Challenge { id: id, body: value } }
             } }
     }
 
     fn challengeReply(reply) = match parseReply(reply) {
-        Error => Error { message: passkeyUnavailable }
+        Error { message: _ } => Error { message: passkeyUnavailable }
         Success { value } => challengeOf(value)
     }
 
     fn challengeAt(config, path, auth) = if OAuth::configCode(config) != "" { Error { message: passkeyUnavailable } }
     else { match postAs(config, path, auth, "{}") {
-            Error => Error { message: passkeyUnavailable }
+            Error { message: _ } => Error { message: passkeyUnavailable }
             Success { value } => challengeReply(value)
         } }
 
@@ -159,9 +159,9 @@ module Supabase {
     fn answered(config, path, auth, challenge, credential, reply) = if OAuth::configCode(config) != "" || !Bytes::canonicalUuid(challenge) {
         Error { message: passkeyRejected }
     } else { match Canonical::serialize(Json::obj([Json::strMember("challenge_id", challenge), Json::member("credential", credential)])) {
-            Error => Error { message: passkeyRejected }
+            Error { message: _ } => Error { message: passkeyRejected }
             Success { value } => match postAs(config, path, auth, value) {
-                Error => Error { message: providerUnavailable }
+                Error { message: _ } => Error { message: providerUnavailable }
                 Success { value } => reply(value)
             }
         } }
@@ -183,14 +183,14 @@ module Supabase {
     fn listReply(reply: Reply) = if reply.status != 200 { Error { message: passkeyUnavailable } }
     else { match Json::parse(reply.body) {
             Success { value } => Canonical::serialize(Json::obj([Json::member("passkeys", Json::arr(mapList(JsonRead::items(value), passkeyOf)))]))
-            Error => Error { message: passkeyUnavailable }
+            Error { message: _ } => Error { message: passkeyUnavailable }
         } }
 
     /// The sign-in passkeys Supabase keeps for the person holding `access`: only each one's name and when it was added [PACKAGE-HOSTED-AUTH].
     export fn passkeyList(config, access) = if OAuth::configCode(config) != "" || bearerCode(access) != "" { Error { message: passkeyUnavailable } }
     else { match getAs(config, "/auth/v1/passkeys", access) {
             Success { value } => listReply(value)
-            Error => Error { message: passkeyUnavailable }
+            Error { message: _ } => Error { message: passkeyUnavailable }
         } }
 
     /// The caller must hold the database refresh claim for the stored credential pair.

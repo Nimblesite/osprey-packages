@@ -31,7 +31,7 @@ module ForgeGithub {
 
     fn keyOk(key) = match indexOf(key, versions) {
         Success { value } => LoginKms::validKey(take(key, value)) && Forge::repositoryOk(drop(key, value + byteLength(versions)))
-        Error => false
+        Error { message: _ } => false
     }
 
     /// A GitHub App slug: 1 to 34 lowercase letters, digits and interior hyphens; anything else is no slug.
@@ -159,7 +159,7 @@ module ForgeGithub {
 
     /// The tree of `segments` below `tree`, one documented, non-recursive listing per directory.
     fn subtree(token, repository, tree, segments, depth) = match listGet(segments, depth) {
-        Error => Success { value: tree }
+        Error { message: _ } => Success { value: tree }
         Success { value } => andThen(entries(token, repository, tree, ""), fn(listed) =>
             andThen(Checked::firstMatch(listed, fn(entry) => named(entry, value), refused), fn(entry) =>
                 subtree(token, repository, AuthText::field(entry, "sha"), segments, depth + 1)))
@@ -206,7 +206,7 @@ module ForgeGithub {
 
     /// The App's own ten-minute JWT; an unconfigured App never reaches GitHub.
     fn jwtFor(app, clock: fn() -> Result<int, string>) = if !configured(app) { Error { message: Forge::unconfigured } }
-    else { match clock() { Error => unusable("clock") Success { value } => appToken(app, value) } }
+    else { match clock() { Error { message: _ } => unusable("clock") Success { value } => appToken(app, value) } }
 
     fn token(app, repository, clock) = if !Forge::repositoryOk(repository) { Error { message: Forge::unconfigured } }
     else { andThen(jwtFor(app, clock), fn(jwt) => installationAccess(jwt, repository, fn(granted, _installation) => Success { value: granted })) }
@@ -272,14 +272,14 @@ module ForgeGithub {
         }
     }
 
-    fn candidatePage(doc) = andThen(match JsonRead::requiredItems(doc, "repositories", unavailable) { Success { value } => Success { value: value } Error => unusable("repositories-missing") }, fn(items) =>
+    fn candidatePage(doc) = andThen(match JsonRead::requiredItems(doc, "repositories", unavailable) { Success { value } => Success { value: value } Error { message: _ } => unusable("repositories-missing") }, fn(items) =>
         if length(items) > pageSize || JsonRead::numberOf(doc, "total_count") < 0 { unusable("repository-page") }
         else { Success { value: flattened(mapList(items, usable)) } })
 
     /// A listed repository the picker can offer; one it cannot (bad id, name or default branch) is logged and left out.
     fn usable(doc) = match candidateOf(doc) {
         Success { value } => [value]
-        Error => {
+        Error { message: _ } => {
             let id = Bytes::printable(take(AuthText::number(doc, "id"), 24))
             print("forge: repository ${id} skipped: unusable id, name or default branch")
             []

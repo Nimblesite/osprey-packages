@@ -52,7 +52,7 @@ module HostedService {
 
     fn edgeOverlap(document, active) = match Json::get(document, "edgeSecretOverlap") {
         Success { value } => parseOverlap(value, active)
-        Error => Success { value: Maybe::none() }
+        Error { message: _ } => Success { value: Maybe::none() }
     }
 
     fn policyOf(document) = {
@@ -77,7 +77,7 @@ module HostedService {
 
     fn etagMatches(headers, etag) = match HostedHeaders::find(headers, "if-none-match") {
         Success { value } => trim(value) == etag
-        Error => false
+        Error { message: _ } => false
     }
 
     fn cachedAnonymous(headers, mime, body, digest, cacheControl, extra) = {
@@ -106,7 +106,7 @@ module HostedService {
     fn browserHeaders(origin) = "Access-Control-Allow-Origin: ${origin}\r\nAccess-Control-Allow-Credentials: true\r\nVary: Origin\r\n"
 
     fn requestedHeaders(headers) = match HostedHeaders::find(headers, "access-control-request-headers") {
-        Error => true
+        Error { message: _ } => true
         Success { value } => foldList(split(value, ",") ?: [], true, fn(ok, part) => ok && listContains(
                 [authorizationHeader, "content-type", "x-csrf-token", "idempotency-key"], toLowerCase(trim(part))))
     }
@@ -219,7 +219,7 @@ module HostedService {
     fn created(id, body) = {
         let doc = match Json::parse(body) {
             Success { value } => value
-            Error => Json::Null
+            Error { message: _ } => Json::Null
         }
         let members = filterList([["id", id], ["handle", JsonRead::textOf(doc, "handle")], ["name", JsonRead::textOf(doc, "name")]],
             fn(m) => (listGet(m, 1) ?: "") != "")
@@ -276,7 +276,7 @@ module HostedService {
 
     fn passkeyOptions(start, cors) = if cors == "" { problem(403, originRequired) } else { match start() {
             Success { value } => challengeSet(value, cors)
-            Error => problemWith(503, Supabase::passkeyUnavailable, cors)
+            Error { message: _ } => problemWith(503, Supabase::passkeyUnavailable, cors)
         } }
 
     let expiredPasskey = "Set-Cookie: ${HostedLogin::expiredPasskeyCookie}\r\n"
@@ -318,7 +318,7 @@ module HostedService {
 
     fn loginResponse(result: Result<HostedLogin::Redirect, string>, cors) = match result {
         Success { value } => redirect(value, "")
-        Error => unavailable(cors)
+        Error { message: _ } => unavailable(cors)
     }
 
     fn callbackResponse(result, cors) = match result {
@@ -339,17 +339,17 @@ module HostedService {
 
     fn catalogResponse(headers, result, path, cors, source, contentHost) = match andThen(result, PublicCatalog::decode) {
         Success { value } => catalogDocument(headers, Json::obj([Json::member("packages", Json::arr(value))]), path, cors, source, contentHost)
-        Error => unavailable(cors)
+        Error { message: _ } => unavailable(cors)
     }
 
     fn serializedReply(result, cors) = match result {
         Success { value } => replyWith(200, jsonType, value, cors)
-        Error => unavailable(cors)
+        Error { message: _ } => unavailable(cors)
     }
 
     fn cachedSerialized(headers, result, cacheControl, cors) = match result {
         Success { value } => cachedReply(headers, jsonType, value, cacheControl, cors)
-        Error => unavailable(cors)
+        Error { message: _ } => unavailable(cors)
     }
 
     fn jsonReply(doc, cors) = serializedReply(Canonical::serialize(doc), cors)
@@ -376,7 +376,7 @@ module HostedService {
         let key = if startsWith(requested, "@") { requested } else { "@" + requested }
         match listGet(matchingItems(doc, "packages", "key", key), 0) {
             Success { value } => cachedJsonReply(headers, value, cors)
-            Error => problemWith(404, "catalog.unknown-package", cors)
+            Error { message: _ } => problemWith(404, "catalog.unknown-package", cors)
         }
     }
 
@@ -421,7 +421,7 @@ module HostedService {
         let publicPackages = filterList(packages, fn(item) => !isEmpty(credited(item, id)))
         let first = listGet(publicPackages, 0) ?: Json::Null
         match listGet(credited(first, id), 0) {
-            Error => unknownPublisher(cors)
+            Error { message: _ } => unknownPublisher(cors)
             Success { value } => if detail {
                 cachedJsonReply(headers, Json::obj([Json::strMember("id", id), Json::member("name", JsonRead::field(value, "publisherName"))]), cors)
             } else { cachedJsonReply(headers, Json::obj([Json::member("packages", Json::arr(mapList(publicPackages, fn(item) => publisherPackage(item, id))))]), cors) }
@@ -470,7 +470,7 @@ module HostedService {
     /// Start the public listener before reporting process liveness on the management port.
     export fn withListeners(policy, contentHost, address, publicPort, probePort, catalog, source, login, callback, session, passkeys, reviews, active) = match Listener::start(address, publicPort,
         fn(method, path, headers, body) => publicRequest(policy, contentHost, method, path, headers, body, catalog, source, login, callback, session, passkeys, reviews)) {
-        Error => Error { message: "hosted.public-listener" }
+        Error { message: _ } => Error { message: "hosted.public-listener" }
         Success { value } => {
             let publicServer = value
             match Listener::start(address, probePort, probe) {
@@ -480,7 +480,7 @@ module HostedService {
                     let _publicClosed = httpStopServer(publicServer)
                     result
                 }
-                Error => {
+                Error { message: _ } => {
                     let _closed = httpStopServer(publicServer)
                     Error { message: "hosted.management-listener" }
                 }
