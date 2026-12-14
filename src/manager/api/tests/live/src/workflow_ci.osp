@@ -6,6 +6,7 @@ import registry_api::Forge
 import registry_api::HostedHeaders
 import registry_api::HostedRepositories
 import registry_api::JwksMemo
+import registry_api::MemoCell
 import registry_api::WorkflowOidc
 import registry_api::WorkflowRoutes
 import registry_api::WorkflowSignature
@@ -46,11 +47,7 @@ module WorkflowCi {
         fn(exp) => (Host::utcSeconds() ?: loggedAt) + (exp - loggedAt))
 
     fn pullJwks(cell, count, origin, fresh) = {
-        let pull = fn() => {
-            let n = recv(count)
-            send(count, n + 1)
-            Success { value: readFile(dir + "oidc-jwks.json") ?: "" }
-        }
+        let pull = fn() => andThen(MemoCell::take(count), fn(n) => MemoCell::put(count, n + 1, Success { value: readFile(dir + "oidc-jwks.json") ?: "" }))
         JwksMemo::access(cell, origin, pull, fn() => Success { value: loggedAt }, fresh)
     }
 
@@ -306,10 +303,9 @@ module WorkflowCi {
         let followUp = verifyRevokeAndBump(cell, count, ada, pkg, grantProd)
         let ospreyCosign = verifyOspreyCosign(cell, count, ada)
         let grouped = verifyGroupGrants(ada, pkg)
-        let cachedJwks = {
-            let n = recv(count)
-            send(count, n)
-            n == 1
+        let cachedJwks = match MemoCell::take(count) {
+            Success { value } => MemoCell::put(count, value, value == 1)
+            Error { message: _ } => false
         }
         checkAll("GitHub Actions workflow release E2E on real PostgreSQL [PACKAGE-HOSTED-PUBLISH-CI-IDENTITY]", [
                 pkg != "", enrolled, Bytes::canonicalUuid(grantProd), adminOk, refusals,
@@ -318,13 +314,12 @@ module WorkflowCi {
     }
 
     fn executeWith(cell, count) = {
-        send(count, 0)
         if ensureFixture() { runScenario(cell, count, Ownership::person("a", "6a1f0e8e-1c1d-4f3a-9b5e-1e2d3c4b7401", "7401"), Ownership::person("b", "6a1f0e8e-1c1d-4f3a-9b5e-1e2d3c4b7402", "7402")) } else { check("workflow CI fixture", "ok", "failed") }
         Success { value: 0 }
     }
 
     export fn run() = {
-        let ran = andThen(JwksMemo::create(), fn(cell) => andThen(Channel(1), fn(count) => executeWith(cell, count)))
+        let ran = andThen(JwksMemo::create(), fn(cell) => andThen(MemoCell::holding(0), fn(count) => executeWith(cell, count)))
         checkAll("workflow CI scenario cleanup", [(ran ?: -1) == 0, Ownership::owner(cleanup()).status == 0])
     }
 }

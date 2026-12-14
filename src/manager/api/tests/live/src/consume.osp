@@ -10,6 +10,14 @@ import registry_host::Host
 /// Worker in front of the API to add the edge headers; here a loopback listener does the same, and
 /// nothing else: it forwards GETs only and never changes a reply.
 module Consume {
+    /// The live suites' daemon token, so a listener's workers outlive any one fixture.
+    export effect Daemon {
+        token: fn() -> DaemonToken
+    }
+
+    /// `work` with `daemon` answering every `Daemon.token`.
+    export fn withDaemon(daemon, work) = handler Daemon { token => daemon }(work)
+
     let portFile = "target/live-edge-port"
     /// The live suite's stand-in for the published-source bucket the API mounts at `/run/registry-source`.
     export let publishedDir = "target/live-published"
@@ -94,7 +102,7 @@ module Consume {
     /// sign-in unavailable, while `active(port)` runs.
     fn serving(catalog, active) = {
         let port = 20000 + (random() ?: 0) % 12000
-        andThen(HostedService::config(config), fn(policy) => andThen(SourceMemo::create(), fn(memo) => HostedService::withListeners(policy { allowedHost: "127.0.0.1" }, "", "127.0.0.1", port, port + 1,
+        andThen(HostedService::config(config), fn(policy) => andThen(SourceMemo::create(), fn(memo) => HostedService::withListeners(perform Daemon.token(), policy { allowedHost: "127.0.0.1" }, "", "127.0.0.1", port, port + 1,
                     catalog, SourceMemo::source(memo, SourceMemo::budgetBytes, fn(pin) => HostedSource::mounted(publishedDir, pin)), fn() => HostedLogin::unavailable(), fn(_path, _headers) => HostedLogin::unavailable(),
                     fn(_method, _token) => HostedLogin::unavailable(), HostedLogin::noPasskeys(), HostedLogin::noReviews(), fn() => Success { value: active(port) })))
     }
