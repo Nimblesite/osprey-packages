@@ -245,6 +245,13 @@ module HostedLogin {
     fn approve(config, token, id, digest) = andThen(nativeRead(config, token, fn(cookie, issuer, subject, github) =>
             BrowserSessions::approve(cookie, issuer, subject, github, id, digest)), collected)
 
+    /// Approve all (#154): one verified session decides every pair, then one collector wake. Verifying and waking per
+    /// approval took 37 s for 30 releases, past the console's wait, and started a scanner chain per release that
+    /// together overran the database.
+    fn approveAll(config, token, list) = andThen(owned(config, token, fn(cookie, issuer, subject, github) =>
+            Success { value: HostedReview::outcomes(list, fn(id, digest) => BrowserSessions::approve(cookie, issuer, subject, github, id, digest)) }),
+        fn(results) => if HostedReview::anyApproved(results) { andThen(collected(""), fn(_) => Success { value: results }) } else { Success { value: results } })
+
     /// `act` with the verified session's current provider access token, read again after any rotation.
     fn withAccess(config, token, act) = if config.key == "" { unavailable() } else { nativeAction(config, token, fn(digest, _identity) =>
             andThen(BrowserSessions::read(digest), fn(envelope) =>
@@ -305,6 +312,7 @@ module HostedLogin {
         let jwks = JwksMemo::create()
         HostedReview::Operations {
             approve: fn(token, id, digest) => approve(config, token, id, digest),
+            approveAll: fn(token, list) => approveAll(config, token, list),
             receipt: fn(token, id) => owned1(config, token, BrowserSessions::receipt, id),
             organize: fn(token, slug, name) => owned2(config, token, BrowserSessions::createOrganization, slug, name),
             createPackage: fn(token, org, name) => owned2(config, token, BrowserSessions::createPackage, org, name),
@@ -394,7 +402,7 @@ module HostedLogin {
     }
 
     /// No console or review operations: every request is refused and no receipt exists.
-    export fn noReviews() = HostedReview::Operations { approve: fn(_token, _id, _digest) => unavailable(), receipt: fn(_token, _id) => Error { message: HostedReview::missing },
+    export fn noReviews() = HostedReview::Operations { approve: fn(_token, _id, _digest) => unavailable(), approveAll: fn(_token, _list) => unavailable(), receipt: fn(_token, _id) => Error { message: HostedReview::missing },
         organize: fn(_token, _slug, _name) => unavailable(), createPackage: fn(_token, _org, _name) => unavailable(),
         bind: fn(_token, _pkg, _repo, _branch, _dir) => unavailable(), release: fn(_token, _pkg, _commit, _epoch, _ordinal) => unavailable(),
         releaseRef: fn(_token, _pkg, _ref, _epoch, _ordinal) => unavailable(), repositoryAdmin: fn(_token, _org, _pkg) => unavailable(),
