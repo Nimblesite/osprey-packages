@@ -102,10 +102,14 @@ module Native {
     /// does not or when the parent itself is absent, and an error naming the OS reason when
     /// an existing parent cannot be listed. No shell, so it works on Windows too
     /// (Nimblesite/osprey#519).
-    fn fileExists(path) = match listDir(parentOf(path)) {
+    /// Each step lists a strictly shorter parent, so `byteLength(path)` steps bound the walk up.
+    fn fileExists(path) = existsWithin(path, byteLength(path))
+
+    fn existsWithin(path, steps) = match listDir(parentOf(path)) {
         Success { value } => Success { value: listContains(mapList(value, baseName), baseName(path)) }
-        Error { message } => if parentOf(path) == normal(path) { Error { message: "host.exists: ${message}" } }
-        else { andThen(fileExists(parentOf(path)), fn(present) => if present { Error { message: "host.exists: ${message}" } } else { Success { value: false } }) }
+        Error { message } => if steps <= 0 { Error { message: "host.exists: ${message}" } }
+        else if parentOf(path) == normal(path) { Error { message: "host.exists: ${message}" } }
+        else { andThen(existsWithin(parentOf(path), steps - 1), fn(present) => if present { Error { message: "host.exists: ${message}" } } else { Success { value: false } }) }
     }
 
     /// Run `command` over the shell-quoted `path`: status 0 is `0`, anything
@@ -127,20 +131,36 @@ module Native {
         Host::Walk { regular: listAppend(w.regular, path), executable: w.executable, special: w.special }
     } else { Host::Walk { regular: w.regular, executable: w.executable, special: listAppend(w.special, path) } }
 
-    fn entryInto(root, rel, walk, entry) = andThen(walk, fn(w) => {
+    /// A walk lists at most this many directories; a larger tree is refused, never truncated.
+    let maxDirectories = 65536
+
+    /// Directories still to list, and the walk so far.
+    type Pending = { dirs: List<string>, walk: Host::Walk }
+
+    fn entryInto(rel, acc, entry) = andThen(acc, fn(p: Pending) => {
             let path = joinRel(rel, baseName(entry))
             // `listDir` marks only a real directory with a trailing slash: `kindOf` follows links, so a symlinked
             // directory must never be asked, or its target's files would be walked in as sources.
-            if endsWith(replace(entry, "\\", "/") ?: entry, "/") { listedInto(root, path, w) }
-            else { andThen(kindOf(entry), fn(kind) => Success { value: withFile(w, kind, path) }) }
+            if endsWith(replace(entry, "\\", "/") ?: entry, "/") { Success { value: Pending { dirs: listAppend(p.dirs, path), walk: p.walk } } }
+            else { andThen(kindOf(entry), fn(kind) => Success { value: Pending { dirs: p.dirs, walk: withFile(p.walk, kind, path) } }) }
     })
 
-    fn listedInto(root, rel, w) = andThen(listDir(if rel == "" { root } else { root + "/" + rel }), fn(entries) =>
-        foldList(entries, Success { value: w }, fn(walk, entry) => entryInto(root, rel, walk, entry)))
+    fn listedOne(root, rel, p: Pending) = andThen(listDir(if rel == "" { root } else { root + "/" + rel }), fn(entries) =>
+        foldList(entries, Success { value: p }, fn(acc, entry) => entryInto(rel, acc, entry)))
+
+    /// Breadth first, one directory per step, `budget` steps at most.
+    fn listedInto(root, dirs, w, budget) = match dirs {
+        [rel, ...rest] => if budget <= 0 { Error { message: "host.tree.too-large" } }
+        else { match listedOne(root, rel, Pending { dirs: rest, walk: w }) {
+                Success { value } => listedInto(root, value.dirs, value.walk, budget - 1)
+                Error { message } => Error { message: message }
+        } }
+        _ => Success { value: w }
+    }
 
     /// The walk by `listDir` and `kindOf`: Windows has no executable bit, and the released runtime
     /// no link count, so PowerShell names the hard links and they become special (#200).
-    fn listedWalk(root) = match andThen(listedInto(root, "", Host::Walk { regular: [], executable: [], special: [] }), fn(value) => linksMarked(root, value)) {
+    fn listedWalk(root) = match andThen(listedInto(root, [""], Host::Walk { regular: [], executable: [], special: [] }, maxDirectories), fn(value) => linksMarked(root, value)) {
         Success { value } => Success { value: Host::Walk { regular: listSort(value.regular), executable: [], special: listSort(value.special) } }
         Error { message } => Error { message: "host.tree.unreadable: ${message}" }
     }
@@ -237,18 +257,18 @@ module Native {
         Error { message } => transportFailure(message)
     }
 
-    fn fetchedAfter(base, path, retry) = match requested(base, fn(client) => httpGetResponse(client, path, "")) {
+    fn fetchedAfter(base, path, waits) = match requested(base, fn(client) => httpGetResponse(client, path, "")) {
         Success { value } => Success { value: value }
-        Error { message } => match listGet(readRetries, retry) {
-            Success { value: wait } => {
+        Error { message } => match waits {
+            [wait, ...rest] => {
                 sleep(wait)
-                fetchedAfter(base, path, retry + 1)
+                fetchedAfter(base, path, rest)
             }
-            Error { message: _ } => Error { message: message }
+            _ => Error { message: message }
         }
     }
 
-    fn fetched(base, path) = fetchedAfter(base, path, 0)
+    fn fetched(base, path) = fetchedAfter(base, path, readRetries)
 
     fn posted(base, path, body, headers) = requested(base, fn(client) => httpPostResponse(client, path, body, headers))
 
@@ -289,14 +309,15 @@ module Native {
         claimCallback(dir, path)
     } else { browserReply(404, "") }
 
-    fn pollAfterSleep(file, remaining) = {
-        sleep(pollMs)
-        polled(file, remaining - 1)
-    }
-
     fn polled(file, remaining) = match readFile(file) {
         Success { value } => Success { value: value }
-        Error { message: _ } => if remaining == 0 { Error { message: "auth.cli-timeout" } } else { pollAfterSleep(file, remaining) }
+        Error { message: _ } => match remaining <= 0 {
+            true => Error { message: "auth.cli-timeout" }
+            false => {
+                sleep(pollMs)
+                polled(file, remaining - 1)
+            }
+        }
     }
 
     fn listenForCallback(port, dir) = match httpCreateServer(port, "127.0.0.1") {
