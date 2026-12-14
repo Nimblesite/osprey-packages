@@ -146,6 +146,24 @@ module LockTests {
 
     fn ungrantedOtherEpochs() = forEachList(["fn load(p) = p\n", "fn load(p) = httpGet(p)\n"], ungrantedOtherEpoch)
 
+    fn ffiServed(source) = Fixture::served("@demo/io/1.1", [Fixture::file("osprey.toml", RegistryFixture::manifestText("io") + "\n[system.ferroui]\ncapability = \"ferroui/c-api\"\nmin_revision = 0\n"), Fixture::file("src/io.osp", source)])
+
+    /// An FFI binding package's `extern` can reach any host symbol (`system`, `fopen`), so its surface carries
+    /// the ambient `io/native` and only the root's explicit grant admits it, never its own `[system.*]` (#211).
+    fn nativeUngranted(source) = {
+        let served = [ffiServed(source)]
+        let remedy = "@demo/io needs capabilities = [\"io/native\"] in its [dependencies] entry"
+        let granted = readsRun(RegistryFixture::rootManifestGranting("io", ["io/native"]), served)
+        checkAll("an FFI release needs the root's io/native grant (#211): ${source}", [
+                ungrantedRefusal(readsRun(RegistryFixture::manifestText("app") + "\n[dependencies]\n\"@demo/io\" = { epoch = 1, min_release = 1 }\n", served), remedy),
+                ungrantedRefusal(readsRun(RegistryFixture::rootManifestGranting("io", ["io/files", "ferroui/c-api"]), served), remedy),
+                RegistryFixture::accepted(granted),
+                contains(lockOf(granted), "\"ferroui/c-api\",\"io/native\"")
+        ])
+    }
+
+    fn nativeSurface() = forEachList(["extern fn system(command: string) -> int\n", "export extern fn puts(text: string) -> int\nfn hi() = puts(\"hi\")\n"], nativeUngranted)
+
     /// With the grant the release is locked and its surface is pinned.
     fn grantedSource(source) = {
         let served = [source]
@@ -211,5 +229,5 @@ module LockTests {
     }
 
     /// Every lock test.
-    export fn run() = testCases([{ name: "lock: two-package registry resolves with exact bytes and + lines", work: firstRun }, { name: "lock: a second run prints = lines", work: secondRun }, { name: "lock: a raised floor prints ~", work: changedFloor }, { name: "lock: a re-served digest is refused", work: releaseReplaced }, { name: "lock: a vanished release is refused and names the flag", work: releaseVanished }, { name: "lock: --accept-removals warns and drops", work: releaseVanishedAccepted }, { name: "lock: a corrupt current lock is refused", work: corruptLock }, { name: "lock: an invalid candidate manifest is excluded", work: invalidManifest }, { name: "lock: a permanently refused 422 release is excluded while 503 and tamper fail closed", work: refusedReleaseSkipped }, { name: "lock: --local skips fetching published releases of overridden keys", work: overriddenSkipsPublishedFetch }, { name: "lock: an ungranted surface is refused", work: ungrantedSurface }, { name: "lock: the named grant comes from the refused epoch", work: ungrantedOtherEpochs }, { name: "lock: a granted surface is pinned", work: grantedSurface }, { name: "lock: usage", work: usage }])
+    export fn run() = testCases([{ name: "lock: two-package registry resolves with exact bytes and + lines", work: firstRun }, { name: "lock: a second run prints = lines", work: secondRun }, { name: "lock: a raised floor prints ~", work: changedFloor }, { name: "lock: a re-served digest is refused", work: releaseReplaced }, { name: "lock: a vanished release is refused and names the flag", work: releaseVanished }, { name: "lock: --accept-removals warns and drops", work: releaseVanishedAccepted }, { name: "lock: a corrupt current lock is refused", work: corruptLock }, { name: "lock: an invalid candidate manifest is excluded", work: invalidManifest }, { name: "lock: a permanently refused 422 release is excluded while 503 and tamper fail closed", work: refusedReleaseSkipped }, { name: "lock: --local skips fetching published releases of overridden keys", work: overriddenSkipsPublishedFetch }, { name: "lock: an ungranted surface is refused", work: ungrantedSurface }, { name: "lock: the named grant comes from the refused epoch", work: ungrantedOtherEpochs }, { name: "lock: an FFI extern surface needs the io/native grant", work: nativeSurface }, { name: "lock: a granted surface is pinned", work: grantedSurface }, { name: "lock: usage", work: usage }])
 }
