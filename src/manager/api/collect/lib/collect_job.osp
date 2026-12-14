@@ -173,8 +173,14 @@ module CollectJob {
     else { andThen(perform Inputs.dispatch(id), fn(_) =>
             andThen(routine("acknowledge_scan_dispatch", ["uuid"], [id]), fn(_) => Success { value: id })) }
 
-    /// Nothing new to freeze: still wake the scanner, which publishes any approved version [PACKAGE-HOSTED-PUBLISH-FLOW].
-    fn idle() = andThen(perform Inputs.dispatch(""), fn(_) => Success { value: registry_api::OneShot::idle })
+    /// A scanner is publishing: a stage inside its 15-minute lease whose release is not in yet.
+    let publishing = "SELECT EXISTS (SELECT FROM registry.publication_stages g WHERE g.staged_at>statement_timestamp()-interval '15 minutes' AND NOT EXISTS (SELECT FROM registry.releases r WHERE r.id=g.intent_id))"
+
+    /// Nothing new to freeze: wake the scanner, which publishes any approved version [PACKAGE-HOSTED-PUBLISH-FLOW], unless
+    /// one is publishing already. That scanner wakes the collector again once it publishes, so approved versions go out
+    /// one scanner at a time: a scanner per wake overran the database's connections with 45 at once.
+    fn idle() = andThen(query(publishing, []), fn(busy) => if busy == "t" { Success { value: registry_api::OneShot::idle } }
+        else { andThen(perform Inputs.dispatch(""), fn(_) => Success { value: registry_api::OneShot::idle }) })
 
     fn publications(trust) = andThen(query("SELECT registry.pending_scan_dispatch()", []), fn(pending) =>
         if pending != "" { notify(pending) }

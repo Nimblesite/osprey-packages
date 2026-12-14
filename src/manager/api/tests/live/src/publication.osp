@@ -120,6 +120,11 @@ module Publication {
         Error { message } => message == scanDispatchFailed
         Success { value: _ } => false
     }
+    /// While a scanner holds a fresh stage, the collector starts no second scanner: its dispatch is never reached.
+    fn quietWhilePublishing(digest, bytes) = match forge("7201")(fn() => collected(digest, bytes, false)(CollectJob::run)) {
+        Success { value: _ } => true
+        Error { message: _ } => false
+    }
     fn collect(digest, bytes) = collectAs(digest, bytes, "7201") ?: "error"
     fn scanner(call) = Ownership::selectAs("registry_scan_worker", call)
     /// The next approved version the scanner would publish, or "".
@@ -352,8 +357,8 @@ module Publication {
                 let signed = registry::Bytes::canonicalUuid(job)
                 let steps = listConcat([bound, signed, (collectAs(digest, bytes, "7201") ?: "error") == job],
                     listConcat(approvedCollection(rex, job, digest, bytes), [
-                            staleSource(job, digest, bytes), queuedRelease() == "",
-                            Ownership::answers("SELECT count(*) FROM registry.releases WHERE id='${job}'", "0"), stageExpired(job),
+                            staleSource(job, digest, bytes), queuedRelease() == "", quietWhilePublishing(digest, bytes),
+                            Ownership::answers("SELECT count(*) FROM registry.releases WHERE id='${job}'", "0"), stageExpired(job), wakeFails(digest, bytes),
                             publishing(job, digest, bytes) == job, CatalogWriter::refreshed(),
                             Consume::fromPublished(fn() => Success { value: CatalogWriter::readerBody() }, nativeKey, "e1.r1", digest, unknownDigest())
                 ]))
