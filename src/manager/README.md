@@ -87,7 +87,7 @@ Verified language boundaries relevant to these suites:
 
 The table links the implemented folder-registry checks to their tests. Runtime request bounds are separate from registry tests. These checks do not establish publisher identity or complete the hosted trust contract; [the disclosure policy](../../docs/specs/ecosystem/PackageManagement.md#disclosure) says how to report a hole.
 
-**FFI extern classification:** the source scanner and source-bundle validator currently classify every raw native `extern` declaration (`extern fn`, ML `extern`, Python `@extern`) as `io/unknown` and refuse publication with `source.unclassified-builtin` (tracked in [#211](https://github.com/Nimblesite/osprey-packages/issues/211) to classify declared `[system.*]` FFI bindings instead). Installed-dependency execution remains unverified; the existing ambient-builtin tests do not prove complete confinement of untrusted dependencies.
+**FFI extern classification:** raw native `extern` declarations (`extern fn`, ML `extern`, Python `@extern`) are refused as `source.unclassified-builtin` (`io/unknown`) unless the package declares a native `[system.*]` capability (such as `ferroui/c-api`, excluding `io/*` and `python/interop`), which classifies them under that declared system capability in the release's pinned surface. Unknown `term*` builtins, TypeScript `\u` escapes, and builtin shadowing remain refused unconditionally. Installed-dependency execution remains unverified; the existing ambient-builtin tests do not prove complete confinement of untrusted dependencies.
 
 | Gate | Where | Test |
 | --- | --- | --- |

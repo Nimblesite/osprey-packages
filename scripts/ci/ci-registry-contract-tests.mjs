@@ -419,6 +419,8 @@ test('the release action emits links only for a successful, unambiguous intent [
     assert.equal(firstParty.outputs, `package=@osprey/native\nversion=e2.r8\nintent=${intent}\nreceipt=${portal}?release=${intent}\n`)
     assert.ok(firstParty.summary.includes(`[Open the release receipt](${portal}?release=${intent})`))
     assert.ok(firstParty.summary.includes('[Approvals](https://packages.ospreylang.dev/approvals/)'))
+    assert.match(firstParty.summary, /pending collection/i)
+    assert.match(firstParty.summary, /not live yet/i)
     assert.doesNotMatch(firstParty.outputs + firstParty.summary, /cosign/i)
 
     const community = run({ out: lines.replace('@osprey/native', '@demo/one') })
