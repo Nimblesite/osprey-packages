@@ -416,16 +416,19 @@ test('the release action emits links only for a successful, unambiguous intent [
     const firstParty = run({ breaking: 'true' })
     assert.equal(firstParty.status, 0)
     assert.deepEqual(firstParty.args, ['publish', '--ci', '--registry', origin, '--project', 'source directory', '--breaking'])
-    assert.equal(firstParty.outputs, `intent=${intent}\nreceipt=${portal}?release=${intent}\ncosign=${portal}?intent=${intent}\n`)
-    assert.ok(firstParty.summary.includes(`[Sign it with your passkey](${portal}?intent=${intent})`))
+    assert.equal(firstParty.outputs, `package=@osprey/native\nversion=e2.r8\nintent=${intent}\nreceipt=${portal}?release=${intent}\n`)
+    assert.ok(firstParty.summary.includes(`[Open the release receipt](${portal}?release=${intent})`))
+    assert.ok(firstParty.summary.includes('[Approvals](https://packages.ospreylang.dev/approvals/)'))
+    assert.doesNotMatch(firstParty.outputs + firstParty.summary, /cosign/i)
 
     const community = run({ out: lines.replace('@osprey/native', '@demo/one') })
     assert.equal(community.status, 0)
+    assert.match(community.outputs, /^package=@demo\/one\nversion=e2\.r8\nintent=/)
     assert.match(community.outputs, /receipt=https:\/\/packages\.ospreylang\.dev\/packages\/@demo\/one\//)
     assert.doesNotMatch(community.outputs + community.summary, /cosign/i)
     const custom = run({ registry: 'https://registry.example.test' })
     assert.equal(custom.status, 0)
-    assert.equal(custom.outputs, `intent=${intent}\n`)
+    assert.equal(custom.outputs, `package=@osprey/native\nversion=e2.r8\nintent=${intent}\n`)
     assert.equal(custom.summary, '')
 
     for (const [reason, fixture] of [

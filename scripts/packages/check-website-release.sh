@@ -19,6 +19,8 @@ else
     [[ "$code" == 200 ]] && cmp -s "$body" "$2" || { echo "Production bytes differ at $origin/$1 (HTTP $code)" >&2; exit 1; }
   }
   verify '' "$site/index.html"
+  verify 'docs/for-ai/' "$site/docs/for-ai/index.html"
+  verify 'llms.txt' "$site/llms.txt"
   verify 'release/' "$site/release/index.html"
   verify 'signin/' "$site/signin/index.html"
   for asset in "$site"/*.mjs "$site"/*.css "$site"/*.wasm; do

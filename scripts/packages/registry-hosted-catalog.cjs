@@ -33,11 +33,11 @@ const cases = [
 const pagesStatuses = [['/', 200, 'Osprey Packages'], ['/publishers/', 200, 'Publishers · Osprey Packages'], ['/tags/', 200, 'Tags · Osprey Packages'],
   ['/packages/@demo/one/', 404, 'Package · Osprey Packages'], ['/no-such-page/', 404, 'Package · Osprey Packages'],
   ['/docs/', 200, 'Docs · Osprey Packages'], ['/docs/packages/', 200, 'Package guide · Osprey Packages'], ['/docs/publishing/', 200, 'Publishing guide · Osprey Packages'],
-  ['/docs/package-manager/', 200, 'Package manager reference · Osprey Packages'], ['/guide/', 404, 'Package · Osprey Packages'],
+  ['/docs/package-manager/', 200, 'Package manager reference · Osprey Packages'], ['/docs/for-ai/', 200, 'For AI agents · Osprey Packages'], ['/guide/', 404, 'Package · Osprey Packages'],
   ['/packages/mine/', 200, 'Your packages · Osprey Packages'], ['/publishers/mine/', 200, 'Your publishers · Osprey Packages'], ['/publishers/new/', 200, 'Create a publisher · Osprey Packages'],
   ['/signin/', 200, 'Sign in · Osprey Packages'], ['/register/', 200, 'Create your account · Osprey Packages'], ['/recover/', 200, 'Lost your passkey? · Osprey Packages']];
 const site = 'https://packages.ospreylang.dev';
-const canonical = Object.fromEntries(['/', '/publishers/', '/tags/', '/docs/', '/docs/packages/', '/docs/publishing/', '/docs/package-manager/', '/packages/mine/', '/publishers/mine/', '/publishers/new/', '/signin/', '/register/', '/recover/'].map(path => [path, site + path]));
+const canonical = Object.fromEntries(['/', '/publishers/', '/tags/', '/docs/', '/docs/packages/', '/docs/publishing/', '/docs/package-manager/', '/docs/for-ai/', '/packages/mine/', '/publishers/mine/', '/publishers/new/', '/signin/', '/register/', '/recover/'].map(path => [path, site + path]));
 
 // The guides are for hosted-registry visitors: the installed client against this registry, releases through the console.
 // Guides live in the footer only: `nav` links to neither.
@@ -48,7 +48,7 @@ async function noGuideLinks(nav, where) {
 async function checkGuides(page, website) {
   await page.goto(website + '/docs/packages/');
   const guide = await page.locator('main').innerText();
-  for (const text of ['Install Osprey', 'osprey-pkg', 'add @osprey/json --registry https://packages-api.ospreylang.dev', 'fetch --registry https://packages-api.ospreylang.dev', 'verify --offline'])
+  for (const text of ['Install Osprey', 'osprey-pkg', 'osprey-pkg add @osprey/json', 'osprey-pkg fetch', 'osprey-pkg verify --offline', 'https://packages-api.ospreylang.dev'])
     assert.ok(guide.includes(text), `guide names ${text}`);
   await page.goto(website + '/docs/publishing/');
   const publishing = await page.locator('main').innerText();
@@ -72,9 +72,18 @@ async function checkGuides(page, website) {
   assert.equal(await primary.getByRole('link', {name:'Docs'}).getAttribute('href'), '/docs/');
   // The Docs sub-navigation belongs to Docs pages: it lists every guide and marks the open one.
   await page.goto(website + '/docs/publishing/');
-  assert.deepEqual(await page.locator('nav.prose-doc-menu a').allTextContents(), ['Docs', 'Package guide', 'Publishing guide', 'Package manager reference']);
+  assert.deepEqual(await page.locator('nav.prose-doc-menu a').allTextContents(), ['Docs', 'Package guide', 'Publishing guide', 'Package manager reference', 'For AI agents']);
   assert.deepEqual(await page.locator('nav.prose-doc-menu [aria-current=page]').allTextContents(), ['Publishing guide']);
   assert.equal(await footer.getByRole('link', {name:'Publishing guide'}).getAttribute('href'), '/docs/publishing/');
+  assert.equal(await footer.getByRole('link', {name:'For AI'}).getAttribute('href'), '/docs/for-ai/');
+  await page.goto(website + '/docs/for-ai/');
+  const forAi = await page.locator('main').innerText();
+  for (const text of ['For AI agents', 'osprey-pkg add @osprey/json', 'osprey-extra-security', '/approvals/', 'max-parallel: 1', 'ci.grant'])
+    assert.ok(forAi.includes(text), `For AI doc names ${text}`);
+  assert.equal(await page.locator('article img, article video').count(), 0, 'For AI doc has no images or videos');
+  const llmsReply = await page.goto(website + '/llms.txt');
+  assert.equal(llmsReply.status(), 200, 'llms.txt is served');
+  assert.ok((await llmsReply.text()).includes('https://packages.ospreylang.dev/docs/for-ai/'), 'llms.txt indexes /docs/for-ai/');
 }
 
 // Retry reloads the page: once the catalog answers, the packages and the browse links come back.

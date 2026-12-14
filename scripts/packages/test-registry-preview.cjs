@@ -134,7 +134,7 @@ async function checkLocalLicense(browser) {
 async function checkCoverGeometry(browser) {
   const base = 'http://127.0.0.1:4187';
   const paths = ['/', '/publishers/', '/publishers/osprey-repository/', '/tags/',
-    '/tags/python-flavor/', '/packages/@osprey/flash-attn/', '/packages/mine/', '/docs/', '/docs/packages/', '/docs/publishing/', '/docs/package-manager/'];
+    '/tags/python-flavor/', '/packages/@osprey/flash-attn/', '/packages/mine/', '/docs/', '/docs/packages/', '/docs/publishing/', '/docs/package-manager/', '/docs/for-ai/'];
   for (const width of [320, 390, 768, 1440, 1600]) {
     const page = await browser.newPage({viewport:{width, height:900}});
     let origin;
