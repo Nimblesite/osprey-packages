@@ -379,6 +379,8 @@ export function createDocsSession({
   const htmlCache = new Map();
   const parsedTypeCache = new Map();
   let navHtml = null;
+  // The page the sidebar's relative links were written for: a shared assets/nav.html is an api/ page's tree.
+  let navRel = 'api/index.html';
   let searchEntries = [];
   let typeIndex = { index: new Map(), list: [] };
   let activeRelPath = 'api/index.html';
@@ -394,11 +396,13 @@ export function createDocsSession({
     return new DOMParser().parseFromString(html, 'text/html');
   }
 
-  async function ensureSharedAssets(firstDoc) {
+  async function ensureSharedAssets(firstDoc, firstRel) {
     if (!navHtml) {
+      // A deduplicated bundle leaves its api/ pages an empty #tree and keeps the whole sidebar in assets/nav.html.
       const inlineTree = firstDoc?.querySelector('#tree');
-      if (inlineTree) {
+      if (inlineTree && inlineTree.querySelector('a')) {
         navHtml = inlineTree.outerHTML;
+        navRel = firstRel;
       } else {
         try {
           navHtml = await loadText('assets/nav.html');
@@ -514,7 +518,7 @@ export function createDocsSession({
 
     const rawHtml = await loadText(relPath);
     const parsedDoc = parseHtml(rawHtml);
-    await ensureSharedAssets(parsedDoc);
+    await ensureSharedAssets(parsedDoc, relPath);
 
     const navigate = targetHref => {
       const url = new URL(targetHref, location.origin);
@@ -552,7 +556,7 @@ export function createDocsSession({
     if (navHtml) {
       const navDoc = parseHtml(navHtml);
       const treeSource = navDoc.querySelector('#tree') ?? navDoc.body;
-      const cleanTree = sanitizeNode(doc, treeSource, { currentRelPath: 'api/index.html', basePath, onNavigate: navigate });
+      const cleanTree = sanitizeNode(doc, treeSource, { currentRelPath: navRel, basePath, onNavigate: navigate });
       if (cleanTree) navFragment.append(cleanTree);
     }
     typeIndex = buildTypeIndex(searchEntries, navFragment, basePath);

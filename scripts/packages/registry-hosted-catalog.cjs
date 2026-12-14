@@ -354,9 +354,11 @@ async function checkPackageDocsLink(page, website, api, current) {
   const docsBase = `https://content.example.test/v1/releases/${digest}/docs`;
   const mockNav = '<div id="tree"><details class="nav-group" open><summary>Types<span class="nav-count">2</span></summary><ul class="nav"><li><a href="../api/demo-packet.html" data-slug="api/demo-packet" title="demo::DemoPacket">demo::DemoPacket</a></li><li><a href="../api/demo-message.html" data-slug="api/demo-message" title="demo::DemoMessage">demo::DemoMessage</a></li></ul></details></div>';
   const mockDocs = {
-    'api/index.html': `<!doctype html><html><head><title>API Reference — Osprey documentation</title></head><body>${mockNav}<div class="article"><h1 id="api">API Reference</h1><table><thead><tr><th>Name</th><th>Kind</th><th>Description</th></tr></thead><tbody><tr><td><a href="demo-packet.html">DemoPacket</a></td><td>Type</td><td>Wire packet.</td></tr></tbody></table><script>window.__docsXss = 1;</script></div><nav class="toc"></nav></body></html>`,
+    // A deduplicated bundle: every api/ page keeps an empty #tree, and the sidebar lives once in assets/nav.html.
+    'api/index.html': `<!doctype html><html><head><title>API Reference — Osprey documentation</title></head><body><div id="tree"></div><div class="article"><h1 id="api">API Reference</h1><table><thead><tr><th>Name</th><th>Kind</th><th>Description</th></tr></thead><tbody><tr><td><a href="demo-packet.html">DemoPacket</a></td><td>Type</td><td>Wire packet.</td></tr></tbody></table><script>window.__docsXss = 1;</script></div><nav class="toc"></nav></body></html>`,
     'api/demo-packet.html': `<!doctype html><html><head><title>demo::DemoPacket — Osprey documentation</title></head><body><div class="article"><p class="crumb"><span class="kind">Type</span></p><h1 id="demo-packet">demo::DemoPacket</h1><details class="signature-panel" open><summary>Signature</summary><pre><code class="language-osprey">type demo::DemoPacket</code></pre></details><h3 id="single">Single</h3><ul><li><code>msg: DemoMessage</code></li></ul><h3 id="batch">Batch</h3><ul><li><code>items: List&lt;DemoPacket&gt;</code></li></ul><a href="javascript:alert(1)">bad</a></div><nav class="toc"></nav></body></html>`,
     'api/demo-message.html': `<!doctype html><html><head><title>demo::DemoMessage — Osprey documentation</title></head><body><div class="article"><p class="crumb"><span class="kind">Type</span></p><h1 id="demo-message">demo::DemoMessage</h1><details class="signature-panel" open><summary>Signature</summary><pre><code class="language-osprey">type demo::DemoMessage</code></pre></details><h3 id="demomessage">DemoMessage</h3><ul><li><code>topic: string</code></li></ul></div><nav class="toc"></nav></body></html>`,
+    'assets/nav.html': mockNav,
     'assets/search-index.js': 'window.OSPREY_SEARCH=[{"slug":"api/demo-packet","title":"demo::DemoPacket","group":"Type","summary":"Wire packet","body":"single batch"},{"slug":"api/demo-message","title":"demo::DemoMessage","group":"Type","summary":"Message payload","body":"topic"}];',
   };
   await page.route(`${docsBase}/**`, route => {
@@ -381,6 +383,13 @@ async function checkPackageDocsLink(page, website, api, current) {
   assert.equal(await page.locator('.prose-footer').count(), 1, 'integrated docs keep Osprey Packages footer');
   assert.equal(await page.locator('.prose-doc-trail a', { hasText: '@demo/one' }).getAttribute('href'), '/packages/@demo/one/');
   assert.equal(await page.evaluate(() => window.__docsXss), undefined, 'integrated docs never execute untrusted script');
+  // The sidebar comes from the shared assets/nav.html when the page's own #tree is empty, its links resolved in-site.
+  const sidebar = page.locator('.prose-doc-menu');
+  assert.deepEqual(await sidebar.locator('a[data-slug]').evaluateAll(links => links.map(a => [a.textContent.trim(), a.getAttribute('href')])), [
+    ['demo::DemoPacket', '/packages/@demo/one/docs/api/demo-packet.html'],
+    ['demo::DemoMessage', '/packages/@demo/one/docs/api/demo-message.html'],
+  ]);
+  assert.equal(await sidebar.locator('[aria-current=page]').count(), 0, 'the overview marks no type current');
   // Click types inside interactive typeDiagram SVGs -> navigate seamlessly to each Type page.
   for (const [targetPath, heading] of [
     ['/packages/@demo/one/docs/api/demo-packet.html', 'demo::DemoPacket'],
@@ -390,6 +399,7 @@ async function checkPackageDocsLink(page, website, api, current) {
     await page.locator('.prose-doc-article h1', { hasText: heading }).waitFor();
     assert.equal(new URL(page.url()).pathname, targetPath);
     assert.equal(await page.locator('a[href^="javascript:"]').count(), 0, 'javascript: links stripped from docs');
+    assert.equal((await sidebar.locator('[aria-current=page]').textContent()).trim(), heading, `${heading} is the sidebar's current page`);
   }
   // Verify sidebar search finds symbols cleanly.
   await page.locator('#prose-doc-q').fill('DemoPacket');
