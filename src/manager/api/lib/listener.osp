@@ -7,14 +7,18 @@ module Listener {
     /// One request for a worker, and the channel its answer goes back on.
     type Job = { method: string, path: string, headers: string, body: string, answer: Channel<HttpResponse> }
 
+    /// A worker queue item: either a request to answer or the shutdown sentinel from `stop`.
+    type Work = Request { job: Job } | Stop
+
+    /// A running served listener: its server handle, worker queue and joined worker fibers.
+    export type Handle = { server: int, jobs: Channel<Work>, workers: List<Fiber<int>> }
+
     /// Workers per listener: Cloud Run admits 16 concurrent requests per instance.
     let workers = 16
     let queueDepth = 64
     /// How long a request may wait for a free worker, then for its answer (Cloud Run's request timeout).
     let enqueueMs = 10000
     let answerMs = 300000
-    /// A worker's request budget: effectively forever, as a fold so the stack never grows per request.
-    let lifetime = 9223372036854775807
 
     fn unavailable(code) = HttpResponse {
         status: 503,
@@ -31,7 +35,7 @@ module Listener {
     }
 
     fn submitted(jobs, job: Job) = select {
-        send(jobs, job) => answered(job.answer)
+        send(jobs, Request { job: job }) => answered(job.answer)
         timeout(enqueueMs) => unavailable("api.busy")
     }
 
@@ -47,10 +51,16 @@ module Listener {
                 streamFd: -1, isComplete: true, partialBody: "{\"code\":\"api.fault\",\"status\":500}" }
     })
 
-    fn work(jobs, respond) = fold(range(0, lifetime), 0, fn(served, _i) => {
-            answer(recv(jobs), respond)
-            served
-    })
+    /// Process one queued item so `job` is released before `work` loops.
+    fn step(jobs, respond) = match recv(jobs) {
+        Request { job } => {
+            answer(job, respond)
+            true
+        }
+        Stop => false
+    }
+
+    fn work(jobs, respond) -> int = if step(jobs, respond) { work(jobs, respond) } else { 0 }
 
     fn bound(address, port, callback) = andThen(httpCreateServer(port, address), fn(server) => match httpListen(server, callback) {
             Success { value: _ } => Success { value: server }
@@ -64,8 +74,21 @@ module Listener {
     export fn start(address, port, callback) = bound(address, port, callback)
 
     /// A listener whose requests `respond` answers on `workers` daemon fibers started with `daemon`.
-    export fn serve(daemon, address, port, respond) = andThen(Channel(queueDepth), fn(jobs) => {
-            let _workers = mapList(range(0, workers) |> toList, fn(_w) => spawnDaemon(daemon) { work(jobs, respond) })
-            bound(address, port, handoff(jobs))
-    })
+    /// Binds first so a failed bind starts no worker threads.
+    export fn serve(daemon, address, port, respond) = {
+        use jobs <- andThen(Channel(queueDepth))
+        use server <- andThen(bound(address, port, handoff(jobs)))
+        let started = mapList(range(0, workers) |> toList, fn(_w) => spawnDaemon(daemon) { work(jobs, respond) })
+        Success { value: Handle { server: server, jobs: jobs, workers: started } }
+    }
+
+    /// Stop the listener, signal every worker to exit and join them so their 256 MiB stacks are reclaimed.
+    export fn stop(listener: Handle) = {
+        let closed = httpStopServer(listener.server)
+        forEachList(listener.workers, fn(_w) => send(listener.jobs, Stop))
+        forEachList(listener.workers, fn(w) => {
+                let _done = await(w)
+        })
+        closed
+    }
 }
