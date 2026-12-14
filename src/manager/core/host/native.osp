@@ -229,35 +229,67 @@ module Native {
     /// connection costs a wait, never a failed lock or fetch.
     let readRetries = [2000, 5000]
 
-    fn replyOf(response) = {
-        let reply = Host::Reply {
-            status: httpResponseStatus(response),
-            etag: httpResponseHeader(response, "etag") ?: "",
-            body: Bytes::owned(httpResponseBody(response) ?: "")
-        }
-        let _freed = httpResponseFree(response)
-        Success { value: reply }
+    /// Pauses before each resend of a request refused with 429 (#213). Cloud Run answers 429 when every instance is
+    /// at its request concurrency and the edge answers it past its rate limit: neither ran a handler, so resending a
+    /// POST is safe. A `Retry-After` of at most `maxRetryAfterSeconds` replaces the pause.
+    let throttleRetries = [1000, 4000, 10000, 20000]
+    let maxRetryAfterSeconds = 30
+
+    /// A reply, and the pause its `Retry-After` asks for before a resend (`-1` when it names none we honour).
+    type Answer = { reply: Host::Reply, wait: int }
+
+    fn retryAfter(response) = {
+        let seconds = parseInt(trim(httpResponseHeader(response, "retry-after") ?: "")) ?: -1
+        if seconds >= 0 && seconds <= maxRetryAfterSeconds { seconds * 1000 } else { -1 }
     }
 
-    fn transportFailure(message) = Error { message: "http.transport: ${message}" }
+    fn retryAfterOn(status, response) = if status == 429 { retryAfter(response) } else { -1 }
 
-    /// The reply to one request already sent on `client`, which is then closed.
-    fn closedAfter(client, sent) = {
+    fn answerOf(response) = {
+        let status = httpResponseStatus(response)
+        let answer = Answer {
+            reply: Host::Reply { status: status, etag: httpResponseHeader(response, "etag") ?: "", body: Bytes::owned(httpResponseBody(response) ?: "") },
+            wait: retryAfterOn(status, response)
+        }
+        let _freed = httpResponseFree(response)
+        answer
+    }
+
+    /// `http.transport` naming the request (`GET https://…/v1/…`) and the runtime's reason, so a CI log shows which call failed (#213).
+    fn transportFailure(label, message) = Error { message: "http.transport: ${label}: ${message}" }
+
+    /// The answer to one request already sent on `client`, which is then closed.
+    fn closedAfter(client, label, sent) = {
         let answer = match sent {
-            Success { value } => replyOf(value)
-            Error { message } => transportFailure(message)
+            Success { value } => Success { value: answerOf(value) }
+            Error { message } => transportFailure(label, message)
         }
         let _closed = httpCloseClient(client) ?: -1
         answer
     }
 
     /// One request against `base`, made by `request` on a fresh client.
-    fn requested(base, request) = match httpCreateClient(base, timeoutMs) {
-        Success { value } => closedAfter(value, request(value))
-        Error { message } => transportFailure(message)
+    fn requested(base, label, request) = match httpCreateClient(base, timeoutMs) {
+        Success { value } => closedAfter(value, label, request(value))
+        Error { message } => transportFailure(label, message)
     }
 
-    fn fetchedAfter(base, path, waits) = match requested(base, fn(client) => httpGetResponse(client, path, "")) {
+    /// The pause before resending `answer`: its `Retry-After`, else the scheduled `wait`.
+    fn pauseFor(answer: Answer, wait) = if answer.wait >= 0 { answer.wait } else { wait }
+
+    /// The reply to `request`, resent after each of `waits` while it is refused with 429.
+    fn throttled(base, label, request, waits) = match requested(base, label, request) {
+        Success { value } => if value.reply.status != 429 { Success { value: value.reply } } else { match waits {
+                [wait, ...rest] => {
+                    sleep(pauseFor(value, wait))
+                    throttled(base, label, request, rest)
+                }
+                _ => Success { value: value.reply }
+            } }
+        Error { message } => Error { message: message }
+    }
+
+    fn fetchedAfter(base, path, waits) = match throttled(base, "GET ${base}${path}", fn(client) => httpGetResponse(client, path, ""), throttleRetries) {
         Success { value } => Success { value: value }
         Error { message } => match waits {
             [wait, ...rest] => {
@@ -270,7 +302,7 @@ module Native {
 
     fn fetched(base, path) = fetchedAfter(base, path, readRetries)
 
-    fn posted(base, path, body, headers) = requested(base, fn(client) => httpPostResponse(client, path, body, headers))
+    fn posted(base, path, body, headers) = throttled(base, "POST ${base}${path}", fn(client) => httpPostResponse(client, path, body, headers), throttleRetries)
 
     /// Web answered by the runtime HTTP client.
     export fn web() = handler Host::Web {
