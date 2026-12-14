@@ -1,8 +1,8 @@
 # Osprey package system
 
-The registry and package client are written in Osprey and built by the existing compiler. [The package-manager plan](../../docs/plans/package-manager.md) tracks delivery against [the package specs](../../docs/specs/ecosystem/PackageManagement.md). The folder registry, source verification, deterministic resolution, locks, local overrides, folder publication and uv integration run today. The dedicated registry website builds locally. Authenticated public publishing and trust services remain planned.
+The registry and package client are written in Osprey and built by the existing compiler. [The package-manager plan](../../docs/plans/package-manager.md) tracks delivery against [the package specs](../../docs/specs/ecosystem/PackageManagement.md). The folder registry, hosted registry (`packages.ospreylang.dev`), authenticated passkey and GitHub Actions OIDC/Sigstore publishing, source verification, deterministic resolution, locks, local overrides, reviewer approvals (`/approvals/`), and uv integration all run today.
 
-The loopback consumer uses Default-flavor source. Real compiler checks also pass for Python-flavor packages: bare `build`, `build --run`, and relative or absolute `--project` paths from another directory. Derived compiler manifests live under the selected project's `.osprey/build/`; see the [package guide](https://www.ospreylang.dev/docs/package-manager/) for usage and remaining limits.
+The loopback consumer uses Default-flavor source. Real compiler checks also pass for Python-flavor packages: bare `build`, `build --run`, and relative or absolute `--project` paths from another directory. Derived compiler manifests live under the selected project's `.osprey/build/`; see the [package guide](https://packages.ospreylang.dev/docs/packages/) and [For AI agents](https://packages.ospreylang.dev/docs/for-ai/) for usage and manifest rules.
 
 ## Layout
 
@@ -41,13 +41,13 @@ The server reads `cli/e2e/sample-registry/` and listens on `http://127.0.0.1:878
 
 ```sh
 curl http://127.0.0.1:8787/v1/packages
-echo "lock --project $PWD/src/manager/cli/e2e/consumer --registry http://127.0.0.1:8787" | ./target/osprey-pkg
-echo "fetch --project $PWD/src/manager/cli/e2e/consumer --registry http://127.0.0.1:8787" | ./target/osprey-pkg
-echo "verify --offline --project $PWD/src/manager/cli/e2e/consumer" | ./target/osprey-pkg
-echo "build --run --compiler $PWD/target/osprey/osprey --project $PWD/src/manager/cli/e2e/consumer" | ./target/osprey-pkg
+./target/osprey-pkg lock --project "$PWD/src/manager/cli/e2e/consumer" --registry http://127.0.0.1:8787
+./target/osprey-pkg fetch --project "$PWD/src/manager/cli/e2e/consumer" --registry http://127.0.0.1:8787
+./target/osprey-pkg verify --offline --project "$PWD/src/manager/cli/e2e/consumer"
+./target/osprey-pkg build --run --compiler "$PWD/target/osprey/osprey" --project "$PWD/src/manager/cli/e2e/consumer"
 ```
 
-Every client command prints `status: N`; require `0`. The frontend reads one command from stdin because argument-vector and process-exit-status builtins are unavailable. The stdin entry splits on whitespace, so paths containing spaces are not supported there. Prefix a command with `--json` for a structured report. The [command reference](https://www.ospreylang.dev/docs/package-manager/#commands) covers local overrides, publication and update behavior.
+Every client command exits with its status code and prints `status: N`; require `0`. Pass commands directly as CLI arguments (or pipe one whitespace-separated command on stdin when called with no arguments). Prefix a command with `--json` for a structured report. The [command reference](https://packages.ospreylang.dev/docs/package-manager/) and [For AI agents](https://packages.ospreylang.dev/docs/for-ai/) cover local overrides, publication, manifest rules and update behavior.
 
 A release directory is `@scope/name/<epoch>.<ordinal>/`. To serve another root, change [api/registry-server.json](api/registry-server.json), for example:
 
@@ -70,7 +70,7 @@ Source-digest fixtures contain independently computed goldens. The resolver is c
 
 ## Host capabilities and current limits
 
-[core/src/capabilities.osp](core/src/capabilities.osp) supplies `doctor`'s inventory. File text I/O, HTTP, process execution, stdin, lists/maps and byte-level string access are available. Remaining host gaps include argv, exit status, environment access, binary-safe file reads, directory/stat/atomic-rename/fsync builtins and a UTC clock. File-tree handlers currently shell out. Dependency resolution reads a proposed manifest or overlay without writing it; interrupted network resolution leaves that file untouched. A reported final-write failure attempts to restore the original manifest/overlay and lock contents or absence, and reports any restoration error. Existing empty files remain present. Unreadable existing overlays or locks refuse the mutation. The final manifest/lock writes remain separate, so this is not crash-safe activation.
+[core/src/capabilities.osp](core/src/capabilities.osp) supplies `doctor`'s inventory. File text I/O, HTTP, process execution, argv, exit status, stdin, lists/maps and byte-level string access are available. Remaining host gaps include binary-safe file reads, directory/stat/atomic-rename/fsync builtins and a UTC clock. File-tree handlers currently shell out. Dependency resolution reads a proposed manifest or overlay without writing it; interrupted network resolution leaves that file untouched. A reported final-write failure attempts to restore the original manifest/overlay and lock contents or absence, and reports any restoration error. Existing empty files remain present. Unreadable existing overlays or locks refuse the mutation. The final manifest/lock writes remain separate, so this is not crash-safe activation.
 
 Bitwise builtins (`bitAnd`, `bitXor`, shifts and related operations) exist. The [inventory regression](tests/src/conformance_tests.osp) checks that these are absent from the blocked list. [core/src/sha256.osp](core/src/sha256.osp) still uses arithmetic/nibble lookup tables; that implementation choice no longer proves the language lacks bitwise operations.
 
@@ -87,7 +87,7 @@ Verified language boundaries relevant to these suites:
 
 The table links the implemented folder-registry checks to their tests. Runtime request bounds are separate from registry tests. These checks do not establish publisher identity or complete the hosted trust contract; [the disclosure policy](../../docs/specs/ecosystem/PackageManagement.md#disclosure) says how to report a hole.
 
-**Confinement gap:** the current scanner, source-bundle validator and local `publish --folder` accept raw native `extern` declarations with no ambient capability assigned. A harmless native `puts` probe writes to the terminal while its scanned surface is empty. Installed-dependency execution remains unverified; the existing ambient-builtin tests do not prove complete confinement of untrusted dependencies.
+**FFI extern classification:** raw native `extern` declarations (`extern fn`, ML `extern`, Python `@extern`) are refused as `source.unclassified-builtin` (`io/unknown`) unless the package declares a native `[system.*]` capability (such as `ferroui/c-api`, excluding `io/*` and `python/interop`), which classifies them under that declared system capability in the release's pinned surface. Unknown `term*` builtins, TypeScript `\u` escapes, and builtin shadowing remain refused unconditionally. Installed-dependency execution remains unverified; the existing ambient-builtin tests do not prove complete confinement of untrusted dependencies.
 
 | Gate | Where | Test |
 | --- | --- | --- |
@@ -122,4 +122,4 @@ To browse local packages, start `make registry-serve`, then run `make _registry-
 
 [Organization governance](../../docs/specs/ecosystem/OrganizationPackageGovernance.md) prevents package-name sitting: `@org-a/helper-functions` and `@org-b/helper-functions` are independent valid keys. Every hosted package belongs to an organization, has one package administrator and permits multiple explicit publishing/maintenance permission holders. Personal ownership and global leaf-name reservations do not exist.
 
-The [typeDiagram](core/schemas/package-registry.td) defines the model and [DataProvider YAML](ops/supabase/migrations/schema.yaml) defines ownership tables, pending GitHub logins, browser sessions and the public catalog projection. Bootstrap forces RLS and grants no runtime privileges. The public catalog has a dedicated reader policy; ownership writes remain disabled. Run `make _registry-migration-check` to build the pinned DataProvider CLI and verify the migration twice against a disposable PostgreSQL instance. The [rollout plan](../../docs/plans/package-manager.md) tracks the production rollout and authenticated writes.
+The [typeDiagram](core/schemas/package-registry.td) defines the model and [DataProvider YAML](ops/supabase/migrations/schema.yaml) defines ownership tables, pending GitHub logins, browser sessions, workflow grants, review scans, approvals and the public catalog projection. Bootstrap forces RLS and grants no runtime privileges outside the dedicated least-privilege roles. Run `make _registry-migration-check` to build the pinned DataProvider CLI and verify the migration twice against a disposable PostgreSQL instance. The [rollout plan](../../docs/plans/package-manager.md) tracks remaining items.
