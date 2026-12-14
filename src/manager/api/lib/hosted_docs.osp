@@ -14,16 +14,25 @@ module HostedDocs {
     export let unavailable = "release.docs-unavailable"
     export let maxBundleKb = 16384
     export let maxBundleBytes = maxBundleKb * 1024
-    export let csp = "Content-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'\r\nReferrer-Policy: no-referrer\r\n"
+    /// Generous raw compiler disk bound before deduplicating the repeated sidebar (#494).
+    export let maxRawDiskKb = 524288
+    export let csp = "Content-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'\r\nReferrer-Policy: no-referrer\r\n"
+
+    /// Osprey Packages design-system stylesheet for direct content-origin doc views (light + dark mode).
+    export let packagesThemeCss = ":root{color-scheme:light;--paper:#f6f5ed;--card:#fffdf7;--ink:#172921;--pine:#163f35;--mint:#c3f773;--line:#bdc6b9;--muted:#475e51;--mono:ui-monospace,SFMono-Regular,Consolas,monospace;--display:Georgia,serif;font:100%/1.55 system-ui,sans-serif;color:var(--ink);background:var(--paper)}\n*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink)}a{color:var(--pine);text-underline-offset:.2em}\n.shell{display:grid;grid-template-columns:minmax(14rem,18rem) minmax(0,1fr);gap:1.5rem;max-width:76rem;margin:0 auto;padding:1.5rem}\n.side{padding:1.15rem;background:#e9def2;border-radius:.9rem;position:sticky;top:1.5rem;max-height:calc(100vh - 3rem);overflow:auto}\n.brand{display:inline-flex;align-items:center;gap:.6rem;font-weight:750;text-decoration:none;margin-bottom:1rem;color:var(--pine)}\n.brand-mark{display:grid;place-items:center;width:2rem;height:2rem;border-radius:.45rem;background:var(--pine);color:var(--mint);font-family:var(--mono)}\n.search{width:100%;padding:.55rem .7rem;border:1px solid var(--muted);border-radius:.35rem;background:var(--card);color:var(--ink);font:inherit}\n.article{min-width:0;background:var(--card);border:1px solid var(--line);border-top:.5rem solid var(--pine);border-radius:.9rem;padding:clamp(1.25rem,3vw,2.5rem)}\nh1,h2{font-family:var(--display);line-height:1.1}h1{font-size:clamp(2rem,4vw,3.4rem);margin-top:0}code,pre{font-family:var(--mono)}\npre{overflow-x:auto;padding:1rem;background:#e6eae1;border-radius:.5rem;border:1px solid var(--line)}\ntable{width:100%;border-collapse:collapse;margin:1rem 0}th,td{padding:.6rem;text-align:left;border-bottom:1px solid var(--line)}th{background:#e5efd8}\n.nav{list-style:none;padding-left:.7rem}.nav li{margin:.35rem 0}.nav-count{margin-left:.45rem;font:.8rem var(--mono);color:var(--muted)}\n@media (max-width:48rem){.shell{grid-template-columns:1fr}.side{position:static;max-height:none}}\n@media (prefers-color-scheme:dark){:root{color-scheme:dark;--paper:#121a17;--card:#202924;--ink:#edf4ed;--line:#63766a;--muted:#b1c2b6}a,.brand{color:#a9dbc5}.side{background:#242f2a}pre{background:#24332b}th{background:#2d3e32}}\n"
 
     export type Target = { digest: string, relPath: string }
     export type Served = { contentType: string, body: string }
     export type Extracted = { html: string, script: string }
+    export type ExtractedNav = { html: string, nav: string }
     type Split = { head: string, tail: string }
     type Mime = { ext: string, value: string }
 
     let inlineStart = "</script>\n<script>"
     let inlineEnd = "</script>\n</body>"
+    let navStart = "<div id=\"tree\">"
+    let navEnd = "</div>\n</details>"
+    let navScript = "\n(function(){var t=document.getElementById('tree');if(t&&!t.childNodes.length){var p=location.pathname.indexOf('/api/')>=0?'../assets/nav.html':'assets/nav.html';fetch(p,{credentials:'omit'}).then(function(r){return r.ok?r.text():''}).then(function(h){if(h){var d=new DOMParser().parseFromString(h,'text/html');var n=d.getElementById('tree');if(n)t.replaceWith(document.importNode(n,true));}});}})();\n"
     let mimes = [
         Mime { ext: ".html", value: "text/html; charset=utf-8" },
         Mime { ext: ".css", value: "text/css; charset=utf-8" },
@@ -69,11 +78,14 @@ module HostedDocs {
             mapList(files, fn(f: Release::File) => Json::strMember(f.relPath, f.content))))
 
     /// Look up one exact relative path in a parsed docs bundle JSON object.
-    export fn lookup(bundleJson, relPath) = andThen(Json::parse(bundleJson), fn(doc) => match Json::get(doc, relPath) {
+    export fn lookup(bundleJson, relPath) = {
+        use doc <- andThen(Json::parse(bundleJson))
+        match Json::get(doc, relPath) {
             Success { value: Json::Str { text } } => Success { value: text }
             Success { value: _ } => Error { message: unavailable }
             Error { message: _ } => Error { message: unavailable }
-    })
+        }
+    }
 
     fn splitInlineScript(html, relPath) = {
         let first = splitOnce(html, inlineStart)
@@ -87,10 +99,30 @@ module HostedDocs {
         Extracted { html: html, script: "" }
     } else { splitInlineScript(html, relPath) }
 
+    fn splitNav(html) = {
+        let first = splitOnce(html, navStart)
+        let second = splitOnce(first.tail, navEnd)
+        ExtractedNav { html: "${first.head}${navStart}${navEnd}${second.tail}", nav: "${navStart}${second.head}</div>" }
+    }
+
+    /// Move the compiler's repeated `#tree` sidebar to one shared `assets/nav.html` so bundle size stays linear (#494).
+    export fn extractNav(html) = if !contains(html, navStart) || !contains(html, navEnd) {
+        ExtractedNav { html: html, nav: "" }
+    } else { splitNav(html) }
+
+    /// Attach the shared `assets/nav.html` loader when a sidebar was deduplicated.
+    export fn referenceScript(script, nav) = if nav == "" { script } else { script + navScript }
+
+    fn serveListed(target: Target, read) = {
+        use bundle <- andThen(read(target.digest + docsKeySuffix))
+        use body <- andThen(lookup(bundle, target.relPath))
+        Success { value: Served { contentType: mimeType(target.relPath), body: body } }
+    }
+
     /// Authorize a per-digest docs read against the fresh public projection and return its MIME type and body.
-    export fn request(doc, path, read) = andThen(parsePath(path), fn(target) =>
+    export fn request(doc, path, read) = {
+        use target <- andThen(parsePath(path))
         if !HostedSource::isListed(doc, target.digest) { Error { message: HostedSource::unknownRelease } }
-        else { andThen(read(target.digest + docsKeySuffix), fn(bundle) =>
-                andThen(lookup(bundle, target.relPath), fn(body) =>
-                    Success { value: Served { contentType: mimeType(target.relPath), body: body } })) })
+        else { serveListed(target, read) }
+    }
 }

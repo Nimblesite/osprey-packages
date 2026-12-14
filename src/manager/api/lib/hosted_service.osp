@@ -139,7 +139,7 @@ module HostedService {
         if path == "/v1/ready" { problem(404, notFound) }
         else if method == "OPTIONS" { preflight(headers, origin) }
         else if method == "POST" { postRequest(headers, path, body, cors, reviews, session, passkeys) }
-        else if method == "GET" && (path == "/v1/packages" || (startsWith(path, "/v1/packages/") && !WorkflowRoutes::ownsAdmin(path)) || startsWith(path, publisherPrefix) || startsWith(path, HostedSource::prefix)) { catalogResponse(headers, catalog(), path, cors, source, contentHost) }
+        else if method == "GET" && (path == "/v1/packages" || (startsWith(path, "/v1/packages/") && !WorkflowRoutes::ownsAdmin(path)) || startsWith(path, publisherPrefix) || startsWith(path, HostedSource::prefix)) { catalogResponse(headers, catalog(), path, origin, cors, source, contentHost) }
         else if method == "GET" && startsWith(path, HostedReview::receipts) { receiptRequest(headers, path, cors, reviews.receipt) }
         else if method == "GET" && path == HostedLogin::startPath { loginResponse(login(), cors) }
         else if method == "GET" && Bytes::before(path, "?") == OAuth::callbackPath {
@@ -337,8 +337,8 @@ module HostedService {
         problemWith(503, "auth.session-unavailable", headers + expiredFlow)
     } else { unavailable(headers) }
 
-    fn catalogResponse(headers, result, path, cors, source, contentHost) = match andThen(result, PublicCatalog::decode) {
-        Success { value } => catalogDocument(headers, Json::obj([Json::member("packages", Json::arr(value))]), path, cors, source, contentHost)
+    fn catalogResponse(headers, result, path, origin, cors, source, contentHost) = match andThen(result, PublicCatalog::decode) {
+        Success { value } => catalogDocument(headers, Json::obj([Json::member("packages", Json::arr(value))]), path, origin, cors, source, contentHost)
         Error { message: _ } => unavailable(cors)
     }
 
@@ -356,15 +356,18 @@ module HostedService {
 
     fn cachedJsonReply(headers, doc, cors) = cachedSerialized(headers, Canonical::serialize(doc), publicCache, cors)
 
-    fn docsReply(headers, doc, path, source, contentHost) = if contentHost != "" && (HostedRequest::publicHost(headers) ?: "") != contentHost {
+    /// Cookieless public CORS for in-site API docs fetched from the content origin with `credentials: 'omit'`.
+    fn docsCors(origin) = if origin == "" { "" } else { "Access-Control-Allow-Origin: ${origin}\r\nVary: Origin\r\n" }
+
+    fn docsReply(headers, doc, path, origin, source, contentHost) = if contentHost != "" && (HostedRequest::publicHost(headers) ?: "") != contentHost {
         problem(404, HostedSource::unknownRelease)
     } else { match HostedDocs::request(doc, path, source.read) {
-            Error { message } => problem(404, if message == HostedSource::unknownRelease { message } else { HostedDocs::unavailable })
-            Success { value } => cachedReply(headers, value.contentType, value.body, immutableCache, HostedDocs::csp)
+            Error { message } => problemWith(404, if message == HostedSource::unknownRelease { message } else { HostedDocs::unavailable }, docsCors(origin))
+            Success { value } => cachedReply(headers, value.contentType, value.body, immutableCache, HostedDocs::csp + docsCors(origin))
         } }
 
-    fn catalogDocument(headers, doc, path, cors, source, contentHost) = if path == "/v1/packages" { cachedJsonReply(headers, doc, cors) }
-    else if HostedDocs::isDocsPath(path) { docsReply(headers, doc, path, source, contentHost) }
+    fn catalogDocument(headers, doc, path, origin, cors, source, contentHost) = if path == "/v1/packages" { cachedJsonReply(headers, doc, cors) }
+    else if HostedDocs::isDocsPath(path) { docsReply(headers, doc, path, origin, source, contentHost) }
     else if startsWith(path, HostedSource::prefix) { releaseResponse(headers, HostedSource::request(doc, path, source), path, cors) }
     else if startsWith(path, publisherPrefix) { publisherDocument(headers, JsonRead::items(JsonRead::field(doc, "packages")), path, cors) }
     else { packageDocument(headers, doc, path, cors) }
