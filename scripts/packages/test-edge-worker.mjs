@@ -248,10 +248,15 @@ for (const [path, method, expected, lookupPath] of [
   ['/packages/@demo/one/', 'HEAD', 200, '/v1/packages/@demo/one'],
   ['/packages/@demo/one/versions/', 'GET', 200, '/v1/packages/@demo/one'],
   ['/packages/@demo/one/versions/', 'HEAD', 200, '/v1/packages/@demo/one'],
+  ['/packages/@demo/one/docs/', 'GET', 200, '/v1/packages/@demo/one'],
+  ['/packages/@demo/one/docs/api/osc-oscpacket.html', 'GET', 200, '/v1/packages/@demo/one'],
+  ['/packages/@demo/one/versions/e1.r2/docs/api/index.html', 'GET', 200, '/v1/packages/@demo/one'],
   ['/packages/@demo/absent/', 'GET', 404, '/v1/packages/@demo/absent'],
   ['/packages/@demo/absent/versions/', 'GET', 404, '/v1/packages/@demo/absent'],
+  ['/packages/@demo/absent/docs/', 'GET', 404, '/v1/packages/@demo/absent'],
   ['/packages/@demo/busy/', 'GET', 503, '/v1/packages/@demo/busy'],
   ['/packages/@demo/busy/versions/', 'GET', 503, '/v1/packages/@demo/busy'],
+  ['/packages/@demo/busy/docs/', 'GET', 503, '/v1/packages/@demo/busy'],
 ]) {
   const request = Object.assign(new Request(env.WEBSITE_ORIGIN + path, { method, headers: { Cookie: 'website-only' } }), {
     cf: { tlsVersion: 'TLSv1.3' },

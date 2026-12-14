@@ -1,4 +1,5 @@
 namespace registry_api;
+import registry::Checked
 
 /// In-process memo of the repository picker's GitHub reads [PACKAGE-HOSTED-ROUTES-CONSOLE-PACKAGES] (#56): each GitHub
 /// account's administered repositories stay cached for `freshSeconds`, so the picker and its branch list stop paying
@@ -14,15 +15,13 @@ module CandidatesMemo {
 
     fn fresh(entry: Entry, account, now) = entry.account == account && now >= entry.fetchedAt && now - entry.fetchedAt < freshSeconds
 
-    fn cached(cell, account, now) = {
-        let entries = recv(cell)
-        MemoCell::put(cell, entries, listGet(filterList(entries, fn(e: Entry) => fresh(e, account, now)), 0))
-    }
+    fn cached(cell, account, now) = andThen(MemoCell::take(cell), fn(entries) =>
+        MemoCell::put(cell, entries, Checked::firstMatch(entries, fn(e: Entry) => fresh(e, account, now), "memo.miss")))
 
-    fn remember(cell, account, items, now) = {
-        let kept = filterList(recv(cell), fn(e: Entry) => e.account != account && now >= e.fetchedAt && now - e.fetchedAt < freshSeconds)
-        MemoCell::put(cell, listPrepend(if length(kept) < maxAccounts { kept } else { [] }, Entry { account: account, items: items, fetchedAt: now }), Success { value: items })
-    }
+    fn remember(cell, account, items, now) = andThen(MemoCell::take(cell), fn(entries) => {
+            let kept = filterList(entries, fn(e: Entry) => e.account != account && now >= e.fetchedAt && now - e.fetchedAt < freshSeconds)
+            MemoCell::put(cell, listPrepend(if length(kept) < maxAccounts { kept } else { [] }, Entry { account: account, items: items, fetchedAt: now }), Success { value: items })
+    })
 
     /// `account`'s candidates from the memo while fresh, else from `fetch()`, remembered when it succeeds.
     export fn access(cell, account, fetch: fn() -> Result<List<HostedRepositories::Candidate>, string>, clock: fn() -> Result<int, string>) = match clock() {

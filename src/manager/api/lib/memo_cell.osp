@@ -1,15 +1,23 @@
 namespace registry_api;
 
-/// The in-process memos' shared cell: one `Channel(1)` holding `initial`, both the value and its lock.
+/// The in-process memos' shared cell: one `Channel(1)` holding the value, both the value and its lock. Every wait
+/// is bounded, so a memo read provably ends: a cell held past `lockMs` fails the read closed with `busy`.
 module MemoCell {
-    export fn holding(initial) = andThen(Channel(1), fn(cell) => {
-            send(cell, initial)
-            Success { value: cell }
-    })
+    let lockMs = 30000
+    export let busy = "memo.busy"
 
-    /// Put `value` back in `cell`, releasing it, and answer `out`.
-    export fn put(cell, value, out) = {
-        send(cell, value)
-        out
+    /// Put `value` back in `cell`, releasing it, and answer `out`. The taker emptied the one slot, so this never waits.
+    export fn put(cell, value, out) = select {
+        send(cell, value) => out
+        timeout(lockMs) => out
+    }
+
+    /// A fresh cell holding `initial`.
+    export fn holding(initial) = andThen(Channel(1), fn(cell) => put(cell, initial, Success { value: cell }))
+
+    /// The held value, locking the cell until `put`, or `busy` once `lockMs` passes.
+    export fn take(cell) = select {
+        held = recv(cell) => Success { value: held }
+        timeout(lockMs) => Error { message: busy }
     }
 }

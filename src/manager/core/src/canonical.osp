@@ -64,17 +64,19 @@ module Canonical {
 
     fn renderString(s) = "\"" + (if byteLength(s) < bulkLimit { byteByByte(s) } else { inBulk(s) }) + "\""
 
-    /// Infallible rendering; `serialize` proves the tree has no duplicate keys.
-    fn render(value) = match value {
-        Json::Bool { flag } => if flag { "true" } else { "false" }
-        Json::Num { value } => toString(value)
-        Json::Str { text } => renderString(text)
-        Json::Arr { items } => "[" + join(mapList(items, render), ",") + "]"
-        Json::Obj { members } => "{" + join(mapList(sortMembers(members), renderMember), ",") + "}"
-        _ => "null"
-    }
+    /// Nesting a canonical value may reach; `problem` refuses deeper trees, so `render` never runs out.
+    let maxDepth = 128
+    let tooDeep = "canonical.depth"
 
-    fn renderMember(m) = renderString(m.key) + ":" + render(m.value)
+    /// Infallible rendering; `serialize` proves the tree has no duplicate keys and fits `maxDepth`.
+    fn render(value, depth) -> string = if depth <= 0 { "null" } else { match value {
+            Json::Bool { flag } => if flag { "true" } else { "false" }
+            Json::Num { value } => toString(value)
+            Json::Str { text } => renderString(text)
+            Json::Arr { items } => "[" + join(mapList(items, fn(item) => render(item, depth - 1)), ",") + "]"
+            Json::Obj { members } => "{" + join(mapList(sortMembers(members), fn(m) => renderString(m.key) + ":" + render(m.value, depth - 1)), ",") + "}"
+            _ => "null"
+    } }
 
     /// An astral code point widens to its surrogate pair, high unit first.
     fn appendAstral(out, cp) = {
@@ -82,19 +84,19 @@ module Canonical {
         listAppend(listAppend(out, highBase + intDiv(offset, planeShift)), lowBase + (offset % planeShift))
     }
 
-    /// The UTF-16 code units of a key, the RFC 8785 ordering key.
-    fn utf16Units(s, i, out) = match i >= byteLength(s) {
-        true => out
-        false => {
-            let cp = codePointAt(s, i) ?: 63
-            utf16Units(s, i + (codePointWidth(cp) ?: 1), widen(out, cp))
-        }
-    }
+    type Units = { at: int, out: List<int> }
+
+    fn widened(u: Units, cp) = Units { at: u.at + (codePointWidth(cp) ?: 1), out: widen(u.out, cp) }
+
+    fn unitStep(s, u: Units) = if u.at >= byteLength(s) { u } else { widened(u, codePointAt(s, u.at) ?: 63) }
+
+    /// The UTF-16 code units of a key, the RFC 8785 ordering key: every code point spans at least one byte.
+    fn utf16Units(s) = fold(range(0, byteLength(s)), Units { at: 0, out: [] }, fn(u, _i) => unitStep(s, u)).out
 
     /// `out` with one code point's unit, or its surrogate pair, appended.
     fn widen(out, cp) = if cp < planeBase { listAppend(out, cp) } else { appendAstral(out, cp) }
 
-    fn units(s) = utf16Units(s, 0, [])
+    fn units(s) = utf16Units(s)
 
     fn unitHex(u) = Bytes::hexByte(intDiv(u, 256)) + Bytes::hexByte(u % 256)
 
@@ -106,19 +108,19 @@ module Canonical {
 
     fn noDuplicateKeys(members) = Order::strictlyAscending(listSort(mapList(members, fn(m) => m.key)))
 
-    fn childrenProblem(values) = foldList(values, "", fn(code, child) => if code == "" { problem(child) } else { code })
-
-    fn problem(value) = match value {
-        Json::ProviderNumber { _ } => "canonical.provider-number"
-        Json::Obj { members } => if noDuplicateKeys(members) { childrenProblem(mapList(members, fn(m) => m.value)) } else { duplicateKey }
-        Json::Arr { items } => childrenProblem(items)
-        _ => ""
-    }
+    fn problem(value, depth) -> string = if depth <= 0 { tooDeep } else { match value {
+            Json::ProviderNumber { _ } => "canonical.provider-number"
+            Json::Obj { members } => if noDuplicateKeys(members) {
+                foldList(members, "", fn(code, m) => if code == "" { problem(m.value, depth - 1) } else { code })
+            } else { duplicateKey }
+            Json::Arr { items } => foldList(items, "", fn(code, child) => if code == "" { problem(child, depth - 1) } else { code })
+            _ => ""
+    } }
 
     /// The RFC 8785 canonical form of a registry value.
     export fn serialize(value) = {
-        let code = problem(value)
-        if code == "" { Success { value: render(value) } } else { Error { message: code } }
+        let code = problem(value, maxDepth)
+        if code == "" { Success { value: render(value, maxDepth) } } else { Error { message: code } }
     }
 
     /// Parse strict JSON, then serialize canonically; a parse problem maps to

@@ -158,11 +158,11 @@ module ForgeGithub {
     fn named(entry, name) = AuthText::field(entry, "path") == name && AuthText::field(entry, "type") == "tree"
 
     /// The tree of `segments` below `tree`, one documented, non-recursive listing per directory.
-    fn subtree(token, repository, tree, segments, depth) = match listGet(segments, depth) {
-        Error { message: _ } => Success { value: tree }
-        Success { value } => andThen(entries(token, repository, tree, ""), fn(listed) =>
-            andThen(Checked::firstMatch(listed, fn(entry) => named(entry, value), refused), fn(entry) =>
-                subtree(token, repository, AuthText::field(entry, "sha"), segments, depth + 1)))
+    fn subtree(token, repository, tree, segments) = match segments {
+        [segment, ...rest] => andThen(entries(token, repository, tree, ""), fn(listed) =>
+            andThen(Checked::firstMatch(listed, fn(entry) => named(entry, segment), refused), fn(entry) =>
+                subtree(token, repository, AuthText::field(entry, "sha"), rest)))
+        _ => Success { value: tree }
     }
 
     /// Reject unsupported entries and unbounded sizes before requesting any file contents.
@@ -201,7 +201,7 @@ module ForgeGithub {
         else { Checked::collectAll(leaves, fn(entry) => blob(token, repository, entry)) }
     }
 
-    fn filesWith(token, repository, sha, subdirectory) = andThen(subtree(token, repository, sha, JsonRead::tokens(subdirectory), 0), fn(tree) =>
+    fn filesWith(token, repository, sha, subdirectory) = andThen(subtree(token, repository, sha, JsonRead::tokens(subdirectory)), fn(tree) =>
         andThen(entries(token, repository, tree, "?recursive=1"), fn(listed) => fetched(token, repository, listed)))
 
     /// The App's own ten-minute JWT; an unconfigured App never reaches GitHub.
@@ -286,15 +286,18 @@ module ForgeGithub {
         }
     }
 
-    fn candidateNext(token, page, accumulated, doc) = andThen(candidatePage(doc), fn(items) => {
-            let all = listConcat(accumulated, items)
-            let total = JsonRead::numberOf(doc, "total_count")
-            if length(items) < pageSize || length(all) >= total || page >= pageLimit { Success { value: all } }
-            else { candidatePages(token, page + 1, all) }
-    })
+    /// The page numbers a listing may read: at most `pageLimit`, so every walk over them ends.
+    fn pages() = range(1, pageLimit + 1) |> toList
 
-    fn candidatePages(token, page, accumulated) = if page > pageLimit { Success { value: accumulated } }
-    else { andThen(get(token, "/installation/repositories?per_page=${pageSize}&page=${page}"), fn(doc) => candidateNext(token, page, accumulated, doc)) }
+    fn candidatePages(token, remaining, accumulated) = match remaining {
+        [page, ...rest] => andThen(get(token, "/installation/repositories?per_page=${pageSize}&page=${page}"), fn(doc) =>
+            andThen(candidatePage(doc), fn(items) => {
+                    let all = listConcat(accumulated, items)
+                    if length(items) < pageSize || length(all) >= JsonRead::numberOf(doc, "total_count") { Success { value: all } }
+                    else { candidatePages(token, rest, all) }
+            }))
+        _ => Success { value: accumulated }
+    }
 
     fn branchOf(doc) = {
         let name = AuthText::field(doc, "name")
@@ -306,15 +309,13 @@ module ForgeGithub {
         _ => unusable("array-page")
     }
 
-    fn arrayNext(token, path, item, page, accumulated, doc) = andThen(arrayPage(doc, item), fn(items) => {
-            let all = listConcat(accumulated, items)
-            if length(items) < pageSize || page >= pageLimit { Success { value: all } }
-            else { arrayPages(token, path, item, page + 1, all) }
-    })
-
     /// A GitHub list answered as a bare JSON array, page by page, each entry read by `item`, at most ten pages.
-    fn arrayPages(token, path, item, page, accumulated) = if page > pageLimit { Success { value: accumulated } }
-    else { andThen(get(token, "${path}?per_page=${pageSize}&page=${page}"), fn(doc) => arrayNext(token, path, item, page, accumulated, doc)) }
+    fn arrayPages(token, path, item, remaining, accumulated) = match remaining {
+        [page, ...rest] => andThen(get(token, "${path}?per_page=${pageSize}&page=${page}"), fn(doc) =>
+            andThen(arrayPage(doc, item), fn(items) => if length(items) < pageSize { Success { value: listConcat(accumulated, items) } }
+                else { arrayPages(token, path, item, rest, listConcat(accumulated, items)) }))
+        _ => Success { value: accumulated }
+    }
 
     fn resolutionOf(doc, kind, name) = {
         let sha = AuthText::field(doc, "sha")
@@ -362,11 +363,11 @@ module ForgeGithub {
     fn flattened(lists) = foldList(lists, [], fn(all, items) => listConcat(all, items))
 
     fn installationCandidates(jwt, installation, github) = andThen(tokenRequest(jwt, installation, "{\"permissions\":${readOnly}}"), fn(granted) =>
-        andThen(candidatePages(granted, 1, []), fn(items) => administered(granted, items, github)))
+        andThen(candidatePages(granted, pages(), []), fn(items) => administered(granted, items, github)))
 
     /// Every installation of the App, each listing only what `github` administers, so no account sees another's repositories.
     fn consoleCandidates(app, clock, github) = andThen(jwtFor(app, clock), fn(jwt) =>
-        andThen(arrayPages(jwt, "/app/installations", installationIdOf, 1, []), fn(installations) =>
+        andThen(arrayPages(jwt, "/app/installations", installationIdOf, pages(), []), fn(installations) =>
             andThen(Checked::collectAll(installations, fn(installation) => installationCandidates(jwt, installation, github)), fn(lists) =>
                 Success { value: flattened(lists) })))
 
@@ -378,7 +379,7 @@ module ForgeGithub {
     /// Installation reads for the package and release editors. Tokens stay inside this handler.
     export fn console(app: App, clock, memo) = handler HostedRepositories::Gateway {
         candidates github => CandidatesMemo::access(memo, github, fn() => consoleCandidates(app, clock, github), clock)
-        branches repository => andThen(token(app, repository, clock), fn(granted) => arrayPages(granted, "/repositories/${repository}/branches", branchOf, 1, []))
+        branches repository => andThen(token(app, repository, clock), fn(granted) => arrayPages(granted, "/repositories/${repository}/branches", branchOf, pages(), []))
         resolve repository branch kind name => consoleResolve(app, clock, repository, branch, kind, name)
         install => installUrl(app)
         manifest repository branch subdirectory => if !HostedOwnership::branchOk(branch) || !HostedOwnership::subdirectoryOk(subdirectory) { Error { message: refused } }

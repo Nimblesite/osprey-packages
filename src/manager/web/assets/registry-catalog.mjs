@@ -1,5 +1,6 @@
-// Browser bridge for hosted catalog and console routes. The guest chooses the route, request and
-// markup; this module only fetches and writes [PACKAGE-HOSTED-ROUTES-CONSOLE].
+// Browser bridge for hosted catalog, integrated API docs, README rendering and console routes.
+// The guest chooses the catalog/console route, request and markup; this module fetches, renders
+// pure-DOM READMEs and in-site API docs with clickable typeDiagram SVGs [PACKAGE-HOSTED-ROUTES-CONSOLE].
 const binding = document.querySelector('script[data-catalog]');
 const detail = document.getElementById('package-details');
 const results = detail ?? document.getElementById('results');
@@ -11,6 +12,19 @@ addEventListener('pageshow', followUrl);
 const kind = detail ? 'detail' : 'results';
 const retry = document.querySelector('[data-retry]');
 const { setBusy, setStatusLoading, loadGuest, runGuest: guest } = await import(document.querySelector('script[type="module"][src^="/nav."]').src);
+
+const MAX_README_BYTES = 262144;
+const DOCS_ROUTE_RE = /^\/packages\/(@[a-z0-9-]{1,39}\/[a-z0-9-]{1,63})(?:\/versions\/(e\d+\.r\d+))?\/docs(?:\/.*)?$/u;
+const CONTENT_DOCS_RE = /\/v1\/releases\/(sha256:[0-9a-f]{64})\/docs\/(.+)$/u;
+
+let cachedDocsMod = null;
+async function loadDocsModule() {
+  if (!cachedDocsMod) {
+    const modPath = binding.dataset.docs || '/registry-docs.mjs';
+    cachedDocsMod = await import(modPath);
+  }
+  return cachedDocsMod;
+}
 
 setStatusLoading(status, status.dataset.loading, true);
 retry.addEventListener('click', () => {
@@ -29,11 +43,17 @@ const oneLine = text => text.replace(/[\r\n]/gu, ' ');
 
 async function reply(endpoint) {
   try {
-    const response = await fetch(endpoint, {credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(10000)});
+    const response = await fetch(endpoint, { credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(10000) });
     return [String(response.status), oneLine(response.headers.get('Retry-After') ?? ''), await response.text()];
   } catch {
     return ['0', '', ''];
   }
+}
+
+async function fetchDocResource(url) {
+  const response = await fetch(url, { credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(12000) });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return response.text();
 }
 
 async function showConsole(wasm, runModule) {
@@ -52,7 +72,7 @@ function writeCatalog(out) {
   const split = out.indexOf('\n');
   const [target, canonical, robots, again] = out.slice(0, split).split('\t');
   if (again) offerRetry();
-  if (robots) document.head.append(Object.assign(document.createElement('meta'), {name:'robots', content:robots}));
+  if (robots) document.head.append(Object.assign(document.createElement('meta'), { name: 'robots', content: robots }));
   const text = out.slice(split + 1);
   if (target === 'html') writeHtml(text, canonical);
   else {
@@ -76,11 +96,11 @@ function safeHref(raw) {
   }
 }
 
-const INLINE_TAGS = [['`', 1, 'code'], ['**', 2, 'strong'], ['*', 1, 'em']];
+const INLINE_TAGS = [['`', 1, 'code'], ['**', 2, 'strong'], ['~~', 2, 'del'], ['*', 1, 'em']];
 
 // Pure-DOM markdown renderer: never touches innerHTML, disables raw HTML and remote images, and allows only safe links.
 function appendInline(parent, text) {
-  const token = /(!\[[^\]]*\]\([^)]+\)|`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\[[^\]\n]+\]\([^)\n]+\))/gu;
+  const token = /(!\[[^\]]*\]\([^)]+\)|`[^`\n]+`|\*\*[^*\n]+\*\*|~~[^~\n]+~~|\*[^*\n]+\*|\[[^\]\n]+\]\([^)\n]+\))/gu;
   let cursor = 0;
   for (const match of text.matchAll(token)) {
     if (match.index > cursor) parent.append(document.createTextNode(text.slice(cursor, match.index)));
@@ -112,27 +132,44 @@ function appendInline(parent, text) {
   if (cursor < text.length) parent.append(document.createTextNode(text.slice(cursor)));
 }
 
+function splitTableRow(line) {
+  const trimmed = line.trim().replace(/^\|/u, '').replace(/\|$/u, '');
+  return trimmed.split('|').map(cell => cell.trim());
+}
+
+function isTableSeparator(line) {
+  return /^\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?$/u.test(line.trim());
+}
+
 function renderReadme(section, markdown) {
   const heading = document.createElement('h2');
   heading.textContent = 'README';
   const nodes = [heading];
   const lines = markdown.replace(/\r\n?/gu, '\n').split('\n');
-  const orderedItem = /^\d+\.\s+([\s\S]*)$/u;
-  const unorderedItem = /^[-*]\s+([\s\S]*)$/u;
+  const orderedItem = /^\s*\d+\.\s+([\s\S]*)$/u;
+  const unorderedItem = /^\s*[-*]\s+([\s\S]*)$/u;
+  const hrRule = /^(?:-{3,}|\*{3,}|_{3,})$/u;
   let i = 0;
   while (i < lines.length) {
     const line = lines[i];
     if (!line.trim()) { i++; continue; }
     if (line.startsWith('```')) {
+      const lang = line.slice(3).trim().toLowerCase().replace(/[^a-z0-9_-]/gu, '');
       const codeLines = [];
       i++;
       while (i < lines.length && !lines[i].startsWith('```')) { codeLines.push(lines[i]); i++; }
       if (i < lines.length) i++;
       const pre = document.createElement('pre');
       const code = document.createElement('code');
+      if (lang) code.className = `language-${lang}`;
       code.textContent = codeLines.join('\n');
       pre.append(code);
       nodes.push(pre);
+      continue;
+    }
+    if (hrRule.test(line.trim())) {
+      nodes.push(document.createElement('hr'));
+      i++;
       continue;
     }
     const headingMatch = /^(#{1,6})\s+(.*)$/u.exec(line);
@@ -144,6 +181,38 @@ function renderReadme(section, markdown) {
       i++;
       continue;
     }
+    if (line.includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
+      const headers = splitTableRow(line);
+      i += 2;
+      const wrap = document.createElement('div');
+      wrap.className = 'prose-readme-table';
+      const table = document.createElement('table');
+      const thead = document.createElement('thead');
+      const headRow = document.createElement('tr');
+      for (const hCell of headers) {
+        const th = document.createElement('th');
+        th.scope = 'col';
+        appendInline(th, hCell);
+        headRow.append(th);
+      }
+      thead.append(headRow);
+      const tbody = document.createElement('tbody');
+      while (i < lines.length && lines[i].trim() && lines[i].includes('|')) {
+        const tr = document.createElement('tr');
+        const cells = splitTableRow(lines[i]);
+        for (let c = 0; c < headers.length; c++) {
+          const td = document.createElement('td');
+          appendInline(td, cells[c] ?? '');
+          tr.append(td);
+        }
+        tbody.append(tr);
+        i++;
+      }
+      table.append(thead, tbody);
+      wrap.append(table);
+      nodes.push(wrap);
+      continue;
+    }
     const ordered = orderedItem.test(line);
     const itemPattern = ordered ? orderedItem : unorderedItem;
     if (itemPattern.test(line)) {
@@ -152,7 +221,18 @@ function renderReadme(section, markdown) {
         const item = itemPattern.exec(lines[i]);
         if (!item) break;
         const li = document.createElement('li');
-        appendInline(li, item[1]);
+        const task = /^\[([ xX])\]\s+([\s\S]*)$/u.exec(item[1]);
+        if (task) {
+          li.className = 'prose-readme-task';
+          const box = document.createElement('input');
+          box.type = 'checkbox';
+          box.disabled = true;
+          box.checked = task[1].toLowerCase() === 'x';
+          li.append(box, document.createTextNode(' '));
+          appendInline(li, task[2]);
+        } else {
+          appendInline(li, item[1]);
+        }
         list.append(li);
         i++;
       }
@@ -173,26 +253,124 @@ function renderReadme(section, markdown) {
     do {
       para.push(lines[i].trim());
       i++;
-    } while (i < lines.length && lines[i].trim() && !lines[i].startsWith('```') && !/^(#{1,6}\s|[-*]\s|\d+\.\s|>\s)/u.test(lines[i]));
+    } while (
+      i < lines.length
+      && lines[i].trim()
+      && !lines[i].startsWith('```')
+      && !hrRule.test(lines[i].trim())
+      && !(lines[i].includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1]))
+      && !/^(#{1,6}\s|\s*[-*]\s|\s*\d+\.\s|>\s)/u.test(lines[i])
+    );
     const p = document.createElement('p');
     appendInline(p, para.join(' '));
     nodes.push(p);
   }
   section.replaceChildren(...nodes);
   section.hidden = false;
+  void loadDocsModule().then(mod => {
+    for (const codeEl of section.querySelectorAll('pre code')) mod.highlightCodeElement(document, codeEl);
+  }).catch(() => {});
 }
 
 async function loadReadme() {
   const section = results.querySelector('[data-readme-path]');
-  if (!section) return;
+  if (!section) return false;
   try {
     const endpoint = new URL(binding.dataset.catalog);
     endpoint.pathname = section.dataset.readmePath;
-    const response = await fetch(endpoint, {credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(10000)});
-    if (!response.ok) return;
+    const response = await fetch(endpoint, { credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(10000) });
+    if (!response.ok) return false;
     const text = await response.text();
-    if (text.trim() && text.length <= 65536) renderReadme(section, text);
-  } catch { /* older releases or transient readme failures keep the section hidden */ }
+    if (text.trim() && text.length <= MAX_README_BYTES) {
+      renderReadme(section, text);
+      return true;
+    }
+    return false;
+  } catch {
+    /* older releases or transient readme failures keep the section hidden */
+    return false;
+  }
+}
+
+function currentPackageKey() {
+  const m = /^\/packages\/(@[a-z0-9-]{1,39}\/[a-z0-9-]{1,63})(?:\/|$)/u.exec(location.pathname);
+  return m ? m[1] : '';
+}
+
+// Keep visitors inside Osprey Packages when opening API docs: convert content-origin docs links
+// into seamless in-site `/packages/@scope/name/docs/...` (or `/versions/eX.rY/docs/...`) links.
+function integrateDocsLinks() {
+  const pkgKey = currentPackageKey();
+  if (!pkgKey) return;
+  const onVersions = location.pathname.endsWith('/versions/') || location.pathname.endsWith('/versions');
+  for (const link of results.querySelectorAll('a.prose-docs-link')) {
+    const href = link.getAttribute('href') ?? '';
+    const m = CONTENT_DOCS_RE.exec(href);
+    if (!m) continue;
+    link.dataset.contentDocsHref = href;
+    link.dataset.docsDigest = m[1];
+    const row = link.closest('[id]');
+    const ver = row?.id ?? '';
+    if (onVersions && /^e\d+\.r\d+$/u.test(ver)) {
+      link.setAttribute('href', `/packages/${pkgKey}/versions/${ver}/docs/`);
+    } else {
+      link.setAttribute('href', `/packages/${pkgKey}/docs/`);
+    }
+  }
+}
+
+// Enrich a package page with clickable typeDiagram preview (and overview modules when no README exists).
+async function enhancePackageWithDocsPreview(hasReadme) {
+  const pkgKey = currentPackageKey();
+  if (!pkgKey || !binding.dataset.content) return;
+  if (location.pathname !== `/packages/${pkgKey}/`) return;
+  const docsLink = results.querySelector('.prose-release a.prose-docs-link');
+  const digest = docsLink?.dataset.docsDigest;
+  if (!digest) return;
+  try {
+    const mod = await loadDocsModule();
+    const preview = await mod.loadPackageDocsPreview({
+      doc: document,
+      contentOrigin: binding.dataset.content,
+      pkgKey,
+      digest,
+      docsBasePath: `/packages/${pkgKey}/docs`,
+      fetchText: fetchDocResource,
+    });
+    if (!preview) return;
+    const primary = results.querySelector('.prose-primary');
+    if (!primary) return;
+
+    if (!hasReadme && preview.modules.length > 0) {
+      const overview = document.createElement('section');
+      overview.className = 'prose-overview';
+      const h2 = document.createElement('h2');
+      h2.textContent = 'Overview';
+      const cmd = document.createElement('pre');
+      const code = document.createElement('code');
+      code.textContent = `echo "add ${pkgKey}" | osprey-pkg`;
+      cmd.append(code);
+      const list = document.createElement('ul');
+      list.className = 'prose-overview-modules';
+      for (const m of preview.modules.slice(0, 6)) {
+        const li = document.createElement('li');
+        const a = document.createElement('a');
+        const rel = m.slug.endsWith('.html') ? m.slug : `${m.slug}.html`;
+        a.href = `/packages/${pkgKey}/docs/${rel}`;
+        a.textContent = m.title;
+        const p = document.createElement('p');
+        p.textContent = m.summary;
+        li.append(a, p);
+        list.append(li);
+      }
+      overview.append(h2, cmd, list);
+      primary.prepend(overview);
+    }
+
+    if (preview.diagram) {
+      primary.append(preview.diagram);
+    }
+  } catch { /* docs preview is progressive enhancement; ignore network/CORS errors */ }
 }
 
 function writeHtml(text, canonical) {
@@ -202,13 +380,103 @@ function writeHtml(text, canonical) {
   if (heading && kind === 'detail') document.title = `${heading.textContent} · Osprey Packages`;
   if (canonical) writeCanonical(canonical);
   if (location.hash) document.getElementById(location.hash.slice(1))?.scrollIntoView();
-  void loadReadme();
+  integrateDocsLinks();
+  void loadReadme().then(hasReadme => enhancePackageWithDocsPreview(hasReadme));
 }
 
 function writeCanonical(canonical) {
   const existing = document.querySelector('link[rel=canonical]');
-  const link = existing ?? document.head.appendChild(Object.assign(document.createElement('link'), {rel:'canonical'}));
+  const link = existing ?? document.head.appendChild(Object.assign(document.createElement('link'), { rel: 'canonical' }));
   link.href = canonical;
+}
+
+function pickRelease(releases, wantedVersion) {
+  if (!Array.isArray(releases) || releases.length === 0) return null;
+  if (wantedVersion) {
+    return releases.find(r => `e${r.epoch}.r${r.ordinal}` === wantedVersion) ?? null;
+  }
+  return releases.reduce((best, r) => (
+    !best || r.epoch > best.epoch || (r.epoch === best.epoch && r.ordinal > best.ordinal) ? r : best
+  ), null);
+}
+
+function showMissingPage(message) {
+  results.replaceChildren();
+  setStatusLoading(status, message, false);
+  document.head.append(Object.assign(document.createElement('meta'), { name: 'robots', content: 'noindex' }));
+  return true;
+}
+
+async function showHostedDocs() {
+  if (!detail || !DOCS_ROUTE_RE.test(location.pathname)) return false;
+  const mod = await loadDocsModule();
+  const parsed = mod.parseDocsRoute(location.pathname);
+  if (!parsed) return false;
+
+  const endpoint = new URL(binding.dataset.catalog);
+  endpoint.pathname = `/v1/packages/${parsed.key}`;
+  const [code, , body] = await reply(endpoint);
+  if (code === '404') return showMissingPage('Package not found.');
+  if (code !== '200') {
+    results.replaceChildren();
+    setStatusLoading(status, status.dataset.error, false);
+    offerRetry();
+    return true;
+  }
+
+  let pkg;
+  try { pkg = JSON.parse(body); } catch { pkg = null; }
+  const release = pickRelease(pkg?.releases, parsed.version);
+  if (!release) return showMissingPage('Release not found.');
+
+  if (release.docs?.state !== 'Generated' || !binding.dataset.content) {
+    setStatusLoading(status, '', false);
+    const article = document.createElement('article');
+    article.className = 'prose-doc-article';
+    const h1 = document.createElement('h1');
+    h1.textContent = `${parsed.key} API documentation`;
+    const p = document.createElement('p');
+    p.textContent = release.docs?.state === 'Failed'
+      ? `API documentation could not be generated: ${release.docs.reason ?? ''}`
+      : 'API documentation is not available for this release yet.';
+    const back = document.createElement('p');
+    const a = document.createElement('a');
+    a.href = `/packages/${parsed.key}/`;
+    a.textContent = `← Back to ${parsed.key}`;
+    back.append(a);
+    article.append(h1, p, back);
+    results.replaceChildren(article);
+    document.title = `${parsed.key} · API documentation · Osprey Packages`;
+    return true;
+  }
+
+  const session = mod.createDocsSession({
+    doc: document,
+    container: results,
+    contentOrigin: binding.dataset.content,
+    pkgKey: parsed.key,
+    release,
+    basePath: parsed.basePath,
+    fetchText: fetchDocResource,
+  });
+  try {
+    await session.renderPage(parsed.relPath, location.hash, false);
+    setStatusLoading(status, '', false);
+    writeCanonical(new URL(location.pathname, location.origin).href);
+    addEventListener('popstate', () => {
+      const next = mod.parseDocsRoute(location.pathname);
+      if (next && next.key === parsed.key && next.basePath === parsed.basePath) {
+        void session.renderPage(next.relPath, location.hash, false);
+      } else {
+        location.reload();
+      }
+    });
+  } catch {
+    results.replaceChildren();
+    setStatusLoading(status, 'API documentation could not be loaded.', false);
+    offerRetry();
+  }
+  return true;
 }
 
 async function runCatalog(wasm, runModule) {
@@ -222,8 +490,10 @@ async function runCatalog(wasm, runModule) {
 }
 
 try {
-  const [wasm, {makeWasi}] = await loadGuest(binding.dataset.guest, binding.dataset.host);
-  if (!await showConsole(wasm, makeWasi)) await runCatalog(wasm, makeWasi);
+  if (!await showHostedDocs()) {
+    const [wasm, { makeWasi }] = await loadGuest(binding.dataset.guest, binding.dataset.host);
+    if (!await showConsole(wasm, makeWasi)) await runCatalog(wasm, makeWasi);
+  }
 } catch {
   results.replaceChildren();
   setStatusLoading(status, status.dataset.error, false);

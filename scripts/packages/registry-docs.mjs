@@ -23,6 +23,7 @@ function part(html, pattern, label) {
   return match[1];
 }
 const search = asset('search', readFileSync(join(docs, 'assets/search-index.js')));
+const typeDiagram = asset('type-diagram', readFileSync(new URL('../../src/manager/web/assets/type-diagram.mjs', import.meta.url)));
 function integrate(file) {
   const html = readFileSync(file, 'utf8');
   const title = part(html, /<title>([^<]*)<\/title>/, 'title').replace(/ — Osprey documentation$/, '');
@@ -33,7 +34,8 @@ function integrate(file) {
   const head = header.replace(/<title>[^<]*<\/title>/, () => '<title>' + title + ' · ' + key + ' · Osprey Packages</title>');
   const trail = '<nav class="prose-doc-trail" aria-label="Breadcrumb"><a href="/">Packages</a> / <a href="' + packageUrl + '">' + key + '</a> / <a href="' + root + '/api/index.html">Reference</a><code>' + version + '</code></nav>';
   const body = '<main class="prose-docs">' + trail + '<div class="prose-doc-grid"><aside class="prose-doc-menu">' + nav + '<nav class="toc" aria-label="On this page" hidden></nav></aside><article id="content" class="article prose-doc-article">' + article + '</article></div></main>';
-  const scripts = [search, asset('reference', script)].map(name => '<script src="' + root + '/assets/' + name + '"></script>').join('');
+  const scripts = [search, asset('reference', script)].map(name => '<script src="' + root + '/assets/' + name + '"></script>').join('')
+    + '<script type="module" src="' + root + '/assets/' + typeDiagram + '"></script>';
   writeFileSync(file + '.tmp', head + body + footer + scripts + '</body></html>');
   renameSync(file + '.tmp', file);
 }

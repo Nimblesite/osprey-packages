@@ -247,6 +247,14 @@ async function checkPackageDocsLink(page, website, api, current) {
     '```osprey',
     'fn main() = 0',
     '```',
+    '',
+    '---',
+    '',
+    '| Feature | Status |',
+    '| --- | --- |',
+    '| Docs | **Integrated** |',
+    '',
+    '- [x] Verified release',
   ].join('\n');
   let readmeStatus = 200;
   await page.route(readmeUrl, route => route.fulfill({
@@ -282,7 +290,8 @@ async function checkPackageDocsLink(page, website, api, current) {
   assert.equal(await page.locator('.prose-release').count(), 1, 'package page renders only the latest release card (#160)');
   assert.equal((await page.locator('.prose-release h3').textContent()).trim(), 'e1.r3');
   assert.equal((await docsLink.textContent()).trim(), 'API documentation');
-  assert.equal(await docsLink.getAttribute('href'), `https://content.example.test/v1/releases/${digest}/docs/api/index.html`);
+  assert.equal(await docsLink.getAttribute('href'), '/packages/@demo/one/docs/');
+  assert.equal(await docsLink.getAttribute('data-docs-digest'), digest);
   const allVersionsLink = page.getByRole('link', { name: 'All 3 versions', exact: true });
   assert.equal(await allVersionsLink.getAttribute('href'), '/packages/@demo/one/versions/');
   // README renders safe markdown prose and neutralizes raw HTML, images, and unsafe link schemes.
@@ -293,11 +302,14 @@ async function checkPackageDocsLink(page, website, api, current) {
   assert.equal((await readme.locator('h4').first().textContent()).trim(), 'Quickstart');
   assert.equal((await readme.locator('strong').first().textContent()).trim(), 'fast');
   assert.equal((await readme.locator('em').first().textContent()).trim(), 'safe');
-  // #142: every list line is consumed, a list switches kind without a blank line, and prose after a list is a paragraph.
+  // #142: every list line is consumed, a list switches kind without a blank line, and prose after a list is a paragraph;
+  // plus horizontal rule, GFM table, and task list render as pure DOM nodes.
   assert.deepEqual(await readme.locator(':scope > *').evaluateAll(nodes => nodes.map(n => n.tagName)),
-    ['H2', 'H3', 'P', 'P', 'P', 'BLOCKQUOTE', 'P', 'H4', 'UL', 'OL', 'P', 'UL', 'OL', 'PRE']);
-  assert.deepEqual(await readme.locator('ul').evaluateAll(lists => lists.map(l => [...l.children].map(li => li.textContent))),
-    [['First item', 'Second item'], ['Unordered again']]);
+    ['H2', 'H3', 'P', 'P', 'P', 'BLOCKQUOTE', 'P', 'H4', 'UL', 'OL', 'P', 'UL', 'OL', 'PRE', 'HR', 'DIV', 'UL']);
+  assert.deepEqual(await readme.locator('ul').evaluateAll(lists => lists.map(l => [...l.children].map(li => li.textContent.trim()))),
+    [['First item', 'Second item'], ['Unordered again'], ['Verified release']]);
+  assert.equal(await readme.locator('table th').count(), 2);
+  assert.equal((await readme.locator('table td strong').textContent()).trim(), 'Integrated');
   assert.deepEqual(await readme.locator('ol').evaluateAll(lists => lists.map(l => [...l.children].map(li => li.textContent))),
     [['Start', 'Stop'], ['Ordered again']]);
   assert.equal(await readme.locator(':scope > p', { hasText: 'Prose after the lists.' }).textContent(), 'Prose after the lists.');
@@ -324,13 +336,59 @@ async function checkPackageDocsLink(page, website, api, current) {
   assert.deepEqual(await page.locator('.prose-version-row .prose-version-head strong').allTextContents(), ['e1.r3', 'e1.r2', 'e1.r1']);
   assert.equal(await page.locator('.prose-version-row .prose-version-latest').count(), 1);
   assert.equal(await page.locator('[id="e1.r1"] a.prose-version-download').getAttribute('href'), `https://content.example.test/v1/releases/${oldestDigest}/source`);
-  assert.equal(await page.locator('[id="e1.r3"] a.prose-docs-link').getAttribute('href'), `https://content.example.test/v1/releases/${digest}/docs/api/index.html`);
+  assert.equal(await page.locator('[id="e1.r3"] a.prose-docs-link').getAttribute('href'), '/packages/@demo/one/versions/e1.r3/docs/');
   const failedDocs = page.locator('[id="e1.r2"] .prose-docs-failed');
   assert.equal((await failedDocs.textContent()).trim(), `API documentation could not be generated: ${docsReason}`);
   assert.equal(await failedDocs.locator('img').count(), 0, 'the compiler reason renders as text, never markup');
   assert.equal(await page.locator('[id="e1.r2"] a.prose-docs-link').count(), 0, 'failed docs never link (#161)');
   assert.equal(await page.locator('[id="e1.r1"] a.prose-docs-link, [id="e1.r1"] .prose-docs-failed').count(), 0, 'no recorded outcome shows nothing (#161)');
   assert.equal(await page.locator('.prose-version-row a.prose-docs-link').count(), 1);
+  // Seamless in-site API docs & clickable typeDiagram SVG inside Osprey Packages shell.
+  const docsBase = `https://content.example.test/v1/releases/${digest}/docs`;
+  const mockNav = '<div id="tree"><details class="nav-group" open><summary>Types<span class="nav-count">2</span></summary><ul class="nav"><li><a href="../api/demo-packet.html" data-slug="api/demo-packet" title="demo::DemoPacket">demo::DemoPacket</a></li><li><a href="../api/demo-message.html" data-slug="api/demo-message" title="demo::DemoMessage">demo::DemoMessage</a></li></ul></details></div>';
+  const mockDocs = {
+    'api/index.html': `<!doctype html><html><head><title>API Reference — Osprey documentation</title></head><body>${mockNav}<div class="article"><h1 id="api">API Reference</h1><table><thead><tr><th>Name</th><th>Kind</th><th>Description</th></tr></thead><tbody><tr><td><a href="demo-packet.html">DemoPacket</a></td><td>Type</td><td>Wire packet.</td></tr></tbody></table><script>window.__docsXss = 1;</script></div><nav class="toc"></nav></body></html>`,
+    'api/demo-packet.html': `<!doctype html><html><head><title>demo::DemoPacket — Osprey documentation</title></head><body><div class="article"><p class="crumb"><span class="kind">Type</span></p><h1 id="demo-packet">demo::DemoPacket</h1><details class="signature-panel" open><summary>Signature</summary><pre><code class="language-osprey">type demo::DemoPacket</code></pre></details><h3 id="single">Single</h3><ul><li><code>msg: DemoMessage</code></li></ul><h3 id="batch">Batch</h3><ul><li><code>items: List&lt;DemoPacket&gt;</code></li></ul><a href="javascript:alert(1)">bad</a></div><nav class="toc"></nav></body></html>`,
+    'api/demo-message.html': `<!doctype html><html><head><title>demo::DemoMessage — Osprey documentation</title></head><body><div class="article"><p class="crumb"><span class="kind">Type</span></p><h1 id="demo-message">demo::DemoMessage</h1><details class="signature-panel" open><summary>Signature</summary><pre><code class="language-osprey">type demo::DemoMessage</code></pre></details><h3 id="demomessage">DemoMessage</h3><ul><li><code>topic: string</code></li></ul></div><nav class="toc"></nav></body></html>`,
+    'assets/search-index.js': 'window.OSPREY_SEARCH=[{"slug":"api/demo-packet","title":"demo::DemoPacket","group":"Type","summary":"Wire packet","body":"single batch"},{"slug":"api/demo-message","title":"demo::DemoMessage","group":"Type","summary":"Message payload","body":"topic"}];',
+  };
+  await page.route(`${docsBase}/**`, route => {
+    const rel = route.request().url().slice(docsBase.length + 1);
+    const body = mockDocs[rel];
+    return route.fulfill({
+      status: body ? 200 : 404,
+      headers: { 'access-control-allow-origin': website },
+      contentType: rel.endsWith('.js') ? 'application/javascript' : 'text/html; charset=utf-8',
+      body: body ?? 'not found',
+    });
+  });
+  await page.route(`${api}/v1/packages/@demo/one`, route => route.fulfill({
+    status: 200,
+    headers: { 'access-control-allow-origin': website },
+    contentType: 'application/json',
+    body: JSON.stringify(JSON.parse(current.reply.body).packages[0]),
+  }));
+  await page.goto(website + '/packages/@demo/one/docs/');
+  await page.locator('.prose-doc-article h1').waitFor();
+  assert.equal(await page.locator('.prose-bar').count(), 1, 'integrated docs keep Osprey Packages header');
+  assert.equal(await page.locator('.prose-footer').count(), 1, 'integrated docs keep Osprey Packages footer');
+  assert.equal(await page.locator('.prose-doc-trail a', { hasText: '@demo/one' }).getAttribute('href'), '/packages/@demo/one/');
+  assert.equal(await page.evaluate(() => window.__docsXss), undefined, 'integrated docs never execute untrusted script');
+  // Click types inside interactive typeDiagram SVGs -> navigate seamlessly to each Type page.
+  for (const [targetPath, heading] of [
+    ['/packages/@demo/one/docs/api/demo-packet.html', 'demo::DemoPacket'],
+    ['/packages/@demo/one/docs/api/demo-message.html', 'demo::DemoMessage'],
+  ]) {
+    await page.locator(`svg.prose-td-svg a[href="${targetPath}"]`).first().click();
+    await page.locator('.prose-doc-article h1', { hasText: heading }).waitFor();
+    assert.equal(new URL(page.url()).pathname, targetPath);
+    assert.equal(await page.locator('a[href^="javascript:"]').count(), 0, 'javascript: links stripped from docs');
+  }
+  // Verify sidebar search finds symbols cleanly.
+  await page.locator('#prose-doc-q').fill('DemoPacket');
+  await page.locator('.prose-doc-results a', { hasText: 'demo::DemoPacket' }).waitFor();
+  await page.unroute(`${docsBase}/**`);
+  await page.unroute(`${api}/v1/packages/@demo/one`);
   await page.unroute(readmeUrl);
 }
 

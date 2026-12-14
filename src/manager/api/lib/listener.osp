@@ -1,12 +1,71 @@
 namespace registry_api;
 
-/// Start a native registry listener and release its handle if binding fails.
+/// Native registry listeners. A C callback must provably terminate and no handler crosses its frame, so
+/// `serve` answers every request on daemon workers: the callback only hands the request over and waits,
+/// both under a deadline, and a request nobody could answer in time is a 503, never a hung connection.
 module Listener {
-    export fn start(address, port, callback) = andThen(httpCreateServer(port, address), fn(server) => match httpListen(server, callback) {
+    /// One request for a worker, and the channel its answer goes back on.
+    type Job = { method: string, path: string, headers: string, body: string, answer: Channel<HttpResponse> }
+
+    /// Workers per listener: Cloud Run admits 16 concurrent requests per instance.
+    let workers = 16
+    let queueDepth = 64
+    /// How long a request may wait for a free worker, then for its answer (Cloud Run's request timeout).
+    let enqueueMs = 10000
+    let answerMs = 300000
+    /// A worker's request budget: effectively forever, as a fold so the stack never grows per request.
+    let lifetime = 9223372036854775807
+
+    fn unavailable(code) = HttpResponse {
+        status: 503,
+        headers: "Cache-Control: no-store\r\nRetry-After: 1\r\n",
+        contentType: "application/problem+json",
+        streamFd: -1,
+        isComplete: true,
+        partialBody: "{\"code\":\"${code}\",\"status\":503}"
+    }
+
+    fn answered(answer) = select {
+        response = recv(answer) => response
+        timeout(answerMs) => unavailable("api.timeout")
+    }
+
+    fn submitted(jobs, job: Job) = select {
+        send(jobs, job) => answered(job.answer)
+        timeout(enqueueMs) => unavailable("api.busy")
+    }
+
+    fn handoff(jobs) = fn(method, path, headers, body) => match Channel(1) {
+        Success { value } => submitted(jobs, Job { method: method, path: path, headers: headers, body: body, answer: value })
+        Error { message: _ } => unavailable("api.busy")
+    }
+
+    /// An arithmetic fault answers its own request with a 500 and leaves the worker serving.
+    fn answer(job: Job, respond) = send(job.answer, match try respond(job.method, job.path, job.headers, job.body) {
+            Success { value } => value
+            Error { message: _ } => HttpResponse { status: 500, headers: "Cache-Control: no-store\r\n", contentType: "application/problem+json",
+                streamFd: -1, isComplete: true, partialBody: "{\"code\":\"api.fault\",\"status\":500}" }
+    })
+
+    fn work(jobs, respond) = fold(range(0, lifetime), 0, fn(served, _i) => {
+            answer(recv(jobs), respond)
+            served
+    })
+
+    fn bound(address, port, callback) = andThen(httpCreateServer(port, address), fn(server) => match httpListen(server, callback) {
             Success { value: _ } => Success { value: server }
             Error { message } => {
                 let _closed = httpStopServer(server)
                 Error { message: message }
             }
+    })
+
+    /// A listener whose `callback` provably terminates by itself.
+    export fn start(address, port, callback) = bound(address, port, callback)
+
+    /// A listener whose requests `respond` answers on `workers` daemon fibers started with `daemon`.
+    export fn serve(daemon, address, port, respond) = andThen(Channel(queueDepth), fn(jobs) => {
+            let _workers = mapList(range(0, workers) |> toList, fn(_w) => spawnDaemon(daemon) { work(jobs, respond) })
+            bound(address, port, handoff(jobs))
     })
 }

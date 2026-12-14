@@ -141,24 +141,31 @@ module ReleaseDocs {
     /// The fetched release must be the package and epoch the edge names, at or above its floor.
     fn answers(release: Release::Served, req) = ManifestModel::satisfiedBy(req, release.id)
 
-    fn placed(projectDir, release: Release::Served, req, pending, found: Closure, fetch) = {
+    /// One dependency release written into the sandbox: its tree, and the edges its own sources import.
+    type Placed = { tree: DerivedProject::Tree, edges: List<ManifestModel::Requirement> }
+
+    fn placed(projectDir, release: Release::Served, req) = {
         let dir = ".osprey/packages/" + Digests::hexOf(release.id.digest)
         if !answers(release, req) { Error { message: unresolved } }
         else { andThen(manifestOf(release), fn(m) => andThen(writeAll(projectDir + "/" + dir, release.files), fn(_) =>
-                    closed(projectDir, listConcat(pending, imported(m)), Closure { seen: listConcat(found.seen, [Names::display(req.package)]),
-                            trees: listConcat(found.trees, [DerivedProject::Tree { dir: dir, manifest: m }]) }, fetch))) }
+                    Success { value: Placed { tree: DerivedProject::Tree { dir: dir, manifest: m }, edges: imported(m) } })) }
     }
 
-    fn fetched(projectDir, req: ManifestModel::Requirement, pending, found: Closure, fetch) = if length(found.trees) >= maxPackages { Error { message: unresolved } }
-    else { andThen(fetch(req), fn(dep: Dependency) => andThen(Bundle::verify(dep.bytes, dep.digest), fn(release) =>
-                placed(projectDir, release, req, pending, found, fetch))) }
+    fn admitted(found: Closure, req, p: Placed) = Closure { seen: listConcat(found.seen, [Names::display(req.package)]), trees: listConcat(found.trees, [p.tree]) }
+
+    fn fetchedInto(projectDir, req: ManifestModel::Requirement, fetch) = andThen(fetch(req), fn(dep: Dependency) =>
+        andThen(Bundle::verify(dep.bytes, dep.digest), fn(release) => placed(projectDir, release, req)))
+
+    /// Edges a closure may visit: each step settles one, so a cyclic or sprawling graph is refused, never walked forever.
+    let maxEdges = 4096
 
     /// Each edge's latest eligible release, breadth first, every package once.
-    fn closed(projectDir, pending, found: Closure, fetch) = match pending {
-        [next, ...rest] => if listContains(found.seen, Names::display(ManifestModel::packageOf(next))) { closed(projectDir, rest, found, fetch) }
-        else { fetched(projectDir, next, rest, found, fetch) }
-        _ => Success { value: found.trees }
-    }
+    fn closed(projectDir, pending, found: Closure, fetch, steps) = if steps <= 0 { Error { message: unresolved } } else { match pending {
+            [next, ...rest] => if listContains(found.seen, Names::display(ManifestModel::packageOf(next))) { closed(projectDir, rest, found, fetch, steps - 1) }
+            else if length(found.trees) >= maxPackages { Error { message: unresolved } }
+            else { andThen(fetchedInto(projectDir, next, fetch), fn(p) => closed(projectDir, listConcat(rest, p.edges), admitted(found, next, p), fetch, steps - 1)) }
+            _ => Success { value: found.trees }
+    } }
 
     fn derived(projectDir, m, trees) = andThen(perform Host::Tree.ensure(projectDir + "/" + DerivedProject::dir), fn(_) =>
         perform Host::Files.write(projectDir + "/" + DerivedProject::path, DerivedProject::text(m, trees)))
@@ -166,7 +173,7 @@ module ReleaseDocs {
     fn sandboxed(compiler, tmpDir, release: Release::Served, fetch) = {
         let projectDir = tmpDir + "/pkg"
         andThen(writeAll(projectDir, release.files), fn(_) => andThen(manifestOf(release), fn(m) =>
-                andThen(closed(projectDir, imported(m), Closure { seen: [Names::display(release.id.key)], trees: [] }, fetch), fn(trees) =>
+                andThen(closed(projectDir, imported(m), Closure { seen: [Names::display(release.id.key)], trees: [] }, fetch, maxEdges), fn(trees) =>
                     andThen(derived(projectDir, m, trees), fn(_) => runCompiler(compiler, projectDir, tmpDir + "/out")))))
     }
 
