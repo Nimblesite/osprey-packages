@@ -6,7 +6,9 @@ import registry::Release
 import registry::ReleaseFiles
 import registry_scan::ScanJob
 import registry_collect::CollectJob
+import registry_api::Budget
 import registry_api::Forge
+import registry_host::Native
 
 /// A registered publisher's version reaches the public catalog [PACKAGE-HOSTED-PUBLISH-FLOW]: through
 /// the restricted logins alone, the publisher creates an organization and package, binds its GitHub
@@ -63,7 +65,12 @@ module Publication {
             ], fn(pair) => Release::File { relPath: listGet(pair, 0) ?: "", content: listGet(pair, 1) ?: "" }))
     /// The scanner as production runs it: its collector wake runs the real collector job against the fixture GitHub (#193).
     /// The scanner wakes the real collector, which rechecks GitHub as the repository's admin (`admin`).
-    fn workerAs(admin, job, digest, bytes, work) = ScanWorkerTests::waking(job, digest, bytes, fn() => collectAs(digest, bytes, admin))(work)
+    fn workerAs(admin, job, digest, bytes, work) = ScanWorkerTests::waking(job, digest, bytes, fn() => wokenAs(digest, bytes, admin))(work)
+    /// The woken collector on its own budgeted fiber with its own handlers: the scanner's wake arm must end.
+    let wakeMs = 120000
+    fn wokenAs(digest, bytes, admin) = andThen(Channel(1), fn(channel) => {
+            let _fiber = spawn(deadline: wakeMs) { send(channel, Budget::settled(try Native::session(fn() => collectAs(digest, bytes, admin)))) }
+            Budget::awaited(channel, wakeMs) })
     fn worker(job, digest, bytes, work) = workerAs("7201", job, digest, bytes, work)
     let evidenceOwner = "7201"
     let evidenceInstallation = "8800"
