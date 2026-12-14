@@ -76,8 +76,8 @@ smoke 200
 if smoke 200 "308 https://packages.example.test/"; then echo "wrong website redirect passed" >&2; exit 1; fi
 if smoke 503; then echo "unavailable catalog passed production smoke" >&2; exit 1; fi
 
-mkdir -p "$work/archive/release" "$work/archive/signin"
-for path in index.html release/index.html signin/index.html module.mjs style.css site.wasm; do echo "$path" > "$work/archive/$path"; done
+mkdir -p "$work/archive/docs/for-ai" "$work/archive/release" "$work/archive/signin"
+for path in index.html docs/for-ai/index.html llms.txt release/index.html signin/index.html module.mjs style.css site.wasm; do echo "$path" > "$work/archive/$path"; done
 cp -R "$work/archive" "$work/served"
 verify_site() {
   PATH="$work/bin:$PATH" SERVED_SITE="$work/served" WEBSITE_REDIRECT='308 https://packages.example.test/release/?from=registry' \
