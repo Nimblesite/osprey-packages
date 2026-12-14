@@ -47,9 +47,9 @@ module HostedLogin {
 
     /// The flow, browser binding and PKCE verifier are independently random.
     export fn start(oauth: OAuth::Config, seal, store) = {
-        let flowState = OAuth::nonce()
-        let browser = OAuth::nonce()
-        let verifier = OAuth::nonce()
+        use flowState <- andThen(OAuth::nonce())
+        use browser <- andThen(OAuth::nonce())
+        use verifier <- andThen(OAuth::nonce())
         let stateDigest = stateHash(flowState)
         let browserDigest = browserHash(browser)
         andThen(OAuth::authorizeUrl(oauth, OAuth::challenge(verifier)), fn(url) =>
@@ -152,7 +152,7 @@ module HostedLogin {
 
     /// The browser receives a cookie only after the restricted issuer commits the sealed session.
     export fn issue(oauth, session: Supabase::Session, seal, save) = {
-        let token = OAuth::nonce()
+        use token <- andThen(OAuth::nonce())
         let digest = sessionDigest(token)
         if OAuth::configCode(oauth) != "" { Error { message: configError } }
         else { andThen(seal(sessionContext(oauth, digest), session), fn(envelope) => andThen(
@@ -284,7 +284,7 @@ module HostedLogin {
             let pull = fn() => andThen(perform Supabase::Provider.request("GET", origin, path, "", ""), fn(reply) =>
                 if reply.status == 200 { Success { value: reply.body } } else { Error { message: WorkflowOidc::keyFailed } })
             match memo {
-                Error => pull()
+                Error { message: _ } => pull()
                 Success { value } => JwksMemo::access(value, origin, pull, now, fresh)
             }
         }
@@ -293,7 +293,7 @@ module HostedLogin {
     fn ciOps(config: Settings) = WorkflowRoutes::ciOperations(ciAudience(config.oauth), WorkflowOidc::issuer,
         WorkflowSignature::productionTrust("/etc/osprey-registry/trust/sigstore"), now, BrowserSessions::workflowRoutine,
         fn(repoId, branch, sha) => match perform HostedRepositories::Gateway.resolve(repoId, branch, "commit", sha) {
-            Success => Success { value: true }
+            Success { value: _ } => Success { value: true }
             Error { message } => if message == HostedRepositories::outsideBranch { Success { value: false } } else { Error { message: message } }
         }, fn(exp) => exp)
 
