@@ -119,12 +119,19 @@ module ReleaseDocs {
     /// `timeout`'s exit status when the compiler ran past `compilerSeconds`.
     let timedOut = 124
 
-    /// Guard disk output before reading, then enforce `HostedDocs::maxBundleBytes` on the deduplicated bundle (#494).
+    /// The largest raw page read whole: the 1 GiB scan job reads one page at a time, and raw output may reach `maxRawDiskKb`.
+    let maxRawFileKb = HostedDocs::maxBundleKb * 4
+
+    /// Guard disk output and each page before reading, then enforce `HostedDocs::maxBundleBytes` on the deduplicated bundle (#494).
     fn measured(outDir) = {
-        let du = perform Host::Process.run("du -sk ${Host::shellWord(outDir)} | cut -f1")
-        let kb = parseInt(trim(du.stdout)) ?: -1
+        let dir = Host::shellWord(outDir)
+        let du = perform Host::Process.run("du -sk ${dir} | cut -f1; find ${dir} -type f -size +${toString(maxRawFileKb)}k | head -n 1")
+        let parts = lines(du.stdout)
+        let kb = parseInt(trim(listGet(parts, 0) ?: "")) ?: -1
+        let oversized = trim(listGet(parts, 1) ?: "") != ""
         if du.status != 0 || kb < 0 { Error { message: "docs.unmeasured: the docs output could not be measured" } }
         else if kb > HostedDocs::maxRawDiskKb { Error { message: "docs.too-large: ${toString(kb)} KB exceeds the ${toString(HostedDocs::maxRawDiskKb)} KB limit" } }
+        else if oversized { Error { message: "docs.too-large: a page exceeds the ${toString(maxRawFileKb)} KB page limit" } }
         else { bundleFromDir(outDir) }
     }
 
