@@ -66,7 +66,7 @@ function granted(state, json, body) {
   assert.deepEqual([client.type, client.challenge], ['webauthn.get', state.challenge]);
   assert.equal(body.credential.id, state.credentialId);
   state.rows.unshift({id:grantId, ...body.grant, createdAt:'2026-12-04T09:00:00Z', expiresAt:'2027-12-04T09:00:00Z', revokedAt:'', active:true});
-  return json({id:grantId}, 201);
+  return json({id:grantId, repositoryFullName:body.grant.repositoryFullName, workflowPath:body.grant.workflowPath, refPattern:body.grant.refPattern, environment:body.grant.environment}, 201);
 }
 
 async function grantWith(page, fields, words) {
@@ -143,7 +143,7 @@ const checkHostedWorkflows = browser => withHostedPage(browser, async ({page, we
   await page.getByRole('heading', {name:'Release from GitHub Actions', exact:true}).waitFor();
   await page.getByText('No workflow can release this package yet.', {exact:true}).waitFor();
   assert.deepEqual([await page.getByLabel('Ref', {exact:true}).inputValue(), await page.getByLabel('Workflow file', {exact:true}).inputValue(),
-    await page.getByLabel('Days valid', {exact:true}).inputValue()], ['refs/heads/main', '.github/workflows/release.yml', '365']);
+    await page.getByLabel('Days valid', {exact:true}).inputValue()], ['refs/heads/main', '', '365']);
   assert.equal(await page.getByLabel(every, {exact:true}).isChecked(), true, 'the repository\'s other packages are granted by default');
   assert.equal(await page.getByText('@osprey/synth').count(), 0, 'a package bound to another repository is never offered');
   await refusals(page, state);
@@ -157,7 +157,7 @@ const checkHostedWorkflows = browser => withHostedPage(browser, async ({page, we
   await grantWith(page, {...valid, 'GitHub environment (optional)':'release'});
   await page.getByText('Nimblesite/osprey/.github/workflows/publish-packages.yml', {exact:true}).waitFor();
   // The reloaded page says what happened, once: the confirmation is a status line, not a silent reload.
-  await page.locator('.console-flash[role=status]').getByText('Workflow granted. It can release from the named ref.', {exact:true}).waitFor();
+  await page.locator('.console-flash[role=status]').getByText('Workflow granted: Nimblesite/osprey/.github/workflows/publish-packages.yml on refs/heads/main (environment release).', {exact:true}).waitFor();
   const signed = JSON.parse(state.posts.at(-1).body);
   assert.equal(state.posts.at(-1).path, grants);
   assert.deepEqual(signed.grant, {...JSON.parse(canonical), environment:'release', repositoryFullName:'Nimblesite/osprey'});
