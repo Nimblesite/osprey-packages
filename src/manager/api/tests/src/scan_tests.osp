@@ -181,6 +181,31 @@ module ScanTests {
         ])
     }
 
+    /// One entry is cut out of the bundle text, never parsed with the rest, so hostile page text must not end, start or
+    /// impersonate an entry.
+    fn bundleLookupCheck() = {
+        let slash = "\\"
+        let texts = [
+            "", "plain", "\"", "\",\"", "\"}", slash, slash + slash, slash + "\"", "\"" + slash, slash + "n", slash + slash + "n", slash + "u0041",
+            "a\nb\tc\r\n", "\",\"api/b.html\":\"forged", "{\"api/b.html\":\"forged\"}", slash + "\",\"frame\":\"forged", "é 🐦 " + slash + " ü\"", "ends " + slash, "ends \"",
+            (repeat(slash, 7) ?: "") + "\",", "\",", ",", "\",\",", slash + ",", slash + "\",", "\"api/b.html\":\"forged", "\"api/b.html", "\"frame" , "<a href=\"b.html\">\",\"</a>"
+        ]
+        let control = match Json::parse("\"a\\u0001b\\bc\\fd\\\\u0001\"") { Success { value: Json::Str { text } } => text Success { value: _ } => "" Error { message: _ } => "" }
+        let bundled = fn(text) => HostedDocs::encodeBundle([
+                Release::File { relPath: "api/a.html", content: text }, Release::File { relPath: "api/b.html", content: "second" }, Release::File { relPath: "z.html", content: text }
+        ]) ?: ""
+        let code = fn(key) => Fixture::code(HostedDocs::lookup(bundled("x"), key))
+        let huge = "{\"api/a.html\":\"first\",\"api/aa.html\":\"" + (repeat("\\\"<p>,", 2300000) ?: "") + "\",broken,\"api/b.html\":\"second\"}"
+        checkAll("one docs entry is read exactly, whatever its text holds", [
+                byteLength(control) == 13,
+                RequestTests::allHold(listAppend(texts, control), fn(text) => structuralEquals(mapList(["api/a.html", "api/b.html", "z.html"], fn(key) => HostedDocs::lookup(bundled(text), key) ?: "missing"), [text, "second", text])),
+                RequestTests::allHold(["", "api", "b.html", "api/c.html", "x\",\"z.html", "\"", slash, "api/a.html\":\"x"], fn(key) => code(key) == HostedDocs::unavailable),
+                RequestTests::allHold(["", "{}", "not json", "{\"api/a.html\":1}"], fn(bundle) => Fixture::code(HostedDocs::lookup(bundle, "api/a.html")) == HostedDocs::unavailable),
+                // A full parse of a bundle this size takes minutes and refuses this one, so reading an entry must do neither.
+                structuralEquals(mapList(["api/a.html", "api/b.html"], fn(key) => HostedDocs::lookup(huge, key) ?: "missing"), ["first", "second"])
+        ])
+    }
+
     fn take3(items) = match items { [a, b, c, ..._rest] => [a, b, c] _ => items }
     fn dropped3(items) = match items { [_, _, _, ...rest] => rest _ => items }
 
@@ -249,6 +274,7 @@ module ScanTests {
                 tampered != ""
         ])
         sharedFrameCheck()
+        bundleLookupCheck()
         // The page names why: an oversized raw dump says its measured size against the raw safety limit, while
         // large packages whose deduplicated bundle fits under 16 MB succeed (Nimblesite/osprey#494).
         let exited = fn(status, stderr) => Fixture::code(runFull(status, stderr, [apiIndex], release.id.digest, bytes, none, ""))
