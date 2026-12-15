@@ -1,6 +1,11 @@
 namespace registry_api_tests;
+import registry::Identity
+import registry::Names
+import registry_api::Budget
 import registry_api::CatalogMemo
+import registry_api::HostedSource
 import registry_api::MemoCell
+import registry_api::SourceMemo
 
 /// The in-process public catalog memo [PACKAGE-HOSTED-ROUTES-CATALOG] [PLAN-ROLLOUT-EDGE]: one
 /// database read per refresh interval, never past the row's expires_at, a direct read when the
@@ -107,8 +112,90 @@ module MemoTests {
             reads: [1000, 1030, 1300], expected: "${body}|1|1;${body}|1|1;${refreshFailed}|2|2" }
     ]
 
+    fn samplePrepared(digest) = HostedSource::Prepared {
+        id: Identity::ReleaseId { key: Names::Key { scope: "atlas", name: "net" }, epoch: 1, ordinal: 1, digest: digest },
+        body: "{}", license: "", readme: "", summary: "{}"
+    }
+
+    fn faultingLoad(digest, zero) = {
+        let _trip = 1 / zero
+        Success { value: samplePrepared(digest) }
+    }
+
+    fn withSourceMemo(label, run) = match SourceMemo::create() {
+        Error { message } => check(label, "", message)
+        Success { value } => run(value)
+    }
+
+    fn settledDigest(memo, digest, load) = Budget::settled(try andThen(SourceMemo::prepared(memo, SourceMemo::budgetBytes, digest, load),
+            fn(p) => Success { value: p.id.digest }))
+
+    /// A faulting leader must still clear its in-flight slot so later reads never wedge forever.
+    fn sourceMemoFaultRecovery() = withSourceMemo("source memo fault recovery", fn(memo) => {
+            let digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            let first = match try SourceMemo::prepared(memo, SourceMemo::budgetBytes, digest, fn() => faultingLoad(digest, 0)) {
+                Success { value } => Fixture::code(value)
+                Error { message: _ } => "unhandled.fault"
+            }
+            let recovered = match Channel(1) {
+                Error { message } => message
+                Success { value: done } => {
+                    let _f = spawn(deadline: 1000) { send(done, settledDigest(memo, digest, fn() => Success { value: samplePrepared(digest) })) }
+                    Budget::awaited(done, 1000) ?: "flight.timeout"
+                }
+            }
+            checkAll("source memo: a leader fault clears its flight so later reads succeed", [
+                    startsWith(first, "source.fault:"),
+                    recovered == digest,
+                    SourceMemo::waiters(memo, digest) == 0
+            ])
+    })
+
+    /// A follower waiting on a slow leader fails closed at its deadline, a second uncached digest gets fast busy,
+    /// and a cached digest still hits immediately while the leader finishes and caches.
+    fn sourceMemoWaitTimeout() = withSourceMemo("source memo wait timeout", fn(memo) => counter(fn(loads) => {
+                let digest = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                let cachedDigest = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                let secondCold = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+                let _warmed = SourceMemo::prepared(memo, SourceMemo::budgetBytes, cachedDigest, fn() => Success { value: samplePrepared(cachedDigest) })
+                let outcome = boundedWaitOutcome(memo, loads, digest, cachedDigest, secondCold) ?: false
+                check("source memo: follower wait is bounded, 2nd cold digest gets fast busy, cached hit proceeds", true, outcome)
+    }))
+
+    fn heldPrepared(entered, gate, loads, digest) = {
+        bump(loads)
+        let _s = MemoCell::put(entered, 1, 0)
+        let _g = MemoCell::take(gate)
+        Success { value: samplePrepared(digest) }
+    }
+
+    fn countedPrepared(memo, loads, digest) = SourceMemo::prepared(memo, SourceMemo::budgetBytes, digest, fn() => {
+            bump(loads)
+            Success { value: samplePrepared(digest) }
+    })
+
+    fn digestOrError(result: Result<HostedSource::Prepared, string>) = match result {
+        Success { value } => value.id.digest
+        Error { message } => message
+    }
+
+    fn boundedWaitOutcome(memo, loads, digest, cachedDigest, secondCold) = andThen(Channel(1), fn(entered) => andThen(Channel(1), fn(gate) => andThen(Channel(1), fn(done) => {
+                    let _leader = spawn(deadline: 5000) { send(done, settledDigest(memo, digest, fn() => heldPrepared(entered, gate, loads, digest))) }
+                    let _arrived = MemoCell::take(entered)
+                    let secondBusy = Fixture::code(countedPrepared(memo, loads, secondCold))
+                    let cachedHit = digestOrError(countedPrepared(memo, loads, cachedDigest))
+                    let timedOut = Fixture::code(SourceMemo::preparedWith(memo, SourceMemo::budgetBytes, 50, digest, fn() => Success { value: samplePrepared(digest) }))
+                    let _released = MemoCell::put(gate, 1, 0)
+                    let led = Budget::awaited(done, 5000) ?: ""
+                    let cached = digestOrError(countedPrepared(memo, loads, digest))
+                    Success { value: secondBusy == MemoCell::busy && cachedHit == cachedDigest && timedOut == MemoCell::busy
+                        && led == digest && cached == digest && seen(loads) == 1 && SourceMemo::waiters(memo, digest) == 0 }
+    })))
+
     export fn run() = {
         testCases(mapList(cases(), fn(c) => { name: c.name, work: fn() => memoCase(c) }))
         test("memo: malformed timed rows", malformed)
+        test("source memo: leader fault clears flight", sourceMemoFaultRecovery)
+        test("source memo: follower wait is bounded", sourceMemoWaitTimeout)
     }
 }

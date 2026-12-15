@@ -4,18 +4,21 @@ namespace registry_api;
 /// `Bundle::verify` accepts the stored bytes, the download, license, README and metadata they yield stay valid for the
 /// life of the process. Only successes are kept: a refusal or an outage may come from a damaged or missing stored
 /// object, so it is read again next time. Entries hold at most `budget` bytes, the least recently stored leaving first.
-/// Concurrent misses for the same digest share one in-flight verification (single-flight), while hits and misses for
-/// other digests never wait behind it. The `Channel(1)` cell is held only to inspect or update entries and in-flight
-/// waiters, never across an object read or a verification. The fresh public catalog still authorizes every request
-/// before the memo is asked, so a withdrawn release stops at once.
+/// Concurrent misses for the same digest share one in-flight verification (single-flight), cached hits never wait
+/// behind it, and at most one uncached verification runs per instance so a second cold digest fails closed fast (503)
+/// instead of saturating CPU and memory. Every wait and cell lock is bounded, and a leader fault still clears its
+/// flight so waiters never wedge. The fresh public catalog still authorizes every request before the memo is asked,
+/// so a withdrawn release stops at once.
 module SourceMemo {
     /// The production budget: 32 MiB of prepared answers, a sixty-fourth of the API's memory.
     export let budgetBytes = 33554432
+    /// How long a follower waits on an in-flight verification before failing closed with `MemoCell::busy`.
+    export let waitMs = 30000
     type Kept = { entries: List<HostedSource::Prepared>, used: int, full: bool }
     type Outcome = Ready { value: HostedSource::Prepared } | Failed { message: string }
     type Flight = { digest: string, waiters: List<Channel<Outcome>> }
     type Store = { entries: List<HostedSource::Prepared>, flights: List<Flight> }
-    type Ticket = Hit { value: HostedSource::Prepared } | Lead | Wait { channel: Channel<Outcome> } | Direct
+    type Ticket = Hit { value: HostedSource::Prepared } | Lead | Wait { channel: Channel<Outcome> } | Direct | Busy
     type Claim = { store: Store, ticket: Ticket }
 
     export fn create() = MemoCell::holding(Store { entries: [], flights: [] })
@@ -36,14 +39,13 @@ module SourceMemo {
     fn entryOf(entries, digest) = listGet(filterList(entries, fn(p: HostedSource::Prepared) => p.id.digest == digest), 0)
     fn flightOf(flights, digest) = listGet(filterList(flights, fn(f: Flight) => f.digest == digest), 0)
 
-    /// Waiters currently queued behind an in-flight load of `digest` (0 when idle or cached).
-    export fn waiters(cell, digest) = {
-        let store = recv(cell)
-        let n = match flightOf(store.flights, digest) {
-            Success { value } => length(value.waiters)
-            Error { message: _ } => 0
-        }
-        MemoCell::put(cell, store, n)
+    /// Waiters currently queued behind an in-flight load of `digest` (0 when idle, cached or locked).
+    export fn waiters(cell, digest) = match MemoCell::take(cell) {
+        Error { message: _ } => 0
+        Success { value: store } => MemoCell::put(cell, store, match flightOf(store.flights, digest) {
+                Success { value } => length(value.waiters)
+                Error { message: _ } => 0
+        })
     }
 
     fn joinFlight(store: Store, digest) = match Channel(1) {
@@ -54,16 +56,22 @@ module SourceMemo {
         Error { message: _ } => Claim { store: store, ticket: Direct }
     }
 
-    fn claim(cell, digest) = {
-        let store = recv(cell)
-        let claimed = match entryOf(store.entries, digest) {
-            Success { value } => Claim { store: store, ticket: Hit { value: value } }
-            Error { message: _ } => match flightOf(store.flights, digest) {
-                Success { value: _ } => joinFlight(store, digest)
-                Error { message: _ } => Claim { store: store { flights: listAppend(store.flights, Flight { digest: digest, waiters: [] }) }, ticket: Lead }
-            }
+    fn claimIn(store: Store, digest) = match entryOf(store.entries, digest) {
+        Success { value } => Claim { store: store, ticket: Hit { value: value } }
+        Error { message: _ } => match flightOf(store.flights, digest) {
+            Success { value: _ } => joinFlight(store, digest)
+            Error { message: _ } => if isEmpty(store.flights) {
+                Claim { store: store { flights: [Flight { digest: digest, waiters: [] }] }, ticket: Lead }
+            } else { Claim { store: store, ticket: Busy } }
         }
-        MemoCell::put(cell, claimed.store, claimed.ticket)
+    }
+
+    fn claim(cell, digest) = match MemoCell::take(cell) {
+        Error { message: _ } => Busy
+        Success { value: store } => {
+            let claimed = claimIn(store, digest)
+            MemoCell::put(cell, claimed.store, claimed.ticket)
+        }
     }
 
     /// The longest newest-first run of `entries` that fits in `room` bytes: everything older than the first misfit leaves too.
@@ -77,30 +85,44 @@ module SourceMemo {
         if size > budget { others } else { listPrepend(fitting(others, budget - size), prepared) }
     }
 
-    fn notify(waiters, outcome) = foldList(waiters, outcome, fn(out, ch) => {
-            send(ch, out)
-            out
-    })
+    fn notify(waiters, outcome) = foldList(waiters, outcome, fn(out, ch) => MemoCell::put(ch, out, out))
 
-    fn finish(cell, budget, digest, result: Result<HostedSource::Prepared, string>) = {
-        let store = recv(cell)
-        let pending = foldList(filterList(store.flights, fn(f: Flight) => f.digest == digest), [], fn(_acc, f: Flight) => f.waiters)
-        let flights = filterList(store.flights, fn(f: Flight) => f.digest != digest)
-        let entries = match result {
-            Success { value } => updatedEntries(store.entries, budget, value)
-            Error { message: _ } => store.entries
+    fn finish(cell, budget, digest, result: Result<HostedSource::Prepared, string>) = match MemoCell::take(cell) {
+        Error { message: _ } => result
+        Success { value: store } => {
+            let pending = foldList(filterList(store.flights, fn(f: Flight) => f.digest == digest), [], fn(_acc, f: Flight) => f.waiters)
+            let flights = filterList(store.flights, fn(f: Flight) => f.digest != digest)
+            let entries = match result {
+                Success { value } => updatedEntries(store.entries, budget, value)
+                Error { message: _ } => store.entries
+            }
+            let _woke = notify(pending, MemoCell::put(cell, Store { entries: entries, flights: flights }, toOutcome(result)))
+            result
         }
-        let _woke = notify(pending, MemoCell::put(cell, Store { entries: entries, flights: flights }, toOutcome(result)))
-        result
+    }
+
+    /// Run `load` under `try` so an arithmetic fault never skips `finish` and leaves waiters wedged.
+    fn runLoad(load: fn() -> Result<HostedSource::Prepared, string>) = match try load() {
+        Success { value } => value
+        Error { message: fault } => Error { message: "source.fault: ${toString(fault.kind)}" }
+    }
+
+    fn awaited(channel, ms) = select {
+        outcome = recv(channel) => fromOutcome(outcome)
+        timeout(ms) => Error { message: MemoCell::busy }
+    }
+
+    /// `digest`'s prepared release from the memo, else from one in-flight `load()` shared by concurrent callers, waiting at most `ms`.
+    export fn preparedWith(cell, budget, ms, digest, load: fn() -> Result<HostedSource::Prepared, string>) = match claim(cell, digest) {
+        Hit { value } => Success { value: value }
+        Wait { channel } => awaited(channel, ms)
+        Lead => finish(cell, budget, digest, runLoad(load))
+        Direct => runLoad(load)
+        Busy => Error { message: MemoCell::busy }
     }
 
     /// `digest`'s prepared release from the memo, else from one in-flight `load()` shared by concurrent callers.
-    export fn prepared(cell, budget, digest, load: fn() -> Result<HostedSource::Prepared, string>) = match claim(cell, digest) {
-        Hit { value } => Success { value: value }
-        Wait { channel } => fromOutcome(recv(channel))
-        Lead => finish(cell, budget, digest, load())
-        Direct => load()
-    }
+    export fn prepared(cell, budget, digest, load: fn() -> Result<HostedSource::Prepared, string>) = preparedWith(cell, budget, waitMs, digest, load)
 
     /// `read`'s objects behind the memo in `cell`, holding at most `budget` bytes.
     export fn source(cell, budget, read) = HostedSource::Source { read: read, prepared: fn(digest, load) => prepared(cell, budget, digest, load) }
