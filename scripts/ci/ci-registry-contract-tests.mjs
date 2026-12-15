@@ -152,6 +152,10 @@ function withRegistryFixture(body) {
     const project = readFileSync(recipes, 'utf8').match(/^LINT_PROJECT = (.*)$/m)?.[1] ?? ''
     for (const mode of ['--check --warnings-as-errors', '[ -z "$$out" ]']) assert.ok(project.includes(mode), `every project fails on any diagnostic: ${mode}`)
     assert.doesNotMatch(lint + project, /-d "?\$\$1\/src/, 'no project is skipped')
+    assert.ok(lint.includes("printf '%s\\n' $(LINT_PROJECTS) | xargs "), 'every project reaches the linter unfiltered')
+    const editor = job('build-editor')
+    assert.ok(editor.includes('make -o target/osprey-pkg target/package-workspace.wasm'), 'CI builds the workspace editor')
+    assert.doesNotMatch(editor + analysis, /::warning::|continue-on-error|\bif (!|test|\[)|\|\| true/, 'a project that cannot be analysed or built fails CI')
     assert.match(readFileSync('.deslop.toml', 'utf8'), /max_duplication_percent = 2\.4/)
     assert.doesNotMatch(readFileSync('Makefile', 'utf8'), /--no-warnings/, 'no build silences warnings')
   })
