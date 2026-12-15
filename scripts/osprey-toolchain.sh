@@ -24,7 +24,7 @@ if [[ ${1:-} == --verify-only ]]; then
     shift
 fi
 dir=${1:-$here/target/osprey}
-tag=v0.42.0
+tag=v0.42.1
 case "${OSPREY_PLATFORM:-$(uname -s)-$(uname -m)}" in
     Darwin-arm64 | darwin-arm64) platform=darwin-arm64 ;;
     Linux-x86_64 | linux-x64) platform=linux-x64 ;;
@@ -32,9 +32,9 @@ case "${OSPREY_PLATFORM:-$(uname -s)-$(uname -m)}" in
     *) echo "osprey-toolchain: no Osprey release for $(uname -s)-$(uname -m)" >&2; exit 1 ;;
 esac
 case "$tag-$platform" in
-    v0.42.0-darwin-arm64) sha=0cc3db6ca57fc30da30e3600444c1252ae9e99a1ddc25ea56516c9a899601969; tree=582ca2c04d396ce1c74a355b172a0014b1b91ca13bef9fa51e7e3aa7b6f8cd2c ;;
-    v0.42.0-linux-x64) sha=4e6abb8e3c3f9f8a4771001ac69fc64efa6d4ac64e0b803d7755b2e7c02803e0; tree=3171b33fdaa14c0c57823ae2e65c0eac000ba947a39d901f0d2ca0b59a11dccd ;;
-    v0.42.0-win32-x64) sha=6f3b11cb79e0100a7b124d186bf2ca8ae3bcb8753711dbf6940e99d13daa1627; tree=ac51e1f6d0dc4783e2ac0a241d7924d79068125458c7505f56e4fec94bf4fb3b ;;
+    v0.42.1-darwin-arm64) sha=e52a63dae116a6835f263cded59d79117c7dc69c4ac98f8e14fa83af4978a472; tree=710b85f93a78dfdaba2f17483ecac70791c2a3fb95319057067c3146f25d107b ;;
+    v0.42.1-linux-x64) sha=18ee4b4aa63050fcc95853201549a1e61e78a2c6e4eeaa701af1d518436edb55; tree=34bf22fd78fa561b527e2d9325fad9926367c54b6acfdec61764e9833bc92883 ;;
+    v0.42.1-win32-x64) sha=e50c742e434848a52d24575340f097a4480b614fedac3728c708797e26778074; tree=23ad662bb205d586db68f34595be14ad864c97550b698a6ebbec63c7b3d83f36 ;;
     *) echo "osprey-toolchain: pin the $tag $platform digest in $0" >&2; exit 1 ;;
 esac
 # Checks FILE against the expected SHA-256, computed with shasum or, where it is missing (Windows
