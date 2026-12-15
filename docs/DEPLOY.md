@@ -89,7 +89,7 @@ jobs:
           project: src/osprey/packages/native
 ```
 
-The action records the version, receipt link and `/approvals/` link in the run summary. With `osprey-extra-security` currently off (`[PACKAGE-HOSTED-PUBLISH-CI-EXTRA-SECURITY]`), `@osprey/*` workflow releases need no per-release passkey cosignature; the registry collects and scans them immediately, and an appointed reviewer approves them on `/approvals/` (supporting **Approve all**). Confirm publication with a fresh client fetch.
+The action records the version, receipt link and `/approvals/` link in the run summary. An `@osprey` release then publishes by itself once the registry has collected and scanned it, with no cosignature and no approval while `osprey-extra-security` is off `[PACKAGE-HOSTED-PUBLISH-CI-EXTRA-SECURITY]`. For any other publisher, an appointed reviewer approves the exact version on `/approvals/` (supporting **Approve all**). Confirm publication with a fresh client fetch.
 
 `Nimblesite/perception` can use the same workflow path and the `registry-release` environment, which admits only `main`. Use a separate signed registry grant for `@osprey/osc` and `@osprey/synth`, both with repository ID `1474208454` and ref `refs/heads/main`. The following caller publishes one package per dispatch. Use the full commit of the published package-manager release for the action pin.
 

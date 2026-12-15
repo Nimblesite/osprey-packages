@@ -1417,7 +1417,8 @@ tables:
       - { name: epoch, type: BigInt, isNullable: false }
       - { name: ordinal, type: BigInt, isNullable: false }
       - { name: digest, type: Text, isNullable: false }
-      - { name: reviewer_id, type: Uuid, isNullable: false }
+      # NULL: no person approved it; the osprey-extra-security flag waived approval [PACKAGE-HOSTED-PUBLISH-CI-EXTRA-SECURITY].
+      - { name: reviewer_id, type: Uuid, isNullable: true }
       - { name: approved_at, type: DateTimeOffset, isNullable: false }
     primaryKey: { columns: [submission_id] }
     uniqueConstraints:
@@ -1443,6 +1444,7 @@ tables:
             AND EXISTS (SELECT 1 FROM registry.review_scans s WHERE s.submission_id = release_approvals.submission_id AND s.verdict = 'accepted')
             AND EXISTS (SELECT 1 FROM registry.publication_source_authorities s WHERE s.intent_id = release_approvals.submission_id)
         - { name: scanner_approved, permissive: true, operations: [Select], roles: [registry_scan_worker], using: "current_setting('session_authorization') = 'registry_scan_worker'" }
+        - { name: scanner_waives_approval, permissive: true, operations: [Insert], roles: [registry_scan_worker], withCheck: "current_setting('session_authorization') = 'registry_scan_worker' AND reviewer_id IS NULL AND approved_at = statement_timestamp() AND registry.approval_waived(submission_id)" }
 
   # Published releases, the public catalog's only source [PACKAGE-HOSTED-ROUTES-CATALOG]
   # [PACKAGE-OWNERSHIP-DATABASE]. One row per release digest, immutable but for its activation state;
@@ -1711,7 +1713,7 @@ grants:
   - { schema: registry, target: Table, objectName: releases, privileges: [SELECT, INSERT], roles: [registry_scan_worker] }
   - { schema: registry, target: Table, objectName: release_docs, privileges: [SELECT, INSERT, UPDATE], roles: [registry_scan_worker] }
   - { schema: registry, target: Table, objectName: release_checks, privileges: [SELECT, INSERT, UPDATE], roles: [registry_scan_worker] }
-  - { schema: registry, target: Table, objectName: release_approvals, privileges: [SELECT], roles: [registry_scan_worker] }
+  - { schema: registry, target: Table, objectName: release_approvals, privileges: [INSERT, SELECT], roles: [registry_scan_worker] }
   - { schema: registry, target: Table, objectName: release_approvals, privileges: [SELECT], roles: [registry_publication_collector] }
   - { schema: registry, target: Table, objectName: releases, privileges: [SELECT], roles: [registry_publication_collector] }
   - { schema: registry, target: Table, objectName: publication_source_authorities, privileges: [SELECT, INSERT, UPDATE], roles: [registry_publication_collector] }
@@ -2124,8 +2126,8 @@ functions:
 
   # [PACKAGE-HOSTED-PUBLISH-CI-EXTRA-SECURITY] The `osprey-extra-security` flag: true requires the two-person
   # rule, a roster passkey cosignature on every @osprey workflow release, and enforces the 24-hour rebind
-  # quarantine (#129; rebinds still record it). Off for now (docs/plans/osprey-extra-security.md); turning it
-  # back on is this one-line change.
+  # quarantine (#129; rebinds still record it), and has a release reviewer approve every @osprey version. Off for
+  # now (docs/plans/osprey-extra-security.md); turning it back on is this one-line change.
   - schema: registry
     name: osprey_extra_security
     returns: boolean
@@ -2326,6 +2328,35 @@ functions:
       SELECT job_id,lease,revision,decision,statement_timestamp() FROM registry.scan_claims c
       WHERE c.submission_id=job_id AND c.ticket=lease AND c.expires_at>statement_timestamp()
       RETURNING submission_id
+
+  # [PACKAGE-HOSTED-PUBLISH-CI-EXTRA-SECURITY] Whether version `job` publishes with no reviewer: the flag is off, the
+  # version is @osprey's, its scan accepted it and nothing newer is published. Every other organization's version
+  # waits for a reviewer. Only the review is waived: the collector's GitHub recheck and `final_publication_authority`
+  # still require the standing signed intent, which the scanner cannot read before an approval exists.
+  - schema: registry
+    name: approval_waived
+    arguments: [{ name: job, type: uuid }]
+    returns: boolean
+    executeRoles: [registry_scan_worker]
+    body: >-
+      SELECT NOT registry.osprey_extra_security() AND EXISTS (SELECT FROM registry.review_submissions j
+      JOIN registry.review_scans s ON s.submission_id=j.id AND s.verdict='accepted'
+      JOIN registry.packages p ON p.id=j.package_id JOIN registry.organizations o ON o.id=p.organization_id
+      WHERE j.id=job AND o.handle='osprey'
+      AND NOT EXISTS (SELECT FROM registry.releases newer WHERE newer.package_id=j.package_id AND (newer.epoch,newer.ordinal)>(j.epoch,j.ordinal)))
+
+  # Record the approval `approval_waived` allows for `job`, naming no reviewer; NULL when a reviewer must decide.
+  - schema: registry
+    name: waive_approval
+    arguments: [{ name: job, type: uuid }]
+    returns: uuid
+    volatility: volatile
+    executeRoles: [registry_scan_worker]
+    body: >-
+      INSERT INTO registry.release_approvals(submission_id,package_id,epoch,ordinal,digest,reviewer_id,approved_at)
+      SELECT j.id,j.package_id,j.epoch,j.ordinal,j.digest,NULL,statement_timestamp()
+      FROM registry.review_submissions j WHERE j.id=job AND registry.approval_waived(j.id)
+      ON CONFLICT DO NOTHING RETURNING submission_id
 
   - schema: registry
     name: approve_submission
