@@ -587,6 +587,22 @@ SELECT pg_temp.require_denied('SELECT registry.publish_approved_release(md5(''1'
 SELECT pg_temp.require_denied('SELECT registry.claim_publication_source_check()');
 RESET SESSION AUTHORIZATION;
 INSERT INTO repository_binding_accounts VALUES(md5('pkg')::uuid,'123');
+-- An approved version whose content is already released never publishes, so rechecking it would only wake a scanner.
+SAVEPOINT released_content;
+SET LOCAL session_replication_role = replica;
+INSERT INTO registry.releases (id, organization_id, package_id, epoch, ordinal, digest, publisher_principal_id, publisher_name,
+  license_expression, summary, keywords, warnings, notices, state, published_at)
+SELECT md5('twin')::uuid, p.organization_id, j.package_id, j.epoch, j.ordinal + 1, j.digest, j.publisher_id,
+  'Team', 'MIT', 'Test package', '[]', '[]', '[]', 'eligible', now()
+FROM registry.review_submissions j JOIN registry.packages p ON p.id = j.package_id WHERE j.id = md5('1')::uuid;
+SET LOCAL session_replication_role = origin;
+SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
+DO $$ BEGIN
+  IF registry.claim_publication_source_check() IS NOT NULL THEN
+    RAISE EXCEPTION 'an approved version with released content was rechecked'; END IF;
+END $$;
+ROLLBACK TO released_content;
+RELEASE SAVEPOINT released_content;
 SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
 DO $$
 DECLARE job jsonb := registry.claim_publication_source_check()::jsonb; ticket uuid := (job->>'ticket')::uuid;
