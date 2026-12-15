@@ -404,6 +404,21 @@ async function checkPackageDocsLink(page, website, api, current) {
   // Verify sidebar search finds symbols cleanly.
   await page.locator('#prose-doc-q').fill('DemoPacket');
   await page.locator('.prose-doc-results a', { hasText: 'demo::DemoPacket' }).waitFor();
+  // Osprey v0.43 groups hold only a `Browse all` link: the viewer fills them from the search index, unsafe slugs left out.
+  const collapsed = (group, label, count) => `<details class="nav-group" open data-group="${group}"><summary>${label}<span class="nav-count">${count}</span></summary><ul class="nav"><li><a href="../index.html#group-${group.toLowerCase()}">Browse all ${count}</a></li></ul></details>`;
+  const collapsedTree = `<div id="tree"><a class="overview-link" href="../index.html">Overview</a>${collapsed('Type', 'Types', 2)}${collapsed('Function', 'Functions', 1)}</div>`;
+  for (const rel of ['api/index.html', 'api/demo-packet.html']) mockDocs[rel] = mockDocs[rel].replace('<div id="tree"></div>', '').replace('<body>', `<body>${collapsedTree}`);
+  mockDocs['assets/search-index.js'] = mockDocs['assets/search-index.js'].replace('}];', '},{"slug":"../../secret","title":"escape","group":"Type","summary":"","body":""}];');
+  delete mockDocs['assets/nav.html'];
+  for (const [rel, current] of [['api/demo-packet.html', ['demo::DemoPacket']], ['api/index.html', ['Overview']]]) {
+    await page.goto(`${website}/packages/@demo/one/docs/${rel}`);
+    await page.locator('.prose-doc-article h1').waitFor();
+    assert.deepEqual(await sidebar.locator('.nav-group').evaluateAll(groups => groups.map(g => [...g.querySelectorAll('a')].map(a => [a.textContent.trim(), a.getAttribute('href')]))), [
+      [['demo::DemoPacket', '/packages/@demo/one/docs/api/demo-packet.html'], ['demo::DemoMessage', '/packages/@demo/one/docs/api/demo-message.html']],
+      [['Browse all 1', '/packages/@demo/one/docs/api/index.html#group-function']],
+    ], `${rel}: collapsed groups are filled`);
+    assert.deepEqual(await sidebar.locator('[aria-current=page]').allTextContents(), current, `${rel}: current page`);
+  }
   await page.unroute(`${docsBase}/**`);
   await page.unroute(`${api}/v1/packages/@demo/one`);
   await page.unroute(readmeUrl);

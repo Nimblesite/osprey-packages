@@ -128,6 +128,25 @@ export function parseSearchIndex(rawText) {
 }
 
 /**
+ * Fill the compiler's collapsed sidebar groups, which hold only a `Browse all` link, from the search index,
+ * as the compiler's own script does. `navRel` is the page the sidebar's relative links are written for.
+ */
+function filledNav(navDoc, entries, navRel) {
+  const root = navRel.includes('/') ? '../' : '';
+  for (const group of navDoc.querySelectorAll('.nav-group[data-group]')) {
+    const pages = entries.filter(entry => entry.group === group.dataset.group && isSafeRelPath(`${entry.slug}.html`));
+    if (pages.length === 0) continue;
+    group.removeAttribute('open');
+    group.querySelector('.nav')?.replaceChildren(...pages.map(({ slug, title }) => {
+      const link = htmlEl(navDoc, 'a', { href: `${root}${slug}.html`, title, textContent: title });
+      link.setAttribute('data-slug', slug);
+      return htmlEl(navDoc, 'li', {}, [link]);
+    }));
+  }
+  return navDoc.querySelector('#tree')?.outerHTML ?? '';
+}
+
+/**
  * Pure-DOM syntax highlighter for Osprey/typeDiagram code blocks. Never uses innerHTML.
  */
 export function highlightCodeElement(doc, codeEl) {
@@ -417,6 +436,7 @@ export function createDocsSession({
       } catch {
         searchEntries = [];
       }
+      if (navHtml) navHtml = filledNav(parseHtml(navHtml), searchEntries, navRel);
     }
   }
 
