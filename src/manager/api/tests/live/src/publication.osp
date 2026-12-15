@@ -185,11 +185,7 @@ module Publication {
         let rebindPkg = boundRoot(ada, org, "rebind-check")
         let rebindInitial = registry::Bytes::canonicalUuid(rebindPkg)
         let staleIntent = requestRelease(ada, rebindPkg)
-        let rebound = bind(ada, rebindPkg, 4243, "release") == rebindPkg
-        && Ownership::answers("SELECT count(*) FROM registry.repository_binding_events WHERE package_id='${rebindPkg}'", "2")
-        && Ownership::answers("SELECT count(*) FROM registry.release_intents WHERE id='${staleIntent}' AND invalidated_at IS NOT NULL", "1")
-        && Ownership::asSession(ada, "registry.request_release('${rebindPkg}','${commit}',1,2)") == ""
-        && contains(Ownership::asSession(ada, accountListing), "\"quarantineUntil\"")
+        let rebound = reboundUnquarantined(ada, rebindPkg, staleIntent)
         let strangerRequests = requestRelease(eve, pkg) == ""
         let job = requestRelease(ada, pkg)
         let duplicate = requestRelease(ada, pkg) == job
@@ -261,6 +257,20 @@ module Publication {
         checkAll("an approved version reaches the public catalog", [ada.digest != "", rex.digest != "", eve.digest != "", reviewer, unbound, strangerBinds, bound, noOpRebind, rebindInitial, rebound,
                 strangerRequests, registry::Bytes::canonicalUuid(job), duplicate, notFlying, flying, landed, lostForgeAuthority, forgeOffline, stillPending, submitted, accounted, private, scanned,
                 early, strangerDenied, substituted, approved, waitsForForge, verified, forged, published, docsRetried, replayed, listed, withdrawn, downloaded, unchanged, rejected, secondRepository, documentedDependent, twinQueue, bindingDrain, clean])
+    }
+
+    /// With `osprey-extra-security` off, rebinding records its 24-hour quarantine and invalidates prior intents,
+    /// yet releases from the new source at once and hides `quarantineUntil` in `account_listing`.
+    fn reboundUnquarantined(ada, rebindPkg, staleIntent) = {
+        let moved = bind(ada, rebindPkg, 4243, "release") == rebindPkg
+        let after = Ownership::asSession(ada, accountListing)
+        moved
+        && Ownership::answers("SELECT count(*) FROM registry.repository_binding_events WHERE package_id='${rebindPkg}'", "2")
+        && Ownership::answers("SELECT count(*) FROM registry.release_intents WHERE id='${staleIntent}' AND invalidated_at IS NOT NULL", "1")
+        && Ownership::answers("SELECT count(*) FROM registry.package_repositories WHERE package_id='${rebindPkg}' AND quarantine_until > now() + interval '23 hours'", "1")
+        && registry::Bytes::canonicalUuid(Ownership::asSession(ada, "registry.request_release('${rebindPkg}','${commit}',1,2)"))
+        && Ownership::textAt(after, "packages/0/quarantineUntil") == ""
+        && Ownership::textAt(after, "packages/1/quarantineUntil") == ""
     }
 
     fn boundRoot(ada, org, name) = {
