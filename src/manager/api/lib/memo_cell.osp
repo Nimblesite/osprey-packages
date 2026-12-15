@@ -1,8 +1,10 @@
 namespace registry_api;
+import registry::Checked
 
 /// The in-process memos' shared cell: one `Channel(1)` holding the value, both the value and its lock. Every wait
 /// is bounded, so a memo read provably ends: a cell held past `lockMs` fails the read closed with `busy`.
 module MemoCell {
+    export type Timed<v> = { key: string, value: v, fetchedAt: int }
     let lockMs = 30000
     export let busy = "memo.busy"
 
@@ -19,5 +21,24 @@ module MemoCell {
     export fn take(cell) = select {
         held = recv(cell) => Success { value: held }
         timeout(lockMs) => Error { message: busy }
+    }
+
+    fn fresh<v>(entry: Timed<v>, key: string, now: int, ttl: int) = entry.key == key && now >= entry.fetchedAt && now - entry.fetchedAt < ttl
+
+    fn cached<v>(cell: Channel<List<Timed<v>>>, key: string, now: int, ttl: int) = andThen(take(cell), fn(entries) =>
+        put(cell, entries, Checked::firstMatch(entries, fn(e) => fresh(e, key, now, ttl), "memo.miss")))
+
+    fn remember<v>(cell: Channel<List<Timed<v>>>, key: string, value: v, now: int, ttl: int, maxEntries: int) = andThen(take(cell), fn(entries) => {
+            let kept = filterList(entries, fn(e) => e.key != key && now >= e.fetchedAt && now - e.fetchedAt < ttl)
+            put(cell, listPrepend(if length(kept) < maxEntries { kept } else { [] }, Timed { key: key, value: value, fetchedAt: now }), Success { value: value })
+    })
+
+    /// Keyed value from `cell` while younger than `ttl` seconds, else read via `fetch()` and stored if it succeeds.
+    export fn timed<v>(cell: Channel<List<Timed<v>>>, key: string, ttl: int, maxEntries: int, fetch: fn() -> Result<v, string>, clock: fn() -> Result<int, string>) -> Result<v, string> = match clock() {
+        Error { message: _ } => fetch()
+        Success { value: now } => match cached(cell, key, now, ttl) {
+            Success { value: entry } => Success { value: entry.value }
+            Error { message: _ } => andThen(fetch(), fn(value) => remember(cell, key, value, now, ttl, maxEntries))
+        }
     }
 }

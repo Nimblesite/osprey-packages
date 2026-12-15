@@ -132,9 +132,9 @@ resource "google_cloud_run_v2_service" "api" {
       # A cold download verifies the whole stored bundle: the 24 MB @osprey/workbench bundle
       # was OOM-killed at 512Mi, and two concurrent cold reads must still fit.
       resources {
-        limits            = { cpu = "1", memory = "2Gi" }
+        limits            = { cpu = "2", memory = "2Gi" }
         cpu_idle          = true
-        startup_cpu_boost = false
+        startup_cpu_boost = true
       }
       dynamic "volume_mounts" {
         for_each = local.mounted_secrets

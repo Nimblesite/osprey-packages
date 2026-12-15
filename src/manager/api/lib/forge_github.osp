@@ -208,8 +208,18 @@ module ForgeGithub {
     fn jwtFor(app, clock: fn() -> Result<int, string>) = if !configured(app) { Error { message: Forge::unconfigured } }
     else { match clock() { Error { message: _ } => unusable("clock") Success { value } => appToken(app, value) } }
 
+    let tokenTtl = 60
+
+    export fn tokenMemo() = MemoCell::holding([])
+
     fn token(app, repository, clock) = if !Forge::repositoryOk(repository) { Error { message: Forge::unconfigured } }
     else { andThen(jwtFor(app, clock), fn(jwt) => installationAccess(jwt, repository, fn(granted, _installation) => Success { value: granted })) }
+
+    fn cachedToken(app, repository, clock, tokens) = match tokens {
+        Error { message: _ } => token(app, repository, clock)
+        Success { value } => if !Forge::repositoryOk(repository) { Error { message: Forge::unconfigured } }
+        else { MemoCell::timed(value, "${app.id}:${repository}", tokenTtl, 256, fn() => token(app, repository, clock), clock) }
+    }
 
     fn repositoryOwner(granted, repository) = andThen(get(granted, "/repositories/${repository}"), fn(doc) => {
             let owner = AuthText::number(JsonRead::field(doc, "owner"), "id")
@@ -232,9 +242,9 @@ module ForgeGithub {
     else { andThen(jwtFor(app, clock), fn(jwt) => installationAccess(jwt, repository, fn(token, installation) =>
                 withAuthorizedCommit(token, repository, account, branch, commit, fn(sha, owner) => work(token, sha, owner, installation)))) }
 
-    /// The production forge. Install inside a `Supabase::Provider` transport.
-    export fn github(app: App, clock) = handler Forge::Repository {
-        admin repository account => andThen(token(app, repository, clock), fn(granted) => adminWith(granted, repository, account))
+    /// The production forge with a shared installation-token memo.
+    export fn githubTokens(app: App, clock, tokens) = handler Forge::Repository {
+        admin repository account => andThen(cachedToken(app, repository, clock, tokens), fn(granted) => adminWith(granted, repository, account))
         files repository account branch commit subdirectory => if !HostedOwnership::subdirectoryOk(subdirectory) { Error { message: refused } }
         else { sourceAccess(app, clock, repository, account, branch, commit, fn(granted, sha, owner, installation) =>
                 andThen(filesWith(granted, repository, sha, subdirectory), fn(files) => Success { value: Forge::SourceRead { files: files, ownerId: owner, installationId: installation } })) }
@@ -242,6 +252,9 @@ module ForgeGithub {
         sourceAccess(app, clock, repository, account, branch, commit, fn(_granted, _sha, currentOwner, currentInstallation) =>
             Success { value: owner == currentOwner && installation == currentInstallation })
     }
+
+    /// The production forge. Install inside a `Supabase::Provider` transport.
+    export fn github(app: App, clock) = githubTokens(app, clock, Error { message: "unmemoized" })
 
     // ---- package-editor repository picking and release-source resolution ----
 
@@ -371,22 +384,25 @@ module ForgeGithub {
             andThen(Checked::collectAll(installations, fn(installation) => installationCandidates(jwt, installation, github)), fn(lists) =>
                 Success { value: flattened(lists) })))
 
-    fn consoleResolve(app, clock, repository, branch, kind, name) =
+    fn consoleResolve(app, clock, tokens, repository, branch, kind, name) =
     if !Forge::repositoryOk(repository) || !HostedOwnership::branchOk(branch) || !listContains(["commit", "tag", "branch"], kind)
     || (kind == "commit" && !Forge::commitOk(name)) || (kind != "commit" && !HostedOwnership::branchOk(name)) { Error { message: refused } }
-    else { andThen(token(app, repository, clock), fn(granted) => resolveWith(granted, repository, branch, kind, name)) }
+    else { andThen(cachedToken(app, repository, clock, tokens), fn(granted) => resolveWith(granted, repository, branch, kind, name)) }
 
-    /// Installation reads for the package and release editors. Tokens stay inside this handler.
-    export fn console(app: App, clock, memo) = handler HostedRepositories::Gateway {
+    /// Installation reads for the package and release editors, sharing an installation-token memo.
+    export fn consoleTokens(app: App, clock, memo, tokens) = handler HostedRepositories::Gateway {
         candidates github => CandidatesMemo::access(memo, github, fn() => consoleCandidates(app, clock, github), clock)
-        branches repository => andThen(token(app, repository, clock), fn(granted) => arrayPages(granted, "/repositories/${repository}/branches", branchOf, pages(), []))
-        resolve repository branch kind name => consoleResolve(app, clock, repository, branch, kind, name)
+        branches repository => andThen(cachedToken(app, repository, clock, tokens), fn(granted) => arrayPages(granted, "/repositories/${repository}/branches", branchOf, pages(), []))
+        resolve repository branch kind name => consoleResolve(app, clock, tokens, repository, branch, kind, name)
         install => installUrl(app)
         manifest repository branch subdirectory => if !HostedOwnership::branchOk(branch) || !HostedOwnership::subdirectoryOk(subdirectory) { Error { message: refused } }
-        else { andThen(token(app, repository, clock), fn(granted) => manifestWith(granted, repository, branch, subdirectory)) }
+        else { andThen(cachedToken(app, repository, clock, tokens), fn(granted) => manifestWith(granted, repository, branch, subdirectory)) }
         // A repository the App cannot read is unknown to it: the console says to give the App access.
-        name repository => Checked::mapError(andThen(token(app, repository, clock), fn(granted) => andThen(get(granted, "/repositories/${repository}"), fn(doc) =>
+        name repository => Checked::mapError(andThen(cachedToken(app, repository, clock, tokens), fn(granted) => andThen(get(granted, "/repositories/${repository}"), fn(doc) =>
                     andThen(candidateOf(doc), fn(c) => if c.id == repository { Success { value: c.fullName } } else { Error { message: refused } }))),
             fn(message) => if message == refused { HostedRepositories::unknownRepository } else { message })
     }
+
+    /// Installation reads for the package and release editors. Tokens stay inside this handler.
+    export fn console(app: App, clock, memo) = consoleTokens(app, clock, memo, Error { message: "unmemoized" })
 }
