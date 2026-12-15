@@ -43,20 +43,38 @@ module ConsoleWorkflows {
         "package${if length(others) == 1 { "" } else { "s" }} bound to this repository: ${esc(join(mapList(others, fn(o) => JsonRead::textOf(o, "key")), ", "))}</label>"
     }
 
+    /// `[workflow, ref, environment]` most of the repository's packages already publish from, as the registry's account
+    /// listing names them; empty when none does. They never come from the page address, so a crafted link cannot choose
+    /// the workflow a passkey signs.
+    fn usualOf(pkg) = {
+        let usual = JsonRead::field(pkg, "publishesFrom")
+        if Json::isNull(usual) { [] } else { mapList([pathKey, refKey, envKey], fn(key) => JsonRead::textOf(usual, key)) }
+    }
+
+    let differentValue = "different"
+
+    fn differentChoice(usual) = if isEmpty(usual) { "" } else {
+        "<label><input type=\"checkbox\" name=\"differentWorkflow\" value=\"${differentValue}\"> Grant a different workflow from the one this repository's packages release from</label>"
+    }
+
+    let environmentHint = "Blank lets a run in any environment, or none, release."
+
     /// The section for a bound package: its grants, then the form that adds one.
     export fn section(pkg, account) = {
         let branch = JsonRead::textOf(pkg, "branch")
         let repository = esc(JsonRead::textOf(pkg, repositoryIdKey))
+        let usual = usualOf(pkg)
+        let ref = if isEmpty(usual) { "refs/heads/${branch}" } else { ConsoleData::field(usual, 1) }
         "<section><h2>Release from GitHub Actions</h2><p>A workflow in the bound repository (GitHub ID ${repository}) can release the exact commit it runs on, without a person present. " +
         "The registry names that repository in the grant as GitHub spells it; to release from another repository, change the source repository first. " +
         "It may release only from the ref you name here, and only while this grant is active.</p>" +
         "<div id=\"${target}\">${ConsolePages::loader(listAction, target, "")}</div>" +
         ConsolePages::form(grantAction, ConsolePages::errorSlot +
-            ConsolePages::field("workflow-path", "Workflow file", pathKey, "", "Path of the workflow file in that repository (for example .github/workflows/publish-packages.yml).", "required placeholder=\".github/workflows/publish-packages.yml\" ${textRules}") +
-            ConsolePages::field("workflow-ref", "Ref", refKey, "refs/heads/${branch}", "refs/heads/<branch>, or refs/tags/<prefix>* for tag releases.", "required ${textRules}") +
-            ConsolePages::field("workflow-environment", "GitHub environment (optional)", envKey, "", "Blank for none.", textRules) +
+            ConsolePages::field("workflow-path", "Workflow file", pathKey, ConsoleData::field(usual, 0), "Path of the workflow file in that repository (for example .github/workflows/publish-packages.yml).", "required placeholder=\".github/workflows/publish-packages.yml\" ${textRules}") +
+            ConsolePages::field("workflow-ref", "Ref", refKey, ref, "refs/heads/<branch>, or refs/tags/<prefix>* for tag releases.", "required ${textRules}") +
+            ConsolePages::field("workflow-environment", "GitHub environment (optional)", envKey, ConsoleData::field(usual, 2), environmentHint, textRules) +
             ConsolePages::field("workflow-days", "Days valid", "expiresDays", "365", "1 to 365.", "required type=\"number\" min=\"1\" max=\"365\"") +
-            everyChoice(siblings(account, pkg)),
+            everyChoice(siblings(account, pkg)) + differentChoice(usual),
             "Grant with your passkey") +
         "</section>"
     }
@@ -68,8 +86,22 @@ module ConsoleWorkflows {
         andThen(refused(n >= 1 && n <= 365 && startsWith(ConsoleData::field(fields, 0), ".github/workflows/")
                 && (startsWith(ConsoleData::field(fields, 1), "refs/heads/") || startsWith(ConsoleData::field(fields, 1), "refs/tags/"))), fn(_ok) => Success { value: n }))
 
+    /// Whether a box below the four fields is ticked: the form sends only ticked boxes, in page order.
+    fn ticked(fields, value) = ConsoleData::field(fields, 4) == value || ConsoleData::field(fields, 5) == value
+
+    fn differs(usual) = "This repository's packages release from ${ConsoleData::field(usual, 0)} on ${ConsoleData::field(usual, 1)} in environment ${ConsoleData::field(usual, 2)}. " +
+    "Use those values, or tick the box to grant a different workflow."
+
+    /// The grant challenge request. A grant the repository's own releases could never match is refused unless it is meant.
+    fn granting(pkg, fields, account) = {
+        let usual = usualOf(pkg)
+        let named = mapList([0, 1, 2], fn(i) => ConsoleData::field(fields, i))
+        if isEmpty(usual) || join(named, "\n") == join(usual, "\n") || ticked(fields, differentValue) { sent(grantOf(pkg, fields, account), pkg, "/challenges", badGrant) }
+        else { ConsoleMessage::invalid(differs(usual)) }
+    }
+
     /// The other packages the grant covers: the repository's siblings when the box is ticked, else none.
-    fn others(account, pkg, fields) = if ConsoleData::field(fields, 4) == everyValue { mapList(siblings(account, pkg), fn(o) => Json::str(JsonRead::textOf(o, "id"))) } else { [] }
+    fn others(account, pkg, fields) = if ticked(fields, everyValue) { mapList(siblings(account, pkg), fn(o) => Json::str(JsonRead::textOf(o, "id"))) } else { [] }
 
     /// The canonical grant request for `pkg` from the form fields; the API adds the repository's GitHub name.
     fn grantOf(pkg, fields, account) = andThen(checked(fields), fn(n) => Canonical::serialize(Json::obj([
@@ -111,7 +143,7 @@ module ConsoleWorkflows {
     fn revoke(pkg, id) = if ConsoleData::uuid(id) { post(pkg, "/${id}/revoke", "") } else { ConsoleMessage::invalid("Choose a grant to revoke.") }
 
     fn forPackage(pkg, action, fields, account) = if action == listAction { "GET\n/v1/packages/${JsonRead::textOf(pkg, "id")}${suffix}\n" }
-    else if action == grantAction { sent(grantOf(pkg, fields, account), pkg, "/challenges", badGrant) }
+    else if action == grantAction { granting(pkg, fields, account) }
     else if action == grantedAction { sentSigned(ConsoleData::pair(fields, signed), pkg, suffix) }
     else if action == clearAction { sentAt(clearRequest(fields), pkg, clearSuffix, "/challenges", badReason) }
     else if action == clearedAction { sentSigned(ConsoleData::pair(fields, signedClear), pkg, clearSuffix) }
