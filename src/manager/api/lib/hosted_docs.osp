@@ -85,31 +85,30 @@ module HostedDocs {
     let quote = "\""
     let backslash = "\\"
     let entryEnd = quote + "," + quote
-    type Escape = { code: string, char: string }
-    let escapes = [
-        Escape { code: backslash + quote, char: quote }, Escape { code: "\\n", char: "\n" },
-        Escape { code: "\\t", char: "\t" }, Escape { code: "\\r", char: "\r" }
-    ]
+    /// Stands for an escaped backslash while the other escapes are undone: canonical text never holds a raw newline.
+    let pair = backslash + "\n"
+    /// Every code point below this is one the encoder may escape, besides the quote and the backslash.
+    let controls = 32
 
     fn missing() = Error { message: unavailable }
 
-    fn plain(text) = foldList(escapes, text, fn(found, e: Escape) => replace(found, e.code, e.char) ?: found)
+    fn swapped(text, from, to) = if contains(text, from) { replace(text, from, to) ?: text } else { text }
 
-    /// The text a canonical JSON string spells. Escaped backslashes split first, so each one left starts its own escape;
-    /// the rare control escapes go through the strict parser.
-    fn decoded(raw) = if contains(raw, "\\u") || contains(raw, "\\b") || contains(raw, "\\f") {
-        match Json::parse(quote + raw + quote) {
-            Success { value: Json::Str { text } } => Success { value: text }
-            Success { value: _ } => missing()
-            Error { message: _ } => missing()
-        }
-    } else { Success { value: join(mapList(split(raw, backslash + backslash) ?: [raw], plain), backslash) } }
-
-    /// Whether `raw` stops inside an escape: once its escaped backslashes are paired off, one is left at the end.
-    fn cutInEscape(raw) = {
-        let parts = split(raw, backslash + backslash) ?: []
-        endsWith(listGet(parts, length(parts) - 1) ?: "", backslash)
+    fn unescaped(text, cp) = match fromCodePoint(cp) {
+        Success { value } => swapped(text, Canonical::escapeCodePoint(cp), value)
+        Error { message: _ } => text
     }
+
+    /// The text a canonical JSON string spells, in a fixed number of native passes whatever it holds: no text can make
+    /// the API parse it byte by byte. An escape the encoder never writes is refused.
+    fn decoded(raw) = {
+        let paired = swapped(swapped(raw, backslash + backslash, pair), backslash + quote, quote)
+        let text = fold(range(1, controls), paired, unescaped)
+        if contains(swapped(text, pair, ""), backslash) { missing() } else { Success { value: swapped(text, pair, backslash) } }
+    }
+
+    /// Whether `raw` stops inside an escape: without its escaped backslashes, one is left at the end.
+    fn cutInEscape(raw) = endsWith(swapped(raw, backslash + backslash, ""), backslash)
 
     /// The escaped text of the value `rest` starts with. Its closing quote is the first bare one: a match that starts at an
     /// escaped quote is the value's own `",` before that closing quote.
@@ -161,7 +160,7 @@ module HostedDocs {
     /// One servable file of a docs bundle as the compiler laid it out: a page stored without its frame gets it back.
     export fn page(bundle, relPath) = {
         use body <- andThen(lookup(bundle, relPath))
-        Success { value: if contains(body, framed) { reframed(body, lookup(bundle, frameKey) ?: "") } else { body } }
+        Success { value: if endsWith(relPath, ".html") && contains(body, framed) { reframed(body, lookup(bundle, frameKey) ?: "") } else { body } }
     }
 
     fn serveListed(target: Target, read) = {

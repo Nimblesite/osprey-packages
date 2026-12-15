@@ -190,14 +190,18 @@ module ScanTests {
             "a\nb\tc\r\n", "\",\"api/b.html\":\"forged", "{\"api/b.html\":\"forged\"}", slash + "\",\"frame\":\"forged", "é 🐦 " + slash + " ü\"", "ends " + slash, "ends \"",
             (repeat(slash, 7) ?: "") + "\",", "\",", ",", "\",\",", slash + ",", slash + "\",", "\"api/b.html\":\"forged", "\"api/b.html", "\"frame" , "<a href=\"b.html\">\",\"</a>"
         ]
-        let control = match Json::parse("\"a\\u0001b\\bc\\fd\\\\u0001\"") { Success { value: Json::Str { text } } => text Success { value: _ } => "" Error { message: _ } => "" }
+        let control = join(range(1, 32) |> map(fn(cp) => (fromCodePoint(cp) ?: "") + slash + "u0001" + slash) |> toList, "")
+        // Megabytes of what only looks like a control escape, of real ones, and of backslashes: each read back exactly.
+        let large = mapList([slash + "u0041" + slash + "b" + slash + "f", control, slash, slash + slash + "n"], fn(text) => repeat(text, intDiv(2000000, byteLength(text))) ?: "")
         let bundled = fn(text) => HostedDocs::encodeBundle([
                 Release::File { relPath: "api/a.html", content: text }, Release::File { relPath: "api/b.html", content: "second" }, Release::File { relPath: "z.html", content: text }
         ]) ?: ""
         let code = fn(key) => Fixture::code(HostedDocs::lookup(bundled("x"), key))
         let huge = "{\"api/a.html\":\"first\",\"api/aa.html\":\"" + (repeat("\\\"<p>,", 2300000) ?: "") + "\",broken,\"api/b.html\":\"second\"}"
         checkAll("one docs entry is read exactly, whatever its text holds", [
-                byteLength(control) == 13,
+                byteLength(control) == 31 * 8,
+                RequestTests::allHold(large, fn(text) => byteLength(text) > 1900000 && (HostedDocs::lookup(bundled(text), "api/a.html") ?: "") == text && (HostedDocs::lookup(bundled(text), "api/b.html") ?: "") == "second"),
+                RequestTests::allHold(["x", "u0041", "/", "u007f"], fn(escape) => Fixture::code(HostedDocs::lookup("{\"api/a.html\":\"a${slash}${escape}\"}", "api/a.html")) == HostedDocs::unavailable),
                 RequestTests::allHold(listAppend(texts, control), fn(text) => structuralEquals(mapList(["api/a.html", "api/b.html", "z.html"], fn(key) => HostedDocs::lookup(bundled(text), key) ?: "missing"), [text, "second", text])),
                 RequestTests::allHold(["", "api", "b.html", "api/c.html", "x\",\"z.html", "\"", slash, "api/a.html\":\"x"], fn(key) => code(key) == HostedDocs::unavailable),
                 RequestTests::allHold(["", "{}", "not json", "{\"api/a.html\":1}"], fn(bundle) => Fixture::code(HostedDocs::lookup(bundle, "api/a.html")) == HostedDocs::unavailable),
