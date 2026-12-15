@@ -10,7 +10,7 @@ module BrowserSessions {
     fn binding(issuer, subject, github) = "b.issuer=${issuer} AND b.auth_subject=${subject} AND b.provider_subject=${github}"
     fn decodedIdentity(build) = build(Database::decoded(1), Database::decoded(2), Database::decoded(3) + "::uuid", Database::decoded(4))
     let eligibility = "b.provider='github' AND b.state='active' AND p.kind='human' AND p.state='active'"
-    let live = "s.revoked_at IS NULL AND s.started_at<=statement_timestamp() AND s.started_at>statement_timestamp()-interval '12 hours' AND s.last_used_at<=clock_timestamp() AND s.last_used_at>statement_timestamp()-interval '30 minutes'"
+    let live = "s.revoked_at IS NULL AND s.started_at<=statement_timestamp() AND s.started_at>statement_timestamp()-interval '12 hours'"
     let samePrincipal = "p.id=s.principal_id AND p.credential_epoch=s.credential_epoch AND b.principal_id=s.principal_id"
     let principal = "registry.auth_bindings b JOIN registry.principals p ON p.id=b.principal_id"
     fn claims(cookie) = "s.cookie_digest=${cookie} AND b.id=s.binding_id AND " + samePrincipal + " AND " + eligibility + " AND " + live
@@ -59,7 +59,7 @@ module BrowserSessions {
     export fn save(cookie, issuer, subject, github, login, envelope) =
     andThen(issueScript(cookie, issuer, subject, github, login, envelope), Database::issueSession)
 
-    /// Get the envelope for provider verification. A lookup never extends inactivity.
+    /// Get the envelope for provider verification. A lookup never records use.
     export fn lookup() = "SELECT s.token_envelope FROM registry.browser_sessions s," + principal + " WHERE " + claims("$1")
 
     fn revalidated(cookie, issuer, subject, provider) = "UPDATE registry.browser_sessions s SET last_used_at=GREATEST(s.last_used_at,statement_timestamp()) FROM " + principal
@@ -69,7 +69,7 @@ module BrowserSessions {
     /// Recheck the verified provider identity and revocation in the update that accepts the session.
     export fn touch() = revalidated("$1", "$2", "$3", "$4")
 
-    /// Reading a cookie-scoped encrypted envelope does not authenticate the browser or extend inactivity.
+    /// Reading a cookie-scoped encrypted envelope does not authenticate the browser or record use.
     export fn readScript(cookie) = parsed(cookie, fn() => Success { value: Database::sessionRuntimeScript(
                 [cookie, "", "", ""], "SELECT token_envelope FROM registry.browser_sessions WHERE cookie_digest=" + Database::decoded(1), [cookie]) })
 

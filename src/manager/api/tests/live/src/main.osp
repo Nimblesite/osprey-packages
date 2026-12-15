@@ -217,16 +217,19 @@ fn issuerClient() = roleClient(issuerRole)
 
 fn issueWithRole(client, subject, digest, envelope) = runScript(client, BrowserSessions::issueScript(digest, issuerOrigin, subject, "421", "octocat", envelope))
 
+/// The committed person and GitHub binding that role-connected session tests share, and their removal.
+fn seedSessionPerson() = fixtureRun("SET search_path=registry,pg_catalog; INSERT INTO principals(id,kind,state,credential_epoch,created_at) VALUES (md5('person1')::uuid,'human','active',1,now()); " + sessionSetup)
+fn clearSessionPerson() = fixtureRun("DELETE FROM registry.browser_sessions WHERE cookie_digest = ${sessionCookie}; DELETE FROM registry.auth_bindings WHERE id = md5('binding')::uuid; DELETE FROM registry.principals WHERE id = md5('person1')::uuid;")
+
 fn sessionIssuerConnection() = {
-    let setup = "SET search_path=registry,pg_catalog; INSERT INTO principals(id,kind,state,credential_epoch,created_at) VALUES (md5('person1')::uuid,'human','active',1,now()); " + sessionSetup
-    let created = fixtureRun(setup)
+    let created = seedSessionPerson()
     let envelope = "fixture-sealed-opaque-envelope"
     let wrong = issueWithRole(issuerClient(), "11111111-1111-4111-8111-111111111111", issuerDigest(), envelope)
     let refusedRole = issueWithRole(loginClient(), sessionSubject, issuerDigest(), envelope)
     let good = issueWithRole(issuerClient(), sessionSubject, issuerDigest(), envelope)
     let repeated = issueWithRole(issuerClient(), sessionSubject, issuerDigest(), envelope)
     let stored = fixtureRun("SELECT token_envelope FROM registry.browser_sessions WHERE cookie_digest = ${sessionCookie}")
-    let cleanup = fixtureRun("DELETE FROM registry.browser_sessions WHERE cookie_digest = ${sessionCookie}; DELETE FROM registry.auth_bindings WHERE id = md5('binding')::uuid; DELETE FROM registry.principals WHERE id = md5('person1')::uuid;")
+    let cleanup = clearSessionPerson()
     checkAll("restricted libpq issuer transaction pins its role and does not duplicate sessions", [
             created.status == 0, succeeded(wrong, ""), refusedRole.status != 0,
             good.status == 0 && Bytes::canonicalUuid(trim(good.stdout)), repeated.status != 0,
@@ -237,14 +240,40 @@ fn sessionIssuerConnection() = {
 fn sessionDenied(mutation) = sessionRun(mutation + lookup + "EXECUTE touch(${sessionCookie},${sessionIssuer},${sessionIdentity}); SELECT 'checked';", 2, "checked")
 
 /// Seed a historical session directly so expiry tests preserve immutable issuance time.
-fn expiredSession(age, idle) = {
-    let prior = "INSERT INTO browser_sessions(id,cookie_digest,binding_id,principal_id,credential_epoch,token_envelope,started_at,last_used_at) VALUES(gen_random_uuid(),${sessionCookie},md5('binding')::uuid,md5('person1')::uuid,1,'sealed',now()-interval '${age}',now()-interval '${idle}');"
-    answer(sessionSql() + prior + lookup + "EXECUTE touch(${sessionCookie},${sessionIssuer},${sessionIdentity}); SELECT 'checked';", "checked")
+fn agedSession(age, idle) = "INSERT INTO registry.browser_sessions(id,cookie_digest,binding_id,principal_id,credential_epoch,token_envelope,started_at,last_used_at) VALUES(gen_random_uuid(),${sessionCookie},md5('binding')::uuid,md5('person1')::uuid,1,'sealed',now()-interval '${age}',now()-interval '${idle}');"
+
+fn expiredSession(age, idle) = answer(sessionSql() + agedSession(age, idle) + lookup + "EXECUTE touch(${sessionCookie},${sessionIssuer},${sessionIdentity}); SELECT 'checked';", "checked")
+
+/// Whether the installed runtime role reads and revalidates a committed session of `age`, `idle` since its last request.
+fn sessionServed(age, idle) = {
+    let seeded = fixtureRun("DELETE FROM registry.browser_sessions WHERE cookie_digest = ${sessionCookie}; " + agedSession(age, idle))
+    let envelope = runScript(roleClient(runtimeRole), BrowserSessions::readScript(issuerDigest()))
+    let touched = runScript(roleClient(runtimeRole), BrowserSessions::touchScript(issuerDigest(), issuerOrigin, sessionSubject, "421"))
+    let ran = seeded.status == 0 && envelope.status == 0 && touched.status == 0
+    if ran && trim(envelope.stdout) == "sealed" && Bytes::canonicalUuid(Bytes::before(trim(touched.stdout), "|")) { "served" }
+    else if ran && trim(envelope.stdout) == "" && trim(touched.stdout) == "" { "expired" }
+    else { "failed" }
+}
+
+/// [PACKAGE-HOSTED-AUTH] Only the twelve-hour cap ends an unused session.
+fn idleSessionJourney() = {
+    let created = seedSessionPerson()
+    let idleHalfHour = sessionServed("31 minutes", "31 minutes")
+    let idleHours = sessionServed("3 hours", "2 hours")
+    let idleNearCap = sessionServed("11 hours 58 minutes", "11 hours 58 minutes")
+    let usedAtCap = sessionServed("12 hours", "0 minutes")
+    let idleAtCap = sessionServed("12 hours", "12 hours")
+    let usedPastCap = sessionServed("13 hours", "1 minute")
+    let cleanup = clearSessionPerson()
+    checkAll("an unused session lasts until the twelve-hour cap and no longer", [
+            created.status == 0, idleHalfHour == "served", idleHours == "served", idleNearCap == "served",
+            usedAtCap == "expired", idleAtCap == "expired", usedPastCap == "expired", cleanup.status == 0
+    ])
 }
 
 fn sessionLifetimeChecks() = checkAll("old, suspended, revoked and rotated sessions fail closed", [
-        expiredSession("60 minutes", "30 minutes"),
         expiredSession("12 hours", "0 minutes"),
+        expiredSession("13 hours", "12 hours"),
         sessionDenied("UPDATE auth_bindings SET state='revoked';"),
         sessionDenied("UPDATE principals SET credential_epoch=2;"),
         sessionDenied("UPDATE principals SET state='suspended';"),
@@ -547,6 +576,7 @@ fn suites() = {
     test("mounted database adapters use restricted PostgreSQL services", MountedSessions::exercise)
     test("GitHub Actions workflow grants, OIDC identity and Sigstore authorization on PostgreSQL", fn() => ScanWorkerTests::withScanPolicy(WorkflowCi::run))
     test("an approved version reaches the public catalog", fn() => ScanWorkerTests::withScanPolicy(Publication::check))
+    test("idle browser sessions", idleSessionJourney)
     test("live browser session expiry and revocation", sessionLifetimeChecks)
     test("browser sessions start closed", fn() => checkAll("browser sessions use forced row security", [answer("SELECT relrowsecurity AND relforcerowsecurity FROM pg_class WHERE oid = 'registry.browser_sessions'::regclass", "t")]))
     test("frozen release worker", fn() => ScanWorkerTests::withScanPolicy(fn() => ScanWorkerTests::run(seed())))
