@@ -86,18 +86,17 @@ module SourceMemo {
 
     fn notify(waiters, outcome) = foldList(waiters, outcome, fn(out, ch) => MemoCell::put(ch, out, out))
 
-    fn finish(cell, budget, digest, result: Result<HostedSource::Prepared, string>) = match MemoCell::take(cell) {
-        Error { message: _ } => result
-        Success { value: store } => {
-            let pending = foldList(filterList(store.flights, fn(f: Flight) => f.digest == digest), [], fn(_acc, f: Flight) => f.waiters)
-            let flights = filterList(store.flights, fn(f: Flight) => f.digest != digest)
-            let entries = match result {
-                Success { value } => updatedEntries(store.entries, budget, value)
-                Error { message: _ } => store.entries
-            }
-            let _woke = notify(pending, MemoCell::put(cell, store { entries: entries, flights: flights }, toOutcome(result)))
-            result
+    /// Takes the cell however long that needs: giving up would leave the flight behind and refuse this digest for good.
+    fn finish(cell, budget, digest, result: Result<HostedSource::Prepared, string>) = {
+        let store: Store = recv(cell)
+        let pending = foldList(filterList(store.flights, fn(f: Flight) => f.digest == digest), [], fn(_acc, f: Flight) => f.waiters)
+        let flights = filterList(store.flights, fn(f: Flight) => f.digest != digest)
+        let entries = match result {
+            Success { value } => updatedEntries(store.entries, budget, value)
+            Error { message: _ } => store.entries
         }
+        let _woke = notify(pending, MemoCell::put(cell, store { entries: entries, flights: flights }, toOutcome(result)))
+        result
     }
 
     /// Run `load` under `try` so an arithmetic fault never skips `finish` and leaves waiters wedged.
@@ -127,9 +126,10 @@ module SourceMemo {
     export fn exclusive(cell, work: fn() -> Result<HostedSource::Prepared, string>) = andThen(MemoCell::take(cell), fn(store: Store) =>
         if MemoCell::put(cell, store { large: true }, store.large) { Error { message: MemoCell::busy } } else { released(cell, runLoad(work)) })
 
-    fn released(cell, result: Result<HostedSource::Prepared, string>) = match MemoCell::take(cell) {
-        Success { value: store } => MemoCell::put(cell, store { large: false }, result)
-        Error { message: _ } => result
+    /// Like `finish`, never gives up: a slot left taken would refuse every later large release.
+    fn released(cell, result: Result<HostedSource::Prepared, string>) = {
+        let store: Store = recv(cell)
+        MemoCell::put(cell, store { large: false }, result)
     }
 
     /// `read`'s objects behind the memo in `cell`, holding at most `budget` bytes.
