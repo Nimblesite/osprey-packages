@@ -23,13 +23,9 @@ module HostedDocs {
 
     export type Target = { digest: string, relPath: string }
     export type Served = { contentType: string, body: string }
-    export type Extracted = { html: string, script: string }
-    export type ExtractedNav = { html: string, nav: string }
     type Split = { head: string, tail: string }
     type Mime = { ext: string, value: string }
 
-    let inlineStart = "</script>\n<script>"
-    let inlineEnd = "</script>\n</body>"
     let navStart = "<div id=\"tree\">"
     /// The pinned compiler closes the sidebar tree and its menu together; nothing earlier in a page closes both.
     let navEnd = "</div></details>"
@@ -42,7 +38,6 @@ module HostedDocs {
     let framed = bodyStart + "<!--frame-->"
     /// The bundle key of the shared frame. It has no servable extension, so no request can name it.
     export let frameKey = "frame"
-    let navScript = "\n(function(){var t=document.getElementById('tree');if(t&&!t.childNodes.length){var p=location.pathname.indexOf('/api/')>=0?'../assets/nav.html':'assets/nav.html';fetch(p,{credentials:'omit'}).then(function(r){return r.ok?r.text():''}).then(function(h){if(h){var d=new DOMParser().parseFromString(h,'text/html');var n=d.getElementById('tree');if(n){var m=document.importNode(n,true);m.querySelectorAll('a').forEach(function(a){if(a.href.split('#')[0]===location.href.split('#')[0])a.setAttribute('aria-current','page');});t.replaceWith(m);}}});}})();\n"
     let mimes = [
         Mime { ext: ".html", value: "text/html; charset=utf-8" },
         Mime { ext: ".css", value: "text/css; charset=utf-8" },
@@ -96,43 +91,22 @@ module HostedDocs {
     /// Look up one exact relative path in a parsed docs bundle JSON object.
     export fn lookup(bundleJson, relPath) = andThen(Json::parse(bundleJson), fn(doc) => textAt(doc, relPath))
 
-    fn splitInlineScript(html, relPath) = {
-        let first = splitOnce(html, inlineStart)
-        let second = splitOnce(first.tail, inlineEnd)
-        let prefix = if contains(relPath, "/") { "../" } else { "" }
-        Extracted { html: "${first.head}</script>\n<script src=\"${prefix}assets/reference.js\"></script>\n</body>${second.tail}", script: second.head }
-    }
-
-    /// Move the compiler's inline `<script>` block to an external `assets/reference.js` so strict CSP works without `'unsafe-inline'`.
-    export fn extractInlineScript(html, relPath) = if !contains(html, inlineStart) || !contains(html, inlineEnd) {
-        Extracted { html: html, script: "" }
-    } else { splitInlineScript(html, relPath) }
-
     fn withoutOwnItem(item) = if contains(item, current) { splitOnce(item, "</li>").tail } else { listItem + item }
 
-    /// A large package's sidebar lists only `Browse all` links and the page it is on: that page's own item is not shared.
+    /// The pinned compiler's sidebar lists only `Browse all` links and the page it is on; its own script fills the groups.
     fn sharedItems(nav) = match split(nav, listItem) ?: [] {
         [lead, ...items] => if contains(nav, collapsed) { lead + join(mapList(items, withoutOwnItem), "") } else { nav }
         _ => nav
     }
 
-    fn splitNav(html) = {
+    /// `html` with its sidebar made the same on every page of the package: the page's own link is left out (#494).
+    export fn sharedSidebar(html) = if !contains(html, navStart) || !contains(html, navEnd) { html } else {
         let first = splitOnce(html, navStart)
         let second = splitOnce(first.tail, navEnd)
-        let shared = replace("${navStart}${sharedItems(second.head)}</div>", current, "") ?: ""
-        ExtractedNav { html: "${first.head}${navStart}${navEnd}${second.tail}", nav: shared }
+        "${first.head}${navStart}${sharedItems(second.head)}${navEnd}${second.tail}"
     }
 
-    /// Move the compiler's repeated `#tree` sidebar to one shared `assets/nav.html` so bundle size stays linear (#494); the
-    /// page it came from is no longer marked current, and the loader marks each page's own link.
-    export fn extractNav(html) = if !contains(html, navStart) || !contains(html, navEnd) {
-        ExtractedNav { html: html, nav: "" }
-    } else { splitNav(html) }
-
-    /// Attach the shared `assets/nav.html` loader when a sidebar was deduplicated.
-    export fn referenceScript(script, nav) = if nav == "" { script } else { script + navScript }
-
-    /// The markup every `api/` page repeats between its body tag and its main content, or "" when `html` has none.
+    /// The markup every `api/` page repeats between its body tag and its main content, sidebar included, or "" when `html` has none.
     export fn frameOf(html) = {
         let body = splitOnce(html, bodyStart).tail
         if contains(body, mainStart) { Bytes::before(body, mainStart) } else { "" }
