@@ -23,13 +23,16 @@ module MemoCell {
         timeout(lockMs) => Error { message: busy }
     }
 
-    fn fresh<v>(entry: Timed<v>, key: string, now: int, ttl: int) = entry.key == key && now >= entry.fetchedAt && now - entry.fetchedAt < ttl
+    /// Whether `now` is within `[fetchedAt, fetchedAt + window)`.
+    export fn within(now: int, fetchedAt: int, window: int) = now >= fetchedAt && now - fetchedAt < window
+
+    fn fresh<v>(entry: Timed<v>, key: string, now: int, ttl: int) = entry.key == key && within(now, entry.fetchedAt, ttl)
 
     fn cached<v>(cell: Channel<List<Timed<v>>>, key: string, now: int, ttl: int) = andThen(take(cell), fn(entries) =>
         put(cell, entries, Checked::firstMatch(entries, fn(e) => fresh(e, key, now, ttl), "memo.miss")))
 
     fn remember<v>(cell: Channel<List<Timed<v>>>, key: string, value: v, now: int, ttl: int, maxEntries: int) = andThen(take(cell), fn(entries) => {
-            let kept = filterList(entries, fn(e) => e.key != key && now >= e.fetchedAt && now - e.fetchedAt < ttl)
+            let kept = filterList(entries, fn(e) => e.key != key && within(now, e.fetchedAt, ttl))
             put(cell, listPrepend(if length(kept) < maxEntries { kept } else { [] }, Timed { key: key, value: value, fetchedAt: now }), Success { value: value })
     })
 

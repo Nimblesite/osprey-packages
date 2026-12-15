@@ -259,8 +259,8 @@ async function twoPersonPublishers(browser, port, adaPage, adaWebsite, adaSeen) 
   });
 }
 
-// Rebinding [PACKAGE-HOSTED-ROUTES-CONSOLE-PACKAGES] [PACKAGE-PUBLISH]: rebinding a bound package
-// logs an append-only event, starts a 24-hour release quarantine, and refuses new releases during it.
+// Rebinding [PACKAGE-HOSTED-ROUTES-CONSOLE-PACKAGES] [PACKAGE-PUBLISH]: with `osprey-extra-security` off,
+// rebinding records its 24-hour quarantine and binding event while leaving releases open on the new branch.
 async function rebindPackage(page, website, seen) {
   await createPackage(page, website, 'rebind');
   await chooseRepository(page, 'atlas/net');
@@ -270,16 +270,13 @@ async function rebindPackage(page, website, seen) {
   await chooseRepository(page, 'atlas/net');
   await label(page, 'Release branch').selectOption('release');
   await submitAndLand(page, website, 'repository-link', 'Change source repository', '/packages/@atlas/rebind/release/');
-  await page.goto(website + '/packages/@atlas/rebind/settings/');
   const paused = /^The source repository changed, so releases are paused until \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ UTC\. Request this release after then\.$/;
-  await page.getByText(paused).waitFor();
-  // The release page says why and when, and offers no Request release the registry would refuse.
-  const before = seen.length;
-  await page.goto(website + '/packages/@atlas/rebind/release/');
-  await page.getByText(paused).waitFor();
-  assert.equal(await page.getByRole('button', {name:'Request release'}).count(), 0);
-  assert.equal(await page.locator('form[data-console-action="release"]').count(), 0);
-  assert.ok(!seen.slice(before).some(line => /^POST \/v1\/packages\/[^/]+\/releases /.test(line)), seen.slice(before).join(', '));
+  await latestChecked(page, 'release');
+  assert.equal(await page.getByText(paused).count(), 0);
+  assert.equal(await page.getByRole('button', {name:'Request release', exact:true}).count(), 1);
+  await page.goto(website + '/packages/@atlas/rebind/settings/');
+  await label(page, 'Repository').waitFor();
+  assert.equal(await page.getByText(paused).count(), 0);
 }
 
 // A session refusal during signing returns to the same unsigned intent and obtains a fresh challenge.
