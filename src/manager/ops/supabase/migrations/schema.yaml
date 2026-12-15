@@ -3022,12 +3022,20 @@ functions:
 
   # [PACKAGE-OWNERSHIP-RLS] The live session's organizations and their packages, each with its bound repository
   # the next version to request and the newest signed release still fetching, scanning or awaiting review
-  # (`inFlight`), as `{"organizations":[...],"packages":[...]}`; RLS limits every row.
+  # (`inFlight`), as `{"organizations":[...],"packages":[...]}`; RLS limits every row. `publishesFrom` is the workflow
+  # most of the organization's packages on that repository hold an environment-bound grant for, so the grant form
+  # opens with it [PACKAGE-HOSTED-PUBLISH-CI-GRANT].
   - schema: registry
     name: account_listing
     returns: text
     executeRoles: [registry_session_runtime]
     body: >-
+      WITH usual AS MATERIALIZED (SELECT DISTINCT ON (p.organization_id,w.repository_id) p.organization_id,w.repository_id,
+      json_build_object('workflowPath',w.workflow_path,'refPattern',w.ref_pattern,'environment',w.environment) AS workflow
+      FROM registry.workflow_publishers w JOIN registry.packages p ON p.id=w.package_id
+      WHERE w.revoked_at IS NULL AND w.expires_at>statement_timestamp() AND w.environment IS NOT NULL
+      GROUP BY p.organization_id,w.repository_id,w.workflow_path,w.ref_pattern,w.environment
+      ORDER BY p.organization_id,w.repository_id,count(DISTINCT w.package_id) DESC,max(w.created_at) DESC,w.workflow_path,w.ref_pattern,w.environment)
       SELECT json_build_object(
       'pendingInvitations',(SELECT count(*) FROM registry.invitations i WHERE i.target_principal_id=registry.review_session_principal() AND i.state='pending' AND i.expires_at>statement_timestamp()),
       'readyReviews',COALESCE((SELECT json_agg(json_build_object('id',j.id,'key','@'||o.handle||'/'||p.name,
@@ -3045,7 +3053,7 @@ functions:
       FROM registry.organizations o WHERE o.state='active'),'[]'::json),
       'packages',COALESCE((SELECT json_agg(json_build_object('id',p.id,'key','@'||o.handle||'/'||p.name,'organizationId',o.id,
       'epoch',v.epoch,'nextOrdinal',COALESCE((SELECT max(i.ordinal) FROM registry.release_intents i WHERE i.package_id=p.id AND i.epoch=v.epoch),0)+1,
-      'bound',r.package_id IS NOT NULL AND (r.bound_by<>registry.review_session_principal() OR EXISTS (SELECT FROM registry.repository_binding_accounts b WHERE b.package_id=r.package_id)),'repositoryId',r.repository_id::text,'branch',r.branch,'subdirectory',r.subdirectory,'quarantineUntil',CASE WHEN registry.osprey_extra_security() AND r.quarantine_until>statement_timestamp() THEN to_char(r.quarantine_until AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"') ELSE NULL END,
+      'bound',r.package_id IS NOT NULL AND (r.bound_by<>registry.review_session_principal() OR EXISTS (SELECT FROM registry.repository_binding_accounts b WHERE b.package_id=r.package_id)),'repositoryId',r.repository_id::text,'publishesFrom',usual.workflow,'branch',r.branch,'subdirectory',r.subdirectory,'quarantineUntil',CASE WHEN registry.osprey_extra_security() AND r.quarantine_until>statement_timestamp() THEN to_char(r.quarantine_until AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"') ELSE NULL END,
       'inFlight',(SELECT json_build_object('id',i.id,'version','e'||i.epoch||'.r'||i.ordinal) FROM registry.release_intents i
       WHERE i.package_id=p.id AND i.authorized_at IS NOT NULL AND i.invalidated_at IS NULL
       AND NOT EXISTS (SELECT FROM registry.collection_rejections rejected WHERE rejected.intent_id=i.id)
@@ -3055,6 +3063,7 @@ functions:
       ORDER BY i.authorized_at DESC LIMIT 1)) ORDER BY o.handle,p.name)
       FROM registry.packages p JOIN registry.organizations o ON o.id=p.organization_id
       LEFT JOIN registry.package_repositories r ON r.package_id=p.id
+      LEFT JOIN usual ON usual.organization_id=p.organization_id AND usual.repository_id=r.repository_id
       CROSS JOIN LATERAL (SELECT COALESCE(max(i.epoch),1) AS epoch FROM registry.release_intents i WHERE i.package_id=p.id) v
       WHERE p.state='active' AND o.state='active'),'[]'::json))::text
       WHERE registry.review_session_principal() IS NOT NULL
