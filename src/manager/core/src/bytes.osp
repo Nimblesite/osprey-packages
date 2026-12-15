@@ -65,9 +65,34 @@ module Bytes {
     /// 256-byte windows keeps byte reads linear in the text (#146).
     fn windowOf(text, i) = sliceWindow(text, byteLength(text), i, runWindow)
 
-    fn blockChunks(block) = {
-        let len = byteLength(block)
-        range(0, intDiv(len + runWindow - 1, runWindow)) |> map(fn(k) => sliceWindow(block, len, k * runWindow, runWindow)) |> toList
+    /// `text` cut into pieces of `size` bytes, the last one shorter.
+    fn pieces(text, size) = {
+        let n = byteLength(text)
+        range(0, intDiv(n + size - 1, size)) |> map(fn(k) => sliceWindow(text, n, k * size, size)) |> toList
+    }
+
+    fn cutAgain(parts, size) = foldList(parts, [], fn(acc, part) => listConcat(acc, pieces(part, size)))
+
+    /// A text cut once into small blocks. The runtime measures a whole string on every read of it, so a walk over a
+    /// large text reads its blocks instead: reading a 24 MB release any other way stalled the API for minutes.
+    export type Blocks = { size: int, parts: List<string> }
+    let coarseWindow = 262144
+
+    export fn blocksOf(text) = Blocks { size: byteLength(text), parts: cutAgain(pieces(text, coarseWindow), blockWindow) }
+
+    /// The byte at `i`, or 0 past the end.
+    export fn byteIn(text: Blocks, i) = at(listGet(text.parts, intDiv(i, blockWindow)) ?: "", i % blockWindow)
+
+    /// Up to `width` bytes of the text from `i`; `width` is at most one block.
+    export fn windowAt(text: Blocks, i, width) = {
+        let k = intDiv(i, blockWindow)
+        let from = i % blockWindow
+        let part = listGet(text.parts, k) ?: ""
+        let head = sliceWindow(part, byteLength(part), from, width)
+        if from + width <= blockWindow { head } else {
+            let after = listGet(text.parts, k + 1) ?: ""
+            head + sliceWindow(after, byteLength(after), 0, from + width - blockWindow)
+        }
     }
 
     fn chunkAt(chunks, i) = match listGet(chunks, intDiv(i, runWindow)) {
@@ -76,10 +101,8 @@ module Bytes {
     }
 
     export fn ofString(s) = {
-        let n = byteLength(s)
-        let blocks = range(0, intDiv(n + blockWindow - 1, blockWindow)) |> map(fn(b) => sliceWindow(s, n, b * blockWindow, blockWindow)) |> toList
-        let chunks = foldList(blocks, [], fn(acc, block) => listConcat(acc, blockChunks(block)))
-        range(0, n) |> map(fn(i) => chunkAt(chunks, i)) |> toList
+        let chunks = cutAgain(blocksOf(s).parts, runWindow)
+        range(0, byteLength(s)) |> map(fn(i) => chunkAt(chunks, i)) |> toList
     }
 
     /// The end of the run of bytes of `text` satisfying `keep` that starts at
@@ -213,7 +236,7 @@ module Bytes {
     fn admits(b, extra, ok) = ok(b) || listContains(extra, b)
 
     /// True when every byte of `text` satisfies `ok` (the empty text does).
-    export fn everyByte(text, ok) = allBetween(text, 0, byteLength(text), ok)
+    export fn everyByte(text, ok) = foldList(blocksOf(text).parts, true, fn(good, part) => good && allBetween(part, 0, byteLength(part), ok))
 
     /// True for a GitHub login: 1 to 39 ASCII letters, digits and hyphens, with no hyphen at either end.
     export fn githubLogin(text) = sized(text, 1, 39) && !startsWith(text, "-") && !endsWith(text, "-")
