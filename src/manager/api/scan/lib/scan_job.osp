@@ -23,8 +23,14 @@ module ScanJob {
 
     fn query(statement, values) = perform Inputs.query(Database::scanScript(statement, values))
     fn byId(routine, id) = query(Database::routine(routine, ["uuid"]), [id])
-    fn receipt(id, ticket, revision, result) = andThen(query(Database::routine("record_scan", ["uuid", "uuid", "", ""]),
-            [id, ticket, revision, result]), Database::confirmedRow(id, "publication.scan-lease"))
+    /// Record the verdict. An accepted version the registry lets through without a reviewer
+    /// [PACKAGE-HOSTED-PUBLISH-CI-EXTRA-SECURITY] wakes the collector, whose source recheck publishes it at once.
+    fn receipt(id, ticket, revision, result) = andThen(andThen(query(Database::routine("record_scan", ["uuid", "uuid", "", ""]),
+                [id, ticket, revision, result]), Database::confirmedRow(id, "publication.scan-lease")), fn(_) =>
+        if result == "accepted" { waived(id) } else { Success { value: id } })
+
+    fn waived(id) = andThen(byId("waive_approval", id), fn(row) =>
+        if row == id { andThen(perform Inputs.wake(), fn(_) => Success { value: id }) } else { Success { value: id } })
 
     let manualReview = "manual-review"
     let agentRevision = "agentRevision"
@@ -38,7 +44,7 @@ module ScanJob {
 
     fn configMismatch() = Error { message: "publication.scan-config" }
 
-    /// No agent reads the source; a release reviewer still decides [PACKAGE-SECURITY-SCAN-MANUAL].
+    /// No agent reads the source; a release reviewer decides unless approval is waived [PACKAGE-SECURITY-SCAN-MANUAL].
     fn manual(id, ticket, doc) = if JsonRead::textOf(doc, agentRevision) != manualReview { configMismatch() }
     else { checked(id, ticket, doc, manualReview, fn(_) => Success { value: "accepted" }) }
 

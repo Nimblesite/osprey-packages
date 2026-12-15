@@ -192,15 +192,30 @@ module WorkflowCi {
         }
     }
 
+    /// The scan worker alone accepts frozen `id`, then runs `publish`: what each answered.
+    fn scanned(id, digest, bytes) = ScanWorkerTests::mounts(id, digest, bytes)(fn() => ScanWorkerTests::agent("accepted")(fn() => ScanJob::run(id))) ?: ""
+    fn publishedBy(id, digest, bytes) = ScanWorkerTests::mounts(id, digest, bytes)(ScanJob::publish) ?: ""
+
+    fn approvalRow(id, reviewer) = "1; INSERT INTO registry.release_approvals SELECT id,package_id,epoch,ordinal,digest,${reviewer},statement_timestamp() FROM registry.review_submissions WHERE id='${id}'"
+
+    /// Accepted version `id` waits for a person: the scanner approved nothing, publishes nothing, and its role can
+    /// neither call the waiver nor write an approval itself, with or without naming a reviewer.
+    fn waitsForReviewer(id, digest, bytes) =
+    Ownership::answers("SELECT count(*) FROM registry.release_approvals WHERE submission_id='${id}'", "0")
+    && Publication::scanner("registry.waive_approval('${id}')") == ""
+    && Publication::scanner(approvalRow(id, "NULL")) == "error"
+    && Publication::scanner(approvalRow(id, Ownership::principalOf("7401"))) == "error"
+    && publishedBy(id, digest, bytes) == "idle"
+    && Ownership::answers("SELECT count(*) FROM registry.releases WHERE id='${id}'", "0")
+
     fn deliverRelease(intentId, digest, bytes) = {
         let rex = Ownership::person("c", "6a1f0e8e-1c1d-4f3a-9b5e-1e2d3c4b7403", "7403")
         let appointed = Ownership::owner("INSERT INTO registry.release_reviewers VALUES (${Ownership::principalOf("7403")})").status == 0
-        let withBundle = fn(work) => ScanWorkerTests::mounts(intentId, digest, bytes)(work) ?: ""
         appointed && collectCi("@acme/net", digest, bytes) == intentId
-        && withBundle(fn() => ScanWorkerTests::agent("accepted")(fn() => ScanJob::run(intentId))) == intentId
+        && scanned(intentId, digest, bytes) == intentId && waitsForReviewer(intentId, digest, bytes)
         && Ownership::asSession(rex, "registry.approve_submission('${intentId}','${digest}')") == intentId
         && collectCi("@acme/net", digest, bytes) == intentId
-        && withBundle(ScanJob::publish) == intentId
+        && publishedBy(intentId, digest, bytes) == intentId
         && CatalogWriter::refreshed()
         && Consume::fromPublished(fn() => Success { value: CatalogWriter::readerBody() }, "@acme/net", "e1.r1", digest, FixtureJobs::digestOf("0"))
     }
@@ -213,7 +228,8 @@ module WorkflowCi {
 
     fn prodGrant(ada, pkg) = Ownership::textAt(createGrant(ada, pkg, "4242", "prod"), "id")
 
-    fn withAssembled(key, work) = FixtureJobs::frozenAs("${key}/1.1", sampleFiles(key), work)
+    fn withVersion(key, version, work) = FixtureJobs::frozenAs("${key}/${version}", sampleFiles(key), work)
+    fn withAssembled(key, work) = withVersion(key, "1.1", work)
 
     fn verifyPipeline(intentId) = withAssembled("@acme/net", fn(digest, bytes) => deliverRelease(intentId, digest, bytes))
 
@@ -243,7 +259,7 @@ module WorkflowCi {
 
     /// [PACKAGE-HOSTED-PUBLISH-CI-EXTRA-SECURITY] with the flag off: a second @osprey workflow intent goes to the
     /// collector with no cosignature and no cosign step, but only while a seated roster member signed its grant.
-    fn verifyOspreyUncosigned(cell, count, ada, grantId) = {
+    fn verifyOspreyUncosigned(cell, count, ada, grantId, heldId) = {
         let off = extraSecurity(false)
         let opened = openOspreyIntent(cell, count, "osprey-open", grantId)
         let noCosignStep = Ownership::asSession(ada, "registry.cosign_eligible(${Ownership::principalOf("7401")},'${opened.intentId}')") == "f"
@@ -254,7 +270,19 @@ module WorkflowCi {
         off && Bytes::canonicalUuid(opened.intentId) && ordinalOf(opened.created) == 2
         && opened.authorized && noCosignStep && pendingAtOnce
         && unseated && heldWithoutRosterGrant && reseated && pendingId() == opened.intentId
+        && withVersion("@osprey/net", "1.2", fn(digest, bytes) => publishesUnreviewed(opened.intentId, heldId, digest, bytes))
     }
+
+    /// With the flag off, @osprey version `id` goes from scan to published with no reviewer, and its approval names none.
+    /// Version `heldId`, scanned while the flag was on, is never approved after the fact: a newer one is published.
+    fn publishesUnreviewed(id, heldId, digest, bytes) = Publication::eachStep("an @osprey version publishes with no reviewer while osprey-extra-security is off", [
+            collectCi("@osprey/net", digest, bytes) == id,
+            scanned(id, digest, bytes) == id,
+            Ownership::answers("SELECT count(*) FROM registry.release_approvals WHERE submission_id='${id}' AND reviewer_id IS NULL AND digest='${digest}'", "1"),
+            publishedBy(id, digest, bytes) == id,
+            Ownership::answers("SELECT count(*) FROM registry.releases WHERE id='${id}' AND digest='${digest}'", "1"),
+            waitsForReviewer(heldId, digest, bytes)
+    ])
 
     /// [PACKAGE-HOSTED-PUBLISH-CI-COSIGN]: with `osprey-extra-security` on, an @osprey workflow intent waits for a
     /// seated roster member's real P-256 passkey cosignature, and CollectJob re-verifies BOTH the Sigstore bundle
@@ -267,8 +295,11 @@ module WorkflowCi {
         let opened = openOspreyIntent(cell, count, "osprey", grantId)
         let heldBeforeCosign = Ownership::collector(pendingIntent) == ""
         let cosigned = Passkeys::signAgain(ada, opened.intentId, "@osprey/net")
-        let collected = withAssembled("@osprey/net", fn(digest, bytes) => collectCi("@osprey/net", digest, bytes) == opened.intentId)
-        let uncosigned = verifyOspreyUncosigned(cell, count, ada, grantId)
+        let collected = withAssembled("@osprey/net", fn(digest, bytes) => Publication::eachStep("with osprey-extra-security on, an @osprey version waits for a reviewer", [
+                    collectCi("@osprey/net", digest, bytes) == opened.intentId,
+                    scanned(opened.intentId, digest, bytes) == opened.intentId,
+                    waitsForReviewer(opened.intentId, digest, bytes)]))
+        let uncosigned = verifyOspreyUncosigned(cell, count, ada, grantId, opened.intentId)
         on && pkg != "" && seated && Bytes::canonicalUuid(grantId) && opened.authorized
         && heldBeforeCosign && cosigned && collected && uncosigned
     }
