@@ -40,7 +40,10 @@ while IFS=$'\t' read -r key version digest extra || [[ -n "$key$version$digest$e
         release_dir="${version#e}"
         destination="$key/${release_dir/.r/.}"
     fi
-    report=$(cd "$stage/fetch" && "$client" fetch "$digest" --registry https://packages-api.ospreylang.dev)
+    if ! report=$(cd "$stage/fetch" && "$client" fetch "$digest" --registry https://packages-api.ospreylang.dev 2>&1); then
+        echo "Failed to fetch $key $version ($digest): $report" >&2
+        exit 1
+    fi
     if ! grep -Fxq "fetched: $key@$version#$digest" <<< "$report"; then
         echo "Registry returned an unexpected identity for $key $version." >&2
         exit 1

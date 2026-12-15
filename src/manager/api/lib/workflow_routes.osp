@@ -123,7 +123,8 @@ module WorkflowRoutes {
         andThen(JsonRead::parsed(rows, badRequest), fn(arr) => Canonical::serialize(Json::obj([Json::member("workflows", arr)]))))
 
     fn issuePayloadChallenge(s: PublisherSigning::Signer, purpose, shown, payload) = {
-        use nonced <- andThen(PublisherSigning::withNonce(payload, s.nonce()))
+        use nonce <- andThen(s.nonce())
+        use nonced <- andThen(PublisherSigning::withNonce(payload, nonce))
         use challenge <- andThen(WebAuthn::intentChallenge(nonced))
         PublisherSigning::issueSignedChallenge(s, purpose, challenge, nonced, shown)
     }
@@ -167,9 +168,16 @@ module WorkflowRoutes {
         if Bytes::sized(reason, 1, 500) { Success { value: reason } } else { Error { message: badRequest } }
     }
 
-    fn quarantineClearChallenge(s: PublisherSigning::Signer, pkg, body) = {
+    fn withClearReason(body, next) = {
         use doc <- andThen(requestDoc(body))
         use reason <- andThen(clearReason(doc))
+        next(doc, reason)
+    }
+
+    fn quarantineClearChallenge(s: PublisherSigning::Signer, pkg, body) = withClearReason(body, fn(_doc, reason) =>
+        quarantineChallengeFor(s, pkg, reason))
+
+    fn quarantineChallengeFor(s: PublisherSigning::Signer, pkg, reason) = {
         use raw <- andThen(s.call("package_quarantine_details", ["uuid"], [pkg]))
         use details <- andThen(if raw == "" { Error { message: grantDenied } } else { JsonRead::parsed(raw, grantDenied) })
         use payload <- andThen(Canonical::serialize(Json::obj([
@@ -182,13 +190,10 @@ module WorkflowRoutes {
         issuePayloadChallenge(s, "quarantine-clear", "quarantineClear", payload)
     }
 
-    fn clearQuarantine(s: PublisherSigning::Signer, pkg, body) = {
-        use doc <- andThen(requestDoc(body))
-        use reason <- andThen(clearReason(doc))
-        use a <- andThen(verifyDocCredential(s, doc))
-        andThen(s.call("clear_repository_quarantine", ["uuid", "", "", "", "", "", ""],
-                listConcat([pkg, reason], PublisherSigning::assertionValues(a))), idReply)
-    }
+    fn clearQuarantine(s: PublisherSigning::Signer, pkg, body) = withClearReason(body, fn(doc, reason) =>
+        andThen(verifyDocCredential(s, doc), fn(a) =>
+            andThen(s.call("clear_repository_quarantine", ["uuid", "", "", "", "", "", ""],
+                    listConcat([pkg, reason], PublisherSigning::assertionValues(a))), idReply)))
 
     fn postAdmin(s: PublisherSigning::Signer, pkg, rest, body) = match rest {
         "/workflow-publishers/challenges" => grantChallenge(s, pkg, body)
@@ -210,7 +215,7 @@ module WorkflowRoutes {
     }
 
     fn bearerToken(headers) = match HostedHeaders::find(headers, "authorization") {
-        Error => ""
+        Error { message: _ } => ""
         Success { value } => if startsWith(value, "Bearer ") { drop(value, 7) } else { "" }
     }
 
@@ -229,8 +234,8 @@ module WorkflowRoutes {
     }
 
     fn parseVersion(body) = andThen(requestDoc(body), fn(doc) => match Json::get(doc, "breaking") {
-            Success => automaticVersion(body)
-            Error => explicitVersion(doc)
+            Success { value: _ } => automaticVersion(body)
+            Error { message: _ } => explicitVersion(doc)
     })
 
     fn createCiWithGrant(ops, pkgKey, claims, ver) =

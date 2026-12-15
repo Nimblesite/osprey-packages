@@ -18,6 +18,7 @@ module ScanJob {
         published: fn(string) -> Result<string, string>
         wake: fn() -> Result<string, string>
         pause: fn() -> Result<string, string>
+        compiler: fn() -> Result<string, string>
     }
 
     fn query(statement, values) = perform Inputs.query(Database::scanScript(statement, values))
@@ -79,19 +80,22 @@ module ScanJob {
 
     let docsRecorded = "publication.docs-unrecorded"
 
-    fn recorded(digest, outcome, reason) = andThen(query(Database::routine("record_release_docs", ["", "", ""]), [digest, outcome, reason]),
+    fn recorded(digest, outcome, reason, compiler) = andThen(query(Database::routine("record_release_docs", ["", "", "", ""]), [digest, outcome, reason, compiler]),
         fn(row) => if Bytes::canonicalUuid(row) { Success { value: outcome } } else { Error { message: docsRecorded } })
 
     /// Claim the run as `interrupted`, build and store `digest`'s docs, then record the outcome: `generated`, or
     /// `failed` with the reason the compiler or store gave, logged too [PACKAGE-HOSTED-API-DOCS]. A run killed
     /// mid-compile keeps the claim, retried a week later like any failure, so it never starves the backfill queue.
-    fn documentedAs(digest, bytes) = andThen(recorded(digest, "failed", ReleaseDocs::interrupted), fn(_) => failedOr(digest, perform Inputs.docs(digest, bytes)))
+    fn documentedAs(digest, bytes) = andThen(perform Inputs.compiler(), fn(compiler) => documentedBy(digest, bytes, compiler))
 
-    fn failedOr(digest, built) = match built {
-        Success => recorded(digest, "generated", "")
+    fn documentedBy(digest, bytes, compiler) = andThen(recorded(digest, "failed", ReleaseDocs::interrupted, compiler),
+        fn(_) => failedOr(digest, perform Inputs.docs(digest, bytes), compiler))
+
+    fn failedOr(digest, built, compiler) = match built {
+        Success { value: _ } => recorded(digest, "generated", "", compiler)
         Error { message } => {
             print("docs: failed " + digest + " (" + message + ")")
-            recorded(digest, "failed", message)
+            recorded(digest, "failed", message, compiler)
         }
     }
 
@@ -104,17 +108,18 @@ module ScanJob {
 
     /// Document the newest published release with no docs outcome yet, or "idle" when every one has one. An
     /// unreadable bundle is that release's failed outcome, so the next cycle moves on.
-    export fn backfill() = andThen(query("SELECT registry.undocumented_release()", []), fn(raw) => if raw == "" { Success { value: "idle" } }
-        else { andThen(Digests::parse(raw), fn(digest) => match perform Inputs.published(digest) {
-                    Success { value } => documentedAs(digest, value)
-                    Error { message } => failedOr(digest, Error { message: message })
-            }) })
+    export fn backfill() = andThen(perform Inputs.compiler(), fn(compiler) =>
+        andThen(query(Database::routine("undocumented_release", [""]), [compiler]), fn(raw) => if raw == "" { Success { value: "idle" } }
+            else { andThen(Digests::parse(raw), fn(digest) => match perform Inputs.published(digest) {
+                        Success { value } => documentedBy(digest, value, compiler)
+                        Error { message } => failedOr(digest, Error { message: message }, compiler)
+                }) }))
 
     fn judged(digest, outcome, reason) = andThen(query(Database::routine("record_release_check", ["", "", ""]), [digest, outcome, reason]),
         fn(row) => if Bytes::canonicalUuid(row) { Success { value: outcome } } else { Error { message: "publication.check-recorded" } })
 
     fn verdict(digest, bytes) = match Bundle::verify(bytes, digest) {
-        Success => judged(digest, "served", "")
+        Success { value: _ } => judged(digest, "served", "")
         Error { message } => judged(digest, "refused", message)
     }
 
@@ -158,7 +163,7 @@ module ScanJob {
     /// Both operations run and a failure still reaches the scheduler [PACKAGE-HOSTED-PUBLISH-FLOW].
     fn isIdle(result) = match result {
         Success { value } => value == "idle"
-        Error => false
+        Error { message: _ } => false
     }
 
     /// Releases re-verified per run when nothing else waits; the collector wakes the scanner hourly.
@@ -170,8 +175,18 @@ module ScanJob {
         if isIdle(documented) { OneShot::drain(recheck, rechecksPerRun) } else { documented }
     }
 
+    fn publishedOne(result) = match result {
+        Success { value } => value != "idle"
+        Error { message: _ } => false
+    }
+
+    /// After publishing, wake the collector, which starts the next scanner for any version still approved: the
+    /// collector starts no scanner while this one publishes.
+    fn chained(released) = if publishedOne(released) { perform Inputs.wake() } else { Success { value: "idle" } }
+
     export fn cycle(id) = {
         let released = publish()
+        let _next = chained(released)
         let scanned = run(id)
         let filled = if isIdle(released) && isIdle(scanned) { idleWork() } else { Success { value: "idle" } }
         andThen(released, fn(value) => andThen(scanned, fn(_) => andThen(filled, fn(_) => Success { value: value })))

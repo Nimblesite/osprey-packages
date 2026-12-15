@@ -8,7 +8,8 @@ import registry::JsonRead
 /// The administrator confirms exactly the immutable submission and digest on screen.
 module HostedReview {
     /// Everything a signed-in person does through the session runtime: approve and read submissions, found organizations, create packages, bind repositories, request releases, list their own organizations and packages, and enrol and sign with a publication passkey. `repositoryAdmin` answers the administering session's GitHub account ID.
-    export type Operations = { approve: fn(string, string, string) -> Result<string, string>, receipt: fn(string, string) -> Result<string, string>,
+    export type Operations = { approve: fn(string, string, string) -> Result<string, string>,
+        approveAll: fn(string, List<List<string>>) -> Result<List<List<string>>, string>, receipt: fn(string, string) -> Result<string, string>,
         organize: fn(string, string, string) -> Result<string, string>, createPackage: fn(string, string, string) -> Result<string, string>,
         bind: fn(string, string, string, string, string) -> Result<string, string>, release: fn(string, string, string, string, string) -> Result<string, string>,
         releaseRef: fn(string, string, string, string, string) -> Result<string, string>, repositoryAdmin: fn(string, string, string) -> Result<string, string>,
@@ -28,8 +29,8 @@ module HostedReview {
         let digest = listGet(parts, 1) ?: ""
         if length(parts) != 3 || !Bytes::canonicalUuid(id) || (listGet(parts, 2) ?: "") != "approve" { Error { message: badRequest } }
         else { match Digests::parse(digest) {
-                Success => approve(token, id, digest)
-                Error => Error { message: badRequest }
+                Success { value: _ } => approve(token, id, digest)
+                Error { message: _ } => Error { message: badRequest }
             } }
     }
 
@@ -47,23 +48,29 @@ module HostedReview {
             if isEmpty(items) || length(items) > bulkLimit || length(valid) != length(items) { Error { message: badRequest } } else { Success { value: valid } }
     })
 
-    fn outcome(token, approve, pair) = {
+    fn outcome(approve, pair) = {
         let id = listGet(pair, 0) ?: ""
-        match approve(token, id, listGet(pair, 1) ?: "") {
-            Success => [id, ""]
-            Error => ["", id]
+        match approve(id, listGet(pair, 1) ?: "") {
+            Success { value: _ } => [id, ""]
+            Error { message: _ } => ["", id]
         }
     }
 
+    /// `[approved id, refused id]` for each exact `(id, digest)` pair, decided in order by `approve(id, digest)`.
+    export fn outcomes(list, approve) = mapList(list, fn(pair) => outcome(approve, pair))
+
     fn ids(results, index) = mapList(filterList(mapList(results, fn(r) => listGet(r, index) ?: ""), fn(id) => id != ""), Json::str)
 
-    /// Approve each exact `(id, digest)` the reviewer was shown, in order; the reply lists which were approved
-    /// and which the registry refused (not a reviewer, not yet scanned, or a changed digest). Refused when none passes.
-    export fn routeAll(body, token: string, approve) -> Result<string, string> = andThen(pairs(body), fn(list) => {
-            let results = mapList(list, fn(pair) => outcome(token, approve, pair))
-            let approved = ids(results, 0)
-            if isEmpty(approved) { Error { message: denied } } else { Canonical::serialize(summary(approved, ids(results, 1))) }
-    })
+    export fn anyApproved(results) = !isEmpty(ids(results, 0))
+
+    /// Approve each exact `(id, digest)` the reviewer was shown, in order, through one `approveAll(token, pairs)`; the
+    /// reply lists which were approved and which the registry refused (not a reviewer, not yet scanned, or a changed
+    /// digest). Refused when none passes.
+    export fn routeAll(body, token: string, approveAll) -> Result<string, string> = andThen(pairs(body), fn(list) =>
+        andThen(approveAll(token, list), fn(results) => {
+                let approved = ids(results, 0)
+                if isEmpty(approved) { Error { message: denied } } else { Canonical::serialize(summary(approved, ids(results, 1))) }
+    }))
 
     fn summary(approved, refused) = Json::obj([Json::member("approved", Json::arr(approved)), Json::member("refused", Json::arr(refused))])
 }

@@ -12,6 +12,7 @@ import registry::ReleasePath
 import registry::Surface
 import registry::FrozenListing
 import registry_api::Forge
+import registry_api::ForgeGithub
 import registry_api::PublisherSigning
 import registry_api::WorkflowBundle
 import registry_api::WorkflowClaims
@@ -71,14 +72,14 @@ module CollectJob {
         let grant = WorkflowClaims::fromIntent(doc)
         let pae = WorkflowBundle::intentPae(workflowIntentJson(doc))
         match WorkflowBundle::verify(trust, grant, JsonRead::textOf(doc, "commit"), pae, JsonRead::textOf(doc, "sigstoreBundle")) {
-            Success => Success { value: doc }
-            Error => Error { message: "publication.intent-signature" }
+            Success { value: _ } => Success { value: doc }
+            Error { message: _ } => Error { message: "publication.intent-signature" }
         }
     }
 
     fn passkeySigned(doc, evidence) = match PublisherSigning::signedIntent(perform Inputs.origin(), PublisherSigning::openssl, evidence) {
-        Success => Success { value: doc }
-        Error => Error { message: "publication.intent-signature" }
+        Success { value: _ } => Success { value: doc }
+        Error { message: _ } => Error { message: "publication.intent-signature" }
     }
 
     /// An @osprey workflow intent's second principal: the recorded passkey cosignature over the same intent
@@ -124,7 +125,7 @@ module CollectJob {
     fn shippedFiles(key, files) = {
         let manifests = filterList(files, fn(file) => file.relPath == "osprey.toml")
         match listGet(manifests, 0) {
-            Error => Error { message: "release.manifest-missing" }
+            Error { message: _ } => Error { message: "release.manifest-missing" }
             Success { value: file } => {
                 let invalid = Error { message: invalidManifest }
                 match Manifest::parse(file.content) {
@@ -173,8 +174,14 @@ module CollectJob {
     else { andThen(perform Inputs.dispatch(id), fn(_) =>
             andThen(routine("acknowledge_scan_dispatch", ["uuid"], [id]), fn(_) => Success { value: id })) }
 
-    /// Nothing new to freeze: still wake the scanner, which publishes any approved version [PACKAGE-HOSTED-PUBLISH-FLOW].
-    fn idle() = andThen(perform Inputs.dispatch(""), fn(_) => Success { value: registry_api::OneShot::idle })
+    /// A scanner is publishing: a stage inside its 15-minute lease whose release is not in yet.
+    let publishing = "SELECT EXISTS (SELECT FROM registry.publication_stages g WHERE g.staged_at>statement_timestamp()-interval '15 minutes' AND NOT EXISTS (SELECT FROM registry.releases r WHERE r.id=g.intent_id))"
+
+    /// Nothing new to freeze: wake the scanner, which publishes any approved version [PACKAGE-HOSTED-PUBLISH-FLOW], unless
+    /// one is publishing already. That scanner wakes the collector again once it publishes, so approved versions go out
+    /// one scanner at a time: a scanner per wake overran the database's connections with 45 at once.
+    fn idle() = andThen(query(publishing, []), fn(busy) => if busy == "t" { Success { value: registry_api::OneShot::idle } }
+        else { andThen(perform Inputs.dispatch(""), fn(_) => Success { value: registry_api::OneShot::idle }) })
 
     fn publications(trust) = andThen(query("SELECT registry.pending_scan_dispatch()", []), fn(pending) =>
         if pending != "" { notify(pending) }
@@ -202,12 +209,16 @@ module CollectJob {
         fn(id) => andThen(idle(), fn(_) => Success { value: id }), fn() => publications(trust))
     fn recheckPublications(trust) = nextDocument("SELECT registry.claim_publication_source_check()", fn() => publications(trust), fn(doc) => verifyOrPublish(trust, doc))
 
+    fn decideBinding(id, allowed) = andThen(routine("decide_binding_check", ["uuid", "boolean"], [id, toString(allowed)]),
+        fn(_) => Success { value: id })
+
     fn verifiedBinding(doc) = withRepository(doc, fn(id, repository) => {
             let account = JsonRead::textOf(doc, "account")
             if !Forge::repositoryOk(account) { refused() }
-            else { andThen(perform Forge::Repository.admin(repository, account), fn(admin) =>
-                    andThen(routine("decide_binding_check", ["uuid", "boolean"], [id, toString(admin)]),
-                        fn(_) => Success { value: id })) }
+            else { match perform Forge::Repository.admin(repository, account) {
+                    Success { value: admin } => decideBinding(id, admin)
+                    Error { message } => if message == ForgeGithub::refused { decideBinding(id, false) } else { Error { message: message } }
+                } }
     })
 
     fn verifyOrCollect(trust, doc) = checkedOrContinue(verifiedBinding(doc), "binding check: ", fn(id) => Success { value: id }, fn() => recheckPublications(trust))

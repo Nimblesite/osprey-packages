@@ -17,18 +17,21 @@ inputs:
   osprey-pkg-version:
     description: Release tag of Nimblesite/osprey-packages to download osprey-pkg from
     required: false
-    default: v0.9.1
+    default: v0.11.0
 
 outputs:
+  package:
+    description: Scoped package key (@scope/name) that was authorized
+    value: ${{ steps.publish.outputs.package }}
+  version:
+    description: Authorized release version (e<epoch>.r<ordinal>)
+    value: ${{ steps.publish.outputs.version }}
   intent:
     description: Registry release intent UUID
     value: ${{ steps.publish.outputs.intent }}
   receipt:
     description: Review page URL for the public Osprey registry
     value: ${{ steps.publish.outputs.receipt }}
-  cosign:
-    description: Passkey cosign URL for an @osprey release on the public registry
-    value: ${{ steps.publish.outputs.cosign }}
 
 runs:
   using: composite
@@ -43,7 +46,7 @@ runs:
       run: |
         set -euo pipefail
         if [[ ! "$PKG_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9]+([.-][A-Za-z0-9]+)*)?$ ]]; then
-          echo 'osprey-pkg-version must be a release tag such as v0.9.1' >&2
+          echo 'osprey-pkg-version must be a release tag such as v0.11.0' >&2
           exit 1
         fi
         os=$(uname -s)
@@ -103,15 +106,10 @@ runs:
         intent=$(awk '$1 == "intent:" && NF == 2 { print $2; count++ } END { if (count != 1) exit 1 }' <<< "$out")
         [[ "$package" =~ ^@[a-z0-9-]{1,39}/[a-z0-9-]{1,63}$ && "$version" =~ ^e[1-9][0-9]*[.]r[1-9][0-9]*$ ]]
         [[ "$intent" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]
-        printf 'intent=%s\n' "$intent" >> "$GITHUB_OUTPUT"
+        printf 'package=%s\nversion=%s\nintent=%s\n' "$package" "$version" "$intent" >> "$GITHUB_OUTPUT"
         if [[ "${REGISTRY_ORIGIN%/}" == "https://packages-api.ospreylang.dev" ]]; then
           receipt="https://packages.ospreylang.dev/packages/$package/release/?release=$intent"
+          approvals="https://packages.ospreylang.dev/approvals/"
           printf 'receipt=%s\n' "$receipt" >> "$GITHUB_OUTPUT"
-          printf '### %s %s\n\n[Open the release receipt](%s) to follow scanning and reviewer approval.\n' "$package" "$version" "$receipt" >> "$GITHUB_STEP_SUMMARY"
-          # [PACKAGE-HOSTED-PUBLISH-CI-COSIGN] An @osprey release waits for a second publisher's passkey.
-          if [[ "$package" == @osprey/* ]]; then
-            cosign="https://packages.ospreylang.dev/packages/$package/release/?intent=$intent"
-            printf 'cosign=%s\n' "$cosign" >> "$GITHUB_OUTPUT"
-            printf '\n**Cosign required:** an @osprey release needs a second publisher. [Sign it with your passkey](%s); the registry fetches it only after that.\n' "$cosign" >> "$GITHUB_STEP_SUMMARY"
-          fi
+          printf '### %s %s — intent authorized (pending collection & scan)\n\nIntent `%s` is signed and queued. The release is **not live yet**: the collector still fetches the commit, verifies the manifest and capability surface, runs the security scan, and queues it for reviewer approval.\n\n- [Open the release receipt](%s) to follow collection and scanning\n- Approve scanned releases on [Approvals](%s)\n' "$package" "$version" "$intent" "$receipt" "$approvals" >> "$GITHUB_STEP_SUMMARY"
         fi

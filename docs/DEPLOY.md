@@ -45,7 +45,7 @@ Do this before the site is announced: a handle goes to the first account that as
 - [ ] ✅ Make the user a release reviewer. Owning a package grants no review authority; only the database owner appoints one, from a clean `main`, after the user's first sign-in:
   - `REVIEWER_GITHUB_ID=$(gh api users/<login> --jq .id) make deploy STEP=reviewer`
 
-- [ ] ✅ Seat @osprey's publication principals for GitHub Actions releases [PACKAGE-HOSTED-PUBLISH-CI-COSIGN]. An @osprey workflow release waits for a passkey cosignature from a seated publisher; there are three seats, and only the database owner fills them, from a clean `main`:
+- [ ] ✅ Seat @osprey's publication principals for GitHub Actions releases `[PACKAGE-HOSTED-PUBLISH-CI-COSIGN]` / `[PACKAGE-HOSTED-PUBLISH-CI-EXTRA-SECURITY]`. A seated `@osprey` roster member must sign every `@osprey/*` workflow grant; there are three seats, and only the database owner fills them, from a clean `main` (per-release passkey cosigning behind `osprey-extra-security` is currently off):
   - `ROSTER_GITHUB_ID=$(gh api users/<login> --jq .id) ROSTER_SLOT=1 make deploy STEP=roster`
 
 ## 5. Release
@@ -89,7 +89,7 @@ jobs:
           project: src/osprey/packages/native
 ```
 
-The action records the version and receipt in the run summary. For `@osprey`, a second seated publisher follows the cosign link and signs with their passkey. Once the registry has collected the source and completed the configured review checks, an appointed reviewer approves the exact version from the receipt. Confirm publication with a fresh client fetch.
+The action records the version, receipt link and `/approvals/` link in the run summary. With `osprey-extra-security` currently off (`[PACKAGE-HOSTED-PUBLISH-CI-EXTRA-SECURITY]`), `@osprey/*` workflow releases need no per-release passkey cosignature; the registry collects and scans them immediately, and an appointed reviewer approves them on `/approvals/` (supporting **Approve all**). Confirm publication with a fresh client fetch.
 
 `Nimblesite/perception` can use the same workflow path and the `registry-release` environment, which admits only `main`. Use a separate signed registry grant for `@osprey/osc` and `@osprey/synth`, both with repository ID `1474208454` and ref `refs/heads/main`. The following caller publishes one package per dispatch. Use the full commit of the published package-manager release for the action pin.
 
@@ -129,7 +129,7 @@ jobs:
           project: src/${{ inputs.package }}
 ```
 
-For the 30 packages bound to `Nimblesite/osprey`, use `.github/workflows/publish-packages.yml` with repository ID `1000493053` and the `registry-release` environment restricted to `main`. Each package needs its own grant signed for `.github/workflows/publish-packages.yml`, `refs/heads/main`, and `registry-release`.
+For the core packages bound to `Nimblesite/osprey` (`src/osprey/packages/*`), use `.github/workflows/publish-packages.yml` with repository ID `1000493053`, `max-parallel: 1`, and the `registry-release` environment restricted to `main`. Each package must be registered under `@osprey` (lowercase hyphenated name, no underscores), bound to `Nimblesite/osprey` on `main`, and granted for `.github/workflows/publish-packages.yml`, `refs/heads/main`, and `registry-release` (one passkey tap grants all packages bound to the same repository).
 
 ## 6. Check
 

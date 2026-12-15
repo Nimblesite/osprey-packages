@@ -47,9 +47,9 @@ module HostedLogin {
 
     /// The flow, browser binding and PKCE verifier are independently random.
     export fn start(oauth: OAuth::Config, seal, store) = {
-        let flowState = OAuth::nonce()
-        let browser = OAuth::nonce()
-        let verifier = OAuth::nonce()
+        use flowState <- andThen(OAuth::nonce())
+        use browser <- andThen(OAuth::nonce())
+        use verifier <- andThen(OAuth::nonce())
         let stateDigest = stateHash(flowState)
         let browserDigest = browserHash(browser)
         andThen(OAuth::authorizeUrl(oauth, OAuth::challenge(verifier)), fn(url) =>
@@ -152,7 +152,7 @@ module HostedLogin {
 
     /// The browser receives a cookie only after the restricted issuer commits the sealed session.
     export fn issue(oauth, session: Supabase::Session, seal, save) = {
-        let token = OAuth::nonce()
+        use token <- andThen(OAuth::nonce())
         let digest = sessionDigest(token)
         if OAuth::configCode(oauth) != "" { Error { message: configError } }
         else { andThen(seal(sessionContext(oauth, digest), session), fn(envelope) => andThen(
@@ -245,6 +245,13 @@ module HostedLogin {
     fn approve(config, token, id, digest) = andThen(nativeRead(config, token, fn(cookie, issuer, subject, github) =>
             BrowserSessions::approve(cookie, issuer, subject, github, id, digest)), collected)
 
+    /// Approve all (#154): one verified session decides every pair, then one collector wake. Verifying and waking per
+    /// approval took 37 s for 30 releases, past the console's wait, and started a scanner chain per release that
+    /// together overran the database.
+    fn approveAll(config, token, list) = andThen(owned(config, token, fn(cookie, issuer, subject, github) =>
+            Success { value: HostedReview::outcomes(list, fn(id, digest) => BrowserSessions::approve(cookie, issuer, subject, github, id, digest)) }),
+        fn(results) => if HostedReview::anyApproved(results) { andThen(collected(""), fn(_) => Success { value: results }) } else { Success { value: results } })
+
     /// `act` with the verified session's current provider access token, read again after any rotation.
     fn withAccess(config, token, act) = if config.key == "" { unavailable() } else { nativeAction(config, token, fn(digest, _identity) =>
             andThen(BrowserSessions::read(digest), fn(envelope) =>
@@ -259,12 +266,14 @@ module HostedLogin {
     fn owned2(config, token, routine, a, b) = owned(config, token, fn(cookie, issuer, subject, github) => routine(cookie, issuer, subject, github, a, b))
 
     /// GitHub through the registry's App once it is provisioned; until then every forge call fails closed.
-    fn forge(config: Settings) = if ForgeGithub::configured(config.forge) { ForgeGithub::github(config.forge, now) } else { Forge::closed() }
-    fn consoleForge(config: Settings, picker) = if ForgeGithub::configured(config.forge) { ForgeGithub::console(config.forge, now, picker) } else { HostedRepositories::closed() }
+    fn forge(config: Settings, tokens) = if ForgeGithub::configured(config.forge) { ForgeGithub::githubTokens(config.forge, now, tokens) } else { Forge::closed() }
+    fn consoleForge(config: Settings, picker, tokens) = if ForgeGithub::configured(config.forge) { ForgeGithub::consoleTokens(config.forge, now, picker, tokens) } else { HostedRepositories::closed() }
 
-    /// Install the read-only console gateway, with its repository picker memo, for the lifetime of `action`.
-    export fn withRepositories(config: Settings, action) = andThen(CandidatesMemo::create(), fn(picker) =>
-        ProviderNative::transport()(fn() => consoleForge(config, picker)(action)))
+    /// Install the read-only console gateway, with its repository picker and token memos, for the lifetime of `action`.
+    export fn withRepositoriesTokens(config: Settings, tokens, action) = andThen(CandidatesMemo::create(), fn(picker) =>
+        ProviderNative::transport()(fn() => consoleForge(config, picker, tokens)(action)))
+
+    export fn withRepositories(config: Settings, action) = withRepositoriesTokens(config, ForgeGithub::tokenMemo(), action)
 
     /// One signed-in person's passkey context: the RP ID is the website's host.
     fn signer(config: Settings, cookie, issuer, subject, github) = PublisherSigning::Signer { origin: config.oauth.websiteOrigin,
@@ -284,7 +293,7 @@ module HostedLogin {
             let pull = fn() => andThen(perform Supabase::Provider.request("GET", origin, path, "", ""), fn(reply) =>
                 if reply.status == 200 { Success { value: reply.body } } else { Error { message: WorkflowOidc::keyFailed } })
             match memo {
-                Error => pull()
+                Error { message: _ } => pull()
                 Success { value } => JwksMemo::access(value, origin, pull, now, fresh)
             }
         }
@@ -293,25 +302,26 @@ module HostedLogin {
     fn ciOps(config: Settings) = WorkflowRoutes::ciOperations(ciAudience(config.oauth), WorkflowOidc::issuer,
         WorkflowSignature::productionTrust("/etc/osprey-registry/trust/sigstore"), now, BrowserSessions::workflowRoutine,
         fn(repoId, branch, sha) => match perform HostedRepositories::Gateway.resolve(repoId, branch, "commit", sha) {
-            Success => Success { value: true }
+            Success { value: _ } => Success { value: true }
             Error { message } => if message == HostedRepositories::outsideBranch { Success { value: false } } else { Error { message: message } }
         }, fn(exp) => exp)
 
-    fn workflowCiCall(config, memo, headers, path, body) = withRepositories(config, fn() => jwksFetcher(memo)(fn() =>
+    fn workflowCiCall(config, memo, tokens, headers, path, body) = withRepositoriesTokens(config, tokens, fn() => jwksFetcher(memo)(fn() =>
             andThen(WorkflowRoutes::routeCi(ciOps(config), headers, path, body), fn(reply) =>
                 if endsWith(path, "/authorize") { collected(reply) } else { Success { value: reply } })))
 
-    export fn reviewOperations(config) = {
+    export fn reviewOperationsWith(config, tokens) = {
         let jwks = JwksMemo::create()
         HostedReview::Operations {
             approve: fn(token, id, digest) => approve(config, token, id, digest),
+            approveAll: fn(token, list) => approveAll(config, token, list),
             receipt: fn(token, id) => owned1(config, token, BrowserSessions::receipt, id),
             organize: fn(token, slug, name) => owned2(config, token, BrowserSessions::createOrganization, slug, name),
             createPackage: fn(token, org, name) => owned2(config, token, BrowserSessions::createPackage, org, name),
-            bind: fn(token, pkg, repository, branch, dir) => ProviderNative::transport()(fn() => forge(config)(fn() => owned(config, token, fn(cookie, issuer, subject, github) =>
+            bind: fn(token, pkg, repository, branch, dir) => ProviderNative::transport()(fn() => forge(config, tokens)(fn() => owned(config, token, fn(cookie, issuer, subject, github) =>
                         bound(cookie, issuer, subject, github, pkg, repository, branch, dir)))),
             release: fn(token, pkg, commit, epoch, ordinal) => owned(config, token, fn(cookie, issuer, subject, github) => BrowserSessions::requestRelease(cookie, issuer, subject, github, pkg, commit, epoch, ordinal)),
-            releaseRef: fn(token, pkg, ref, epoch, ordinal) => releaseRef(config, token, pkg, ref, epoch, ordinal),
+            releaseRef: fn(token, pkg, ref, epoch, ordinal) => releaseRef(config, tokens, token, pkg, ref, epoch, ordinal),
             repositoryAdmin: fn(token, org, pkg) => owned(config, token, fn(cookie, issuer, subject, github) =>
                 andThen(BrowserSessions::repositoryAdmin(cookie, issuer, subject, github, org, pkg), fn(_package) => Success { value: github })),
             releaseSource: fn(token, pkg) => releaseSource(config, token, pkg),
@@ -323,9 +333,11 @@ module HostedLogin {
                 if endsWith(path, PublisherSigning::authorizationsSuffix) { collected(reply) } else { Success { value: reply } }),
             workflowAdmin: fn(token, method, path, body) => owned(config, token, fn(cookie, issuer, subject, github) =>
                 WorkflowRoutes::routeAdmin(signer(config, cookie, issuer, subject, github), method, path, body)),
-            workflowCi: fn(headers, path, body) => workflowCiCall(config, jwks, headers, path, body)
+            workflowCi: fn(headers, path, body) => workflowCiCall(config, jwks, tokens, headers, path, body)
         }
     }
+
+    export fn reviewOperations(config) = reviewOperationsWith(config, ForgeGithub::tokenMemo())
 
     fn releaseSource(config, token, pkg) = owned1(config, token, BrowserSessions::releaseSource, pkg)
 
@@ -334,7 +346,7 @@ module HostedLogin {
         BrowserSessions::requestRelease(cookie, issuer, subject, github, pkg, resolved.commit, epoch, ordinal))
 
     /// Resolve before reservation, then let `request_release` recheck the live grant on the exact commit.
-    fn releaseRef(config, token, pkg, ref, epoch, ordinal) = withRepositories(config, fn() =>
+    fn releaseRef(config, tokens, token, pkg, ref, epoch, ordinal) = withRepositoriesTokens(config, tokens, fn() =>
         andThen(releaseSource(config, token, pkg), fn(document) =>
             andThen(HostedRepositories::exact(document, ref), fn(resolved) => requestedRef(config, token, pkg, resolved, epoch, ordinal))))
 
@@ -344,14 +356,16 @@ module HostedLogin {
                 andThen(HostedRepositories::verifyFolder(repository, branch, dir, key), fn(_verified) =>
                     confirmBinding(cookie, issuer, subject, github, pkg, repository, branch, dir))) } else { Error { message: HostedRepositories::githubAdminRequired } })
 
-    fn confirmBinding(cookie, issuer, subject, github, pkg, repository, branch, dir) =
-    andThen(BrowserSessions::requestBindingCheck(cookie, issuer, subject, github, pkg, repository, branch, dir), fn(status) =>
-        if status == "verified" { BrowserSessions::bindRepository(cookie, issuer, subject, github, pkg, repository, branch, dir) }
-        else if status == "refused" { Error { message: HostedRepositories::githubAdminRequired } }
-        else { pendingBinding(status, pkg) })
+    fn confirmBinding(cookie, issuer, subject, github, pkg, repository, branch, dir) = {
+        let run = fn(step) => step(cookie, issuer, subject, github, pkg, repository, branch, dir)
+        andThen(run(BrowserSessions::requestBindingCheck), fn(status) =>
+            if status == "verified" { run(BrowserSessions::bindRepository) }
+            else if status == "refused" { Error { message: HostedRepositories::githubAdminRequired } }
+            else { pendingBinding(status, pkg) })
+    }
 
     fn pendingBinding(status, pkg) = {
-        let _woken = if status == "new" { collected(pkg) } else { Success { value: pkg } }
+        let _woken = if status == "new" || status == "retry" { collected(pkg) } else { Success { value: pkg } }
         Error { message: HostedRepositories::verificationPending }
     }
 
@@ -373,7 +387,7 @@ module HostedLogin {
             Json::Obj { members } => if isEmpty(members) { Error { message: Supabase::passkeyRejected } } else { relay(value) }
             _ => Error { message: Supabase::passkeyRejected }
         }
-        Error => Error { message: Supabase::passkeyRejected }
+        Error { message: _ } => Error { message: Supabase::passkeyRejected }
     }
 
     export fn passkeyAssertion(oauth, challenge, body) = credential(body, fn(value) => Supabase::passkeySession(oauth, challenge, value))
@@ -394,7 +408,7 @@ module HostedLogin {
     }
 
     /// No console or review operations: every request is refused and no receipt exists.
-    export fn noReviews() = HostedReview::Operations { approve: fn(_token, _id, _digest) => unavailable(), receipt: fn(_token, _id) => Error { message: HostedReview::missing },
+    export fn noReviews() = HostedReview::Operations { approve: fn(_token, _id, _digest) => unavailable(), approveAll: fn(_token, _list) => unavailable(), receipt: fn(_token, _id) => Error { message: HostedReview::missing },
         organize: fn(_token, _slug, _name) => unavailable(), createPackage: fn(_token, _org, _name) => unavailable(),
         bind: fn(_token, _pkg, _repo, _branch, _dir) => unavailable(), release: fn(_token, _pkg, _commit, _epoch, _ordinal) => unavailable(),
         releaseRef: fn(_token, _pkg, _ref, _epoch, _ordinal) => unavailable(), repositoryAdmin: fn(_token, _org, _pkg) => unavailable(),

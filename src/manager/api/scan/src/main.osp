@@ -6,6 +6,7 @@ import registry::Bytes
 import registry::Digests
 import registry_host::Database
 import registry_host::Host
+import registry_host::Native
 
 fn frozen(id, digest) = {
     let path = "/run/registry-quarantine/" + id + "/" + Digests::hexOf(digest) + ".json"
@@ -15,18 +16,37 @@ fn frozen(id, digest) = {
 fn publishDocs(digest, bytes) = andThen(ReleaseDocs::generate("/usr/local/bin/osprey", digest, bytes, ReleaseDocs::resolving(Database::scan, published)), fn(docs) =>
     CloudObjects::mountedDocs("/run/registry-source", digest, docs))
 
+/// The compiler's 120 s and the dependency fetches fit well inside the scan task's 600 s.
+let docsMs = 240000
+
+/// Docs generation runs on its own fiber with the native handlers it needs: a handler arm must provably end.
+fn docsWorker(digest, bytes) = Native::session(fn() => ProviderNative::bounded(120000)(fn() => publishDocs(digest, bytes)))
+
+fn budgetedDocs(digest, bytes) = andThen(Channel(1), fn(channel) => {
+        let _fiber = spawn(deadline: docsMs) { send(channel, Budget::settled(try docsWorker(digest, bytes))) }
+        Budget::awaited(channel, docsMs)
+})
+
 /// A published release's canonical bundle, from the published-source mount.
 fn published(digest) = andThen(Digests::parse(digest), fn(pin) => Bytes::ownedRead(readFile("/run/registry-source/" + Digests::hexOf(pin) + ".json")))
+
+/// The scanner's compiler as `osprey --version` names it, recorded with every docs outcome.
+fn compiler() = {
+    let run = perform Host::Process.run("/usr/local/bin/osprey --version")
+    let named = join(filterList(mapList(lines(run.stdout), trim), fn(line) => line != ""), " ")
+    if run.status == 0 && named != "" { Success { value: named } } else { Error { message: "docs.compiler-unknown" } }
+}
 
 fn mounted() = handler ScanJob::Inputs {
     query script => Database::scan(script)
     bundle id digest => frozen(id, digest)
     settings => readFile("/run/registry-scan/agent.json")
     store digest bytes => CloudObjects::mounted("/run/registry-source", "", digest, bytes)
-    docs digest bytes => publishDocs(digest, bytes)
+    docs digest bytes => budgetedDocs(digest, bytes)
     published digest => published(digest)
     wake => ScanDispatch::collector()
     pause => if (perform Host::Process.run("sleep 10")).status == 0 { Success { value: "" } } else { Error { message: "publication.pause" } }
+    compiler => compiler()
 }
 
-fn main() = OneShot::run(fn(job) => mounted()(job), fn() => ScanJob::cycle(input()))
+fn main() = OneShot::run(fn(job) => mounted()(job), fn() => ScanJob::cycle(Bytes::line()))

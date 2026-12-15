@@ -11,6 +11,9 @@ import registry::ReleaseFiles
 import registry_scan::ReleaseDocs
 import registry_scan::ScanJob
 import registry_api::CloudObjects
+import registry_api::MemoCell
+import registry_api::Budget
+import registry_host::Native
 import registry_api::Supabase
 
 /// Real restricted collector and scanner connections, with local quarantine and NAP fixtures.
@@ -64,7 +67,13 @@ module ScanWorkerTests {
 
     /// The pinned released compiler builds `pinned`'s docs against its published dependencies, resolved and read as the
     /// production scanner resolves and reads them, into the published directory the API serves [PACKAGE-HOSTED-API-DOCS].
-    fn builtDocs(pinned, frozen) = andThen(ReleaseDocs::generate("target/osprey/osprey", pinned, frozen,
+    /// The released compiler's docs on their own budgeted fiber, as the production scanner runs them: a handler arm must end.
+    let docsMs = 240000
+    fn builtDocs(pinned, frozen) = andThen(Channel(1), fn(channel) => {
+            let _fiber = spawn(deadline: docsMs) { send(channel, Budget::settled(try Native::session(fn() => compiledDocs(pinned, frozen)))) }
+            Budget::awaited(channel, docsMs) })
+
+    fn compiledDocs(pinned, frozen) = andThen(ReleaseDocs::generate("target/osprey/osprey", pinned, frozen,
             ReleaseDocs::resolving(fn(script) => FixtureJobs::answered("registry_scan_worker", script), readPublished)),
         fn(docs) => FixtureObjects::storeDocs("target/live-published", pinned, docs))
 
@@ -92,7 +101,10 @@ module ScanWorkerTests {
         published pinned => published(pinned)
         wake => wake()
         pause => Success { value: "" }
+        compiler => Success { value: fixtureCompiler }
     }
+    /// The compiler identity the fixture scanner records with every docs outcome.
+    export let fixtureCompiler = "osprey fixture"
     fn storedFixture(pinned, frozen) = FixtureObjects::store("target/live-published", pinned, frozen)
     fn mounted(id, digest, bytes, config, failingClaim) = mountedStore(id, digest, bytes, config, failingClaim, storedFixture, readPublished, fixtureDocs)
     export fn mounts(id, digest, bytes) = mounted(id, digest, bytes, agentSettings, false)
@@ -105,13 +117,11 @@ module ScanWorkerTests {
 
     /// Insert `n` of `pinned`'s bundle into a Cloud Storage whose first insert answers 503 and whose later ones land
     /// the bytes in the served directory; anything but that exact generation-zero insert is refused.
-    fn inserted(calls, pinned, path, frozen) = {
-        let n = recv(calls) + 1
-        send(calls, n)
-        if !endsWith(path, "&ifGenerationMatch=0&name=${Digests::hexOf(pinned)}.json") { Error { message: "fixture.unexpected-insert" } }
-        else if n == 1 { response(503, "") }
-        else { andThen(storedFixture(pinned, frozen), fn(_) => response(200, "{}")) }
-    }
+    fn inserted(calls, pinned, path, frozen) = andThen(MemoCell::take(calls), fn(held) => MemoCell::put(calls, held + 1, insertedAt(held + 1, pinned, path, frozen)))
+
+    fn insertedAt(n, pinned, path, frozen) = if !endsWith(path, "&ifGenerationMatch=0&name=${Digests::hexOf(pinned)}.json") { Error { message: "fixture.unexpected-insert" } }
+    else if n == 1 { response(503, "") }
+    else { andThen(storedFixture(pinned, frozen), fn(_) => response(200, "{}")) }
 
     fn flakyStorage(calls, pinned) = handler Supabase::Provider {
         request method base path _headers body => if method == "GET" && base == "http://metadata.google.internal" {
@@ -121,14 +131,13 @@ module ScanWorkerTests {
 
     /// The scanner's publish run through the real object-store client while Cloud Storage refuses the first insert:
     /// the in-run retry publishes it at once (#153). Answers the run's result and the insert count, as "<job>|<inserts>".
-    export fn storeFlaky(id, digest, bytes) = match Channel(1) {
-        Error => "fixture.channel"
+    export fn storeFlaky(id, digest, bytes) = match MemoCell::holding(0) {
+        Error { message: _ } => "fixture.channel"
         Success { value: calls } => {
-            send(calls, 0)
             let stored = fn(pinned: string, frozen: string) -> Result<string, string> => flakyStorage(calls, pinned)(fn() =>
                 CloudObjects::create("live-registry", "", pinned, frozen, fn() => Error { message: storeOutage }))
             let run = mountedStore(id, digest, bytes, agentSettings, false, stored, readPublished, fixtureDocs)(ScanJob::publish) ?: ""
-            "${run}|${recv(calls)}"
+            "${run}|${MemoCell::take(calls) ?: -1}"
         }
     }
 
@@ -146,7 +155,7 @@ module ScanWorkerTests {
     /// An unavailable claim operation fails scanning while the real restricted worker can still publish.
     export fn claimOutageReported(id, digest, bytes) = match mounted(id, digest, bytes, agentSettings, true)(fn() => agent("unavailable")(fn() => ScanJob::cycle(""))) {
         Error { message } => message == claimOutage
-        Success => false
+        Success { value: _ } => false
     }
 
     fn scannedWith(config, id, digest, bytes, verdict) = mounted(id, digest, bytes, config, false)(fn() => agent(verdict)(fn() => ScanJob::run(id)))
@@ -157,7 +166,7 @@ module ScanWorkerTests {
         "SELECT registry.remember_publication_source('${job(n)}',98,88); SELECT registry.submit_frozen_version('${job(n)}',md5('package1')::uuid,1,${n},'${digest}',md5('person1')::uuid,'MIT','Test package','[]','[]');").status == 0
 
     fn scenarioWith(config, n, verdict, expected) = match release(n) {
-        Error => false
+        Error { message: _ } => false
         Success { value } => {
             let digest = Release::digestOf(value)
             let bytes = Bundle::encode(value) ?: ""
@@ -183,7 +192,7 @@ module ScanWorkerTests {
         let digest = FixtureJobs::digestOf("a")
         changed && submit(n, digest) && match scanned(job(n), digest, "unreadable fixture", "unavailable") {
             Error { message } => message == "publication.scan-config"
-            Success => false
+            Success { value: _ } => false
         }
     }
 

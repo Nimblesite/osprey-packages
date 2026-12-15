@@ -1,10 +1,12 @@
 // Authenticated registry requests and the generic console bridge. The Osprey guest owns every API
 // path, body, validation message and HTML fragment [PACKAGE-HOSTED-ROUTES-CONSOLE].
-function accountRequest(url, options) {
+function accountRequest(url, options, timeoutMs = 10000) {
   return fetch(url, {
-    ...options, credentials: 'include', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(10000),
+    ...options, credentials: 'include', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(timeoutMs),
   });
 }
+// Approve all decides up to 50 releases in one request: wait as long as the edge does (100 s), not 10 s (#154).
+const actionTimeoutMs = {'approve-all': 90000};
 
 const passkeySupported = () => typeof PublicKeyCredential === 'function'
   && typeof PublicKeyCredential.parseRequestOptionsFromJSON === 'function';
@@ -233,11 +235,11 @@ function bindConsole(parts) {
     const error = element.closest('form')?.querySelector('[data-console-error]') ?? targetOf(element);
     error.textContent = message;
   }
-  async function send(path, body, method) {
+  async function send(path, body, method, action) {
     const mutation = method !== 'GET';
     const headers = mutation ? {'X-CSRF-Token': parts.csrfToken} : {};
     if (body) headers['Content-Type'] = 'application/json';
-    return accountRequest(script.dataset.api + path, {method, headers, body: body || undefined});
+    return accountRequest(script.dataset.api + path, {method, headers, body: body || undefined}, actionTimeoutMs[action]);
   }
   function waitingForBinding(action, code, body) {
     if (code !== 409 || !['repository-link', 'link-each'].includes(action)) return false;
@@ -249,10 +251,10 @@ function bindConsole(parts) {
     let result = ['0', ''];
     // A new binding waits on the collector's independent GitHub check, which can include a cold start: keep asking
     // for about 90 s before showing the pending message [PACKAGE-HOSTED-PUBLISH-FLOW].
-    for (const wait of [0, 750, 1500, 3000, 6000, 10000, 15000, 20000, 30000]) {
+    for (const wait of [0, 1500, 3000, 5000, 8000, 12000, 16000, 20000, 25000]) {
       if (wait) await new Promise(resolve => setTimeout(resolve, wait));
       if (!current()) return ['0', ''];
-      const response = await send(path, payload, method);
+      const response = await send(path, payload, method, action);
       const body = oneLine(await response.text());
       result = [String(response.status), body];
       if (!waitingForBinding(action, response.status, body)) break;

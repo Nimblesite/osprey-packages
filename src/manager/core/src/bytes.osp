@@ -15,6 +15,12 @@ module Bytes {
         Error { message } => Error { message: message }
     }
 
+    /// One line of standard input; the end of input reads as an empty line.
+    export fn line() = match input() {
+        Some { value } => value
+        None => ""
+    }
+
     /// Compare every byte of equal-length tokens without stopping at the first difference.
     export fn equalToken(expected, actual) = byteLength(expected) == byteLength(actual)
     && fold(range(0, byteLength(expected)), 0, fn(difference, i) =>
@@ -32,7 +38,7 @@ module Bytes {
 
     fn at(s, i) = match byteAt(s, i) {
         Success { value } => value
-        Error => 0
+        Error { message: _ } => 0
     }
 
     /// The raw bytes of a string, in order. `at` matches instead of using `?:`
@@ -44,24 +50,36 @@ module Bytes {
     /// The printable-ASCII text of `bytes`, or "" when any byte is outside 1..127.
     export fn ascii(bytes) = if foldList(bytes, true, fn(ok, b) => ok && b > 0 && b < 128) { join(mapList(bytes, fn(b) => fromCodePoint(b) ?: ""), "") } else { "" }
 
-    fn windowEnd(text, i) = if i + runWindow < byteLength(text) { i + runWindow } else { byteLength(text) }
+    let blockWindow = 8192
+
+    fn sliceWindow(text, n, i, size) = {
+        let stop = if i + size < n { i + size } else { n }
+        match substring(text, i, stop) {
+            Success { value } => value
+            Error { message: _ } => ""
+        }
+    }
 
     /// The bytes of `text` from `i` to the end of its read window. The runtime measures a string
     /// on every `byteAt`, so indexing a large text directly costs its length per byte; reading
     /// 256-byte windows keeps byte reads linear in the text (#146).
-    fn windowOf(text, i) = match substring(text, i, windowEnd(text, i)) {
-        Success { value } => value
-        Error => ""
+    fn windowOf(text, i) = sliceWindow(text, byteLength(text), i, runWindow)
+
+    fn blockChunks(block) = {
+        let len = byteLength(block)
+        range(0, intDiv(len + runWindow - 1, runWindow)) |> map(fn(k) => sliceWindow(block, len, k * runWindow, runWindow)) |> toList
     }
 
     fn chunkAt(chunks, i) = match listGet(chunks, intDiv(i, runWindow)) {
         Success { value } => at(value, i % runWindow)
-        Error => 0
+        Error { message: _ } => 0
     }
 
     export fn ofString(s) = {
-        let chunks = range(0, intDiv(byteLength(s) + runWindow - 1, runWindow)) |> map(fn(k) => windowOf(s, k * runWindow)) |> toList
-        range(0, byteLength(s)) |> map(fn(i) => chunkAt(chunks, i)) |> toList
+        let n = byteLength(s)
+        let blocks = range(0, intDiv(n + blockWindow - 1, blockWindow)) |> map(fn(b) => sliceWindow(s, n, b * blockWindow, blockWindow)) |> toList
+        let chunks = foldList(blocks, [], fn(acc, block) => listConcat(acc, blockChunks(block)))
+        range(0, n) |> map(fn(i) => chunkAt(chunks, i)) |> toList
     }
 
     /// The end of the run of bytes of `text` satisfying `keep` that starts at
@@ -72,6 +90,15 @@ module Bytes {
     export fn runEnd(text, i, keep) = {
         let window = windowOf(text, i)
         fold(range(0, byteLength(window)), i, fn(end, k) => if end == i + k && keep(at(window, k)) { end + 1 } else { end })
+    }
+
+    /// The end of the whole run of `keep` bytes from `i`, one `runEnd` window per step. Every step but the
+    /// last advances, so the text's length bounds the walk.
+    export fn runAll(text, i, keep) = runFrom(text, i, keep, byteLength(text) + 1)
+
+    fn runFrom(text, i, keep, budget) = {
+        let end = runEnd(text, i, keep)
+        if budget <= 0 || end - i < runWindow { end } else { runFrom(text, end, keep, budget - 1) }
     }
 
     /// Four big-endian bytes of a value in 0..2^32-1.
@@ -105,7 +132,7 @@ module Bytes {
     /// `text` up to its first `separator`, or all of it when there is none.
     export fn before(text, separator) = match indexOf(text, separator) {
         Success { value } => take(text, value)
-        Error => text
+        Error { message: _ } => text
     }
 
     /// Two lowercase hex digits of one byte.

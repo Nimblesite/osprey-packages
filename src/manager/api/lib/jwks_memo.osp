@@ -16,17 +16,16 @@ module JwksMemo {
     export fn create() = MemoCell::holding(empty())
 
     fn valid(body) = body != "" && byteLength(body) <= maxBytes && match Json::parse(body) {
-        Success => true
-        Error => false
+        Success { value: _ } => true
+        Error { message: _ } => false
     }
 
-    fn within(entry: Entry, origin, now, window) = entry.body != "" && entry.origin == origin
-    && now >= entry.fetchedAt && now - entry.fetchedAt < window
+    fn within(entry: Entry, origin, now, window) = entry.body != "" && entry.origin == origin && MemoCell::within(now, entry.fetchedAt, window)
 
     fn store(cell, fallback, origin, fetch, now) = match fetch() {
         Success { value } => if valid(value) { MemoCell::put(cell, Entry { origin: origin, body: value, fetchedAt: now }, Success { value: value }) }
         else { MemoCell::put(cell, fallback, Error { message: WorkflowOidc::keyFailed }) }
-        Error => MemoCell::put(cell, fallback, Error { message: WorkflowOidc::keyFailed })
+        Error { message: _ } => MemoCell::put(cell, fallback, Error { message: WorkflowOidc::keyFailed })
     }
 
     fn direct(fetch) = andThen(fetch(), fn(value) =>
@@ -34,12 +33,10 @@ module JwksMemo {
 
     /// Read (`force = false`) or force-refresh (`force = true`) cached JWKS for `origin`.
     export fn access(cell, origin, fetch, clock, force) = match clock() {
-        Error => direct(fetch)
-        Success { value: now } => {
-            let held = recv(cell)
+        Error { message: _ } => direct(fetch)
+        Success { value: now } => andThen(MemoCell::take(cell), fn(held: Entry) =>
             if force && within(held, origin, now, minRefreshSeconds) { MemoCell::put(cell, held, Error { message: WorkflowOidc::keyFailed }) }
             else if !force && within(held, origin, now, refreshSeconds) { MemoCell::put(cell, held, Success { value: held.body }) }
-            else { store(cell, if force { held } else { empty() }, origin, fetch, now) }
-        }
+            else { store(cell, if force { held } else { empty() }, origin, fetch, now) })
     }
 }

@@ -23,27 +23,27 @@ module CatalogMemo {
 
     fn positive(parsed) = match parsed {
         Success { value } => if value > 0 { Success { value: value } } else { Error { message: invalid } }
-        Error => Error { message: invalid }
+        Error { message: _ } => Error { message: invalid }
     }
 
     fn timed(row, space) = match substring(row, 0, space) {
-        Error => Error { message: invalid }
+        Error { message: _ } => Error { message: invalid }
         Success { value } => if digits(value) { positive(parseInt(value)) } else { Error { message: invalid } }
     }
 
     /// `<expires_at unix seconds> <body>`, as `Database::timedCatalogScript` answers.
     export fn parse(row, now) = match indexOf(row, " ") {
-        Error => Error { message: invalid }
+        Error { message: _ } => Error { message: invalid }
         Success { value: space } => match timed(row, space) {
             Error { message } => Error { message: message }
             Success { value: expiry } => match substring(row, space + 1, byteLength(row)) {
                 Success { value: body } => if body == "" { Error { message: invalid } } else { Success { value: Entry { body: body, expiresAt: expiry, fetchedAt: now } } }
-                Error => Error { message: invalid }
+                Error { message: _ } => Error { message: invalid }
             }
         }
     }
 
-    fn fresh(entry: Entry, now) = entry.body != "" && now >= entry.fetchedAt && now - entry.fetchedAt < refreshSeconds && now < entry.expiresAt
+    fn fresh(entry: Entry, now) = entry.body != "" && MemoCell::within(now, entry.fetchedAt, refreshSeconds) && now < entry.expiresAt
 
     fn renewed(fetch, refresh, now) = andThen(refresh(), fn(_) => andThen(fetch(), fn(row) =>
             andThen(parse(row, now), fn(entry) => if entry.expiresAt > now { Success { value: entry } }
@@ -51,7 +51,7 @@ module CatalogMemo {
 
     fn keepOn(result, entry: Entry) = match result {
         Success { value } => Success { value: value }
-        Error => Success { value: entry }
+        Error { message: _ } => Success { value: entry }
     }
 
     /// A row past expiry is renewed or refused; one inside the renewal window is renewed, keeping the
@@ -84,10 +84,8 @@ module CatalogMemo {
 
     /// The verified catalog body, read through the memo.
     export fn read(cell, fetch, refresh, clock) = match clock() {
-        Error => direct(fetch)
-        Success { value: now } => {
-            let held = recv(cell)
-            if fresh(held, now) { settle(cell, held, Success { value: held }) } else { settle(cell, empty(), reread(fetch, refresh, now)) }
-        }
+        Error { message: _ } => direct(fetch)
+        Success { value: now } => andThen(MemoCell::take(cell), fn(held: Entry) =>
+            if fresh(held, now) { settle(cell, held, Success { value: held }) } else { settle(cell, empty(), reread(fetch, refresh, now)) })
     }
 }

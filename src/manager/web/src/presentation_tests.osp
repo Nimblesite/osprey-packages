@@ -10,7 +10,7 @@ import registry::PublicCatalog
 module PresentationTests {
     fn notice(source) = match Json::parse(source) {
         Success { value } => [value]
-        Error => []
+        Error { message: _ } => []
     }
 
     fn noticesSection() = {
@@ -36,12 +36,14 @@ module PresentationTests {
             Shell::minimumTagPackages == 5
     ])
 
+    fn sliceAt(text, needle, after) = match indexOf(text, needle) {
+        Success { value } => if after { drop(text, value) } else { take(text, value) }
+        Error { message: _ } => ""
+    }
+
     fn page() = {
         let html = Shell::page("Osprey &amp; packages", "Find &amp; share packages.", "/docs/packages/", "<main>body</main>")
-        let header = match indexOf(html, "</header>") {
-            Success { value } => take(html, value)
-            Error => ""
-        }
+        let header = sliceAt(html, "</header>", false)
         let dynamic = Shell::page("Package · Osprey Packages", "A package.", "", "<main>x</main>")
         let tags = Shell::page("T", "D", "/tags/", "<main></main>")
         checkAll("web: shell page carries navigation, body and footer", [
@@ -72,7 +74,7 @@ module PresentationTests {
                 contains(html, "data-nav-sign-out hidden>Sign out</button>"),
                 contains(html, "<h2>Packages</h2>"),
                 contains(html, "<h2>Community</h2>"),
-                contains(html, "<nav aria-label=\"Docs\"><h2>Docs</h2><a href=\"/docs/\">All docs</a><a href=\"/docs/packages/\">Package guide</a><a href=\"/docs/publishing/\">Publishing guide</a><a href=\"/docs/package-manager/\">Package manager docs</a></nav>"),
+                contains(html, "<nav aria-label=\"Docs\"><h2>Docs</h2><a href=\"/docs/\">All docs</a><a href=\"/docs/packages/\">Package guide</a><a href=\"/docs/publishing/\">Publishing guide</a><a href=\"/docs/package-manager/\">Package manager docs</a><a href=\"/docs/for-ai/\">For AI</a></nav>"),
                 !contains(html, "https://www.ospreylang.dev/docs/package-manager/"),
                 contains(html, "<a href=\"https://www.ospreylang.dev/docs/installation/\">Install</a>"),
                 contains(html, "https://github.com/Nimblesite/osprey-packages/issues"),
@@ -93,12 +95,17 @@ module PresentationTests {
     fn docs() = {
         let index = Docs::index()
         let reference = Docs::reference()
+        let forAi = ForAi::page()
+        let llms = ForAi::llmsTxt()
         let pages = [docPage(index, "/docs/", "Docs"), docPage(Guides::packages(), "/docs/packages/", "Package guide"),
-            docPage(Guides::publishers(), "/docs/publishing/", "Publishing guide"), docPage(reference, "/docs/package-manager/", "Package manager reference")]
+            docPage(Guides::publishers(), "/docs/publishing/", "Publishing guide"), docPage(reference, "/docs/package-manager/", "Package manager reference"),
+            docPage(forAi, "/docs/for-ai/", "For AI agents")]
         let wanted = ["<link rel=\"canonical\" href=\"https://packages.ospreylang.dev/docs/\">", "<a class=\"page-card\" href=\"/docs/packages/\"><strong>Package guide</strong>",
-            "href=\"/docs/package-manager/\"><strong>Package manager reference</strong>", "<tr><td><code>add @scope/name [--epoch N]</code></td>",
+            "href=\"/docs/package-manager/\"><strong>Package manager reference</strong>", "href=\"/docs/for-ai/\"><strong>For AI agents</strong>",
+            "<tr><td><code>add @scope/name [--epoch N]</code></td>", "osprey-pkg add @osprey/json",
             "<code>use &lt;path&gt; · use --list · use --clear</code>", "<code>docs --docs-dir &lt;directory&gt;</code>", "<code>doctor</code>"]
         let publishing = Guides::publishers()
+        let forAiBody = sliceAt(forAi, "<article", true)
         let none = directoryOf("{\"packages\":[]}", "")
         let one = directoryOf(catalogOf("Atlas <Eng>"), "")
         let pkgWithContent = renderPkg(atlasPath(), documentedCatalog(generated()))
@@ -114,9 +121,12 @@ module PresentationTests {
                 ConsoleTests::lacksAll(pkgNoContent, ["API documentation", "data-readme-path"]),
                 isEmpty(filterList(pages, fn(page) => !marked(page))),
                 ConsoleTests::hasAll(index + reference, wanted),
-                // The publishing guide starts each step on its own page, and the Actions grant never asks for the repository.
-                ConsoleTests::hasAll(publishing, ["<li><a href=\"/publishers/new/?next=package\">Create a publisher and its package</a>", "Open it from <a href=\"/packages/mine/\">Your packages</a>", "id=\"github-actions\"", "environment: registry-release", "passkey cosignature"]),
-                ConsoleTests::lacksAll(publishing, [">Release a package</a> while signed in", "the bound repository (<code>owner/name</code>)"]),
+                // The publishing guide starts each step on its own page, and reflects osprey-extra-security off + /approvals/.
+                ConsoleTests::hasAll(publishing, ["<li><a href=\"/publishers/new/?next=package\">Create a publisher and its package</a>", "Open it from <a href=\"/packages/mine/\">Your packages</a>", "id=\"github-actions\"", "environment: registry-release", extraSecurityFlag(), "/approvals/", "max-parallel: 1"]),
+                ConsoleTests::lacksAll(publishing, [">Release a package</a> while signed in", "the bound repository (<code>owner/name</code>)", "also require a passkey cosignature", "passkey cosign link"]),
+                ConsoleTests::hasAll(forAi, ["<link rel=\"canonical\" href=\"https://packages.ospreylang.dev/docs/for-ai/\">", "id=\"directives\"", "id=\"manifest\"", "id=\"publishing\"", "id=\"refusals\"", extraSecurityFlag(), "/approvals/", "max-parallel: 1", "ci.grant", "source.unclassified-builtin", "/llms.txt"]),
+                ConsoleTests::lacksAll(forAiBody, ["<video", "<figure", "also require a passkey cosignature"]),
+                ConsoleTests::hasAll(llms, ["# Osprey Packages", "https://packages.ospreylang.dev/docs/for-ai/", "https://packages-api.ospreylang.dev/v1/packages", extraSecurityFlag()]),
                 length(filterList(pages, fn(page) => contains(listGet(page, 0) ?: "", "aria-current=\"page\">Publishing guide"))) == 1,
                 !contains(reference, "<path>"),
                 contains(Guides::packages(), "shows its latest release with its digest, license, API documentation and security warnings, and links to all earlier versions."),
@@ -125,6 +135,7 @@ module PresentationTests {
         ])
     }
 
+    fn extraSecurityFlag() = "osprey-extra-security"
     fn atlasPath() = "/packages/@atlas/net/"
     fn contentOrigin() = "https://content.example.test"
     fn renderPkg(path, body) = HostedCatalog::render(path, "", body, contentOrigin())
@@ -148,7 +159,7 @@ module PresentationTests {
         let pos = fn(label) => indexOf(versions, "id=\"${label}\"") ?: 999999
         checkAll("web: package page renders only the latest release card and links all versions (#160)", [
                 contains(single, "id=\"e1.r1\""), !contains(single, "/versions/"),
-                ConsoleTests::hasAll(multi, ["<h2>Latest release</h2>", "id=\"e2.r1\"", "<a href=\"${atlasPath()}versions/\">All 3 versions</a>"]),
+                ConsoleTests::hasAll(multi, ["<h2>Latest release</h2>", "<a class=\"prose-settings\" href=\"${atlasPath()}settings/\">Settings</a>", "id=\"e2.r1\"", "<a href=\"${atlasPath()}versions/\">All 3 versions</a>"]),
                 ConsoleTests::lacksAll(multi, ["id=\"e1.r4\"", "id=\"e1.r1\""]),
                 ConsoleTests::hasAll(versions, ["<h1>@atlas/net versions</h1>", "<h2>All versions (3)</h2>", "href=\"${atlasPath()}\"", "<strong>e2.r1</strong> <span class=\"prose-version-latest\">Latest</span>", "Download e1.r1", "/v1/releases/sha256:${repeat("a", 64) ?: ""}/docs/api/index.html"]),
                 !contains(versions, "<strong>e1.r4</strong> <span class=\"prose-version-latest\">"),

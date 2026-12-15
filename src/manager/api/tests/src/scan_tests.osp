@@ -21,6 +21,7 @@ module ScanTests {
     let reviewMarker = "REVIEW_THIS_BYTE"
     let apiIndex = "api/index.html"
     let themeCss = "assets/theme.css"
+    let refScript = "assets/reference.js"
 
     fn provider(text, stop, jobSession) = {
         let encoded = Canonical::serialize(Json::str(text)) ?: ""
@@ -29,7 +30,7 @@ module ScanTests {
 
     fn toolFree(payload) = match Json::parse(payload) {
         Success { value } => JsonRead::text(JsonRead::at(value, "_meta/nap/toolManifestSha256")) == "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
-        Error => false
+        Error { message: _ } => false
     }
 
     fn pinnedScan(body, status, source, config, revision) = {
@@ -103,14 +104,14 @@ module ScanTests {
 
     fn blocked(files) = match ReleaseFiles::assemble(dir, files) {
         Success { value } => receipt(value, dir, Bundle::encode(value) ?: "", ended("accepted"), 200) == "pending"
-        Error => false
+        Error { message: _ } => false
     }
 
     let manifest = "[project]\nname = \"one\"\nsource_roots = [\"src\"]\n[package]\nname = \"@team/one\"\nlicense = \"MIT\"\nsummary = \"Fixture\"\nkeywords = [\"test\"]\n"
 
     /// The docs command runs under a time limit; its output is then measured against the served bundle limit.
     fn bounded(cmd) = startsWith(cmd, "timeout 120 ") && endsWith(cmd, "--docs-format html --docs-no-builtins")
-    fn measuring(cmd) = startsWith(cmd, "du -sk '") && endsWith(cmd, "/out' | cut -f1")
+    fn measuring(cmd) = startsWith(cmd, "du -sk '") && contains(cmd, "/out' | cut -f1; find '") && endsWith(cmd, "/out' -type f -size +65536k | head -n 1")
 
     let depManifest = "[project]\nname = \"dep\"\nsource_roots = [\"lib\"]\n[package]\nname = \"@team/dep\"\nlicense = \"MIT\"\nsummary = \"Dep\"\nkeywords = [\"test\"]\n[dependencies]\n\"@team/one\" = { epoch = 1, min_release = 1 }\n"
     let unresolved = "docs.dependency-unresolved"
@@ -129,10 +130,27 @@ module ScanTests {
     fn derivedOk(path, text, depHex) = !endsWith(path, "/.osprey/build/osprey.toml")
     || (contains(text, "source_roots = [\"../../src\"") && (depHex == "" || contains(text, "\"../../.osprey/packages/${depHex}/lib\"")))
 
+    fn algorithmCode() = "digest.algorithm"
+
+    /// The docs code when the scanner's dependency lookup answers `answer` and no bundle may be read.
+    fn resolvedCode(withDeps, depHex, answer) = Fixture::code(withDeps(ReleaseDocs::resolving(fn(_script) => answer, fn(_pin) => Error { message: "unexpected read" }), depHex))
+
+    fn pinOf(release) = match release {
+        Success { value } => Success { value: value.id.digest + "\n" }
+        Error { message } => Error { message: message }
+    }
+
+    fn bytesAt(dependency, pin) = match dependency {
+        Success { value } => if pin == value.digest { Success { value: value.bytes } } else { Error { message: "wrong pin" } }
+        Error { message } => Error { message: message }
+    }
+
     fn releaseDocsCheck(release: Release::Served, bytes) = {
-        let rawHtml = "<html><body><script src=\"../assets/search-index.js\"></script>\n<script>initDocs();</script>\n</body></html>"
+        // The page shape the pinned compiler writes: the sidebar tree ends `</div></details>` and marks its own page current.
+        let rawHtml = "<html><body><details id=\"menu\" open><summary>Browse documentation</summary>\n<div id=\"tree\"><a class=\"overview-link\" href=\"../index.html\">Overview</a><details class=\"nav-group\" open><summary>Modules</summary><ul class=\"nav\"><li><a aria-current=\"page\" href=\"../api/index.html\">app</a></li></ul></details></div></details>\n<div class=\"side-footer\">Osprey API reference</div><script src=\"../assets/search-index.js\"></script>\n<script>initDocs();</script>\n</body></html>"
+        let rootHtml = "<html><body><details id=\"menu\" open><summary>Browse documentation</summary>\n<div id=\"tree\"><a class=\"overview-link\" aria-current=\"page\" href=\"index.html\">Overview</a></div></details>\n</body></html>"
         let dep = depRelease("@team/dep/1.3", depManifest)
-        let depHex = match dep { Success { value } => drop(value.id.digest, 7) Error => "" }
+        let depHex = match dep { Success { value } => drop(value.id.digest, 7) Error { message: _ } => "" }
         let runSized = fn(compilerStatus, stderr, regularFiles, digest, sourceBytes, fetch, hex, kb) => {
             handle Host::Tree {
                 ensure _dir => Success { value: 0 }
@@ -143,6 +161,7 @@ module ScanTests {
                 exists _path => Success { value: true }
                 remove _path => Success { value: 0 }
                 read path => if endsWith(path, "/api/index.html") { Success { value: rawHtml } }
+                else if endsWith(path, "/index.html") { Success { value: rootHtml } }
                 else if endsWith(path, "/assets/theme.css") { Success { value: "body{}" } }
                 else { Error { message: "missing" } }
             }
@@ -155,7 +174,7 @@ module ScanTests {
         let runFull = fn(compilerStatus, stderr, regularFiles, digest, sourceBytes, fetch, hex) => runSized(compilerStatus, stderr, regularFiles, digest, sourceBytes, fetch, hex, "16384")
         let none = fn(_req) => Error { message: "unexpected fetch" }
         let runWith = fn(compilerStatus, regularFiles, sourceBytes) => runFull(compilerStatus, "", regularFiles, release.id.digest, sourceBytes, none, "")
-        let generated = runWith(0, [apiIndex, themeCss, ".osprey-html-pages.json"], bytes) ?: ""
+        let generated = runWith(0, ["index.html", apiIndex, themeCss, ".osprey-html-pages.json"], bytes) ?: ""
         let missingIndex = Fixture::code(runWith(0, [themeCss], bytes))
         let compilerFailed = Fixture::code(runWith(1, [apiIndex], bytes))
         let tampered = Fixture::code(runWith(0, [apiIndex], replace(bytes, reviewMarker, "CHANGED") ?: ""))
@@ -163,31 +182,40 @@ module ScanTests {
         let sized = fn(kb) => Fixture::code(runSized(0, "", [apiIndex, themeCss], release.id.digest, bytes, none, "", kb))
         let sandbox = "/tmp/osprey-docs-" + drop(release.id.digest, 7) + "/pkg"
         let located = fn(stderr) => Fixture::code(runFull(1, stderr, [apiIndex], release.id.digest, bytes, none, ""))
-        checkAll("ReleaseDocs::generate extracts verified source, strips inline scripts and rejects broken output (#104)", [
-                (HostedDocs::lookup(generated, "assets/reference.js") ?: "") == "initDocs();",
-                contains(HostedDocs::lookup(generated, apiIndex) ?: "", "<script src=\"../assets/reference.js\"></script>"),
-                (HostedDocs::lookup(generated, themeCss) ?: "") == "body{}",
+        let hasFile = fn(path, expected) => contains(HostedDocs::lookup(generated, path) ?: "", expected)
+        checkAll("ReleaseDocs::generate extracts verified source, deduplicates nav, themes CSS and rejects broken output (#104)", [
+                startsWith(HostedDocs::lookup(generated, refScript) ?: "", "initDocs();"),
+                hasFile(refScript, "assets/nav.html"),
+                (HostedDocs::lookup(generated, "assets/nav.html") ?: "") == "<div id=\"tree\"><a class=\"overview-link\" href=\"../index.html\">Overview</a><details class=\"nav-group\" open><summary>Modules</summary><ul class=\"nav\"><li><a href=\"../api/index.html\">app</a></li></ul></details></div>",
+                !hasFile(apiIndex, "Overview"),
+                hasFile(apiIndex, "<div id=\"tree\"></div></details>\n<div class=\"side-footer\">"),
+                hasFile("index.html", "aria-current=\"page\" href=\"index.html\">Overview</a></div></details>"),
+                hasFile(refScript, "aria-current"),
+                hasFile(apiIndex, "<script src=\"../assets/reference.js\"></script>"),
+                (HostedDocs::lookup(generated, themeCss) ?: "") == HostedDocs::packagesThemeCss,
                 Fixture::code(HostedDocs::lookup(generated, ".osprey-html-pages.json")) == HostedDocs::unavailable,
                 missingIndex == "docs.no-index: the compiler wrote no api/index.html",
                 compilerFailed == docsFailed + ": the compiler exited with status 1 and no diagnostic",
                 diagnosed == docsFailed + ": app.osp: unknown symbol path `Messages::ignoring` | app.osp: unknown symbol path `Messages::dispatch` | three",
                 tampered != ""
         ])
-        // The page names why: an oversized bundle says its measured size against the limit, a timeout says so,
-        // and an unmeasurable output is refused, never served (Nimblesite/osprey#494).
+        // The page names why: an oversized raw dump says its measured size against the raw safety limit, while
+        // large packages whose deduplicated bundle fits under 16 MB succeed (Nimblesite/osprey#494).
         let exited = fn(status, stderr) => Fixture::code(runFull(status, stderr, [apiIndex], release.id.digest, bytes, none, ""))
         checkAll("ReleaseDocs::generate names an oversized, timed-out or unmeasured docs run (#161)", [
-                isEmpty(filterList(["16384", "1"], fn(kb) => sized(kb) != "")),
-                isEmpty(filterList(["16385", "28188"], fn(kb) => sized(kb) != "docs.too-large: ${kb} KB exceeds the 16384 KB limit")),
-                isEmpty(filterList(["", "lots", "-1"], fn(kb) => sized(kb) != unmeasured)),
-                isEmpty(filterList(["", "partial\n"], fn(stderr) => exited(124, stderr) != "docs.timeout: the compiler ran past 120 s"))
+                RequestTests::allHold(["16384", "1", "168000", "524288"], fn(kb) => sized(kb) == ""),
+                RequestTests::allHold(["524289", "600000"], fn(kb) => sized(kb) == "docs.too-large: ${kb} KB exceeds the 524288 KB limit"),
+                RequestTests::allHold(["", "lots", "-1"], fn(kb) => sized(kb) == unmeasured),
+                RequestTests::allHold(["1\n/tmp/x/out/api/big.html", "524288\n/tmp/x/out/assets/huge.js"], fn(kb) => sized(kb) == "docs.too-large: a page exceeds the 65536 KB page limit"),
+                sized("168000\n\n") == "",
+                RequestTests::allHold(["", "partial\n"], fn(stderr) => exited(124, stderr) == "docs.timeout: the compiler ran past 120 s")
         ])
         // A compiler that dies says how: a signal (137 is the kernel's out-of-memory kill), or a bare exit status.
         checkAll("ReleaseDocs::generate names a killed compiler and a silent exit (#161)", [
                 exited(137, "") == "docs.killed: the compiler was killed by signal 9",
                 exited(139, "partial\n") == "docs.killed: the compiler was killed by signal 11",
                 exited(143, "") == "docs.killed: the compiler was killed by signal 15",
-                isEmpty(filterList(["", " \n\n"], fn(stderr) => exited(2, stderr) != docsFailed + ": the compiler exited with status 2 and no diagnostic")),
+                RequestTests::allHold(["", " \n\n"], fn(stderr) => exited(2, stderr) == docsFailed + ": the compiler exited with status 2 and no diagnostic"),
                 exited(128, "") == docsFailed + ": the compiler exited with status 128 and no diagnostic",
                 exited(128, "x\n") == docsFailed + ": x"
         ])
@@ -212,8 +240,12 @@ module ScanTests {
                         Fixture::code(withDeps(exact, "0000")) == "derived.wrong",
                         Fixture::code(withDeps(fn(_req) => served(depRelease("@team/other/1.3", replace(depManifest, "@team/dep", "@team/other") ?: "")), depHex)) == unresolved,
                         RequestTests::allHold(["@team/dep/1.1", "@team/dep/2.4"], fn(at) => Fixture::code(withDeps(fn(_req) => served(depRelease(at, depManifest)), depHex)) == unresolved),
-                        Fixture::code(withDeps(fn(_req) => Error { message: "digest.algorithm" }, depHex)) == "digest.algorithm",
-                        Fixture::code(withDeps(fn(_req) => match served(dep) { Success { value } => Success { value: ReleaseDocs::Dependency { digest: value.digest, bytes: replace(value.bytes, "fn dep", "fn bad") ?: "" } } Error { message } => Error { message: message } }, depHex)) != ""
+                        Fixture::code(withDeps(fn(_req) => Error { message: algorithmCode() }, depHex)) == algorithmCode(),
+                        // An edge with no published release names the package, never a digest parse of the empty answer.
+                        RequestTests::allHold(["", " \n", "\n"], fn(answer) => resolvedCode(withDeps, depHex, Success { value: answer }) == unresolved + ": @team/dep has no published release"),
+                        resolvedCode(withDeps, depHex, Error { message: "db.down" }) == "db.down",
+                        resolvedCode(withDeps, depHex, Success { value: "md5:abc" }) == algorithmCode(),
+                        Fixture::code(withDeps(ReleaseDocs::resolving(fn(_script) => pinOf(dep), fn(pin) => bytesAt(served(dep), pin)), depHex)) == ""
                 ])
             }
             Error { message } => check("frozen dependency fixture", "ok", message)

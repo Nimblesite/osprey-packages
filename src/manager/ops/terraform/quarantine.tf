@@ -134,7 +134,7 @@ resource "google_cloud_run_v2_job" "scan" {
           value = "projects/${var.project_id}/locations/${var.region}/jobs/${local.name}-collect"
         }
         resources {
-          limits = { cpu = "1", memory = "1Gi" }
+          limits = { cpu = "2", memory = "1Gi" }
         }
         dynamic "volume_mounts" {
           for_each = local.scan_mounts

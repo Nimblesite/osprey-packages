@@ -53,7 +53,7 @@ module RepositoryTests {
     fn sourceRead(path, variant) = if path == "${repoPath}/compare/${ForgeTests::commit}...main" { Fixture::ok("{\"status\":\"${if variant == "identical" { "identical" } else { "ahead" }}\"}") }
     else { match Fixture::lookup(fixedAnswers(), path) {
             Success { value } => Fixture::ok(value)
-            Error => Fixture::status(if variant == "server" { 500 } else if variant == unprocessable { 422 } else { 404 })
+            Error { message: _ } => Fixture::status(if variant == "server" { 500 } else if variant == unprocessable { 422 } else { 404 })
         } }
 
     fn fullRepositories(page) = "{\"total_count\":1001,\"repositories\":["
@@ -62,9 +62,10 @@ module RepositoryTests {
     fn fullBranches(page) = "[" + join(mapList(range(0, 100) |> toList, fn(i) => "{\"name\":\"release/${page}-${i}\"}"), ",") + "]"
 
     /// GitHub's paged answer for `route`: `full(page)` for ten pages, then a failure that must stop the client.
-    fn pages(path, page, route, full) = if page > 10 { Fixture::status(500) }
-    else if path == "${route}?per_page=100&page=${page}" { Fixture::ok(full(page)) }
-    else { pages(path, page + 1, route, full) }
+    fn pages(path, route, full) = match listGet(filterList(range(1, 11) |> toList, fn(page) => path == "${route}?per_page=100&page=${page}"), 0) {
+        Success { value } => Fixture::ok(full(value))
+        Error { message: _ } => Fixture::status(500)
+    }
 
     fn repoPage(total, items) = Fixture::ok("{\"total_count\":${total},\"repositories\":[" + items + "]}")
     /// GitHub's installation repository list; `variant` changes one fact about the page.
@@ -88,8 +89,8 @@ module RepositoryTests {
     else { Fixture::status(404) }
 
     fn githubRead(path, variant) = if endsWith(path, "/collaborators/ada/permission") || startsWith(path, "/user/") { adminRead(path, variant) }
-    else if variant == "paged" { pages(path, 1, "/installation/repositories", fullRepositories) }
-    else if variant == "paged-branches" { pages(path, 1, "${repoPath}/branches", fullBranches) }
+    else if variant == "paged" { pages(path, "/installation/repositories", fullRepositories) }
+    else if variant == "paged-branches" { pages(path, "${repoPath}/branches", fullBranches) }
     else if variant == sourceOutage && startsWith(path, repoPath + "/") { Error { message: fixtureOutage } }
     else if path == "/installation/repositories?per_page=100&page=1" { candidateRead(variant) }
     else if path == "${repoPath}/branches?per_page=100&page=1" { branchRead(variant) }
@@ -169,7 +170,7 @@ module RepositoryTests {
     /// #56: one account's picker is served from memory for 60 seconds, then read again; no other account ever sees it,
     /// and a failed read is never remembered.
     fn pickerMemo() = match CandidatesMemo::create() {
-        Error => checkAll("the picker memo opens", [false])
+        Error { message: _ } => checkAll("the picker memo opens", [false])
         Success { value: picker } => {
             let failed = serverUnavailable(picker, 1000, ReviewHttpTests::github)
             let first = names(pickerRead("", picker, 1000, ReviewHttpTests::github))
@@ -232,7 +233,7 @@ module RepositoryTests {
     fn route(variant, path) = fakeGateway(variant)(fn() => HostedRepositories::route(path, token, operations(variant)))
     fn body(result: Result<string, string>) = match result {
         Success { value } => value
-        Error => ""
+        Error { message: _ } => ""
     }
 
     /// The codes of routing each `{ variant, path }` in `requests`, in order.
@@ -306,7 +307,7 @@ module RepositoryTests {
         checkAll("exact and serialized resolutions come from the bound repository's gateway", [
                 match resolution {
                     Success { value } => matchesAda(value)
-                    Error => false
+                    Error { message: _ } => false
                 },
                 (resolvedDocument("", bindingDoc, "tag:v1") ?: "") == sourceJson,
                 (resolvedDocument("", bindingDoc, "commit:${ForgeTests::commit}") ?: "") == sourceJson,

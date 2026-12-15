@@ -6,6 +6,7 @@ import registry_api::Server
 import registry_api::Config
 import registry_api::ProviderNative
 import registry_api::Supabase
+import registry_api::MemoCell
 
 /// Exercise the native provider client and the folder server configuration [PACKAGE-FOLDER-REGISTRY] [PACKAGE-HOSTED-AUTH].
 module TransportTests {
@@ -15,7 +16,7 @@ module TransportTests {
     fn config(port) = "{\"root\":\"packages\",\"address\":\"127.0.0.1\",\"port\":" + port + "}"
 
     fn accepted(port) = match Config::parse(config(toString(port))) {
-        Error => false
+        Error { message: _ } => false
         Success { value } => value.root == "packages" && value.address == "127.0.0.1" && value.port == port
     }
 
@@ -36,7 +37,7 @@ module TransportTests {
     fn request(method, base, path) = perform Supabase::Provider.request(method, base, path, "", "")
 
     fn reply(method, base, path, status) = match request(method, base, path) {
-        Error => false
+        Error { message: _ } => false
         Success { value } => value.status == status && value.body == ""
     }
 
@@ -52,7 +53,7 @@ module TransportTests {
     export fn probe(port) = ProviderNative::transport()(fn() => exchange("http://127.0.0.1:${port}"))
 
     fn containsReply(base, method, path, status, expected) = match request(method, base, path) {
-        Error => false
+        Error { message: _ } => false
         Success { value } => value.status == status && contains(value.body, expected)
     }
 
@@ -81,16 +82,16 @@ module TransportTests {
         73
     }
 
-    fn folder() = {
-        let settings = Config::Settings { root: "src/manager/cli/e2e/sample-registry", address: "127.0.0.1", port: 15000 + random() % 5000 }
-        check("folder listener returns callback status", 73, Server::withListener(settings, fn() => readCatalog(settings.port)))
+    fn folder(daemon) = {
+        let settings = Config::Settings { root: "src/manager/cli/e2e/sample-registry", address: "127.0.0.1", port: 15000 + (random() ?: 0) % 5000 }
+        check("folder listener returns callback status", 73, Server::withListener(daemon, settings, fn() => readCatalog(settings.port)))
         check("closed listener rejects new provider requests", transportFailure, Fixture::code(request("GET", "http://127.0.0.1:${settings.port}", catalogPath)))
-        check("folder listener rejects an unavailable bind address", 1, Server::withListener(settings { address: "192.0.2.1" }, fn() => 19))
-        check("closed folder listener can bind again", 19, Server::withListener(settings, fn() => 19))
-        check("missing folder prevents startup", 1, Server::withListener(settings { root: settings.root + "/missing" }, fn() => 19))
+        check("folder listener rejects an unavailable bind address", 1, Server::withListener(daemon, settings { address: "192.0.2.1" }, fn() => 19))
+        check("closed folder listener can bind again", 19, Server::withListener(daemon, settings, fn() => 19))
+        check("missing folder prevents startup", 1, Server::withListener(daemon, settings { root: settings.root + "/missing" }, fn() => 19))
     }
 
-    export fn serveFolder() = Native::session(fn() => ProviderNative::transport()(folder))
+    export fn serveFolder(daemon) = Native::session(fn() => ProviderNative::transport()(fn() => folder(daemon)))
 
     /// The native files, except that reading a path ending in `refused` fails with `reason`.
     fn filesRefusing(refused, reason) = handler Host::Files {
@@ -110,8 +111,10 @@ module TransportTests {
 
     /// `spy`'s list with `text` appended, as one cell operation.
     fn appended(spy, text) = {
-        let sofar = recv(spy)
-        send(spy, listAppend(sofar, text))
+        let _kept = match MemoCell::take(spy) {
+            Success { value } => MemoCell::put(spy, listAppend(value, text), 0)
+            Error { message: _ } => -1
+        }
     }
 
     /// The console, each line appended to the `spy` cell's list.
@@ -126,7 +129,7 @@ module TransportTests {
             Fixture::code(filesAnswered(fn(_path) => Error { message: "fixture.missing" })(fn() => Config::load())) == "config.unreadable: registry-server.json: fixture.missing",
             match loadedWith(config("8787")) {
                 Success { value } => value.root == "packages" && value.address == "127.0.0.1" && value.port == 8787
-                Error => false
+                Error { message: _ } => false
             },
             Fixture::code(loadedWith("{}")) == "config.root",
             Fixture::code(loadedWith(config("0"))) == "config.port",
@@ -136,7 +139,7 @@ module TransportTests {
     let sampleRoot = "src/manager/cli/e2e/sample-registry"
 
     /// The sample registry served with the read of `refused` failing: `judge` checks the console lines against the port.
-    fn servedRefusing(refused, judge) = match Channel(1) {
+    fn servedRefusing(daemon, refused, judge) = match Channel(1) {
         Error { message } => {
             check("console cell", "", message)
             1
@@ -144,9 +147,9 @@ module TransportTests {
         Success { value } => {
             let none: List<string> = []
             send(value, none)
-            let settings = Config::Settings { root: sampleRoot, address: "127.0.0.1", port: 15000 + random() % 5000 }
+            let settings = Config::Settings { root: sampleRoot, address: "127.0.0.1", port: 15000 + (random() ?: 0) % 5000 }
             Native::session(fn() => filesRefusing(refused, "fixture.unreadable")(fn() => console(value)(fn() =>
-                        Server::withListener(settings, fn() => judge(recv(value), settings.port)))))
+                        Server::withListener(daemon, settings, fn() => judge(recv(value), settings.port)))))
         }
     }
 
@@ -174,9 +177,9 @@ module TransportTests {
     }
 
     /// Two listeners: the first refuses one release, the second every release; both answer their callback's status.
-    export fn refusedReleases() = {
-        check("one unreadable file refuses exactly its release and the listener answers its callback", 19, servedRefusing("/1.1/src/maths.osp", refusedLines))
-        check("an unreadable registry refuses every release and still listens", 19, servedRefusing("", allRefusedLines))
+    export fn refusedReleases(daemon) = {
+        check("one unreadable file refuses exactly its release and the listener answers its callback", 19, servedRefusing(daemon, "/1.1/src/maths.osp", refusedLines))
+        check("an unreadable registry refuses every release and still listens", 19, servedRefusing(daemon, "", allRefusedLines))
     }
 
 }

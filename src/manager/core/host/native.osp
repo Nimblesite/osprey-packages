@@ -53,11 +53,15 @@ module Native {
             let _released = cleanupProcess(value)
             code
         }
-        Error => -1
+        Error { message: _ } => -1
     }
 
-    fn capture(command) = {
-        let tag = "${random()}"
+    fn capture(command) = match random() {
+        Success { value } => captured(command, toString(value))
+        Error { message: _ } => Host::Run { status: -1, stdout: "", stderr: "host.entropy" }
+    }
+
+    fn captured(command, tag) = {
         let out = "${scratch}/${tag}.out"
         let err = "${scratch}/${tag}.err"
         let code = status(spawnProcess("umask 077; mkdir -p ${scratch} && ( ${command} ) >${out} 2>${err}", quiet))
@@ -98,10 +102,14 @@ module Native {
     /// does not or when the parent itself is absent, and an error naming the OS reason when
     /// an existing parent cannot be listed. No shell, so it works on Windows too
     /// (Nimblesite/osprey#519).
-    fn fileExists(path) = match listDir(parentOf(path)) {
+    /// Each step lists a strictly shorter parent, so `byteLength(path)` steps bound the walk up.
+    fn fileExists(path) = existsWithin(path, byteLength(path))
+
+    fn existsWithin(path, steps) = match listDir(parentOf(path)) {
         Success { value } => Success { value: listContains(mapList(value, baseName), baseName(path)) }
-        Error { message } => if parentOf(path) == normal(path) { Error { message: "host.exists: ${message}" } }
-        else { andThen(fileExists(parentOf(path)), fn(present) => if present { Error { message: "host.exists: ${message}" } } else { Success { value: false } }) }
+        Error { message } => if steps <= 0 { Error { message: "host.exists: ${message}" } }
+        else if parentOf(path) == normal(path) { Error { message: "host.exists: ${message}" } }
+        else { andThen(existsWithin(parentOf(path), steps - 1), fn(present) => if present { Error { message: "host.exists: ${message}" } } else { Success { value: false } }) }
     }
 
     /// Run `command` over the shell-quoted `path`: status 0 is `0`, anything
@@ -123,27 +131,43 @@ module Native {
         Host::Walk { regular: listAppend(w.regular, path), executable: w.executable, special: w.special }
     } else { Host::Walk { regular: w.regular, executable: w.executable, special: listAppend(w.special, path) } }
 
-    fn entryInto(root, rel, walk, entry) = andThen(walk, fn(w) => {
+    /// A walk lists at most this many directories; a larger tree is refused, never truncated.
+    let maxDirectories = 65536
+
+    /// Directories still to list, and the walk so far.
+    type Pending = { dirs: List<string>, walk: Host::Walk }
+
+    fn entryInto(rel, acc, entry) = andThen(acc, fn(p: Pending) => {
             let path = joinRel(rel, baseName(entry))
             // `listDir` marks only a real directory with a trailing slash: `kindOf` follows links, so a symlinked
             // directory must never be asked, or its target's files would be walked in as sources.
-            if endsWith(replace(entry, "\\", "/") ?: entry, "/") { listedInto(root, path, w) }
-            else { andThen(kindOf(entry), fn(kind) => Success { value: withFile(w, kind, path) }) }
+            if endsWith(replace(entry, "\\", "/") ?: entry, "/") { Success { value: Pending { dirs: listAppend(p.dirs, path), walk: p.walk } } }
+            else { andThen(kindOf(entry), fn(kind) => Success { value: Pending { dirs: p.dirs, walk: withFile(p.walk, kind, path) } }) }
     })
 
-    fn listedInto(root, rel, w) = andThen(listDir(if rel == "" { root } else { root + "/" + rel }), fn(entries) =>
-        foldList(entries, Success { value: w }, fn(walk, entry) => entryInto(root, rel, walk, entry)))
+    fn listedOne(root, rel, p: Pending) = andThen(listDir(if rel == "" { root } else { root + "/" + rel }), fn(entries) =>
+        foldList(entries, Success { value: p }, fn(acc, entry) => entryInto(rel, acc, entry)))
+
+    /// Breadth first, one directory per step, `budget` steps at most.
+    fn listedInto(root, dirs, w, budget) = match dirs {
+        [rel, ...rest] => if budget <= 0 { Error { message: "host.tree.too-large" } }
+        else { match listedOne(root, rel, Pending { dirs: rest, walk: w }) {
+                Success { value } => listedInto(root, value.dirs, value.walk, budget - 1)
+                Error { message } => Error { message: message }
+            } }
+        _ => Success { value: w }
+    }
 
     /// The walk by `listDir` and `kindOf`: Windows has no executable bit, and the released runtime
     /// no link count, so PowerShell names the hard links and they become special (#200).
-    fn listedWalk(root) = match andThen(listedInto(root, "", Host::Walk { regular: [], executable: [], special: [] }), fn(value) => linksMarked(root, value)) {
+    fn listedWalk(root) = match andThen(listedInto(root, [""], Host::Walk { regular: [], executable: [], special: [] }, maxDirectories), fn(value) => linksMarked(root, value)) {
         Success { value } => Success { value: Host::Walk { regular: listSort(value.regular), executable: [], special: listSort(value.special) } }
         Error { message } => Error { message: "host.tree.unreadable: ${message}" }
     }
 
     /// `walk` with PowerShell's hard links marked special, or an error whenever PowerShell cannot answer.
     fn linksMarked(root, walk) = if !WindowsLinks::quotable(root) { Error { message: "host.links: unquotable root" } }
-    else { andThen(ensured(scratch), fn(_made) => linksFrom(root, walk, "${scratch}/${random()}.links")) }
+    else { andThen(random(), fn(tag) => andThen(ensured(scratch), fn(_made) => linksFrom(root, walk, "${scratch}/${toString(tag)}.links"))) }
 
     fn linksFrom(root, walk, out) = {
         let code = status(spawnProcess(WindowsLinks::command(root, out), quiet))
@@ -161,8 +185,8 @@ module Native {
     /// and no `/dev`, which every POSIX system has: an environment variable alone never turns off the
     /// POSIX executable-bit and link-count checks.
     fn onWindows() = (env("SYSTEMROOT") ?: "") != "" && match listDir("/dev") {
-        Success => false
-        Error => true
+        Success { value: _ } => false
+        Error { message: _ } => true
     }
 
     /// The walk, or `host.tree.unreadable` with the OS reason: `listDir` on Windows, where
@@ -182,13 +206,13 @@ module Native {
     /// `dir` and each of its ancestors, shortest first, split at `/`; the empty prefix of an absolute path is skipped.
     fn ancestry(dir) = filterList(listReverse(foldList(split(dir, "/") ?: [dir], [], fn(prefixes, part) => match listGet(prefixes, 0) {
                     Success { value: last } => listPrepend(prefixes, last + "/" + part)
-                    Error => [part]
+                    Error { message: _ } => [part]
         })), fn(prefix) => prefix != "")
 
     /// `mkdir -p` through the runtime's `makeDir`, one level at a time, with no shell, so it also works on Windows (#127).
     fn ensured(dir) = foldList(ancestry(dir), Success { value: 0 }, fn(made, prefix) =>
         andThen(made, fn(_level) => match makeDir(prefix) {
-                Success => Success { value: 0 }
+                Success { value: _ } => Success { value: 0 }
                 Error { message } => Error { message: "host.mkdir: ${message}" }
     }))
 
@@ -205,48 +229,80 @@ module Native {
     /// connection costs a wait, never a failed lock or fetch.
     let readRetries = [2000, 5000]
 
-    fn replyOf(response) = {
-        let reply = Host::Reply {
-            status: httpResponseStatus(response),
-            etag: httpResponseHeader(response, "etag") ?: "",
-            body: Bytes::owned(httpResponseBody(response) ?: "")
-        }
-        let _freed = httpResponseFree(response)
-        Success { value: reply }
+    /// Pauses before each resend of a request refused with 429 (#213). Cloud Run answers 429 when every instance is
+    /// at its request concurrency and the edge answers it past its rate limit: neither ran a handler, so resending a
+    /// POST is safe. A `Retry-After` of at most `maxRetryAfterSeconds` replaces the pause.
+    let throttleRetries = [1000, 4000, 10000, 20000]
+    let maxRetryAfterSeconds = 30
+
+    /// A reply, and the pause its `Retry-After` asks for before a resend (`-1` when it names none we honour).
+    type Answer = { reply: Host::Reply, wait: int }
+
+    fn retryAfter(response) = {
+        let seconds = parseInt(trim(httpResponseHeader(response, "retry-after") ?: "")) ?: -1
+        if seconds >= 0 && seconds <= maxRetryAfterSeconds { seconds * 1000 } else { -1 }
     }
 
-    fn transportFailure(message) = Error { message: "http.transport: ${message}" }
+    fn retryAfterOn(status, response) = if status == 429 { retryAfter(response) } else { -1 }
 
-    /// The reply to one request already sent on `client`, which is then closed.
-    fn closedAfter(client, sent) = {
+    fn answerOf(response) = {
+        let status = httpResponseStatus(response)
+        let answer = Answer {
+            reply: Host::Reply { status: status, etag: httpResponseHeader(response, "etag") ?: "", body: Bytes::owned(httpResponseBody(response) ?: "") },
+            wait: retryAfterOn(status, response)
+        }
+        let _freed = httpResponseFree(response)
+        answer
+    }
+
+    /// `http.transport` naming the request (`GET https://…/v1/…`) and the runtime's reason, so a CI log shows which call failed (#213).
+    fn transportFailure(label, message) = Error { message: "http.transport: ${label}: ${message}" }
+
+    /// The answer to one request already sent on `client`, which is then closed.
+    fn closedAfter(client, label, sent) = {
         let answer = match sent {
-            Success { value } => replyOf(value)
-            Error { message } => transportFailure(message)
+            Success { value } => Success { value: answerOf(value) }
+            Error { message } => transportFailure(label, message)
         }
         let _closed = httpCloseClient(client) ?: -1
         answer
     }
 
     /// One request against `base`, made by `request` on a fresh client.
-    fn requested(base, request) = match httpCreateClient(base, timeoutMs) {
-        Success { value } => closedAfter(value, request(value))
-        Error { message } => transportFailure(message)
+    fn requested(base, label, request) = match httpCreateClient(base, timeoutMs) {
+        Success { value } => closedAfter(value, label, request(value))
+        Error { message } => transportFailure(label, message)
     }
 
-    fn fetchedAfter(base, path, retry) = match requested(base, fn(client) => httpGetResponse(client, path, "")) {
+    /// The pause before resending `answer`: its `Retry-After`, else the scheduled `wait`.
+    fn pauseFor(answer: Answer, wait) = if answer.wait >= 0 { answer.wait } else { wait }
+
+    /// The reply to `request`, resent after each of `waits` while it is refused with 429.
+    fn throttled(base, label, request, waits) = match requested(base, label, request) {
+        Success { value } => if value.reply.status != 429 { Success { value: value.reply } } else { match waits {
+                [wait, ...rest] => {
+                    sleep(pauseFor(value, wait))
+                    throttled(base, label, request, rest)
+                }
+                _ => Success { value: value.reply }
+            } }
+        Error { message } => Error { message: message }
+    }
+
+    fn fetchedAfter(base, path, waits) = match throttled(base, "GET ${base}${path}", fn(client) => httpGetResponse(client, path, ""), throttleRetries) {
         Success { value } => Success { value: value }
-        Error { message } => match listGet(readRetries, retry) {
-            Success { value: wait } => {
+        Error { message } => match waits {
+            [wait, ...rest] => {
                 sleep(wait)
-                fetchedAfter(base, path, retry + 1)
+                fetchedAfter(base, path, rest)
             }
-            Error => Error { message: message }
+            _ => Error { message: message }
         }
     }
 
-    fn fetched(base, path) = fetchedAfter(base, path, 0)
+    fn fetched(base, path) = fetchedAfter(base, path, readRetries)
 
-    fn posted(base, path, body, headers) = requested(base, fn(client) => httpPostResponse(client, path, body, headers))
+    fn posted(base, path, body, headers) = throttled(base, "POST ${base}${path}", fn(client) => httpPostResponse(client, path, body, headers), throttleRetries)
 
     /// Web answered by the runtime HTTP client.
     export fn web() = handler Host::Web {
@@ -270,8 +326,8 @@ module Native {
     fn saveCallback(dir, path) = {
         let stage = dir + "/pending"
         match writeFile(stage, path) {
-            Error => browserReply(503, "")
-            Success => if shellStatus("mv -- " + Host::shellWord(stage) + " " + Host::shellWord(dir + "/redirect")) == 0 {
+            Error { message: _ } => browserReply(503, "")
+            Success { value: _ } => if shellStatus("mv -- " + Host::shellWord(stage) + " " + Host::shellWord(dir + "/redirect")) == 0 {
                 browserReply(200, "Return to the terminal to finish signing in.\n")
             } else { browserReply(503, "") }
         }
@@ -285,14 +341,15 @@ module Native {
         claimCallback(dir, path)
     } else { browserReply(404, "") }
 
-    fn pollAfterSleep(file, remaining) = {
-        sleep(pollMs)
-        polled(file, remaining - 1)
-    }
-
     fn polled(file, remaining) = match readFile(file) {
         Success { value } => Success { value: value }
-        Error => if remaining == 0 { Error { message: "auth.cli-timeout" } } else { pollAfterSleep(file, remaining) }
+        Error { message: _ } => match remaining <= 0 {
+            true => Error { message: "auth.cli-timeout" }
+            false => {
+                sleep(pollMs)
+                polled(file, remaining - 1)
+            }
+        }
     }
 
     fn listenForCallback(port, dir) = match httpCreateServer(port, "127.0.0.1") {
@@ -300,7 +357,7 @@ module Native {
         Success { value } => {
             let server = value
             let answer = match httpListen(server, fn(method, path, _headers, _body) => acceptCallback(dir, method, path)) {
-                Success => polled(dir + "/redirect", callbackPolls)
+                Success { value: _ } => polled(dir + "/redirect", callbackPolls)
                 Error { message } => Error { message: "auth.cli-port: ${message}" }
             }
             let _closed = httpStopServer(server)
@@ -318,7 +375,9 @@ module Native {
 
     /// Atomic exclusive creation prevents a collision from sharing another callback's directory.
     fn awaitCallback(port) = {
-        let dir = "/tmp/osprey-login-${random()}-${random()}"
+        use a <- andThen(random())
+        use b <- andThen(random())
+        let dir = "/tmp/osprey-login-${toString(a)}-${toString(b)}"
         shellOr("mkdir -m 700 -- " + Host::shellWord(dir), "auth.cli-storage", fn() => inPrivateDirectory(port, dir))
     }
 

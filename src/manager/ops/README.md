@@ -56,7 +56,7 @@ The only operator-held credentials are the Cloudflare tokens, the Supabase acces
 
 Every merge to `main` migrates before the API rolls. The Deploy workflow's `database` job builds the migrator from that commit, then Cloud Build applies `schema.yaml` and checks installed forced RLS and policy metadata as the migration identity. The API rollout waits for both steps. `make deploy STEP=database` uses the same committed migration configuration and verifier.
 
-For first-party workflow publication [PACKAGE-HOSTED-PUBLISH-CI-COSIGN], the registry owner seats approved GitHub accounts with `make deploy STEP=roster ROSTER_GITHUB_ID=<numeric-id> ROSTER_SLOT=<1-3>` after those accounts sign in. The command replaces the named slot. Confirm whose seat is being changed before running it. A seated package administrator then signs the grant for the exact workflow path, ref and GitHub environment. For Native, the `registry-release` environment allows only `main`; grant `refs/heads/main`. After each run, a different seated publisher with `publish-release` signs the intent from the cosign link in the Actions summary. The release receipt tracks scanning and the appointed reviewer's approval of that version.
+For first-party workflow publication `[PACKAGE-HOSTED-PUBLISH-CI-COSIGN]` / `[PACKAGE-HOSTED-PUBLISH-CI-EXTRA-SECURITY]`, the registry owner seats approved GitHub accounts with `make deploy STEP=roster ROSTER_GITHUB_ID=<numeric-id> ROSTER_SLOT=<1-3>` after those accounts sign in. The command replaces the named slot. Confirm whose seat is being changed before running it. A seated package administrator then signs the grant for the exact workflow path, ref and GitHub environment. For Native, the `registry-release` environment allows only `main`; grant `refs/heads/main`. While `osprey-extra-security` is off, `@osprey/*` workflow releases proceed directly to collection and scanning without a per-release passkey cosignature; the release receipt tracks scanning and the appointed reviewer approves each version on `/approvals/`.
 
 ## Edge credential rotation [PACKAGE-HOSTED-EDGE]
 
@@ -68,7 +68,7 @@ For first-party workflow publication [PACKAGE-HOSTED-PUBLISH-CI-COSIGN], the reg
 - `make _registry-hosted-image-check`: the image with mounted config on both ports (needs Docker).
 - `make _registry-website-check` / `make _registry-integration-check`: the packaged site in Chromium, against a fixture API and against the real API on PostgreSQL.
 
-Public writes stay disabled until the Registry Deployment and Ownership spec's conformance table passes against production.
+Production writes and hosted GitHub Actions publishing run live on `packages.ospreylang.dev` (`docs/DEPLOY.md`).
 
 ## Publication scan worker
 

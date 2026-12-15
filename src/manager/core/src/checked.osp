@@ -7,8 +7,8 @@ namespace registry;
 module Checked {
     /// True when `result` is a success; the presence test of every lookup.
     export fn succeeded(result) = match result {
-        Success => true
-        Error => false
+        Success { value: _ } => true
+        Error { message: _ } => false
     }
 
     /// The failure message of `result`, rewritten by `describe`; a success is
@@ -18,43 +18,34 @@ module Checked {
         Error { message } => Error { message: describe(message) }
     }
 
-    fn collectAt(items, i, acc, step) = match i >= length(items) {
-        true => Success { value: acc }
-        false => match listGet(items, i) {
-            Error => Success { value: acc }
-            Success { value } => andThen(step(value), fn(parsed) => collectAt(items, i + 1, listAppend(acc, parsed), step))
-        }
+    fn collectFrom(items, acc, step) = match items {
+        [item, ...rest] => andThen(step(item), fn(parsed) => collectFrom(rest, listAppend(acc, parsed), step))
+        _ => Success { value: acc }
     }
 
     /// Every element parsed through `step` and appended in order; the first
-    /// failure wins. Recursive on purpose: `foldList` over a `Result` list
-    /// crashes the runtime under the current codegen.
-    export fn collectAll(items, step) = collectAt(items, 0, [], step)
+    /// failure wins. Structural recursion over the list, so it provably terminates.
+    export fn collectAll(items, step) = collectFrom(items, [], step)
 
     /// `step` applied to its accumulator up to `count` times, the accumulator kept once
     /// `done` holds: a bounded walk over untrusted input that costs no stack.
     export fn walk(count, start, done, step) = fold(range(0, count), start, fn(acc, i) => if done(acc) { acc } else { step(acc, i) })
 
-    fn matchAt(items, i, ok, code) = match i >= length(items) {
-        true => Error { message: code }
-        false => match listGet(items, i) {
-            Error => Error { message: code }
-            Success { value } => if ok(value) { Success { value: value } } else { matchAt(items, i + 1, ok, code) }
-        }
-    }
-
     /// The first element satisfying `ok`, else `code`.
-    export fn firstMatch(items, ok, code) = matchAt(items, 0, ok, code)
+    export fn firstMatch(items, ok, code) = match items {
+        [item, ...rest] => if ok(item) { Success { value: item } } else { firstMatch(rest, ok, code) }
+        _ => Error { message: code }
+    }
 
     /// `onSuccess` of a valid result; any failure is reported as `code`.
     export fn orElseCode(result, code, onSuccess) = match result {
-        Error => Error { message: code }
+        Error { message: _ } => Error { message: code }
         Success { value } => onSuccess(value)
     }
 
     /// `onSuccess` of a valid result, or `fallback` when it failed.
     export fn orElse(result, fallback, onSuccess) = match result {
         Success { value } => onSuccess(value)
-        Error => fallback
+        Error { message: _ } => fallback
     }
 }

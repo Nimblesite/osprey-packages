@@ -25,13 +25,15 @@ function isPublicResponse(response) {
   return cc.includes("public") && !cc.includes("no-store") && !cc.includes("private");
 }
 
+function withHeaders(response, mutate, body = response.body) {
+  const headers = new Headers(response.headers);
+  mutate(headers);
+  return new Response(body, { status: response.status, statusText: response.statusText, headers });
+}
+
 function revalidateRelease(response) {
   if (![200, 304].includes(response.status) || !isPublicResponse(response)) return response;
-  const headers = new Headers(response.headers);
-  headers.set("Cache-Control", RELEASE_CACHE_CONTROL);
-  return new Response(response.body, {
-    status: response.status, statusText: response.statusText, headers,
-  });
+  return withHeaders(response, (h) => h.set("Cache-Control", RELEASE_CACHE_CONTROL));
 }
 
 // [PACKAGE-HOSTED-EDGE] The stored copy carries the API's own Cache-Control, and every hit is answered with it:
@@ -39,18 +41,13 @@ function revalidateRelease(response) {
 const ORIGIN_CACHE_CONTROL = "X-Origin-Cache-Control";
 
 function stored(response) {
-  const headers = new Headers(response.headers);
-  headers.set(ORIGIN_CACHE_CONTROL, response.headers.get("Cache-Control") ?? "");
-  return new Response(response.clone().body, { status: response.status, statusText: response.statusText, headers });
+  return withHeaders(response, (h) => h.set(ORIGIN_CACHE_CONTROL, response.headers.get("Cache-Control") ?? ""), response.clone().body);
 }
 
 function served(hit) {
   const original = hit.headers.get(ORIGIN_CACHE_CONTROL);
   if (original === null) return hit;
-  const headers = new Headers(hit.headers);
-  headers.delete(ORIGIN_CACHE_CONTROL);
-  headers.set("Cache-Control", original);
-  return new Response(hit.body, { status: hit.status, statusText: hit.statusText, headers });
+  return withHeaders(hit, (h) => { h.delete(ORIGIN_CACHE_CONTROL); h.set("Cache-Control", original); });
 }
 
 // The website must read a 429 to show its retry message, so only its own Origin gets CORS and Retry-After.
@@ -71,8 +68,8 @@ function allowed(request, env) {
 // [PACKAGE-HOSTED-ROUTES-CATALOG] Keep the Pages shell and take the navigation status
 // from the public package lookup. The lookup carries only the Worker-issued origin headers.
 async function websitePackage(request, url, env) {
-  const match = /^\/packages\/(@[a-z0-9-]{1,39}\/[a-z0-9-]{1,63})(?:\/versions)?\/?$/.exec(url.pathname);
-  if (!match || !["GET", "HEAD"].includes(request.method)) return fetch(request);
+  const match = /^\/packages\/(@[a-z0-9-]{1,39}\/[a-z0-9-]{1,63})(?:\/(?:versions(?:\/e\d+\.r\d+\/docs(?:\/[A-Za-z0-9._/-]{0,200})?)?|docs(?:\/[A-Za-z0-9._/-]{0,200})?))?\/?$/.exec(url.pathname);
+  if (!match || url.pathname.includes("..") || !["GET", "HEAD"].includes(request.method)) return fetch(request);
 
   if (!(await allowed(request, env)).success) return rateLimited(request, env);
   const lookup = await fetch(`https://${env.RUN_HOST}/v1/packages/${match[1]}`, {
@@ -99,9 +96,7 @@ async function websitePackage(request, url, env) {
 const HSTS = "max-age=63072000";
 
 function pinned(response) {
-  const headers = new Headers(response.headers);
-  headers.set("Strict-Transport-Security", HSTS);
-  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+  return withHeaders(response, (h) => h.set("Strict-Transport-Security", HSTS));
 }
 
 export default {

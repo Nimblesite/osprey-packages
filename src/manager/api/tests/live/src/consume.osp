@@ -10,6 +10,14 @@ import registry_host::Host
 /// Worker in front of the API to add the edge headers; here a loopback listener does the same, and
 /// nothing else: it forwards GETs only and never changes a reply.
 module Consume {
+    /// The live suites' daemon token, so a listener's workers outlive any one fixture.
+    export effect Daemon {
+        token: fn() -> DaemonToken
+    }
+
+    /// `work` with `daemon` answering every `Daemon.token`.
+    export fn withDaemon(daemon, work) = handler Daemon { token => daemon }(work)
+
     let portFile = "target/live-edge-port"
     /// The live suite's stand-in for the published-source bucket the API mounts at `/run/registry-source`.
     export let publishedDir = "target/live-published"
@@ -27,7 +35,7 @@ module Consume {
     fn forwarded(client, path) = {
         let answer = match httpGetResponse(client, path, edgeHeaders) {
             Success { value } => relayed(value)
-            Error => reply(502, "")
+            Error { message: _ } => reply(502, "")
         }
         let _closed = httpCloseClient(client) ?: -1
         answer
@@ -35,14 +43,14 @@ module Consume {
 
     fn toApi(port, path) = match httpCreateClient("http://127.0.0.1:${trim(port)}", 5000) {
         Success { value } => forwarded(value, path)
-        Error => reply(502, "")
+        Error { message: _ } => reply(502, "")
     }
 
     /// The edge's part: one GET forwarded to the API named in `portFile`, with the edge's headers.
     export fn edge(method, path, _headers, _body) = if method != "GET" { reply(405, "") } else {
         match readFile(portFile) {
             Success { value } => toApi(value, path)
-            Error => reply(502, "")
+            Error { message: _ } => reply(502, "")
         }
     }
 
@@ -71,12 +79,12 @@ module Consume {
     fn reported(ok, text) = if ok { true } else { failedWith(text) }
 
     fn listening(server, edgePort, key, version, digest, tampered) = match httpListen(server, edge) {
-        Success => {
+        Success { value: _ } => {
             let ok = served(edgePort, key, version, digest, tampered)
             let _stopped = httpStopServer(server) ?: -1
             ok
         }
-        Error => false
+        Error { message: _ } => false
     }
 
     /// `osprey-pkg fetch` takes `key` `version` at `digest` from the API on `apiPort` through the
@@ -86,15 +94,15 @@ module Consume {
         let _written = writeFile(portFile, "${apiPort}")
         match httpCreateServer(edgePort, "127.0.0.1") {
             Success { value } => listening(value, edgePort, key, version, digest, tampered)
-            Error => false
+            Error { message: _ } => false
         }
     }
 
     /// The real API on `port`, serving `catalog` and the published-source directory through its release memo with
     /// sign-in unavailable, while `active(port)` runs.
     fn serving(catalog, active) = {
-        let port = 20000 + random() % 12000
-        andThen(HostedService::config(config), fn(policy) => andThen(SourceMemo::create(), fn(memo) => HostedService::withListeners(policy { allowedHost: "127.0.0.1" }, "", "127.0.0.1", port, port + 1,
+        let port = 20000 + (random() ?: 0) % 12000
+        andThen(HostedService::config(config), fn(policy) => andThen(SourceMemo::create(), fn(memo) => HostedService::withListeners(perform Daemon.token(), policy { allowedHost: "127.0.0.1" }, "", "127.0.0.1", port, port + 1,
                     catalog, SourceMemo::source(memo, SourceMemo::budgetBytes, fn(pin) => HostedSource::mounted(publishedDir, pin)), fn() => HostedLogin::unavailable(), fn(_path, _headers) => HostedLogin::unavailable(),
                     fn(_method, _token) => HostedLogin::unavailable(), HostedLogin::noPasskeys(), HostedLogin::noReviews(), fn() => Success { value: active(port) })))
     }

@@ -132,7 +132,7 @@ fn catalogRequest(port) = andThen(httpCreateClient("http://127.0.0.1:${port}", 5
                 let _released = httpResponseFree(value)
                 valid
             }
-            Error => false
+            Error { message: _ } => false
         }
         let edge = fixtureEdge
         let login = expectLogin(client, edge, true)
@@ -151,8 +151,8 @@ fn catalogListener() = {
     let setup = "INSERT INTO registry.public_catalog VALUES(1,now(),now()+interval '10 minutes','${catalogRow}')"
     let created = fixtureRun(setup + ";" + fixtureBrowserBinding())
     let config = "{\"apiHost\":\"api.example.test\",\"websiteOrigin\":\"https://packages.example.test\",\"edgeSecret\":\"fixture-edge-secret-at-least-32-bytes\"}"
-    let port = 20000 + random() % 12000
-    let served = andThen(HostedService::config(config), fn(policy) => HostedService::withListeners(policy { allowedHost: "127.0.0.1" }, "content.example.test", "127.0.0.1", port, port + 1, fixtureCatalog, HostedSource::direct(fixtureSource), openLogin, loginCallback, browserSession, HostedLogin::noPasskeys(), Journey::operations(readIdentity, runRuntime), fn() => catalogRequest(port)))
+    let port = 20000 + (random() ?: 0) % 12000
+    let served = andThen(HostedService::config(config), fn(policy) => HostedService::withListeners(perform Consume::Daemon.token(), policy { allowedHost: "127.0.0.1" }, "content.example.test", "127.0.0.1", port, port + 1, fixtureCatalog, HostedSource::direct(fixtureSource), openLogin, loginCallback, browserSession, HostedLogin::noPasskeys(), Journey::operations(readIdentity, runRuntime), fn() => catalogRequest(port)))
     checkAll("restricted PostgreSQL login behind public HTTP ingress", [created.status == 0, (served ?: -1) == 0])
 }
 
@@ -357,7 +357,7 @@ fn pkceReply(body) = {
     let grants = filterList(pkceGrants, fn(grant) => body == "{\"auth_code\":\"${grant.code}\",\"code_verifier\":\"${pkceVerifier}\"}")
     match listGet(grants, 0) {
         Success { value } => jsonReply("{\"access_token\":\"${value.access}\",\"refresh_token\":\"${value.refresh}\",\"expires_in\":600}")
-        Error => Error { message: "fixture.unexpected-encryption-request" }
+        Error { message: _ } => Error { message: "fixture.unexpected-encryption-request" }
     }
 }
 
@@ -397,7 +397,7 @@ fn sessionKmsReply(body, input, output, source, target) = {
     let carried = filterList(sessionEnvelopes(), fn(envelope) => endsWith(body, ",\"${input}\":\"${source(envelope)}\"}"))
     let payload = match listGet(carried, 0) {
         Success { value } => target(value)
-        Error => ""
+        Error { message: _ } => ""
     }
     if payload == "" { Error { message: "fixture.unexpected-envelope" } }
     else { jsonReply("{\"${output}\":\"${payload}\"}") }
@@ -448,7 +448,7 @@ fn safeResponseHeaders(value) = (httpResponseHeader(value, "referrer-policy") ?:
 && (httpResponseHeader(value, cacheControl) ?: "") == "no-store"
 
 fn callbackBody(client, path, headers, status) = match httpGetResponse(client, path, headers) {
-    Error => ""
+    Error { message: _ } => ""
     Success { value } => {
         let body = httpResponseBody(value) ?: ""
         let safe = httpResponseStatus(value) == status && !contains(body, "fixture-provider-")
@@ -468,7 +468,7 @@ fn sessionExists(cookie) = {
 }
 
 fn readReply(client, path, headers, status, marker) = match httpGetResponse(client, path, headers) {
-    Error => false
+    Error { message: _ } => false
     Success { value } => {
         let body = httpResponseBody(value) ?: ""
         let ok = httpResponseStatus(value) == status && contains(body, marker) && !contains(body, "fixture-provider-")
@@ -502,7 +502,7 @@ fn sessionJourney(client, browser, cookie) = {
 }
 
 fn logoutStatus(client, headers, status) = match httpPostResponse(client, "/v1/auth/logout", "", headers) {
-    Error => false
+    Error { message: _ } => false
     Success { value } => {
         let cleared = (httpResponseHeader(value, "set-cookie") ?: "") == "__Host-registry=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax"
         let ok = httpResponseStatus(value) == status && cleared == (status == 204)
@@ -526,7 +526,7 @@ fn setFixturePrincipal(status) = {
     changed.status == 0
 }
 fn successfulCallback(client, path, browser) = match httpGetResponse(client, path, browser) {
-    Error => false
+    Error { message: _ } => false
     Success { value } => {
         let cookie = httpResponseHeader(value, "set-cookie") ?: ""
         let safe = httpResponseStatus(value) == 303 && (httpResponseBody(value) ?: "") == ""
@@ -551,7 +551,7 @@ fn callbackSequence(client, edge, cookie, approved) = {
     && ok && contains(replay, HostedLogin::refused)
 }
 fn expectLogin(client, edge, approved) = match httpGetResponse(client, HostedLogin::startPath, edge) {
-    Error => false
+    Error { message: _ } => false
     Success { value } => {
         let location = httpResponseHeader(value, "location") ?: ""
         let cookie = httpResponseHeader(value, "set-cookie") ?: ""
@@ -565,6 +565,7 @@ fn expectLogin(client, edge, approved) = match httpGetResponse(client, HostedLog
 }
 
 fn suites() = {
+    let _cleared = onFixture("rm -rf " + Host::shellWord(Consume::publishedDir))
     test("restricted pre-authentication connection", restrictedLoginJourney)
     test("live browser session identity and logout", stableSessionChecks)
     test("restricted browser session issuance", restrictedSessionIssue)
@@ -592,4 +593,6 @@ fn suites() = {
 
 /// The live suites never reach GitHub: the registry App's installation reads come from `Journey::gateway`. Files and
 /// trees are real, for the docs the released compiler builds.
-fn main() = Policy::guarded(fn() => Native::process()(fn() => Native::files()(fn() => Native::tree()(fn() => Journey::gateway()(suites)))))
+fn hostedSuites(daemon) = Consume::withDaemon(daemon, fn() => Native::process()(fn() => Native::files()(fn() => Native::tree()(fn() => Journey::gateway()(suites)))))
+
+fn main(daemon: DaemonToken) = Policy::guarded(fn() => hostedSuites(daemon))

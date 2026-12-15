@@ -18,23 +18,29 @@ module CloudObjects {
         "/upload/storage/v1/b/${bucket}/o?uploadType=media&ifGenerationMatch=0&name=${name}",
         "Authorization: Bearer ${token}\r\nContent-Type: application/json", bytes)
 
-    fn paused(ms, next) = {
-        sleep(ms)
-        next()
+    fn stored(reply, name, existing) = match reply {
+        Success { value } => if value.status == 200 { Success { value: name } } else if value.status == 412 { existing() } else { Error { message: failure } }
+        Error { message: _ } => Error { message: failure }
     }
 
-    fn again(bucket, name, bytes, token, existing, n) = if n >= attempts { Error { message: failure } }
-    else { paused(listGet(pausesMs, n - 1) ?: 1000, fn() => attempted(bucket, name, bytes, token, existing, n + 1)) }
-
-    fn attempted(bucket, name, bytes, token, existing, n) = match insert(bucket, name, bytes, token) {
-        Success { value } => if value.status == 200 { Success { value: name } }
-        else if value.status == 412 { existing() }
-        else if transient(value.status) { again(bucket, name, bytes, token, existing, n) }
-        else { Error { message: failure } }
-        Error => again(bucket, name, bytes, token, existing, n)
+    fn retryable(reply) = match reply {
+        Success { value } => transient(value.status)
+        Error { message: _ } => true
     }
 
-    fn created(bucket, name, bytes, token, existing) = attempted(bucket, name, bytes, token, existing, 1)
+    /// One insert, then, after each remaining pause, another while the refusal stays transient.
+    fn attempted(bucket, name, bytes, token, existing, pauses) = {
+        let reply = insert(bucket, name, bytes, token)
+        if !retryable(reply) { stored(reply, name, existing) } else { match pauses {
+                [ms, ...rest] => {
+                    sleep(ms)
+                    attempted(bucket, name, bytes, token, existing, rest)
+                }
+                _ => Error { message: failure }
+            } }
+    }
+
+    fn created(bucket, name, bytes, token, existing) = attempted(bucket, name, bytes, token, existing, pausesMs)
 
     export fn createWithSuffix(bucket, job, digest, suffix, bytes, existing) = if byteLength(bucket) < 3 || byteLength(bucket) > 63
     || !Bytes::everyByte(bucket, fn(b) => Bytes::isLowerDigitIn(b, [Bytes::hyphen]))

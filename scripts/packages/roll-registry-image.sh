@@ -34,12 +34,12 @@ fi
 # A failed worker run is retried at once rather than waiting for the hourly schedule: both workers are
 # idempotent, and an approved release goes live without delay [PLAN-PUBLISH-ON-APPROVAL] (#153).
 if present scan; then
-  gcloud run jobs update "$service-scan" "${options[@]}" --max-retries=2 "${scan_options[@]}"
+  gcloud run jobs update "$service-scan" "${options[@]}" --max-retries=2 --cpu=2 "${scan_options[@]}"
 fi
 if present collect; then
-  gcloud run jobs update "$service-collect" "${options[@]}" --max-retries=2
+  gcloud run jobs update "$service-collect" "${options[@]}" --max-retries=2 --cpu=2
 fi
 # The rollout owns the request timeout and memory too (terraform is not applied here): a 24 MB release takes
 # over 90 s of one vCPU to verify cold (#146), and 512Mi OOM-killed that verification.
-# Keep both equal to `timeout` and `memory` in gcp.tf.
-gcloud run services update "$service" "${options[@]}" --timeout=300 --memory=2Gi
+# Keep these equal to `timeout`, `memory`, `cpu` and `startup_cpu_boost` in gcp.tf.
+gcloud run services update "$service" "${options[@]}" --timeout=300 --memory=2Gi --cpu=2 --cpu-boost

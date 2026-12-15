@@ -31,7 +31,7 @@ module ForgeGithub {
 
     fn keyOk(key) = match indexOf(key, versions) {
         Success { value } => LoginKms::validKey(take(key, value)) && Forge::repositoryOk(drop(key, value + byteLength(versions)))
-        Error => false
+        Error { message: _ } => false
     }
 
     /// A GitHub App slug: 1 to 34 lowercase letters, digits and interior hyphens; anything else is no slug.
@@ -85,7 +85,7 @@ module ForgeGithub {
     fn failure(status) = Error { message: if status >= 400 && status < 500 { refused } else { unavailable } }
 
     fn answered(result, status) = match result {
-        Error => Error { message: unavailable }
+        Error { message: _ } => Error { message: unavailable }
         Success { value } => if value.status == status { Success { value: value.body } } else { failure(value.status) }
     }
 
@@ -158,11 +158,11 @@ module ForgeGithub {
     fn named(entry, name) = AuthText::field(entry, "path") == name && AuthText::field(entry, "type") == "tree"
 
     /// The tree of `segments` below `tree`, one documented, non-recursive listing per directory.
-    fn subtree(token, repository, tree, segments, depth) = match listGet(segments, depth) {
-        Error => Success { value: tree }
-        Success { value } => andThen(entries(token, repository, tree, ""), fn(listed) =>
-            andThen(Checked::firstMatch(listed, fn(entry) => named(entry, value), refused), fn(entry) =>
-                subtree(token, repository, AuthText::field(entry, "sha"), segments, depth + 1)))
+    fn subtree(token, repository, tree, segments) = match segments {
+        [segment, ...rest] => andThen(entries(token, repository, tree, ""), fn(listed) =>
+            andThen(Checked::firstMatch(listed, fn(entry) => named(entry, segment), refused), fn(entry) =>
+                subtree(token, repository, AuthText::field(entry, "sha"), rest)))
+        _ => Success { value: tree }
     }
 
     /// Reject unsupported entries and unbounded sizes before requesting any file contents.
@@ -201,15 +201,25 @@ module ForgeGithub {
         else { Checked::collectAll(leaves, fn(entry) => blob(token, repository, entry)) }
     }
 
-    fn filesWith(token, repository, sha, subdirectory) = andThen(subtree(token, repository, sha, JsonRead::tokens(subdirectory), 0), fn(tree) =>
+    fn filesWith(token, repository, sha, subdirectory) = andThen(subtree(token, repository, sha, JsonRead::tokens(subdirectory)), fn(tree) =>
         andThen(entries(token, repository, tree, "?recursive=1"), fn(listed) => fetched(token, repository, listed)))
 
     /// The App's own ten-minute JWT; an unconfigured App never reaches GitHub.
     fn jwtFor(app, clock: fn() -> Result<int, string>) = if !configured(app) { Error { message: Forge::unconfigured } }
-    else { match clock() { Error => unusable("clock") Success { value } => appToken(app, value) } }
+    else { match clock() { Error { message: _ } => unusable("clock") Success { value } => appToken(app, value) } }
+
+    let tokenTtl = 60
+
+    export fn tokenMemo() = MemoCell::holding([])
 
     fn token(app, repository, clock) = if !Forge::repositoryOk(repository) { Error { message: Forge::unconfigured } }
     else { andThen(jwtFor(app, clock), fn(jwt) => installationAccess(jwt, repository, fn(granted, _installation) => Success { value: granted })) }
+
+    fn cachedToken(app, repository, clock, tokens) = match tokens {
+        Error { message: _ } => token(app, repository, clock)
+        Success { value } => if !Forge::repositoryOk(repository) { Error { message: Forge::unconfigured } }
+        else { MemoCell::timed(value, "${app.id}:${repository}", tokenTtl, 256, fn() => token(app, repository, clock), clock) }
+    }
 
     fn repositoryOwner(granted, repository) = andThen(get(granted, "/repositories/${repository}"), fn(doc) => {
             let owner = AuthText::number(JsonRead::field(doc, "owner"), "id")
@@ -232,9 +242,9 @@ module ForgeGithub {
     else { andThen(jwtFor(app, clock), fn(jwt) => installationAccess(jwt, repository, fn(token, installation) =>
                 withAuthorizedCommit(token, repository, account, branch, commit, fn(sha, owner) => work(token, sha, owner, installation)))) }
 
-    /// The production forge. Install inside a `Supabase::Provider` transport.
-    export fn github(app: App, clock) = handler Forge::Repository {
-        admin repository account => andThen(token(app, repository, clock), fn(granted) => adminWith(granted, repository, account))
+    /// The production forge with a shared installation-token memo.
+    export fn githubTokens(app: App, clock, tokens) = handler Forge::Repository {
+        admin repository account => andThen(cachedToken(app, repository, clock, tokens), fn(granted) => adminWith(granted, repository, account))
         files repository account branch commit subdirectory => if !HostedOwnership::subdirectoryOk(subdirectory) { Error { message: refused } }
         else { sourceAccess(app, clock, repository, account, branch, commit, fn(granted, sha, owner, installation) =>
                 andThen(filesWith(granted, repository, sha, subdirectory), fn(files) => Success { value: Forge::SourceRead { files: files, ownerId: owner, installationId: installation } })) }
@@ -243,6 +253,9 @@ module ForgeGithub {
             Success { value: owner == currentOwner && installation == currentInstallation })
     }
 
+    /// The production forge. Install inside a `Supabase::Provider` transport.
+    export fn github(app: App, clock) = githubTokens(app, clock, Error { message: "unmemoized" })
+
     // ---- package-editor repository picking and release-source resolution ----
 
     let pageLimit = 10
@@ -250,7 +263,7 @@ module ForgeGithub {
 
     /// GitHub answers a ref or SHA its repository lacks with 422 ("No commit found"), and a missing path with 404: both are an unknown source.
     fn sourceReply(result) = match result {
-        Error => Error { message: unavailable }
+        Error { message: _ } => Error { message: unavailable }
         Success { value } => if value.status == 200 { Success { value: value.body } }
         else if value.status == 404 || value.status == 422 { Error { message: HostedRepositories::unknownSource } } else { failure(value.status) }
     }
@@ -272,29 +285,32 @@ module ForgeGithub {
         }
     }
 
-    fn candidatePage(doc) = andThen(match JsonRead::requiredItems(doc, "repositories", unavailable) { Success { value } => Success { value: value } Error => unusable("repositories-missing") }, fn(items) =>
+    fn candidatePage(doc) = andThen(match JsonRead::requiredItems(doc, "repositories", unavailable) { Success { value } => Success { value: value } Error { message: _ } => unusable("repositories-missing") }, fn(items) =>
         if length(items) > pageSize || JsonRead::numberOf(doc, "total_count") < 0 { unusable("repository-page") }
         else { Success { value: flattened(mapList(items, usable)) } })
 
     /// A listed repository the picker can offer; one it cannot (bad id, name or default branch) is logged and left out.
     fn usable(doc) = match candidateOf(doc) {
         Success { value } => [value]
-        Error => {
+        Error { message: _ } => {
             let id = Bytes::printable(take(AuthText::number(doc, "id"), 24))
             print("forge: repository ${id} skipped: unusable id, name or default branch")
             []
         }
     }
 
-    fn candidateNext(token, page, accumulated, doc) = andThen(candidatePage(doc), fn(items) => {
-            let all = listConcat(accumulated, items)
-            let total = JsonRead::numberOf(doc, "total_count")
-            if length(items) < pageSize || length(all) >= total || page >= pageLimit { Success { value: all } }
-            else { candidatePages(token, page + 1, all) }
-    })
+    /// The page numbers a listing may read: at most `pageLimit`, so every walk over them ends.
+    fn pages() = range(1, pageLimit + 1) |> toList
 
-    fn candidatePages(token, page, accumulated) = if page > pageLimit { Success { value: accumulated } }
-    else { andThen(get(token, "/installation/repositories?per_page=${pageSize}&page=${page}"), fn(doc) => candidateNext(token, page, accumulated, doc)) }
+    fn candidatePages(token, remaining, accumulated) = match remaining {
+        [page, ...rest] => andThen(get(token, "/installation/repositories?per_page=${pageSize}&page=${page}"), fn(doc) =>
+            andThen(candidatePage(doc), fn(items) => {
+                    let all = listConcat(accumulated, items)
+                    if length(items) < pageSize || length(all) >= JsonRead::numberOf(doc, "total_count") { Success { value: all } }
+                    else { candidatePages(token, rest, all) }
+        }))
+        _ => Success { value: accumulated }
+    }
 
     fn branchOf(doc) = {
         let name = AuthText::field(doc, "name")
@@ -306,15 +322,13 @@ module ForgeGithub {
         _ => unusable("array-page")
     }
 
-    fn arrayNext(token, path, item, page, accumulated, doc) = andThen(arrayPage(doc, item), fn(items) => {
-            let all = listConcat(accumulated, items)
-            if length(items) < pageSize || page >= pageLimit { Success { value: all } }
-            else { arrayPages(token, path, item, page + 1, all) }
-    })
-
     /// A GitHub list answered as a bare JSON array, page by page, each entry read by `item`, at most ten pages.
-    fn arrayPages(token, path, item, page, accumulated) = if page > pageLimit { Success { value: accumulated } }
-    else { andThen(get(token, "${path}?per_page=${pageSize}&page=${page}"), fn(doc) => arrayNext(token, path, item, page, accumulated, doc)) }
+    fn arrayPages(token, path, item, remaining, accumulated) = match remaining {
+        [page, ...rest] => andThen(get(token, "${path}?per_page=${pageSize}&page=${page}"), fn(doc) =>
+            andThen(arrayPage(doc, item), fn(items) => if length(items) < pageSize { Success { value: listConcat(accumulated, items) } }
+                else { arrayPages(token, path, item, rest, listConcat(accumulated, items)) }))
+        _ => Success { value: accumulated }
+    }
 
     fn resolutionOf(doc, kind, name) = {
         let sha = AuthText::field(doc, "sha")
@@ -362,30 +376,33 @@ module ForgeGithub {
     fn flattened(lists) = foldList(lists, [], fn(all, items) => listConcat(all, items))
 
     fn installationCandidates(jwt, installation, github) = andThen(tokenRequest(jwt, installation, "{\"permissions\":${readOnly}}"), fn(granted) =>
-        andThen(candidatePages(granted, 1, []), fn(items) => administered(granted, items, github)))
+        andThen(candidatePages(granted, pages(), []), fn(items) => administered(granted, items, github)))
 
     /// Every installation of the App, each listing only what `github` administers, so no account sees another's repositories.
     fn consoleCandidates(app, clock, github) = andThen(jwtFor(app, clock), fn(jwt) =>
-        andThen(arrayPages(jwt, "/app/installations", installationIdOf, 1, []), fn(installations) =>
+        andThen(arrayPages(jwt, "/app/installations", installationIdOf, pages(), []), fn(installations) =>
             andThen(Checked::collectAll(installations, fn(installation) => installationCandidates(jwt, installation, github)), fn(lists) =>
                 Success { value: flattened(lists) })))
 
-    fn consoleResolve(app, clock, repository, branch, kind, name) =
+    fn consoleResolve(app, clock, tokens, repository, branch, kind, name) =
     if !Forge::repositoryOk(repository) || !HostedOwnership::branchOk(branch) || !listContains(["commit", "tag", "branch"], kind)
     || (kind == "commit" && !Forge::commitOk(name)) || (kind != "commit" && !HostedOwnership::branchOk(name)) { Error { message: refused } }
-    else { andThen(token(app, repository, clock), fn(granted) => resolveWith(granted, repository, branch, kind, name)) }
+    else { andThen(cachedToken(app, repository, clock, tokens), fn(granted) => resolveWith(granted, repository, branch, kind, name)) }
 
-    /// Installation reads for the package and release editors. Tokens stay inside this handler.
-    export fn console(app: App, clock, memo) = handler HostedRepositories::Gateway {
+    /// Installation reads for the package and release editors, sharing an installation-token memo.
+    export fn consoleTokens(app: App, clock, memo, tokens) = handler HostedRepositories::Gateway {
         candidates github => CandidatesMemo::access(memo, github, fn() => consoleCandidates(app, clock, github), clock)
-        branches repository => andThen(token(app, repository, clock), fn(granted) => arrayPages(granted, "/repositories/${repository}/branches", branchOf, 1, []))
-        resolve repository branch kind name => consoleResolve(app, clock, repository, branch, kind, name)
+        branches repository => andThen(cachedToken(app, repository, clock, tokens), fn(granted) => arrayPages(granted, "/repositories/${repository}/branches", branchOf, pages(), []))
+        resolve repository branch kind name => consoleResolve(app, clock, tokens, repository, branch, kind, name)
         install => installUrl(app)
         manifest repository branch subdirectory => if !HostedOwnership::branchOk(branch) || !HostedOwnership::subdirectoryOk(subdirectory) { Error { message: refused } }
-        else { andThen(token(app, repository, clock), fn(granted) => manifestWith(granted, repository, branch, subdirectory)) }
+        else { andThen(cachedToken(app, repository, clock, tokens), fn(granted) => manifestWith(granted, repository, branch, subdirectory)) }
         // A repository the App cannot read is unknown to it: the console says to give the App access.
-        name repository => Checked::mapError(andThen(token(app, repository, clock), fn(granted) => andThen(get(granted, "/repositories/${repository}"), fn(doc) =>
+        name repository => Checked::mapError(andThen(cachedToken(app, repository, clock, tokens), fn(granted) => andThen(get(granted, "/repositories/${repository}"), fn(doc) =>
                     andThen(candidateOf(doc), fn(c) => if c.id == repository { Success { value: c.fullName } } else { Error { message: refused } }))),
             fn(message) => if message == refused { HostedRepositories::unknownRepository } else { message })
     }
+
+    /// Installation reads for the package and release editors. Tokens stay inside this handler.
+    export fn console(app: App, clock, memo) = consoleTokens(app, clock, memo, Error { message: "unmemoized" })
 }

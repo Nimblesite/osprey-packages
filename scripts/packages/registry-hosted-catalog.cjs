@@ -33,11 +33,11 @@ const cases = [
 const pagesStatuses = [['/', 200, 'Osprey Packages'], ['/publishers/', 200, 'Publishers · Osprey Packages'], ['/tags/', 200, 'Tags · Osprey Packages'],
   ['/packages/@demo/one/', 404, 'Package · Osprey Packages'], ['/no-such-page/', 404, 'Package · Osprey Packages'],
   ['/docs/', 200, 'Docs · Osprey Packages'], ['/docs/packages/', 200, 'Package guide · Osprey Packages'], ['/docs/publishing/', 200, 'Publishing guide · Osprey Packages'],
-  ['/docs/package-manager/', 200, 'Package manager reference · Osprey Packages'], ['/guide/', 404, 'Package · Osprey Packages'],
+  ['/docs/package-manager/', 200, 'Package manager reference · Osprey Packages'], ['/docs/for-ai/', 200, 'For AI agents · Osprey Packages'], ['/guide/', 404, 'Package · Osprey Packages'],
   ['/packages/mine/', 200, 'Your packages · Osprey Packages'], ['/publishers/mine/', 200, 'Your publishers · Osprey Packages'], ['/publishers/new/', 200, 'Create a publisher · Osprey Packages'],
   ['/signin/', 200, 'Sign in · Osprey Packages'], ['/register/', 200, 'Create your account · Osprey Packages'], ['/recover/', 200, 'Lost your passkey? · Osprey Packages']];
 const site = 'https://packages.ospreylang.dev';
-const canonical = Object.fromEntries(['/', '/publishers/', '/tags/', '/docs/', '/docs/packages/', '/docs/publishing/', '/docs/package-manager/', '/packages/mine/', '/publishers/mine/', '/publishers/new/', '/signin/', '/register/', '/recover/'].map(path => [path, site + path]));
+const canonical = Object.fromEntries(['/', '/publishers/', '/tags/', '/docs/', '/docs/packages/', '/docs/publishing/', '/docs/package-manager/', '/docs/for-ai/', '/packages/mine/', '/publishers/mine/', '/publishers/new/', '/signin/', '/register/', '/recover/'].map(path => [path, site + path]));
 
 // The guides are for hosted-registry visitors: the installed client against this registry, releases through the console.
 // Guides live in the footer only: `nav` links to neither.
@@ -45,36 +45,43 @@ async function noGuideLinks(nav, where) {
   for (const name of ['Package guide', 'Publishing guide']) assert.equal(await nav.getByRole('link', {name}).count(), 0, `${where} has no ${name} link`);
 }
 
+async function assertLinkHrefs(container, pairs) {
+  for (const [name, href, exact] of pairs)
+    assert.equal(await container.getByRole('link', {name, ...(exact ? {exact:true} : {})}).getAttribute('href'), href);
+}
+
+async function mainTextAt(page, url, label, phrases) {
+  await page.goto(url);
+  const text = await page.locator('main').innerText();
+  for (const phrase of phrases) assert.ok(text.includes(phrase), `${label} names ${phrase}`);
+  return text;
+}
+
 async function checkGuides(page, website) {
-  await page.goto(website + '/docs/packages/');
-  const guide = await page.locator('main').innerText();
-  for (const text of ['Install Osprey', 'osprey-pkg', 'add @osprey/json --registry https://packages-api.ospreylang.dev', 'fetch --registry https://packages-api.ospreylang.dev', 'verify --offline'])
-    assert.ok(guide.includes(text), `guide names ${text}`);
-  await page.goto(website + '/docs/publishing/');
-  const publishing = await page.locator('main').innerText();
+  const guide = await mainTextAt(page, website + '/docs/packages/', 'guide', ['Install Osprey', 'osprey-pkg', 'osprey-pkg add @osprey/json', 'osprey-pkg fetch', 'osprey-pkg verify --offline', 'https://packages-api.ospreylang.dev']);
+  const publishing = await mainTextAt(page, website + '/docs/publishing/', 'publishing guide', ['Request release', 'Another commit, tag or branch', 'license = "MIT"', 'summary =', 'keywords =', 'up to twelve tags']);
   // Each publishing step links to the page it happens on.
-  assert.equal(await page.locator('main').getByRole('link', {name:'Create a publisher and its package', exact:true}).getAttribute('href'), '/publishers/new/?next=package');
-  assert.equal(await page.locator('main').getByRole('link', {name:'Your packages', exact:true}).getAttribute('href'), '/packages/mine/');
+  await assertLinkHrefs(page.locator('main'), [['Create a publisher and its package', '/publishers/new/?next=package', true], ['Your packages', '/packages/mine/', true]]);
   // [PACKAGE-HOSTED-ROUTES-CONSOLE-NAV] The retired four-step form redirects into the console.
   await page.goto(website + '/release/');
   await page.waitForURL(website + '/packages/mine/');
-  for (const text of ['Request release', 'Another commit, tag or branch', 'license = "MIT"', 'summary =', 'keywords =', 'up to twelve tags'])
-    assert.ok(publishing.includes(text), `publishing guide names ${text}`);
   assert.ok(guide.includes('audit status unverified') && guide.includes('nobody has vouched for it'), 'guide explains audit unverified');
   for (const text of [guide, publishing]) for (const stale of ['127.0.0.1', 'make registry-serve', './target/osprey-pkg', 'in development'])
     assert.ok(!text.includes(stale), `guides drop ${stale}`);
   const primary = page.locator('.prose-desktop-nav');
   await noGuideLinks(primary, 'header');
-  assert.equal(await primary.getByRole('link', {name:'Sign in'}).getAttribute('href'), '/signin/');
+  await assertLinkHrefs(primary, [['Sign in', '/signin/'], ['Docs', '/docs/']]);
   const footer = page.locator('footer.prose-footer');
-  assert.equal(await footer.getByRole('link', {name:'Package guide'}).getAttribute('href'), '/docs/packages/');
-  assert.equal(await footer.getByRole('link', {name:'Package manager docs'}).getAttribute('href'), '/docs/package-manager/');
-  assert.equal(await primary.getByRole('link', {name:'Docs'}).getAttribute('href'), '/docs/');
+  await assertLinkHrefs(footer, [['Package guide', '/docs/packages/'], ['Package manager docs', '/docs/package-manager/'], ['Publishing guide', '/docs/publishing/'], ['For AI', '/docs/for-ai/']]);
   // The Docs sub-navigation belongs to Docs pages: it lists every guide and marks the open one.
   await page.goto(website + '/docs/publishing/');
-  assert.deepEqual(await page.locator('nav.prose-doc-menu a').allTextContents(), ['Docs', 'Package guide', 'Publishing guide', 'Package manager reference']);
+  assert.deepEqual(await page.locator('nav.prose-doc-menu a').allTextContents(), ['Docs', 'Package guide', 'Publishing guide', 'Package manager reference', 'For AI agents']);
   assert.deepEqual(await page.locator('nav.prose-doc-menu [aria-current=page]').allTextContents(), ['Publishing guide']);
-  assert.equal(await footer.getByRole('link', {name:'Publishing guide'}).getAttribute('href'), '/docs/publishing/');
+  await mainTextAt(page, website + '/docs/for-ai/', 'For AI doc', ['For AI agents', 'osprey-pkg add @osprey/json', 'osprey-extra-security', '/approvals/', 'max-parallel: 1', 'ci.grant']);
+  assert.equal(await page.locator('article img, article video').count(), 0, 'For AI doc has no images or videos');
+  const llmsReply = await page.goto(website + '/llms.txt');
+  assert.equal(llmsReply.status(), 200, 'llms.txt is served');
+  assert.ok((await llmsReply.text()).includes('https://packages.ospreylang.dev/docs/for-ai/'), 'llms.txt indexes /docs/for-ai/');
 }
 
 // Retry reloads the page: once the catalog answers, the packages and the browse links come back.
@@ -247,6 +254,14 @@ async function checkPackageDocsLink(page, website, api, current) {
     '```osprey',
     'fn main() = 0',
     '```',
+    '',
+    '---',
+    '',
+    '| Feature | Status |',
+    '| --- | --- |',
+    '| Docs | **Integrated** |',
+    '',
+    '- [x] Verified release',
   ].join('\n');
   let readmeStatus = 200;
   await page.route(readmeUrl, route => route.fulfill({
@@ -282,7 +297,8 @@ async function checkPackageDocsLink(page, website, api, current) {
   assert.equal(await page.locator('.prose-release').count(), 1, 'package page renders only the latest release card (#160)');
   assert.equal((await page.locator('.prose-release h3').textContent()).trim(), 'e1.r3');
   assert.equal((await docsLink.textContent()).trim(), 'API documentation');
-  assert.equal(await docsLink.getAttribute('href'), `https://content.example.test/v1/releases/${digest}/docs/api/index.html`);
+  assert.equal(await docsLink.getAttribute('href'), '/packages/@demo/one/docs/');
+  assert.equal(await docsLink.getAttribute('data-docs-digest'), digest);
   const allVersionsLink = page.getByRole('link', { name: 'All 3 versions', exact: true });
   assert.equal(await allVersionsLink.getAttribute('href'), '/packages/@demo/one/versions/');
   // README renders safe markdown prose and neutralizes raw HTML, images, and unsafe link schemes.
@@ -293,11 +309,14 @@ async function checkPackageDocsLink(page, website, api, current) {
   assert.equal((await readme.locator('h4').first().textContent()).trim(), 'Quickstart');
   assert.equal((await readme.locator('strong').first().textContent()).trim(), 'fast');
   assert.equal((await readme.locator('em').first().textContent()).trim(), 'safe');
-  // #142: every list line is consumed, a list switches kind without a blank line, and prose after a list is a paragraph.
+  // #142: every list line is consumed, a list switches kind without a blank line, and prose after a list is a paragraph;
+  // plus horizontal rule, GFM table, and task list render as pure DOM nodes.
   assert.deepEqual(await readme.locator(':scope > *').evaluateAll(nodes => nodes.map(n => n.tagName)),
-    ['H2', 'H3', 'P', 'P', 'P', 'BLOCKQUOTE', 'P', 'H4', 'UL', 'OL', 'P', 'UL', 'OL', 'PRE']);
-  assert.deepEqual(await readme.locator('ul').evaluateAll(lists => lists.map(l => [...l.children].map(li => li.textContent))),
-    [['First item', 'Second item'], ['Unordered again']]);
+    ['H2', 'H3', 'P', 'P', 'P', 'BLOCKQUOTE', 'P', 'H4', 'UL', 'OL', 'P', 'UL', 'OL', 'PRE', 'HR', 'DIV', 'UL']);
+  assert.deepEqual(await readme.locator('ul').evaluateAll(lists => lists.map(l => [...l.children].map(li => li.textContent.trim()))),
+    [['First item', 'Second item'], ['Unordered again'], ['Verified release']]);
+  assert.equal(await readme.locator('table th').count(), 2);
+  assert.equal((await readme.locator('table td strong').textContent()).trim(), 'Integrated');
   assert.deepEqual(await readme.locator('ol').evaluateAll(lists => lists.map(l => [...l.children].map(li => li.textContent))),
     [['Start', 'Stop'], ['Ordered again']]);
   assert.equal(await readme.locator(':scope > p', { hasText: 'Prose after the lists.' }).textContent(), 'Prose after the lists.');
@@ -324,13 +343,69 @@ async function checkPackageDocsLink(page, website, api, current) {
   assert.deepEqual(await page.locator('.prose-version-row .prose-version-head strong').allTextContents(), ['e1.r3', 'e1.r2', 'e1.r1']);
   assert.equal(await page.locator('.prose-version-row .prose-version-latest').count(), 1);
   assert.equal(await page.locator('[id="e1.r1"] a.prose-version-download').getAttribute('href'), `https://content.example.test/v1/releases/${oldestDigest}/source`);
-  assert.equal(await page.locator('[id="e1.r3"] a.prose-docs-link').getAttribute('href'), `https://content.example.test/v1/releases/${digest}/docs/api/index.html`);
+  assert.equal(await page.locator('[id="e1.r3"] a.prose-docs-link').getAttribute('href'), '/packages/@demo/one/versions/e1.r3/docs/');
   const failedDocs = page.locator('[id="e1.r2"] .prose-docs-failed');
   assert.equal((await failedDocs.textContent()).trim(), `API documentation could not be generated: ${docsReason}`);
   assert.equal(await failedDocs.locator('img').count(), 0, 'the compiler reason renders as text, never markup');
   assert.equal(await page.locator('[id="e1.r2"] a.prose-docs-link').count(), 0, 'failed docs never link (#161)');
   assert.equal(await page.locator('[id="e1.r1"] a.prose-docs-link, [id="e1.r1"] .prose-docs-failed').count(), 0, 'no recorded outcome shows nothing (#161)');
   assert.equal(await page.locator('.prose-version-row a.prose-docs-link').count(), 1);
+  // Seamless in-site API docs & clickable typeDiagram SVG inside Osprey Packages shell.
+  const docsBase = `https://content.example.test/v1/releases/${digest}/docs`;
+  const mockNav = '<div id="tree"><details class="nav-group" open><summary>Types<span class="nav-count">2</span></summary><ul class="nav"><li><a href="../api/demo-packet.html" data-slug="api/demo-packet" title="demo::DemoPacket">demo::DemoPacket</a></li><li><a href="../api/demo-message.html" data-slug="api/demo-message" title="demo::DemoMessage">demo::DemoMessage</a></li></ul></details></div>';
+  const mockDocs = {
+    // A deduplicated bundle: every api/ page keeps an empty #tree, and the sidebar lives once in assets/nav.html.
+    'api/index.html': `<!doctype html><html><head><title>API Reference — Osprey documentation</title></head><body><div id="tree"></div><div class="article"><h1 id="api">API Reference</h1><table><thead><tr><th>Name</th><th>Kind</th><th>Description</th></tr></thead><tbody><tr><td><a href="demo-packet.html">DemoPacket</a></td><td>Type</td><td>Wire packet.</td></tr></tbody></table><script>window.__docsXss = 1;</script></div><nav class="toc"></nav></body></html>`,
+    'api/demo-packet.html': `<!doctype html><html><head><title>demo::DemoPacket — Osprey documentation</title></head><body><div class="article"><p class="crumb"><span class="kind">Type</span></p><h1 id="demo-packet">demo::DemoPacket</h1><details class="signature-panel" open><summary>Signature</summary><pre><code class="language-osprey">type demo::DemoPacket</code></pre></details><h3 id="single">Single</h3><ul><li><code>msg: DemoMessage</code></li></ul><h3 id="batch">Batch</h3><ul><li><code>items: List&lt;DemoPacket&gt;</code></li></ul><a href="javascript:alert(1)">bad</a></div><nav class="toc"></nav></body></html>`,
+    'api/demo-message.html': `<!doctype html><html><head><title>demo::DemoMessage — Osprey documentation</title></head><body><div class="article"><p class="crumb"><span class="kind">Type</span></p><h1 id="demo-message">demo::DemoMessage</h1><details class="signature-panel" open><summary>Signature</summary><pre><code class="language-osprey">type demo::DemoMessage</code></pre></details><h3 id="demomessage">DemoMessage</h3><ul><li><code>topic: string</code></li></ul></div><nav class="toc"></nav></body></html>`,
+    'assets/nav.html': mockNav,
+    'assets/search-index.js': 'window.OSPREY_SEARCH=[{"slug":"api/demo-packet","title":"demo::DemoPacket","group":"Type","summary":"Wire packet","body":"single batch"},{"slug":"api/demo-message","title":"demo::DemoMessage","group":"Type","summary":"Message payload","body":"topic"}];',
+  };
+  await page.route(`${docsBase}/**`, route => {
+    const rel = route.request().url().slice(docsBase.length + 1);
+    const body = mockDocs[rel];
+    return route.fulfill({
+      status: body ? 200 : 404,
+      headers: { 'access-control-allow-origin': website },
+      contentType: rel.endsWith('.js') ? 'application/javascript' : 'text/html; charset=utf-8',
+      body: body ?? 'not found',
+    });
+  });
+  await page.route(`${api}/v1/packages/@demo/one`, route => route.fulfill({
+    status: 200,
+    headers: { 'access-control-allow-origin': website },
+    contentType: 'application/json',
+    body: JSON.stringify(JSON.parse(current.reply.body).packages[0]),
+  }));
+  await page.goto(website + '/packages/@demo/one/docs/');
+  await page.locator('.prose-doc-article h1').waitFor();
+  assert.equal(await page.locator('.prose-bar').count(), 1, 'integrated docs keep Osprey Packages header');
+  assert.equal(await page.locator('.prose-footer').count(), 1, 'integrated docs keep Osprey Packages footer');
+  assert.equal(await page.locator('.prose-doc-trail a', { hasText: '@demo/one' }).getAttribute('href'), '/packages/@demo/one/');
+  assert.equal(await page.evaluate(() => window.__docsXss), undefined, 'integrated docs never execute untrusted script');
+  // The sidebar comes from the shared assets/nav.html when the page's own #tree is empty, its links resolved in-site.
+  const sidebar = page.locator('.prose-doc-menu');
+  assert.deepEqual(await sidebar.locator('a[data-slug]').evaluateAll(links => links.map(a => [a.textContent.trim(), a.getAttribute('href')])), [
+    ['demo::DemoPacket', '/packages/@demo/one/docs/api/demo-packet.html'],
+    ['demo::DemoMessage', '/packages/@demo/one/docs/api/demo-message.html'],
+  ]);
+  assert.equal(await sidebar.locator('[aria-current=page]').count(), 0, 'the overview marks no type current');
+  // Click types inside interactive typeDiagram SVGs -> navigate seamlessly to each Type page.
+  for (const [targetPath, heading] of [
+    ['/packages/@demo/one/docs/api/demo-packet.html', 'demo::DemoPacket'],
+    ['/packages/@demo/one/docs/api/demo-message.html', 'demo::DemoMessage'],
+  ]) {
+    await page.locator(`svg.prose-td-svg a[href="${targetPath}"]`).first().click();
+    await page.locator('.prose-doc-article h1', { hasText: heading }).waitFor();
+    assert.equal(new URL(page.url()).pathname, targetPath);
+    assert.equal(await page.locator('a[href^="javascript:"]').count(), 0, 'javascript: links stripped from docs');
+    assert.equal((await sidebar.locator('[aria-current=page]').textContent()).trim(), heading, `${heading} is the sidebar's current page`);
+  }
+  // Verify sidebar search finds symbols cleanly.
+  await page.locator('#prose-doc-q').fill('DemoPacket');
+  await page.locator('.prose-doc-results a', { hasText: 'demo::DemoPacket' }).waitFor();
+  await page.unroute(`${docsBase}/**`);
+  await page.unroute(`${api}/v1/packages/@demo/one`);
   await page.unroute(readmeUrl);
 }
 

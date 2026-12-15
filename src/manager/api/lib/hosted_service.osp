@@ -52,7 +52,7 @@ module HostedService {
 
     fn edgeOverlap(document, active) = match Json::get(document, "edgeSecretOverlap") {
         Success { value } => parseOverlap(value, active)
-        Error => Success { value: Maybe::none() }
+        Error { message: _ } => Success { value: Maybe::none() }
     }
 
     fn policyOf(document) = {
@@ -77,7 +77,7 @@ module HostedService {
 
     fn etagMatches(headers, etag) = match HostedHeaders::find(headers, "if-none-match") {
         Success { value } => trim(value) == etag
-        Error => false
+        Error { message: _ } => false
     }
 
     fn cachedAnonymous(headers, mime, body, digest, cacheControl, extra) = {
@@ -106,7 +106,7 @@ module HostedService {
     fn browserHeaders(origin) = "Access-Control-Allow-Origin: ${origin}\r\nAccess-Control-Allow-Credentials: true\r\nVary: Origin\r\n"
 
     fn requestedHeaders(headers) = match HostedHeaders::find(headers, "access-control-request-headers") {
-        Error => true
+        Error { message: _ } => true
         Success { value } => foldList(split(value, ",") ?: [], true, fn(ok, part) => ok && listContains(
                 [authorizationHeader, "content-type", "x-csrf-token", "idempotency-key"], toLowerCase(trim(part))))
     }
@@ -120,7 +120,7 @@ module HostedService {
         }
     }
 
-    fn postRequest(headers, path, body, cors, reviews, session, passkeys) = if path == HostedReview::bulkPath { bulkReviewRequest(headers, body, cors, reviews.approve) }
+    fn postRequest(headers, path, body, cors, reviews, session, passkeys) = if path == HostedReview::bulkPath { bulkReviewRequest(headers, body, cors, reviews.approveAll) }
     else if startsWith(path, HostedReview::prefix) { reviewRequest(headers, path, cors, reviews.approve) }
     else if path == logoutPath { logoutRequest(headers, session, cors) }
     else if path == passkeyOptionsPath { passkeyOptions(passkeys.options, cors) }
@@ -139,7 +139,7 @@ module HostedService {
         if path == "/v1/ready" { problem(404, notFound) }
         else if method == "OPTIONS" { preflight(headers, origin) }
         else if method == "POST" { postRequest(headers, path, body, cors, reviews, session, passkeys) }
-        else if method == "GET" && (path == "/v1/packages" || (startsWith(path, "/v1/packages/") && !WorkflowRoutes::ownsAdmin(path)) || startsWith(path, publisherPrefix) || startsWith(path, HostedSource::prefix)) { catalogResponse(headers, catalog(), path, cors, source, contentHost) }
+        else if method == "GET" && (path == "/v1/packages" || (startsWith(path, "/v1/packages/") && !WorkflowRoutes::ownsAdmin(path)) || startsWith(path, publisherPrefix) || startsWith(path, HostedSource::prefix)) { catalogResponse(headers, catalog(), path, origin, cors, source, contentHost) }
         else if method == "GET" && startsWith(path, HostedReview::receipts) { receiptRequest(headers, path, cors, reviews.receipt) }
         else if method == "GET" && path == HostedLogin::startPath { loginResponse(login(), cors) }
         else if method == "GET" && Bytes::before(path, "?") == OAuth::callbackPath {
@@ -196,8 +196,8 @@ module HostedService {
     fn reviewRequest(headers, path, cors, approve) = signedIn(headers, cors, fn(token) =>
         actionReply(HostedReview::route(path, token, approve), cors, HostedReview::badRequest, HostedReview::denied, 403, fn(_receipt) => replyWith(204, "text/plain", "", cors)))
 
-    fn bulkReviewRequest(headers, body, cors, approve) = signedIn(headers, cors, fn(token) =>
-        actionReply(HostedReview::routeAll(body, token, approve), cors, HostedReview::badRequest, HostedReview::denied, 403, fn(summary) => replyWith(200, jsonType, summary, cors)))
+    fn bulkReviewRequest(headers, body, cors, approveAll) = signedIn(headers, cors, fn(token) =>
+        actionReply(HostedReview::routeAll(body, token, approveAll), cors, HostedReview::badRequest, HostedReview::denied, 403, fn(summary) => replyWith(200, jsonType, summary, cors)))
 
     fn ownershipRequest(headers, path, body, cors, reviews) = signedIn(headers, cors, fn(token) =>
         actionReply(HostedOwnership::route(path, token, body, reviews), cors, HostedOwnership::badRequest, HostedOwnership::refused, 409,
@@ -219,7 +219,7 @@ module HostedService {
     fn created(id, body) = {
         let doc = match Json::parse(body) {
             Success { value } => value
-            Error => Json::Null
+            Error { message: _ } => Json::Null
         }
         let members = filterList([["id", id], ["handle", JsonRead::textOf(doc, "handle")], ["name", JsonRead::textOf(doc, "name")]],
             fn(m) => (listGet(m, 1) ?: "") != "")
@@ -269,14 +269,14 @@ module HostedService {
         if cors == "" { problem(403, originRequired) }
         else if token == "" { loggedOut(cors) }
         else { match session("POST", token) {
-                Success => loggedOut(cors)
-                Error => unavailable(cors)
+                Success { value: _ } => loggedOut(cors)
+                Error { message: _ } => unavailable(cors)
             } }
     }
 
     fn passkeyOptions(start, cors) = if cors == "" { problem(403, originRequired) } else { match start() {
             Success { value } => challengeSet(value, cors)
-            Error => problemWith(503, Supabase::passkeyUnavailable, cors)
+            Error { message: _ } => problemWith(503, Supabase::passkeyUnavailable, cors)
         } }
 
     let expiredPasskey = "Set-Cookie: ${HostedLogin::expiredPasskeyCookie}\r\n"
@@ -301,7 +301,7 @@ module HostedService {
                 Error { message } => enrollmentRefusal(message, cors)
             } }
         else if step == "POST verify" { match passkeys.enrolled(token, HostedLogin::passkeyChallenge(headers), body) {
-                Success => replyWith(204, "text/plain", "", cors + expiredPasskey)
+                Success { value: _ } => replyWith(204, "text/plain", "", cors + expiredPasskey)
                 Error { message } => enrollmentRefusal(message, cors + expiredPasskey)
             } }
         else { problemWith(404, notFound, cors) })
@@ -318,7 +318,7 @@ module HostedService {
 
     fn loginResponse(result: Result<HostedLogin::Redirect, string>, cors) = match result {
         Success { value } => redirect(value, "")
-        Error => unavailable(cors)
+        Error { message: _ } => unavailable(cors)
     }
 
     fn callbackResponse(result, cors) = match result {
@@ -337,34 +337,37 @@ module HostedService {
         problemWith(503, "auth.session-unavailable", headers + expiredFlow)
     } else { unavailable(headers) }
 
-    fn catalogResponse(headers, result, path, cors, source, contentHost) = match andThen(result, PublicCatalog::decode) {
-        Success { value } => catalogDocument(headers, Json::obj([Json::member("packages", Json::arr(value))]), path, cors, source, contentHost)
-        Error => unavailable(cors)
+    fn catalogResponse(headers, result, path, origin, cors, source, contentHost) = match andThen(result, PublicCatalog::decode) {
+        Success { value } => catalogDocument(headers, Json::obj([Json::member("packages", Json::arr(value))]), path, origin, cors, source, contentHost)
+        Error { message: _ } => unavailable(cors)
     }
 
     fn serializedReply(result, cors) = match result {
         Success { value } => replyWith(200, jsonType, value, cors)
-        Error => unavailable(cors)
+        Error { message: _ } => unavailable(cors)
     }
 
     fn cachedSerialized(headers, result, cacheControl, cors) = match result {
         Success { value } => cachedReply(headers, jsonType, value, cacheControl, cors)
-        Error => unavailable(cors)
+        Error { message: _ } => unavailable(cors)
     }
 
     fn jsonReply(doc, cors) = serializedReply(Canonical::serialize(doc), cors)
 
     fn cachedJsonReply(headers, doc, cors) = cachedSerialized(headers, Canonical::serialize(doc), publicCache, cors)
 
-    fn docsReply(headers, doc, path, source, contentHost) = if contentHost != "" && (HostedRequest::publicHost(headers) ?: "") != contentHost {
+    /// Cookieless public CORS for in-site API docs fetched from the content origin with `credentials: 'omit'`.
+    fn docsCors(origin) = if origin == "" { "" } else { "Access-Control-Allow-Origin: ${origin}\r\nVary: Origin\r\n" }
+
+    fn docsReply(headers, doc, path, origin, source, contentHost) = if contentHost != "" && (HostedRequest::publicHost(headers) ?: "") != contentHost {
         problem(404, HostedSource::unknownRelease)
     } else { match HostedDocs::request(doc, path, source.read) {
-            Error { message } => problem(404, if message == HostedSource::unknownRelease { message } else { HostedDocs::unavailable })
-            Success { value } => cachedReply(headers, value.contentType, value.body, immutableCache, HostedDocs::csp)
+            Error { message } => problemWith(404, if message == HostedSource::unknownRelease { message } else { HostedDocs::unavailable }, docsCors(origin))
+            Success { value } => cachedReply(headers, value.contentType, value.body, immutableCache, HostedDocs::csp + docsCors(origin))
         } }
 
-    fn catalogDocument(headers, doc, path, cors, source, contentHost) = if path == "/v1/packages" { cachedJsonReply(headers, doc, cors) }
-    else if HostedDocs::isDocsPath(path) { docsReply(headers, doc, path, source, contentHost) }
+    fn catalogDocument(headers, doc, path, origin, cors, source, contentHost) = if path == "/v1/packages" { cachedJsonReply(headers, doc, cors) }
+    else if HostedDocs::isDocsPath(path) { docsReply(headers, doc, path, origin, source, contentHost) }
     else if startsWith(path, HostedSource::prefix) { releaseResponse(headers, HostedSource::request(doc, path, source), path, cors) }
     else if startsWith(path, publisherPrefix) { publisherDocument(headers, JsonRead::items(JsonRead::field(doc, "packages")), path, cors) }
     else { packageDocument(headers, doc, path, cors) }
@@ -376,7 +379,7 @@ module HostedService {
         let key = if startsWith(requested, "@") { requested } else { "@" + requested }
         match listGet(matchingItems(doc, "packages", "key", key), 0) {
             Success { value } => cachedJsonReply(headers, value, cors)
-            Error => problemWith(404, "catalog.unknown-package", cors)
+            Error { message: _ } => problemWith(404, "catalog.unknown-package", cors)
         }
     }
 
@@ -421,7 +424,7 @@ module HostedService {
         let publicPackages = filterList(packages, fn(item) => !isEmpty(credited(item, id)))
         let first = listGet(publicPackages, 0) ?: Json::Null
         match listGet(credited(first, id), 0) {
-            Error => unknownPublisher(cors)
+            Error { message: _ } => unknownPublisher(cors)
             Success { value } => if detail {
                 cachedJsonReply(headers, Json::obj([Json::strMember("id", id), Json::member("name", JsonRead::field(value, "publisherName"))]), cors)
             } else { cachedJsonReply(headers, Json::obj([Json::member("packages", Json::arr(mapList(publicPackages, fn(item) => publisherPackage(item, id))))]), cors) }
@@ -468,20 +471,20 @@ module HostedService {
     }
 
     /// Start the public listener before reporting process liveness on the management port.
-    export fn withListeners(policy, contentHost, address, publicPort, probePort, catalog, source, login, callback, session, passkeys, reviews, active) = match Listener::start(address, publicPort,
+    export fn withListeners(daemon, policy, contentHost, address, publicPort, probePort, catalog, source, login, callback, session, passkeys, reviews, active) = match Listener::serve(daemon, address, publicPort,
         fn(method, path, headers, body) => publicRequest(policy, contentHost, method, path, headers, body, catalog, source, login, callback, session, passkeys, reviews)) {
-        Error => Error { message: "hosted.public-listener" }
+        Error { message: _ } => Error { message: "hosted.public-listener" }
         Success { value } => {
             let publicServer = value
             match Listener::start(address, probePort, probe) {
                 Success { value } => {
                     let result = active()
                     let _managementClosed = httpStopServer(value)
-                    let _publicClosed = httpStopServer(publicServer)
+                    let _publicClosed = Listener::stop(publicServer)
                     result
                 }
-                Error => {
-                    let _closed = httpStopServer(publicServer)
+                Error { message: _ } => {
+                    let _closed = Listener::stop(publicServer)
                     Error { message: "hosted.management-listener" }
                 }
             }
@@ -500,9 +503,9 @@ module HostedService {
 
     /// Production: catalog reads go through one in-process memo of the verified row [PLAN-ROLLOUT-EDGE], and release
     /// reads through one of verified releases (#146).
-    export fn serve(policy, contentHost, login, callback, session, passkeys, reviews) = {
+    export fn serve(daemon, policy, contentHost, login, callback, session, passkeys, reviews) = {
         warmed()
-        andThen(CatalogMemo::create(), fn(memo) => andThen(SourceMemo::create(), fn(releases) => withListeners(policy, contentHost, "0.0.0.0", 8080, 8081,
+        andThen(CatalogMemo::create(), fn(memo) => andThen(SourceMemo::create(), fn(releases) => withListeners(daemon, policy, contentHost, "0.0.0.0", 8080, 8081,
                     fn() => CatalogMemo::read(memo, Database::timedPublicCatalog, Database::refreshPublicCatalog, Host::utcSeconds),
                     SourceMemo::source(releases, SourceMemo::budgetBytes, fn(digest) => HostedSource::mounted("/run/registry-source", digest)),
                     login, callback, session, passkeys, reviews, waitForRequests)))

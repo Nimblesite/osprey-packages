@@ -2,24 +2,27 @@ namespace registry_api;
 import registry::Policy
 import registry_host::Native
 
-fn serve(source, policy) = andThen(HostedService::contentHost(source, policy), fn(host) =>
-    andThen(HostedLogin::configure(source, policy), fn(login) => HostedLogin::withRepositories(login, fn() =>
-            HostedService::serve(policy, host, HostedLogin::native(login),
-                fn(path, headers) => HostedLogin::nativeCallback(login, path, headers), fn(method, token) => HostedLogin::nativeSession(login, method, token), HostedLogin::nativePasskeys(login), HostedLogin::reviewOperations(login)))))
+fn serve(daemon, source, policy) = andThen(HostedService::contentHost(source, policy), fn(host) =>
+    andThen(HostedLogin::configure(source, policy), fn(login) => {
+            let tokens = ForgeGithub::tokenMemo()
+            HostedLogin::withRepositoriesTokens(login, tokens, fn() =>
+                HostedService::serve(daemon, policy, host, HostedLogin::native(login),
+                    fn(path, headers) => HostedLogin::nativeCallback(login, path, headers), fn(method, token) => HostedLogin::nativeSession(login, method, token), HostedLogin::nativePasskeys(login), HostedLogin::reviewOperationsWith(login, tokens)))
+}))
 
 /// Secret Manager mounts runtime.json under /run/registry.
 /// No folder-registry data is loaded into the hosted process [PACKAGE-HOSTED-TOPOLOGY].
-fn run() = match readFile("/run/registry/runtime.json") {
-    Error => Error { message: "hosted.config-unavailable" }
-    Success { value } => andThen(HostedService::config(value), fn(policy) => serve(value, policy))
+fn run(daemon) = match readFile("/run/registry/runtime.json") {
+    Error { message: _ } => Error { message: "hosted.config-unavailable" }
+    Success { value } => andThen(HostedService::config(value), fn(policy) => serve(daemon, value, policy))
 }
 
-fn report() = match run() {
+fn report(daemon) = match run(daemon) {
     Error { message } => {
         print(message)
         1
     }
-    Success => 0
+    Success { value: _ } => 0
 }
 
-fn main() = print("status: ${Policy::guarded(fn() => Native::session(report))}")
+fn main(daemon: DaemonToken) = print("status: ${Policy::guarded(fn() => Native::session(fn() => report(daemon)))}")

@@ -113,9 +113,13 @@ allowLimit = true;
 const corsHit = await websiteRead('/v1/packages');
 assert.equal(originHits, 2);
 
+async function assertApiForwardsCookie(targetEnv, message) {
+  await worker.fetch(req('https://packages-api.ospreylang.dev/v1/packages', { Cookie: '__Host-registry=abc' }), targetEnv, ctx);
+  assert.equal(lastOriginHeaders.get('Cookie'), '__Host-registry=abc', message);
+}
+
 // 4. Requests with Cookie or Authorization on the API host never read from or write to cache, and forward Cookie to origin
-await worker.fetch(req('https://packages-api.ospreylang.dev/v1/packages', { Cookie: '__Host-registry=abc' }), env, ctx);
-assert.equal(lastOriginHeaders.get('Cookie'), '__Host-registry=abc', 'API host must keep forwarding Cookie');
+await assertApiForwardsCookie(env, 'API host must keep forwarding Cookie');
 await worker.fetch(req('https://packages-api.ospreylang.dev/v1/packages', { Authorization: 'Bearer tok' }), env, ctx);
 assert.equal(lastOriginHeaders.get('Authorization'), 'Bearer tok');
 assert.equal(originHits, 4);
@@ -191,8 +195,7 @@ allowLimit = false;
 assert.equal((await worker.fetch(req(fallbackDocsUrl, { Cookie: '__Host-registry=other' }), envNoContentHost, ctx)).status, 200);
 assert.equal(originHits, fallbackHits, 'cookied GET on content host must still hit edge cache without CONTENT_HOST (#162)');
 allowLimit = true;
-await worker.fetch(req('https://packages-api.ospreylang.dev/v1/packages', { Cookie: '__Host-registry=abc' }), envNoContentHost, ctx);
-assert.equal(lastOriginHeaders.get('Cookie'), '__Host-registry=abc', 'API_HOST must still forward Cookie without CONTENT_HOST');
+await assertApiForwardsCookie(envNoContentHost, 'API_HOST must still forward Cookie without CONTENT_HOST');
 
 // [PACKAGE-HOSTED-EDGE] #141: old cache entries are isolated and new release hits expire before origin refusal.
 const releaseUrl = `https://packages-api.ospreylang.dev/v1/releases/sha256:${'b'.repeat(64)}/source`;
@@ -212,13 +215,15 @@ for (const [web, headers] of [['0', {}], ['1', { Origin: env.WEBSITE_ORIGIN }]])
   assert.equal(admitted.status, 200);
   assert.equal(admitted.headers.get('Cache-Control'), currentPolicy);
   nextOriginResponse = () => new Response('refused', { status: 503, headers: { 'Cache-Control': 'no-store' } });
-  cacheTime += 299;
-  const fresh = await worker.fetch(req(releaseUrl, headers), env, ctx);
-  assert.equal(fresh.status, 200);
+  const advanceAndFetch = async (delta, expectedStatus) => {
+    cacheTime += delta;
+    const reply = await worker.fetch(req(releaseUrl, headers), env, ctx);
+    assert.equal(reply.status, expectedStatus);
+    return reply;
+  };
+  const fresh = await advanceAndFetch(299, 200);
   assert.equal(await fresh.text(), 'checked bundle');
-  cacheTime += 1;
-  const expired = await worker.fetch(req(releaseUrl, headers), env, ctx);
-  assert.equal(expired.status, 503);
+  const expired = await advanceAndFetch(1, 503);
   assert.equal(expired.headers.get('Cache-Control'), 'no-store');
 
   nextOriginResponse = () => new Response(null, {
@@ -248,10 +253,15 @@ for (const [path, method, expected, lookupPath] of [
   ['/packages/@demo/one/', 'HEAD', 200, '/v1/packages/@demo/one'],
   ['/packages/@demo/one/versions/', 'GET', 200, '/v1/packages/@demo/one'],
   ['/packages/@demo/one/versions/', 'HEAD', 200, '/v1/packages/@demo/one'],
+  ['/packages/@demo/one/docs/', 'GET', 200, '/v1/packages/@demo/one'],
+  ['/packages/@demo/one/docs/api/osc-oscpacket.html', 'GET', 200, '/v1/packages/@demo/one'],
+  ['/packages/@demo/one/versions/e1.r2/docs/api/index.html', 'GET', 200, '/v1/packages/@demo/one'],
   ['/packages/@demo/absent/', 'GET', 404, '/v1/packages/@demo/absent'],
   ['/packages/@demo/absent/versions/', 'GET', 404, '/v1/packages/@demo/absent'],
+  ['/packages/@demo/absent/docs/', 'GET', 404, '/v1/packages/@demo/absent'],
   ['/packages/@demo/busy/', 'GET', 503, '/v1/packages/@demo/busy'],
   ['/packages/@demo/busy/versions/', 'GET', 503, '/v1/packages/@demo/busy'],
+  ['/packages/@demo/busy/docs/', 'GET', 503, '/v1/packages/@demo/busy'],
 ]) {
   const request = Object.assign(new Request(env.WEBSITE_ORIGIN + path, { method, headers: { Cookie: 'website-only' } }), {
     cf: { tlsVersion: 'TLSv1.3' },

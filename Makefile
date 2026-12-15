@@ -293,6 +293,8 @@ _registry-infra-check:
 	shellcheck -S warning src/manager/ops/deploy.sh src/manager/ops/deploy-supabase.sh scripts/packages/check-website-release.sh scripts/packages/check-registry-logins.sh scripts/packages/test-deploy-main-only.sh
 	scripts/packages/test-deploy-main-only.sh
 	node scripts/packages/test-edge-worker.mjs
+	node scripts/packages/test-docs-and-diagrams.mjs
+	node scripts/packages/test-docs-and-diagrams.mjs
 	terraform -chdir=$(REGISTRY_TERRAFORM) fmt -recursive -check
 	terraform -chdir=$(REGISTRY_TERRAFORM) init -backend=false -lockfile=readonly -input=false
 	terraform -chdir=$(REGISTRY_TERRAFORM) validate
@@ -363,7 +365,7 @@ _registry-website-fixture: export REGISTRY_CONTENT_ORIGIN = https://content.exam
 #                   serves 404.html for every path it has no file for, so the client-rendered package
 #                   and console pages are the fallback for dynamic routes. Pages sets no headers:
 #                   each page carries its Content-Security-Policy and referrer policy as <meta>.
-WEBSITE_CSP = default-src 'none'; style-src 'self'; img-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' $$origin; base-uri 'none'; form-action 'self'
+WEBSITE_CSP = default-src 'none'; style-src 'self'; img-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' $$origin$${content:+ $$content}; base-uri 'none'; form-action 'self'
 _registry-website _registry-website-fixture _registry-website-release: $(TOOLCHAIN)
 	@test -f target/osprey/wasi-shim.mjs || { echo 'The pinned Osprey release is missing the WASI shim (Nimblesite/osprey#481).' >&2; exit 1; }
 	@mkdir -p target/registry-site-build
@@ -372,9 +374,10 @@ _registry-website _registry-website-fixture _registry-website-release: $(TOOLCHA
 	  trap 'rm -rf "$$out"' EXIT; \
 	  render() { printf '%s\n' "$$1" | wasmtime target/registry-site-build/site.wasm; }; \
 	  mkdir "$$out/docs"; render docs > "$$out/docs/index.html"; \
-	  for page in packages publishing package-manager; do \
+	  for page in packages publishing package-manager for-ai; do \
 	    mkdir "$$out/docs/$$page"; render "docs-$$page" > "$$out/docs/$$page/index.html"; \
 	  done; \
+	  render llms-txt > "$$out/llms.txt"; \
 	  mkdir "$$out/release"; origin="$${REGISTRY_API_ORIGIN:-}"; content="$${REGISTRY_CONTENT_ORIGIN:-}"; \
 	  if [ "$@" = _registry-website-release ] && { [ -z "$$origin" ] || [ -z "$$content" ]; }; then echo "Set REGISTRY_API_ORIGIN and REGISTRY_CONTENT_ORIGIN." >&2; exit 1; fi; \
 	  node -e 'const [api, content] = process.argv.slice(1); if (content && (!api || api === content)) process.exit(1); for (const origin of [api, content].filter(Boolean)) { const u = new URL(origin); if (u.protocol !== "https:" || u.origin !== origin || !/^[a-z0-9.-]+$$/.test(u.hostname)) process.exit(1); }' "$$origin" "$$content"; \
@@ -382,6 +385,7 @@ _registry-website _registry-website-fixture _registry-website-release: $(TOOLCHA
 	  cp "$$script" "$$out/$$adapter"; \
 	  asset() { file="$$1"; name="$$2.$$(shasum -a 256 "$$file" | cut -c1-12).$$3"; cp "$$file" "$$out/$$name"; echo "$$name"; }; \
 	  catalog=$$(asset src/manager/web/assets/registry-catalog.mjs catalog mjs); host=$$(asset target/osprey/wasi-shim.mjs wasi mjs); guest=$$(asset target/registry-site-build/site.wasm site wasm); \
+	  cp src/manager/web/assets/registry-docs.mjs src/manager/web/assets/type-diagram.mjs "$$out/"; \
 	  printf "%s\n" home "$$origin" "$$catalog" "$$host" "$$guest" "$$content" | wasmtime target/registry-site-build/site.wasm > "$$out/index.html"; \
 	  printf "%s\n" hosted-package "$$origin" "$$adapter" "$$catalog" "$$host" "$$guest" "$$content" | wasmtime target/registry-site-build/site.wasm > "$$out/404.html"; \
 	  for dir in publishers tags; do mkdir -p "$$out/$$dir"; printf "%s\n" "$$dir" "$$origin" "" "$$catalog" "$$host" "$$guest" "$$content" | wasmtime target/registry-site-build/site.wasm > "$$out/$$dir/index.html"; done; \

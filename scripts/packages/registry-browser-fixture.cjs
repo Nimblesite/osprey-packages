@@ -7,7 +7,7 @@ const path = require('node:path');
 const { createHash } = require('node:crypto');
 
 const site = 'target/registry-site-build/hosted-fixture';
-const mimes = {'.html':'text/html','.css':'text/css','.svg':'image/svg+xml','.ico':'image/x-icon','.mjs':'text/javascript','.wasm':'application/wasm'};
+const mimes = {'.html':'text/html','.css':'text/css','.svg':'image/svg+xml','.ico':'image/x-icon','.mjs':'text/javascript','.wasm':'application/wasm','.txt':'text/plain; charset=utf-8'};
 
 async function withHostedPage(browser, run) {
   await run(await pagesSite(browser));

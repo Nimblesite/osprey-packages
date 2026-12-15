@@ -1,0 +1,30 @@
+namespace registry_api;
+
+/// Work moved off a handler arm onto its own fiber under `spawn(deadline:)`, because a handler arm must provably end.
+/// The fiber sends its outcome back on a one-slot channel; the arm waits at most the same deadline. A channel cannot
+/// carry a `Result`, so an `Outcome` carries the value, or why there is none. The spawn itself stays at each call site:
+/// a closure handed to a shared spawner would carry its own `div` back into the arm.
+module Budget {
+    /// At most one value, and the reason when there is none.
+    export type Outcome<T> = { values: List<T>, error: string }
+
+    /// A fiber's `try`-wrapped result as an `Outcome`; an arithmetic fault is a refusal naming its kind.
+    export fn settled(attempt) = match attempt {
+        Success { value } => match value {
+            Success { value: done } => Outcome { values: [done], error: "" }
+            Error { message } => Outcome { values: [], error: message }
+        }
+        Error { message: fault } => Outcome { values: [], error: "budget.arithmetic: ${toString(fault.kind)}" }
+    }
+
+    fn opened(outcome: Outcome) = match listGet(outcome.values, 0) {
+        Success { value } => Success { value: value }
+        Error { message: _ } => Error { message: outcome.error }
+    }
+
+    /// The fiber's outcome, or `budget.timeout` once `ms` pass without one.
+    export fn awaited(channel, ms) = select {
+        outcome = recv(channel) => opened(outcome)
+        timeout(ms) => Error { message: "budget.timeout" }
+    }
+}

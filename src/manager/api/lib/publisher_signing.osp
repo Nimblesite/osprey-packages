@@ -23,7 +23,7 @@ module PublisherSigning {
     /// One signed-in person's passkey context: the website origin and RP ID, a session routine call
     /// `call(name, casts, values)` answering "" when refused, a fresh challenge, and a P-256 verifier.
     export type Signer = { origin: string, rpId: string, person: string, call: fn(string, List<string>, List<string>) -> Result<string, string>,
-        nonce: fn() -> string, verify: fn(string, List<int>, string) -> bool }
+        nonce: fn() -> Result<string, string>, verify: fn(string, List<int>, string) -> bool }
 
     fn intentOf(path) = Bytes::before(drop(path, byteLength(releases)), "/")
 
@@ -66,7 +66,8 @@ module PublisherSigning {
     fn enrollmentChallenge(s, body) = {
         use _empty <- andThen(document(body, 0))
         use enrolled <- andThen(credentialList(s))
-        issued(s, "enroll", "", s.nonce(), "", [Json::member("rp", Json::obj([Json::strMember("id", s.rpId), Json::strMember("name", "Osprey packages")])),
+        use nonce <- andThen(s.nonce())
+        issued(s, "enroll", "", nonce, "", [Json::member("rp", Json::obj([Json::strMember("id", s.rpId), Json::strMember("name", "Osprey packages")])),
                 Json::member("user", Json::obj([Json::strMember("id", Dsse::base64Url(Bytes::ofString("github:" + s.person))), Json::strMember("name", s.person), Json::strMember("displayName", s.person)])),
                 Json::member("pubKeyCredParams", Json::arr([Json::obj([Json::strMember("type", publicKeyType), Json::numMember("alg", -7)])])),
                 Json::member("authenticatorSelection", Json::obj([Json::strMember("residentKey", "preferred"), required()])), Json::strMember("attestation", "none"),
@@ -113,15 +114,15 @@ module PublisherSigning {
             Json::Obj { members } => Canonical::serialize(Json::obj(listAppend(members, Json::strMember("nonce", nonce))))
             _ => no(refused)
         }
-        Error => no(refused)
+        Error { message: _ } => no(refused)
     }
 
     fn intentPayload(s: Signer, intent) = andThen(s.call("release_intent_payload", ["uuid"], [intent]), fn(payload) =>
-        if payload == "" { no(refused) } else { nonced(payload, s.nonce()) })
+        if payload == "" { no(refused) } else { andThen(s.nonce(), fn(nonce) => nonced(payload, nonce)) })
 
     fn parsed(json) = match Json::parse(json) {
         Success { value } => Success { value: value }
-        Error => no(refused)
+        Error { message: _ } => no(refused)
     }
 
     /// The person's step on `intent`: their own release, or the cosignature an @osprey workflow intent awaits
@@ -185,7 +186,7 @@ module PublisherSigning {
     /// the API that stored it: the signed payload names exactly this intent, the recorded challenge commits to
     /// it, and the stored assertion verifies at `origin` with the enrolled key.
     export fn signedIntent(origin, verify, doc) = {
-        let s = Signer { origin: origin, rpId: rpIdOf(origin), person: "", nonce: fn() => "", verify: verify, call: fn(_name, _casts, _values) => no(refused) }
+        let s = Signer { origin: origin, rpId: rpIdOf(origin), person: "", nonce: fn() => no(refused), verify: verify, call: fn(_name, _casts, _values) => no(refused) }
         let c = Credential { id: "", client: text(doc, "clientDataJSON"), auth: text(doc, "authenticatorData"), key: "", sig: text(doc, "signature") }
         use expected <- andThen(WebAuthn::intentChallenge(text(doc, "signed")))
         use signed <- andThen(parsed(text(doc, "signed")))
@@ -198,7 +199,7 @@ module PublisherSigning {
 
     fn standard(encoded) = match Dsse::decodeBase64Url(encoded) {
         Success { value } => Dsse::base64(value)
-        Error => ""
+        Error { message: _ } => ""
     }
 
     fn decodeTo(encoded, file) = "printf %s " + Host::shellWord(encoded) + " | openssl base64 -d -A > \"$d/" + file + "\""

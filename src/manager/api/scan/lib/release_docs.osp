@@ -23,11 +23,17 @@ module ReleaseDocs {
     /// One published dependency release: its digest and frozen bytes, verified here before use.
     export type Dependency = { digest: string, bytes: string }
 
+    fn resolveReq(run, read, req: ManifestModel::Requirement) = {
+        use found <- andThen(run(Database::scanScript(
+                    Database::routine("dependency_release", ["", "", "bigint", "bigint"]), [req.package.scope, req.package.name, toString(req.epoch), toString(req.minimumOrdinal)])))
+        use pin <- andThen(if trim(found) == "" { Error { message: "${unresolved}: ${Names::display(req.package)} has no published release" } } else { Digests::parse(trim(found)) })
+        use bytes <- andThen(read(pin))
+        Success { value: Dependency { digest: pin, bytes: bytes } }
+    }
+
     /// The latest eligible release each docs dependency edge resolves to: `run` executes the scanner's script and
     /// `read` answers a published bundle by digest. Production runs it against Supabase and the published mount.
-    export fn resolving(run, read) = fn(req: ManifestModel::Requirement) => andThen(run(Database::scanScript(
-                Database::routine("dependency_release", ["", "", "bigint", "bigint"]), [req.package.scope, req.package.name, toString(req.epoch), toString(req.minimumOrdinal)])),
-        fn(found) => andThen(Digests::parse(trim(found)), fn(pin) => andThen(read(pin), fn(bytes) => Success { value: Dependency { digest: pin, bytes: bytes } })))
+    export fn resolving(run, read) = fn(req: ManifestModel::Requirement) => resolveReq(run, read, req)
 
     /// The most packages one closure may hold; a deeper graph is refused, never truncated.
     let maxPackages = 64
@@ -42,45 +48,76 @@ module ReleaseDocs {
     fn writeValidated(root, file: Release::File) = {
         let target = root + "/" + file.relPath
         let dir = parentOf(target)
-        andThen(if dir == "" { Success { value: 0 } } else { perform Host::Tree.ensure(dir) },
-            fn(_) => perform Host::Files.write(target, file.content))
+        use _ <- andThen(if dir == "" { Success { value: 0 } } else { perform Host::Tree.ensure(dir) })
+        perform Host::Files.write(target, file.content)
     }
 
-    fn writeFileAt(root, file: Release::File) = andThen(Paths::validate(file.relPath), fn(_) => writeValidated(root, file))
+    fn writeFileAt(root, file: Release::File) = {
+        use _ <- andThen(Paths::validate(file.relPath))
+        writeValidated(root, file)
+    }
 
     fn writeAll(root, files) = foldList(files, Success { value: 0 }, fn(acc, file) =>
         andThen(acc, fn(_) => writeFileAt(root, file)))
 
-    type Collected = { files: List<Release::File>, script: string }
+    type Collected = { files: List<Release::File>, script: string, nav: string }
+
+    /// Only `api/` pages share a sidebar: its links are relative, so the root page, one folder up, keeps its own.
+    fn sharedNav(relPath, html) = if startsWith(relPath, "api/") { HostedDocs::extractNav(html) } else { HostedDocs::ExtractedNav { html: html, nav: "" } }
 
     fn addHtmlFile(acc: Collected, relPath, text) = {
-        let extracted = HostedDocs::extractInlineScript(text, relPath)
-        let nextScript = if acc.script != "" { acc.script } else { extracted.script }
-        Collected { files: listConcat(acc.files, [Release::File { relPath: relPath, content: extracted.html }]), script: nextScript }
+        let noScript = HostedDocs::extractInlineScript(text, relPath)
+        let noNav = sharedNav(relPath, noScript.html)
+        let nextScript = if acc.script != "" { acc.script } else { noScript.script }
+        let nextNav = if acc.nav != "" { acc.nav } else { noNav.nav }
+        Collected { files: listConcat(acc.files, [Release::File { relPath: relPath, content: noNav.html }]), script: nextScript, nav: nextNav }
     }
 
     fn addFile(acc: Collected, relPath, text) = if endsWith(relPath, ".html") { addHtmlFile(acc, relPath, text) }
-    else { Collected { files: listConcat(acc.files, [Release::File { relPath: relPath, content: text }]), script: acc.script } }
+    else if relPath == "assets/theme.css" {
+        Collected { files: listConcat(acc.files, [Release::File { relPath: relPath, content: HostedDocs::packagesThemeCss }]), script: acc.script, nav: acc.nav }
+    } else { Collected { files: listConcat(acc.files, [Release::File { relPath: relPath, content: text }]), script: acc.script, nav: acc.nav } }
 
-    fn collectOutputs(outDir, paths) = foldList(filterList(paths, HostedDocs::safeRelPath), Success { value: Collected { files: [], script: "" } },
-        fn(acc, rel) => andThen(acc, fn(found) =>
-            andThen(perform Host::Files.read(outDir + "/" + rel), fn(text) =>
-                Success { value: addFile(found, rel, text) })))
+    fn collectOne(outDir, acc, rel) = {
+        use found <- andThen(acc)
+        use text <- andThen(perform Host::Files.read(outDir + "/" + rel))
+        Success { value: addFile(found, rel, text) }
+    }
 
-    fn withReferenceScript(found: Collected) = if found.script == "" { found.files }
-    else { listConcat(found.files, [Release::File { relPath: "assets/reference.js", content: found.script }]) }
+    fn collectOutputs(outDir, paths) = foldList(filterList(paths, HostedDocs::safeRelPath), Success { value: Collected { files: [], script: "", nav: "" } },
+        fn(acc, rel) => collectOne(outDir, acc, rel))
+
+    fn withSharedAssets(found: Collected) = {
+        let script = HostedDocs::referenceScript(found.script, found.nav)
+        let withJs = if script == "" { found.files } else { listConcat(found.files, [Release::File { relPath: "assets/reference.js", content: script }]) }
+        if found.nav == "" { withJs } else { listConcat(withJs, [Release::File { relPath: "assets/nav.html", content: found.nav }]) }
+    }
 
     fn hasApiIndex(files) = match Release::fileAt(files, "api/index.html") {
         Success { value: _ } => true
-        Error => false
+        Error { message: _ } => false
     }
 
-    fn bundleFromDir(outDir) = andThen(perform Host::Tree.walk(outDir), fn(walk) =>
-        andThen(collectOutputs(outDir, walk.regular), fn(found) => {
-                let files = withReferenceScript(found)
-                if !hasApiIndex(files) { Error { message: "docs.no-index: the compiler wrote no api/index.html" } }
-                else { HostedDocs::encodeBundle(files) }
-    }))
+    fn sizeBounded(encoded) = {
+        let bytes = byteLength(encoded)
+        let kb = (bytes + 1023) / 1024
+        if bytes > HostedDocs::maxBundleBytes {
+            Error { message: "docs.too-large: ${toString(kb)} KB exceeds the ${toString(HostedDocs::maxBundleKb)} KB limit" }
+        } else { Success { value: encoded } }
+    }
+
+    fn encodeBounded(files) = {
+        use encoded <- andThen(HostedDocs::encodeBundle(files))
+        sizeBounded(encoded)
+    }
+
+    fn bundleFromDir(outDir) = {
+        use walk <- andThen(perform Host::Tree.walk(outDir))
+        use found <- andThen(collectOutputs(outDir, walk.regular))
+        let files = withSharedAssets(found)
+        if !hasApiIndex(files) { Error { message: "docs.no-index: the compiler wrote no api/index.html" } }
+        else { encodeBounded(files) }
+    }
 
     /// Seconds the compiler may spend on a release's docs; the scan job's whole task has 280.
     let compilerSeconds = 120
@@ -88,13 +125,19 @@ module ReleaseDocs {
     /// `timeout`'s exit status when the compiler ran past `compilerSeconds`.
     let timedOut = 124
 
-    /// Output over the served bundle limit is refused with its measured size before anything is read, so a large
-    /// package publishes without docs and its page says why (Nimblesite/osprey#494). Unmeasurable output is refused.
+    /// The largest raw page read whole: the 1 GiB scan job reads one page at a time, and raw output may reach `maxRawDiskKb`.
+    let maxRawFileKb = HostedDocs::maxBundleKb * 4
+
+    /// Guard disk output and each page before reading, then enforce `HostedDocs::maxBundleBytes` on the deduplicated bundle (#494).
     fn measured(outDir) = {
-        let du = perform Host::Process.run("du -sk ${Host::shellWord(outDir)} | cut -f1")
-        let kb = parseInt(trim(du.stdout)) ?: -1
+        let dir = Host::shellWord(outDir)
+        let du = perform Host::Process.run("du -sk ${dir} | cut -f1; find ${dir} -type f -size +${toString(maxRawFileKb)}k | head -n 1")
+        let parts = lines(du.stdout)
+        let kb = parseInt(trim(listGet(parts, 0) ?: "")) ?: -1
+        let oversized = trim(listGet(parts, 1) ?: "") != ""
         if du.status != 0 || kb < 0 { Error { message: "docs.unmeasured: the docs output could not be measured" } }
-        else if kb > HostedDocs::maxBundleKb { Error { message: "docs.too-large: ${toString(kb)} KB exceeds the ${toString(HostedDocs::maxBundleKb)} KB limit" } }
+        else if kb > HostedDocs::maxRawDiskKb { Error { message: "docs.too-large: ${toString(kb)} KB exceeds the ${toString(HostedDocs::maxRawDiskKb)} KB limit" } }
+        else if oversized { Error { message: "docs.too-large: a page exceeds the ${toString(maxRawFileKb)} KB page limit" } }
         else { bundleFromDir(outDir) }
     }
 
@@ -132,7 +175,7 @@ module ReleaseDocs {
     }
 
     fn manifestOf(release: Release::Served) = match Release::fileAt(release.files, "osprey.toml") {
-        Error => Error { message: "docs.no-manifest: the release has no osprey.toml" }
+        Error { message: _ } => Error { message: "docs.no-manifest: the release has no osprey.toml" }
         Success { value } => Manifest::accepted(Manifest::parse(value.content))
     }
 
@@ -144,33 +187,57 @@ module ReleaseDocs {
     /// The fetched release must be the package and epoch the edge names, at or above its floor.
     fn answers(release: Release::Served, req) = ManifestModel::satisfiedBy(req, release.id)
 
-    fn placed(projectDir, release: Release::Served, req, pending, found: Closure, fetch) = {
+    /// One dependency release written into the sandbox: its tree, and the edges its own sources import.
+    type Placed = { tree: DerivedProject::Tree, edges: List<ManifestModel::Requirement> }
+
+    fn writeDepTree(projectDir, dir, release: Release::Served) = {
+        use m <- andThen(manifestOf(release))
+        use _ <- andThen(writeAll(projectDir + "/" + dir, release.files))
+        Success { value: Placed { tree: DerivedProject::Tree { dir: dir, manifest: m }, edges: imported(m) } }
+    }
+
+    fn placed(projectDir, release: Release::Served, req) = {
         let dir = ".osprey/packages/" + Digests::hexOf(release.id.digest)
         if !answers(release, req) { Error { message: unresolved } }
-        else { andThen(manifestOf(release), fn(m) => andThen(writeAll(projectDir + "/" + dir, release.files), fn(_) =>
-                    closed(projectDir, listConcat(pending, imported(m)), Closure { seen: listConcat(found.seen, [Names::display(req.package)]),
-                            trees: listConcat(found.trees, [DerivedProject::Tree { dir: dir, manifest: m }]) }, fetch))) }
+        else { writeDepTree(projectDir, dir, release) }
     }
 
-    fn fetched(projectDir, req: ManifestModel::Requirement, pending, found: Closure, fetch) = if length(found.trees) >= maxPackages { Error { message: unresolved } }
-    else { andThen(fetch(req), fn(dep: Dependency) => andThen(Bundle::verify(dep.bytes, dep.digest), fn(release) =>
-                placed(projectDir, release, req, pending, found, fetch))) }
+    fn admitted(found: Closure, req, p: Placed) = Closure { seen: listConcat(found.seen, [Names::display(req.package)]), trees: listConcat(found.trees, [p.tree]) }
+
+    fn fetchedInto(projectDir, req: ManifestModel::Requirement, fetch) = {
+        use dep <- andThen(fetch(req))
+        use release <- andThen(Bundle::verify(dep.bytes, dep.digest))
+        placed(projectDir, release, req)
+    }
+
+    /// Edges a closure may visit: each step settles one, so a cyclic or sprawling graph is refused, never walked forever.
+    let maxEdges = 4096
+
+    fn stepClosed(projectDir, next, rest, found: Closure, fetch, steps) = {
+        use p <- andThen(fetchedInto(projectDir, next, fetch))
+        closed(projectDir, listConcat(rest, p.edges), admitted(found, next, p), fetch, steps - 1)
+    }
 
     /// Each edge's latest eligible release, breadth first, every package once.
-    fn closed(projectDir, pending, found: Closure, fetch) = match pending {
-        [next, ...rest] => if listContains(found.seen, Names::display(ManifestModel::packageOf(next))) { closed(projectDir, rest, found, fetch) }
-        else { fetched(projectDir, next, rest, found, fetch) }
-        _ => Success { value: found.trees }
-    }
+    fn closed(projectDir, pending, found: Closure, fetch, steps) = if steps <= 0 { Error { message: unresolved } } else { match pending {
+            [next, ...rest] => if listContains(found.seen, Names::display(ManifestModel::packageOf(next))) { closed(projectDir, rest, found, fetch, steps - 1) }
+            else if length(found.trees) >= maxPackages { Error { message: unresolved } }
+            else { stepClosed(projectDir, next, rest, found, fetch, steps) }
+            _ => Success { value: found.trees }
+        } }
 
-    fn derived(projectDir, m, trees) = andThen(perform Host::Tree.ensure(projectDir + "/" + DerivedProject::dir), fn(_) =>
-        perform Host::Files.write(projectDir + "/" + DerivedProject::path, DerivedProject::text(m, trees)))
+    fn derived(projectDir, m, trees) = {
+        use _ <- andThen(perform Host::Tree.ensure(projectDir + "/" + DerivedProject::dir))
+        perform Host::Files.write(projectDir + "/" + DerivedProject::path, DerivedProject::text(m, trees))
+    }
 
     fn sandboxed(compiler, tmpDir, release: Release::Served, fetch) = {
         let projectDir = tmpDir + "/pkg"
-        andThen(writeAll(projectDir, release.files), fn(_) => andThen(manifestOf(release), fn(m) =>
-                andThen(closed(projectDir, imported(m), Closure { seen: [Names::display(release.id.key)], trees: [] }, fetch), fn(trees) =>
-                    andThen(derived(projectDir, m, trees), fn(_) => runCompiler(compiler, projectDir, tmpDir + "/out")))))
+        use _ <- andThen(writeAll(projectDir, release.files))
+        use m <- andThen(manifestOf(release))
+        use trees <- andThen(closed(projectDir, imported(m), Closure { seen: [Names::display(release.id.key)], trees: [] }, fetch, maxEdges))
+        use _ <- andThen(derived(projectDir, m, trees))
+        runCompiler(compiler, projectDir, tmpDir + "/out")
     }
 
     fn generateIn(compiler, tmpDir, release: Release::Served, fetch) = {
@@ -181,6 +248,8 @@ module ReleaseDocs {
 
     /// Generate the canonical per-digest `.docs.json` bundle from verified frozen `bytes`, `fetch` naming each
     /// dependency edge's published release.
-    export fn generate(compiler, digest, bytes, fetch) = andThen(Bundle::verify(bytes, digest), fn(release) =>
-        generateIn(compiler, "/tmp/osprey-docs-" + Digests::hexOf(digest), release, fetch))
+    export fn generate(compiler, digest, bytes, fetch) = {
+        use release <- andThen(Bundle::verify(bytes, digest))
+        generateIn(compiler, "/tmp/osprey-docs-" + Digests::hexOf(digest), release, fetch)
+    }
 }

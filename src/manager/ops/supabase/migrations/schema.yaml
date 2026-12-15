@@ -1497,8 +1497,8 @@ tables:
             AND EXISTS (SELECT 1 FROM registry.release_approvals a WHERE a.submission_id = releases.id AND a.package_id = releases.package_id
             AND a.epoch = releases.epoch AND a.ordinal = releases.ordinal AND a.digest = releases.digest)
 
-  # [PACKAGE-HOSTED-API-DOCS] One docs outcome per published release: generated, or failed with the compiler's reason.
-  # A release with no row is undocumented and the scanner backfills it.
+  # [PACKAGE-HOSTED-API-DOCS] One docs outcome per published release: generated, or failed with the compiler's reason,
+  # and the compiler that produced it. A release with no row is undocumented and the scanner backfills it.
   - name: release_docs
     schema: registry
     columns:
@@ -1506,6 +1506,7 @@ tables:
       - { name: state, type: Text, isNullable: false, checkConstraint: "state IN ('generated', 'failed')" }
       - { name: reason, type: Text, isNullable: false, checkConstraint: "length(reason) <= 500" }
       - { name: attempted_at, type: DateTimeOffset, isNullable: false }
+      - { name: compiler, type: Text, isNullable: false, defaultValue: "''", checkConstraint: "length(compiler) <= 200" }
     primaryKey: { columns: [release_id] }
     foreignKeys:
       - { columns: [release_id], referencedSchema: registry, referencedTable: releases, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
@@ -2382,29 +2383,32 @@ functions:
   # for rebuild so the package page follows the outcome (#161).
   - schema: registry
     name: record_release_docs
-    arguments: [{ name: release_digest, type: text }, { name: outcome, type: text }, { name: why, type: text }]
+    arguments: [{ name: release_digest, type: text }, { name: outcome, type: text }, { name: why, type: text }, { name: toolchain, type: text }]
     returns: uuid
     volatility: volatile
     executeRoles: [registry_scan_worker]
     body: >-
       WITH recorded AS (
-      INSERT INTO registry.release_docs(release_id,state,reason,attempted_at)
-      SELECT r.id,outcome,left(why,500),statement_timestamp() FROM registry.releases r WHERE r.digest=release_digest
-      ON CONFLICT (release_id) DO UPDATE SET state=EXCLUDED.state,reason=EXCLUDED.reason,attempted_at=EXCLUDED.attempted_at
+      INSERT INTO registry.release_docs(release_id,state,reason,attempted_at,compiler)
+      SELECT r.id,outcome,left(why,500),statement_timestamp(),left(toolchain,200) FROM registry.releases r WHERE r.digest=release_digest
+      ON CONFLICT (release_id) DO UPDATE SET state=EXCLUDED.state,reason=EXCLUDED.reason,attempted_at=EXCLUDED.attempted_at,compiler=EXCLUDED.compiler
       RETURNING release_id), dirty AS (
       INSERT INTO registry.catalog_dirty(id) SELECT 1 FROM recorded
       ON CONFLICT (id) DO UPDATE SET id=excluded.id)
       SELECT release_id FROM recorded
 
   # [PACKAGE-HOSTED-API-DOCS] The scanner's backfill, or NULL: the newest eligible release with no docs outcome, then
-  # the newest whose failure is a week old, so a fixed compiler or limit documents it without an operator (#161).
+  # the newest whose failure came from another compiler or is a week old, so a fixed compiler or limit documents it
+  # without an operator (#161).
   - schema: registry
     name: undocumented_release
+    arguments: [{ name: toolchain, type: text }]
     returns: text
     executeRoles: [registry_scan_worker]
     body: >-
       SELECT r.digest FROM registry.releases r LEFT JOIN registry.release_docs d ON d.release_id=r.id
-      WHERE r.state='eligible' AND (d.release_id IS NULL OR (d.state='failed' AND d.attempted_at < statement_timestamp() - interval '7 days'))
+      WHERE r.state='eligible' AND (d.release_id IS NULL OR (d.state='failed'
+      AND (d.compiler<>left(toolchain,200) OR d.attempted_at < statement_timestamp() - interval '7 days')))
       ORDER BY d.release_id IS NOT NULL,r.published_at DESC,r.id LIMIT 1
 
   # [PACKAGE-HOSTED-ROUTES-CATALOG] Record one re-verification of a release's stored bundle (#149). An unreadable store
@@ -2489,7 +2493,7 @@ functions:
         AND c.repository_id=repo AND c.branch=repo_branch AND c.subdirectory=repo_subdirectory AND c.authority_epoch=current_epoch
         AND c.consumed_at IS NULL AND c.requested_at>statement_timestamp()-interval '5 minutes'
         ORDER BY c.requested_at DESC,c.id LIMIT 1;
-        IF FOUND THEN RETURN CASE check_record.verdict WHEN true THEN 'verified' WHEN false THEN 'refused' ELSE 'pending' END; END IF;
+        IF FOUND THEN RETURN CASE check_record.verdict WHEN true THEN 'verified' WHEN false THEN 'refused' ELSE CASE WHEN check_record.requested_at <= statement_timestamp() - interval '15 seconds' THEN 'retry' ELSE 'pending' END END; END IF;
         INSERT INTO registry.repository_binding_checks(id,package_id,principal_id,github_account,repository_id,branch,subdirectory,authority_epoch,requested_at)
         VALUES (gen_random_uuid(),pkg,me,registry.context_text('registry.session_provider'),repo,repo_branch,repo_subdirectory,current_epoch,statement_timestamp());
         RETURN 'new';
@@ -2502,6 +2506,7 @@ functions:
     body: >-
       SELECT json_build_object('id',c.id,'repositoryId',c.repository_id::text,'account',c.github_account)::text
       FROM registry.repository_binding_checks c WHERE c.verdict IS NULL AND c.consumed_at IS NULL
+      AND c.requested_at > statement_timestamp() - interval '5 minutes'
       AND registry.binding_check_authority(c.package_id,c.principal_id,c.authority_epoch)
       ORDER BY c.requested_at,c.id LIMIT 1
 

@@ -4,9 +4,10 @@
 
 <p align="center">
   <a href="https://packages.ospreylang.dev/"><b>Browse packages</b></a> ·
+  <a href="https://packages.ospreylang.dev/docs/">Docs</a> ·
+  <a href="https://packages.ospreylang.dev/docs/for-ai/">For AI</a> ·
   <a href="docs/specs/ecosystem/PackageManagement.md">Spec</a> ·
   <a href="docs/plans/package-manager.md">Plan</a> ·
-  <a href="https://www.ospreylang.dev/docs/package-manager/">Guide</a> ·
   <a href="https://github.com/Nimblesite/osprey">Osprey language</a>
 </p>
 

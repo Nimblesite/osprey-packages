@@ -140,11 +140,13 @@ module Lock {
 
     fn edgeKeys(edges) = foldList(edges, [], fn(keys, edge) => withKey(keys, ManifestModel::requirementKey(edge)))
 
+    fn fetchedManifest(f: Fetched) = Manifest::accepted(Manifest::parse(Install::manifestTextIn(Release::filesOf(f.bundle))))
+
     /// The keys a fetched release's accepted manifest depends on; a rejected manifest names none (it is excluded with a warning).
-    fn dependencyKeys(fetched) = foldList(fetched, [], fn(keys, f: Fetched) =>
-        match Manifest::accepted(Manifest::parse(Install::manifestTextIn(Release::filesOf(f.bundle)))) {
+    fn dependencyKeys(fetched) = foldList(fetched, [], fn(keys, f) =>
+        match fetchedManifest(f) {
             Success { value } => foldList(edgeKeys(ManifestModel::edgesOf(value)), keys, withKey)
-            Error => keys
+            Error { message: _ } => keys
     })
 
     /// Every listed release of the `frontier` keys, yanked ones included so a locked yank stays reproducible,
@@ -186,7 +188,7 @@ module Lock {
     fn withCandidate(acc: Catalog, entry) = Catalog { candidates: listAppend(acc.candidates, entry), warnings: acc.warnings }
 
     /// An accepted manifest is a candidate; a rejected one is excluded with a warning.
-    fn classified(acc, f: Fetched) = match Manifest::accepted(Manifest::parse(Install::manifestTextIn(Release::filesOf(f.bundle)))) {
+    fn classified(acc, f) = match fetchedManifest(f) {
         Error { message } => withWarning(acc, "${invalidCode} ${Lockfile::compact(f.fetchedRelease)} ${message}")
         Success { value } => withCandidate(acc, entryOf(f.fetchedRelease, f.activation, value, Release::filesOf(f.bundle)))
     }
@@ -255,20 +257,20 @@ module Lock {
     /// surface; every selected release is a candidate, so the fallback never prints.
     fn packageOf(candidates, release) = match entryFor(candidates, release) {
         Success { value } => Lockfile::Package { release: release, dependencies: ManifestModel::activeEdges(Candidates::edgesOf(value)), surface: Candidates::capabilitiesOf(value) }
-        Error => Lockfile::Package { release: release, dependencies: [], surface: [] }
+        Error { message: _ } => Lockfile::Package { release: release, dependencies: [], surface: [] }
     }
 
     /// ` (local <path>)` after an overridden key.
     fn localSuffix(locals, key) = match Folds::byKey(mappingsOf(locals), Overlay::keyOf, key) {
         Success { value } => " (local ${Overlay::pathOf(value)})"
-        Error => ""
+        Error { message: _ } => ""
     }
 
     fn marked(mark, p, locals) = "${mark} ${Lockfile::compact(Lockfile::releaseOf(p))}${localSuffix(locals, Lockfile::keyOf(p))}"
 
     /// `+` added, `=` unchanged, `~` another release of a locked key.
     fn deltaOf(previous, p, locals) = match Lockfile::packageFor(previous, Lockfile::keyOf(p)) {
-        Error => marked("+", p, locals)
+        Error { message: _ } => marked("+", p, locals)
         Success { value } => if Identity::same(Lockfile::releaseOf(value), Lockfile::releaseOf(p)) { marked("=", p, locals) } else { marked("~", p, locals) }
     }
 
@@ -297,7 +299,7 @@ module Lock {
     /// Where a selected release's tree sits, relative to `.osprey/python`.
     fn pythonPathFor(release, locals) = match Folds::byKey(mappingsOf(locals), Overlay::keyOf, Identity::keyOf(release)) {
         Success { value } => "../../${Overlay::pathOf(value)}"
-        Error => "../packages/${Names::display(Identity::keyOf(release))}/${Digests::hexOf(Identity::digestOf(release))}"
+        Error { message: _ } => "../packages/${Names::display(Identity::keyOf(release))}/${Digests::hexOf(Identity::digestOf(release))}"
     }
 
     fn memberFor(release, locals, fetched) = {

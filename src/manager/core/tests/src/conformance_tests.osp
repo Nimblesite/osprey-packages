@@ -19,7 +19,8 @@ module ConformanceTests {
     fn classification() = checkAll("only Osprey source and declarative inputs pass", [
             length(Conformance::violations(["src/manager/core/src/names.osp", "src/manager/x.ospml", "src/manager/core/schemas/package-registry.td"])) == 0,
             length(Conformance::violations(["src/manager/core/osprey.toml", "src/manager/core/tests/fixtures/manifest.json", "src/manager/README.md", "src/manager/cli/e2e/sample-registry/@demo/pyadd/1.1/uv.lock"])) == 0,
-            length(Conformance::violations(["src/manager/web/assets/registry.css", "src/manager/web/assets/registry-mark.svg", "src/manager/web/assets/registry-form.mjs", "src/manager/web/assets/registry-catalog.mjs", "src/manager/web/assets/list-filter.mjs"])) == 0,
+            length(Conformance::violations(["src/manager/web/assets/registry.css", "src/manager/web/assets/registry-mark.svg", "src/manager/web/assets/registry-form.mjs", "src/manager/web/assets/registry-catalog.mjs", "src/manager/web/assets/registry-docs.mjs", "src/manager/web/assets/type-diagram.mjs", "src/manager/web/assets/list-filter.mjs"])) == 0,
+            length(Conformance::violations(["src/manager/web/assets/registry-docs.js", "src/manager/web/type-diagram.mjs"])) == 2,
             length(Conformance::violations(["src/manager/web/assets/app.js", "src/manager/core/_headers"])) == 2,
             isEmpty(Conformance::violations(["src/manager/cli/e2e/sample-registry/@demo/report/1.1/assets/chart.png", "src/manager/cli/e2e/sample-registry/@demo/report/1.1/assets/clip.mp4", "src/manager/cli/e2e/sample-registry/@demo/report/1.1/assets/report.css"])),
             length(Conformance::violations(["src/manager/core/tests/fixtures/x.png", "src/manager/web/assets/x.mp4", "src/manager/cli/e2e/sample-registry/@demo/report/1.1/run.sh"])) == 3,
@@ -73,7 +74,7 @@ module ConformanceTests {
                 (ensure(absolute) ?: -1) == 0, kind(absolute) == "dir",
                 (wrote ?: -1) == 1, kind(blocker) == "file",
                 match ensure(blocker + "/under") {
-                    Success => false
+                    Success { value: _ } => false
                     Error { message } => startsWith(message, "host.mkdir: ")
                 },
                 kind(blocker) == "file"
@@ -82,13 +83,77 @@ module ConformanceTests {
 
     fn get(base) = Native::web()(fn() => perform Host::Web.get(base, "/v1/health"))
 
-    /// A GET nobody answers is retried, then reported as `http.transport` (a cold-started API answers a retry).
-    fn nativeRetries() = checkAll("native GETs to a closed port end in http.transport after their retries", [
-            match get("http://127.0.0.1:9") {
-                Success => false
-                Error { message } => startsWith(message, "http.transport: ")
-            }
+    fn getAt(base, path) = Native::web()(fn() => perform Host::Web.get(base, path))
+
+    fn post(base, path) = Native::auth()(fn() => perform Host::Auth.post(base, path, "{}", "Content-Type: application/json\r\n"))
+
+    fn failsWith(result, prefix) = match result {
+        Success { value: _ } => false
+        Error { message } => startsWith(message, prefix)
+    }
+
+    /// A request nobody answers ends in `http.transport` naming the method and URL (#213); a GET only after its retries.
+    fn nativeRetries() = checkAll("native requests to a closed port end in http.transport naming the request", [
+            failsWith(get("http://127.0.0.1:9"), "http.transport: GET http://127.0.0.1:9/v1/health: "),
+            failsWith(post("http://127.0.0.1:9", "/v1/ci/packages/@osprey/x/intents"), "http.transport: POST http://127.0.0.1:9/v1/ci/packages/@osprey/x/intents: ")
     ])
+
+    let throttleRoot = "target/native-throttle"
+
+    fn throttleReply(status, headers, body) = HttpResponse {
+        status: status, headers: headers, contentType: "text/plain; charset=utf-8", streamFd: -1, isComplete: true, partialBody: body
+    }
+
+    /// Writes the first of `marks` not yet written; `false` once every one is.
+    fn marked(marks) = match marks {
+        [mark, ...rest] => match readFile(mark) {
+            Success { value: _ } => marked(rest)
+            Error { message: _ } => match writeFile(mark, "x") {
+                Success { value: _ } => true
+                Error { message: _ } => false
+            }
+        }
+        _ => false
+    }
+
+    fn marksOf(root, path) = mapList(["1", "2", "3"], fn(n) => "${root}/${replace(path, "/", "_") ?: path}-${n}")
+
+    /// `/always` is refused with 429 forever; any other path is refused for its first three requests, then
+    /// answered with its method. Every 429 carries `Retry-After: 0`, so the client resends at once.
+    fn throttling(root, method, path) = if path == "/always" || marked(marksOf(root, path)) {
+        throttleReply(429, "Retry-After: 0\r\n", "")
+    } else { throttleReply(200, "", method) }
+
+    fn replied(result, status, body) = match result {
+        Success { value } => value.status == status && value.body == body
+        Error { message: _ } => false
+    }
+
+    fn throttledChecks(root, base) = checkAll("a 429 is resent until answered, GET and POST alike, and returned once the retries run out (#213)", [
+            replied(get(base), 200, "GET"),
+            replied(post(base, "/v1/ci/intents/x/authorize"), 200, "POST"),
+            replied(getAt(base, "/always"), 429, ""),
+            foldList(listConcat(marksOf(root, "/v1/health"), marksOf(root, "/v1/ci/intents/x/authorize")), true, fn(ok, mark) => ok && kind(mark) == "file")
+    ])
+
+    fn throttledOn(root, port) = match httpCreateServer(port, "127.0.0.1") {
+        Success { value } => match httpListen(value, fn(method, path, _headers, _body) => throttling(root, method, path)) {
+            Success { value: _ } => {
+                let ok = throttledChecks(root, "http://127.0.0.1:${port}")
+                let _stopped = httpStopServer(value) ?: -1
+                ok
+            }
+            Error { message: _ } => checkAll("throttle listener", [false])
+        }
+        Error { message: _ } => checkAll("throttle server", [false])
+    }
+
+    fn nativeThrottled() = {
+        let port = 20000 + (random() ?: 0) % 12000
+        let root = "${throttleRoot}/${port}"
+        let _made = ensure(root) ?: -1
+        throttledOn(root, port)
+    }
 
     let largeRoot = "target/native-large"
 
@@ -155,7 +220,8 @@ module ConformanceTests {
         test("conformance: classification", classification)
         test("conformance: checked-in tree", fn() => Native::process()(checkedInTree))
         test("native host: ensure creates directories without a shell", nativeEnsure)
-        test("native host: unanswered GETs end in http.transport", nativeRetries)
+        test("native host: unanswered requests end in http.transport naming them (#213)", nativeRetries)
+        test("native host: 429 replies are resent (#213)", nativeThrottled)
         test("native host: large reads walk in linear time (#146)", nativeLargeReads)
         test("native host: Windows hard links are special (#200)", windowsHardLinks)
     }
