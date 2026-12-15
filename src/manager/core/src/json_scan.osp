@@ -32,11 +32,11 @@ module JsonScan {
     fn ended(text) = failure(unexpectedEnd, byteLength(text))
 
     /// Decode a string body while keeping call depth logarithmic in input size.
-    export fn scan(text, i) = match scanBlock(text, i, byteLength(text) - i + 1, splitDepth) {
+    export fn scan(text: Bytes::Blocks, i) = match scanBlock(text, i, text.size - i + 1, splitDepth) {
         Error { message } => Error { message: message }
         Success { value } => if value.complete {
             Success { value: Scan { text: value.piece, next: value.cursor } }
-        } else { ended(text) }
+        } else { failure(unexpectedEnd, text.size) }
     }
 
     /// Bytes one chunk may read: a 256-byte run or a 12-byte surrogate-pair escape fits with room to spare.
@@ -65,8 +65,7 @@ module JsonScan {
     /// string on every byte read, so windowing keeps a whole scan linear in the text (#146). The window
     /// is the rest of the text whenever a piece could reach its end, so end-of-text failures agree.
     fn readChunk(text, i) = {
-        let size = byteLength(text)
-        let window = substring(text, i, if i + chunkWindow < size { i + chunkWindow } else { size }) ?: ""
+        let window = Bytes::windowAt(text, i, chunkWindow)
         let walked = fold(range(0, walkSpan), Walk { pos: 0, out: "", done: false, failed: "" }, fn(w, _) => walkStep(window, w))
         if walked.failed != "" { rebased(walked.failed, i) }
         else { Success { value: Chunk { piece: walked.out, cursor: walked.pos + i, complete: walked.done } } }
