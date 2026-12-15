@@ -118,7 +118,7 @@ resource "google_cloud_run_v2_job" "collect" {
           value = "https://${var.website_hostname}"
         }
         resources {
-          limits = { cpu = "1", memory = "1Gi" }
+          limits = { cpu = "2", memory = "1Gi" }
         }
         dynamic "volume_mounts" {
           for_each = local.collect_mounts

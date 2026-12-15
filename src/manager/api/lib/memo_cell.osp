@@ -2,6 +2,8 @@ namespace registry_api;
 
 /// The in-process memos' shared cell: one `Channel(1)` holding `initial`, both the value and its lock.
 module MemoCell {
+    export type Timed<v> = { key: string, value: v, fetchedAt: int }
+
     export fn holding(initial) = andThen(Channel(1), fn(cell) => {
             send(cell, initial)
             Success { value: cell }
@@ -11,5 +13,26 @@ module MemoCell {
     export fn put(cell, value, out) = {
         send(cell, value)
         out
+    }
+
+    fn fresh<v>(entry: Timed<v>, key: string, now: int, ttl: int) = entry.key == key && now >= entry.fetchedAt && now - entry.fetchedAt < ttl
+
+    fn cached<v>(cell: Channel<List<Timed<v>>>, key: string, now: int, ttl: int) = {
+        let entries = recv(cell)
+        put(cell, entries, listGet(filterList(entries, fn(e) => fresh(e, key, now, ttl)), 0))
+    }
+
+    fn remember<v>(cell: Channel<List<Timed<v>>>, key: string, value: v, now: int, ttl: int, maxEntries: int) = {
+        let kept = filterList(recv(cell), fn(e) => e.key != key && now >= e.fetchedAt && now - e.fetchedAt < ttl)
+        put(cell, listPrepend(if length(kept) < maxEntries { kept } else { [] }, Timed { key: key, value: value, fetchedAt: now }), Success { value: value })
+    }
+
+    /// Keyed value from `cell` while younger than `ttl` seconds, else read via `fetch()` and stored if it succeeds.
+    export fn timed<v>(cell: Channel<List<Timed<v>>>, key: string, ttl: int, maxEntries: int, fetch: fn() -> Result<v, string>, clock: fn() -> Result<int, string>) -> Result<v, string> = match clock() {
+        Error => fetch()
+        Success { value: now } => match cached(cell, key, now, ttl) {
+            Success { value: entry } => Success { value: entry.value }
+            Error => andThen(fetch(), fn(value) => remember(cell, key, value, now, ttl, maxEntries))
+        }
     }
 }

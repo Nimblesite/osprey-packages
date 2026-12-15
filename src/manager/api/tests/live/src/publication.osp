@@ -7,6 +7,7 @@ import registry::ReleaseFiles
 import registry_scan::ScanJob
 import registry_collect::CollectJob
 import registry_api::Forge
+import registry_api::ForgeGithub
 
 /// A registered publisher's version reaches the public catalog [PACKAGE-HOSTED-PUBLISH-FLOW]: through
 /// the restricted logins alone, the publisher creates an organization and package, binds its GitHub
@@ -235,10 +236,11 @@ module Publication {
         let secondRepository = nativeRelease(ada, rex, org) && refusalNamed()
         let documentedDependent = documentedApp(ada, rex, org)
         let twinQueue = twinApproved(ada, rex, org)
+        let bindingDrain = refusedBindingClearsQueue(ada, org)
         let clean = cleaned()
         checkAll("an approved version reaches the public catalog", [ada.digest != "", rex.digest != "", eve.digest != "", reviewer, unbound, strangerBinds, bound, noOpRebind, rebindInitial, rebound,
                 strangerRequests, registry::Bytes::canonicalUuid(job), duplicate, notFlying, flying, landed, lostForgeAuthority, forgeOffline, stillPending, submitted, accounted, private, scanned,
-                early, strangerDenied, substituted, approved, waitsForForge, verified, forged, published, docsRetried, replayed, listed, withdrawn, downloaded, unchanged, rejected, secondRepository, documentedDependent, twinQueue, clean])
+                early, strangerDenied, substituted, approved, waitsForForge, verified, forged, published, docsRetried, replayed, listed, withdrawn, downloaded, unchanged, rejected, secondRepository, documentedDependent, twinQueue, bindingDrain, clean])
     }
 
     fn boundRoot(ada, org, name) = {
@@ -428,16 +430,11 @@ module Publication {
     fn publishing(job, digest, bytes) = publishingAs("7201", job, digest, bytes)
     /// A woken collector that never rechecks: the stored, staged version waits out every poll unpublished, and its
     /// stage keeps other scanners off it (#193).
-    fn staleSource(job, digest, bytes) = match ScanWorkerTests::waking(job, digest, bytes, fn() => Success { value: "" })(ScanJob::publish) {
-        Error { message } => message == "publication.source-stale"
-        Success => false
-    }
+    fn errCode(r) = match r { Success => "" Error { message } => message }
+    fn staleSource(job, digest, bytes) = errCode(ScanWorkerTests::waking(job, digest, bytes, fn() => Success { value: "" })(ScanJob::publish)) == "publication.source-stale"
     fn stageExpired(job) = Ownership::owner("UPDATE registry.publication_stages SET staged_at=staged_at-interval '16 minutes' WHERE intent_id='${job}'").status == 0
     /// The publish run fails on an object-store outage and says so, so the job retries at once rather than waiting for the hourly run (#153).
-    fn storeOutage(job, digest, bytes) = match ScanWorkerTests::storeDown(job, digest, bytes)(ScanJob::publish) {
-        Error { message } => message == ScanWorkerTests::storeOutage
-        Success => false
-    }
+    fn storeOutage(job, digest, bytes) = errCode(ScanWorkerTests::storeDown(job, digest, bytes)(ScanJob::publish)) == ScanWorkerTests::storeOutage
     /// `job` is still the next approved version to publish: an outage never retires it or needs a new source recheck.
     fn queuedFirst(job) = contains(queuedRelease(), job)
     fn consumedVersion(version, digest) = Consume::fromPublished(fn() => Success { value: CatalogWriter::readerBody() }, "@atlas/net", version, digest, unknownDigest())
@@ -480,6 +477,19 @@ module Publication {
             Error => false
             Success { value: second } => carried(review, Release::digestOf(first), Bundle::encode(first) ?: "", Release::digestOf(second), Bundle::encode(second) ?: "")
     })
+
+    fn refusedBindingClearsQueue(ada, org) = {
+        let refusedPkg = packageOf(ada, org, "refused-bind")
+        let queuedPkg = packageOf(ada, org, "queued-bind")
+        let reject = Error { message: ForgeGithub::refused }
+        let rejectForge = handler Forge::Repository { admin _r _a => reject files _r _a _b _s _d => reject recheck _r _a _b _s _o _i => reject }
+        Ownership::asSession(ada, "registry.request_binding_check('${refusedPkg}',9999,'main','')") == "new"
+        && Ownership::asSession(ada, "registry.request_binding_check('${queuedPkg}',4242,'main','')") == "new"
+        && rejectForge(fn() => registry::Bytes::canonicalUuid(collected("", "", true)(CollectJob::run) ?: ""))
+        && attestBinding(ada.github)
+        && Ownership::asSession(ada, "registry.request_binding_check('${refusedPkg}',9999,'main','')") == "refused"
+        && Ownership::asSession(ada, "registry.bind_repository('${queuedPkg}',4242,'main','')") == queuedPkg
+    }
 
     export fn check() = withFrozen(fn() => checkAll("the publication fixture assembles", [false]),
         fn(value) => chain(Release::digestOf(value), Bundle::encode(value) ?: ""))

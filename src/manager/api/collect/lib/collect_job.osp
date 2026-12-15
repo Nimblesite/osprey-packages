@@ -12,6 +12,7 @@ import registry::ReleasePath
 import registry::Surface
 import registry::FrozenListing
 import registry_api::Forge
+import registry_api::ForgeGithub
 import registry_api::PublisherSigning
 import registry_api::WorkflowBundle
 import registry_api::WorkflowClaims
@@ -202,12 +203,16 @@ module CollectJob {
         fn(id) => andThen(idle(), fn(_) => Success { value: id }), fn() => publications(trust))
     fn recheckPublications(trust) = nextDocument("SELECT registry.claim_publication_source_check()", fn() => publications(trust), fn(doc) => verifyOrPublish(trust, doc))
 
+    fn decideBinding(id, allowed) = andThen(routine("decide_binding_check", ["uuid", "boolean"], [id, toString(allowed)]),
+        fn(_) => Success { value: id })
+
     fn verifiedBinding(doc) = withRepository(doc, fn(id, repository) => {
             let account = JsonRead::textOf(doc, "account")
             if !Forge::repositoryOk(account) { refused() }
-            else { andThen(perform Forge::Repository.admin(repository, account), fn(admin) =>
-                    andThen(routine("decide_binding_check", ["uuid", "boolean"], [id, toString(admin)]),
-                        fn(_) => Success { value: id })) }
+            else { match perform Forge::Repository.admin(repository, account) {
+                    Success { value: admin } => decideBinding(id, admin)
+                    Error { message } => if message == ForgeGithub::refused { decideBinding(id, false) } else { Error { message: message } }
+                } }
     })
 
     fn verifyOrCollect(trust, doc) = checkedOrContinue(verifiedBinding(doc), "binding check: ", fn(id) => Success { value: id }, fn() => recheckPublications(trust))

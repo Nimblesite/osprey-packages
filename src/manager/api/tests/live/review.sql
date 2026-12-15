@@ -339,6 +339,31 @@ DO $$ BEGIN
   END IF;
 END $$;
 RESET SESSION AUTHORIZATION;
+SAVEPOINT binding_stale_queue;
+INSERT INTO registry.repository_binding_checks(id,package_id,principal_id,github_account,repository_id,branch,subdirectory,authority_epoch,requested_at)
+VALUES(gen_random_uuid(),md5('pkg')::uuid,md5('alice')::uuid,'123',42,'main','expired-stale',1,now()-interval '6 minutes');
+SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
+SELECT registry.request_binding_check(md5('pkg')::uuid,42,'main','fresh-after-stale');
+SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
+DO $$
+DECLARE next_check jsonb := registry.pending_binding_check()::jsonb;
+BEGIN
+  IF (SELECT c.subdirectory FROM registry.repository_binding_checks c WHERE c.id=(next_check->>'id')::uuid) IS DISTINCT FROM 'fresh-after-stale' THEN
+    RAISE EXCEPTION 'expired undecided binding check blocked fresh pending check';
+  END IF;
+END $$;
+RESET SESSION AUTHORIZATION;
+INSERT INTO registry.repository_binding_checks(id,package_id,principal_id,github_account,repository_id,branch,subdirectory,authority_epoch,requested_at)
+VALUES(gen_random_uuid(),md5('pkg')::uuid,md5('alice')::uuid,'123',42,'main','aged-pending',1,statement_timestamp()-interval '20 seconds');
+SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
+DO $$ BEGIN
+  IF registry.request_binding_check(md5('pkg')::uuid,42,'main','aged-pending') IS DISTINCT FROM 'retry' THEN
+    RAISE EXCEPTION 'undecided pending check aged >= 15s did not answer retry';
+  END IF;
+END $$;
+RESET SESSION AUTHORIZATION;
+ROLLBACK TO SAVEPOINT binding_stale_queue;
+RELEASE SAVEPOINT binding_stale_queue;
 UPDATE package_permissions SET state='revoked' WHERE id=md5('grant')::uuid;
 SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
 SELECT pg_temp.require_denied('SELECT registry.request_release(md5(''pkg'')::uuid,repeat(''a'',40),1,4)');
