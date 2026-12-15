@@ -259,27 +259,41 @@ async function twoPersonPublishers(browser, port, adaPage, adaWebsite, adaSeen) 
   });
 }
 
-// Rebinding [PACKAGE-HOSTED-ROUTES-CONSOLE-PACKAGES] [PACKAGE-PUBLISH]: rebinding a bound package
-// logs an append-only event, starts a 24-hour release quarantine, and refuses new releases during it.
+// Rebinding [PACKAGE-HOSTED-ROUTES-CONSOLE-PACKAGES] [PACKAGE-PUBLISH]: rebinding a bound package logs an
+// append-only event and records the quarantine, but while extra security is off (owner order) releases are not
+// paused: the rebound branch's release panel is offered at once and the registry accepts the request.
 async function rebindPackage(page, website, seen) {
   await createPackage(page, website, 'rebind');
   await chooseRepository(page, 'atlas/net');
+  await label(page, 'Release branch').selectOption('release');
   await submitAndLand(page, website, 'repository-link', 'Connect source repository', '/packages/@atlas/rebind/release/');
   await page.goto(website + '/packages/@atlas/rebind/settings/');
   await label(page, 'Repository').waitFor();
   await chooseRepository(page, 'atlas/net');
-  await label(page, 'Release branch').selectOption('release');
+  await label(page, 'Release branch').selectOption('main');
   await submitAndLand(page, website, 'repository-link', 'Change source repository', '/packages/@atlas/rebind/release/');
-  await page.goto(website + '/packages/@atlas/rebind/settings/');
   const paused = /^The source repository changed, so releases are paused until \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ UTC\. Request this release after then\.$/;
-  await page.getByText(paused).waitFor();
-  // The release page says why and when, and offers no Request release the registry would refuse.
+  // The release page offers the head of the rebound branch: no pause, nothing withheld.
+  await latestChecked(page, 'main');
+  await page.getByText('Version e1.r1', {exact:true}).waitFor();
+  assert.equal(await page.getByText(paused).count(), 0);
+  assert.equal(await page.getByRole('button', {name:'Request release'}).count(), 1);
+  assert.equal(await page.locator('form[data-console-action="release"]').count(), 1);
+  // Settings show the new branch and no pause either.
+  await page.goto(website + '/packages/@atlas/rebind/settings/');
+  await label(page, 'Repository').waitFor();
+  assert.equal(await label(page, 'Release branch').inputValue(), 'main');
+  assert.equal(await page.getByText(paused).count(), 0);
+  // The registry accepts a new release for the rebound package at once.
   const before = seen.length;
   await page.goto(website + '/packages/@atlas/rebind/release/');
-  await page.getByText(paused).waitFor();
-  assert.equal(await page.getByRole('button', {name:'Request release'}).count(), 0);
-  assert.equal(await page.locator('form[data-console-action="release"]').count(), 0);
-  assert.ok(!seen.slice(before).some(line => /^POST \/v1\/packages\/[^/]+\/releases /.test(line)), seen.slice(before).join(', '));
+  await latestChecked(page, 'main');
+  const [accepted] = await Promise.all([
+    page.waitForResponse(response => response.request().method() === 'POST' && /\/v1\/packages\/[^/]+\/releases$/.test(new URL(response.url()).pathname)),
+    submit(page, 'release', 'Request release'),
+  ]);
+  assert.equal(accepted.status(), 201);
+  assert.equal(statusOf(seen.slice(before), /^POST \/v1\/packages\/[^/]+\/releases 201$/).length, 1, seen.slice(before).join(', '));
 }
 
 // A session refusal during signing returns to the same unsigned intent and obtains a fresh challenge.
