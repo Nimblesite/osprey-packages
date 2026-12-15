@@ -111,6 +111,26 @@ module WorkflowCi {
 
     fn grantsOf(ada, pkg) = admin(ada, "GET", WorkflowRoutes::packagesPrefix + pkg + WorkflowRoutes::grantsSuffix, "")
 
+    /// `package/publishesFrom/key` of each named package in `who`'s account listing, "" where the listing offers none.
+    fn publishesFrom(who, name) = {
+        let found = filterList(JsonRead::items(Ownership::at(Ownership::asSession(who, "registry.account_listing()"), "packages")),
+            fn(p) => JsonRead::textOf(p, "key") == name)
+        let usual = JsonRead::field(listGet(found, 0) ?: Json::Null, "publishesFrom")
+        join(mapList(["workflowPath", "refPattern", "environment"], fn(key) => JsonRead::textOf(usual, key)), " ")
+    }
+
+    let usualGrant = ".github/workflows/release.yml refs/heads/main prod"
+
+    /// The listing offers a repository's packages the workflow their organization's grants name there. A grant naming no
+    /// environment is never offered, nor is one to an unbound package or to another organization's on the same repository.
+    fn verifyUsual(ada, dns, between) = {
+        let open = Bytes::canonicalUuid(Ownership::textAt(createGrant(ada, dns, "4242", ""), "id"))
+        let before = publishesFrom(ada, "@acme/dns") == "  "
+        let made = between()
+        open && before && made && publishesFrom(ada, "@acme/dns") == usualGrant && publishesFrom(ada, "@acme/net") == usualGrant
+        && publishesFrom(ada, "@acme/loose") == "  "
+    }
+
     /// [PACKAGE-HOSTED-PUBLISH-CI-GRANT]: a package bound to the same repository joins one signed grant; an unbound
     /// package in the list refuses the whole grant and leaves every package as it was.
     fn verifyGroupGrants(ada, pkg) = {
@@ -120,7 +140,7 @@ module WorkflowCi {
         let bound = bindAt(ada, dns, "packages/dns")
         let refused = groupGrant(ada, pkg, [dns, loose]) == "!" + WorkflowRoutes::grantDenied
         let untouched = contains(grantsOf(ada, dns), "\"workflows\":[]")
-        let made = Bytes::canonicalUuid(Ownership::textAt(groupGrant(ada, pkg, [dns]), "id"))
+        let made = verifyUsual(ada, dns, fn() => Bytes::canonicalUuid(Ownership::textAt(groupGrant(ada, pkg, [dns]), "id")))
         bound && refused && untouched && made && Ownership::textAt(grantsOf(ada, dns), "workflows/0/repositoryFullName") == "acme/net"
         && contains(grantsOf(ada, loose), "\"workflows\":[]")
     }
