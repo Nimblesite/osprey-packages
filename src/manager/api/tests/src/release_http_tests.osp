@@ -350,14 +350,13 @@ module ReleaseHttpTests {
     fn docsReplies(policy, served) = {
         let digest = pin(served)
         let contentHost = "content.example.test"
-        let inlineScript = "console.log(1);"
+        let siteScript = "console.log(1);"
         let docsIndex = "/docs/api/index.html"
-        let rawHtml = "<html><body><script src=\"../assets/search-index.js\"></script>\n<script>${inlineScript}</script>\n</body></html>"
-        let extracted = HostedDocs::extractInlineScript(rawHtml, "api/index.html")
+        let page = "<html><body><script src=\"../assets/search-index.js\"></script>\n<script src=\"../assets/site.js\"></script>\n</body></html>"
         let bundle = HostedDocs::encodeBundle([
-                Release::File { relPath: "api/index.html", content: extracted.html },
+                Release::File { relPath: "api/index.html", content: page },
                 Release::File { relPath: "assets/theme.css", content: themeCss },
-                Release::File { relPath: "assets/reference.js", content: extracted.script }
+                Release::File { relPath: "assets/site.js", content: siteScript }
         ]) ?: ""
         let read = fn(key) => if key == digest + HostedDocs::docsKeySuffix { Success { value: bundle } } else { objects(served)(key) }
         let fetch = fn(host, target, suffix, extra) => HostedService::publicRequest(policy, contentHost, "GET", HostedSource::prefix + target + suffix,
@@ -365,7 +364,7 @@ module ReleaseHttpTests {
             HostedSource::direct(read), HostedLogin::unavailable, fn(_p, _h) => HostedLogin::unavailable(), noSession, HostedLogin::noPasskeys(), ReviewHttpTests::operations())
         let html = fetch(contentHost, digest, docsIndex, "")
         let css = fetch(contentHost, digest, "/docs/assets/theme.css", "")
-        let js = fetch(contentHost, digest, "/docs/assets/reference.js", "")
+        let js = fetch(contentHost, digest, "/docs/assets/site.js", "")
         let onApi = fetch("api.example.test", digest, docsIndex, "")
         let withCookie = fetch(contentHost, digest, docsIndex, opaqueCookie)
         let traversal = fetch(contentHost, digest, "/docs/../secret.json", "")
@@ -378,15 +377,12 @@ module ReleaseHttpTests {
         let cssWithCookie = fetch(contentHost, digest, "/docs/assets/theme.css", opaqueCookie)
         let withOrigin = fetch(contentHost, digest, docsIndex, "\r\nOrigin: https://packages.example.test")
         let servedOk = fn(r, mime, body) => r.status == 200 && r.contentType == mime && r.partialBody == body
-        let htmlNoCookie = fn(r) => servedOk(r, htmlType, extracted.html) && !contains(r.headers, "Set-Cookie")
+        let htmlNoCookie = fn(r) => servedOk(r, htmlType, page) && !contains(r.headers, "Set-Cookie")
         checkAll("per-digest API docs serve on the content origin to any browser, cookies ignored, with strict CSP and never on API origin (#104) (#161)", [
-                extracted.script == inlineScript,
-                contains(extracted.html, "<script src=\"../assets/reference.js\"></script>"),
-                !contains(extracted.html, inlineScript),
                 htmlNoCookie(html) && contains(html.headers, HostedDocs::csp) && contains(html.headers, immutable) && !contains(html.headers, "Access-Control-Allow-Origin"),
                 htmlNoCookie(withOrigin) && contains(withOrigin.headers, "Access-Control-Allow-Origin: https://packages.example.test\r\n") && !contains(withOrigin.headers, "Access-Control-Allow-Credentials"),
                 servedOk(css, "text/css; charset=utf-8", themeCss),
-                servedOk(js, "application/javascript; charset=utf-8", inlineScript),
+                servedOk(js, "application/javascript; charset=utf-8", siteScript),
                 servedOk(readmeOnContent, "text/plain; charset=utf-8", readmeText) && contains(readmeOnContent.headers, immutable),
                 servedOk(readmeWithCookie, "text/plain; charset=utf-8", readmeText) && !contains(readmeWithCookie.headers, "Set-Cookie"),
                 htmlNoCookie(analyticsCookie) && contains(analyticsCookie.headers, HostedDocs::csp),

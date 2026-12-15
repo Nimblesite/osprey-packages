@@ -21,7 +21,7 @@ module ScanTests {
     let reviewMarker = "REVIEW_THIS_BYTE"
     let apiIndex = "api/index.html"
     let themeCss = "assets/theme.css"
-    let refScript = "assets/reference.js"
+    let siteScript = "assets/site.js"
 
     fn provider(text, stop, jobSession) = {
         let encoded = Canonical::serialize(Json::str(text)) ?: ""
@@ -145,10 +145,55 @@ module ScanTests {
         Error { message } => Error { message: message }
     }
 
+    /// The v0.43 page shape: every page repeats the frame between its body tag and its main content.
+    fn framedPage(title, frame, main) = "<html><head><title>${title}</title></head>\n<body>\n${frame}<main id=\"content\">${main}</main>\n</body></html>"
+
+    /// Pages that repeat the first page's frame are stored without it and served whole; any other page is stored whole.
+    fn sharedFrameCheck() = {
+        let frame = "<a class=\"skip\" href=\"#content\">Skip</a><aside><div id=\"tree\"></div></details></aside>\n"
+        let marker = "<!--frame-->"
+        let pages = [
+            framedPage("one", frame, "First"), framedPage("two &lt;body&gt;${marker}", frame, "<p>${marker}</p><main >again</main>"),
+            framedPage("three", frame, "<body>\n${frame}"), framedPage("other", "<aside>Different</aside>", "${marker}"),
+            framedPage("bare", "", "None"), "<html><body>no main</body></html>", "<main before><body>\nno main after", ""
+        ]
+        let stored = mapList(pages, fn(html) => HostedDocs::unframed(html, HostedDocs::frameOf(listGet(pages, 0) ?: "")))
+        let served = fn(body) => HostedDocs::page(HostedDocs::encodeBundle([
+                    Release::File { relPath: apiIndex, content: body }, Release::File { relPath: siteScript, content: "<body>\n" + marker },
+                    Release::File { relPath: HostedDocs::frameKey, content: frame }
+            ]) ?: "", apiIndex) ?: "unserved"
+        let size = fn(html) => byteLength(html)
+        let saved = byteLength(frame) - byteLength(marker)
+        let nav = fn(own, all) => "<div id=\"tree\"><ul class=\"nav\"><li>${all}</li>${own}</ul><ul><li>Last</li></ul></div></details>"
+        let own = fn(name) => "<li><a href=\"${name}\" aria-current=\"page\">${name}</a></li>"
+        let browse = "<a href=\"x\">Browse all 5720</a>"
+        checkAll("docs pages share one frame and one sidebar, and are served whole", [
+                HostedDocs::frameOf(listGet(pages, 0) ?: "") == frame,
+                structuralEquals(mapList(pages, HostedDocs::frameOf), [frame, frame, frame, "<aside>Different</aside>", "", "", "", ""]),
+                structuralEquals(mapList(take3(stored), size), mapList(take3(pages), fn(html) => byteLength(html) - saved)),
+                structuralEquals(dropped3(stored), dropped3(pages)),
+                structuralEquals(mapList(stored, served), pages),
+                structuralEquals(mapList(pages, fn(html) => HostedDocs::unframed(html, "")), pages),
+                !HostedDocs::safeRelPath(HostedDocs::frameKey),
+                // A large package's sidebar holds only its own page's link, which no other page may show.
+                RequestTests::allHold(["a", "b"], fn(name) => HostedDocs::sharedSidebar("<p>" + nav(own(name), browse) + "</p>") == "<p>" + nav("", browse) + "</p>"),
+                RequestTests::allHold([nav(own("a"), "all"), nav("", browse), "<p>no sidebar</p>", "<div id=\"tree\">unclosed", ""], fn(html) => HostedDocs::sharedSidebar(html) == html)
+        ])
+    }
+
+    fn take3(items) = match items { [a, b, c, ..._rest] => [a, b, c] _ => items }
+    fn dropped3(items) = match items { [_, _, _, ...rest] => rest _ => items }
+
+    let childPage = "api/app-run.html"
+    fn ownLink(slug, title) = "<li><a href=\"../api/${slug}.html\" aria-current=\"page\">${title}</a></li>"
+    fn apiPage(slug, title) = framedPage(title, "<aside><div id=\"tree\"><ul class=\"nav\" data-group=\"Function\"><li><a href=\"../index.html#group-function\">Browse all 2</a></li>${ownLink(slug, title)}</ul></div></details></aside>\n",
+        "${title}</main>\n<script src=\"../assets/search-index.js\"></script>\n<script src=\"../assets/site.js\" data-slug=\"api/${slug}\"></script>")
+
     fn releaseDocsCheck(release: Release::Served, bytes) = {
-        // The page shape the pinned compiler writes: the sidebar tree ends `</div></details>` and marks its own page current.
-        let rawHtml = "<html><body><details id=\"menu\" open><summary>Browse documentation</summary>\n<div id=\"tree\"><a class=\"overview-link\" href=\"../index.html\">Overview</a><details class=\"nav-group\" open><summary>Modules</summary><ul class=\"nav\"><li><a aria-current=\"page\" href=\"../api/index.html\">app</a></li></ul></details></div></details>\n<div class=\"side-footer\">Osprey API reference</div><script src=\"../assets/search-index.js\"></script>\n<script>initDocs();</script>\n</body></html>"
-        let rootHtml = "<html><body><details id=\"menu\" open><summary>Browse documentation</summary>\n<div id=\"tree\"><a class=\"overview-link\" aria-current=\"page\" href=\"index.html\">Overview</a></div></details>\n</body></html>"
+        // The page shape the pinned compiler writes: `Browse all` links, the page's own link, and external scripts only.
+        let rawHtml = apiPage("index", "App")
+        let childHtml = apiPage("app-run", "Run")
+        let rootHtml = replace(rawHtml, "../", "") ?: ""
         let dep = depRelease("@team/dep/1.3", depManifest)
         let depHex = match dep { Success { value } => drop(value.id.digest, 7) Error { message: _ } => "" }
         let runSized = fn(compilerStatus, stderr, regularFiles, digest, sourceBytes, fetch, hex, kb) => {
@@ -161,6 +206,8 @@ module ScanTests {
                 exists _path => Success { value: true }
                 remove _path => Success { value: 0 }
                 read path => if endsWith(path, "/api/index.html") { Success { value: rawHtml } }
+                else if endsWith(path, childPage) { Success { value: childHtml } }
+                else if endsWith(path, siteScript) { Success { value: "fill();" } }
                 else if endsWith(path, "/index.html") { Success { value: rootHtml } }
                 else if endsWith(path, "/assets/theme.css") { Success { value: "body{}" } }
                 else { Error { message: "missing" } }
@@ -174,7 +221,7 @@ module ScanTests {
         let runFull = fn(compilerStatus, stderr, regularFiles, digest, sourceBytes, fetch, hex) => runSized(compilerStatus, stderr, regularFiles, digest, sourceBytes, fetch, hex, "16384")
         let none = fn(_req) => Error { message: "unexpected fetch" }
         let runWith = fn(compilerStatus, regularFiles, sourceBytes) => runFull(compilerStatus, "", regularFiles, release.id.digest, sourceBytes, none, "")
-        let generated = runWith(0, ["index.html", apiIndex, themeCss, ".osprey-html-pages.json"], bytes) ?: ""
+        let generated = runWith(0, [apiIndex, childPage, siteScript, themeCss, "index.html", ".osprey-html-pages.json"], bytes) ?: ""
         let missingIndex = Fixture::code(runWith(0, [themeCss], bytes))
         let compilerFailed = Fixture::code(runWith(1, [apiIndex], bytes))
         let tampered = Fixture::code(runWith(0, [apiIndex], replace(bytes, reviewMarker, "CHANGED") ?: ""))
@@ -182,16 +229,18 @@ module ScanTests {
         let sized = fn(kb) => Fixture::code(runSized(0, "", [apiIndex, themeCss], release.id.digest, bytes, none, "", kb))
         let sandbox = "/tmp/osprey-docs-" + drop(release.id.digest, 7) + "/pkg"
         let located = fn(stderr) => Fixture::code(runFull(1, stderr, [apiIndex], release.id.digest, bytes, none, ""))
-        let hasFile = fn(path, expected) => contains(HostedDocs::lookup(generated, path) ?: "", expected)
-        checkAll("ReleaseDocs::generate extracts verified source, deduplicates nav, themes CSS and rejects broken output (#104)", [
-                startsWith(HostedDocs::lookup(generated, refScript) ?: "", "initDocs();"),
-                hasFile(refScript, "assets/nav.html"),
-                (HostedDocs::lookup(generated, "assets/nav.html") ?: "") == "<div id=\"tree\"><a class=\"overview-link\" href=\"../index.html\">Overview</a><details class=\"nav-group\" open><summary>Modules</summary><ul class=\"nav\"><li><a href=\"../api/index.html\">app</a></li></ul></details></div>",
-                !hasFile(apiIndex, "Overview"),
-                hasFile(apiIndex, "<div id=\"tree\"></div></details>\n<div class=\"side-footer\">"),
-                hasFile("index.html", "aria-current=\"page\" href=\"index.html\">Overview</a></div></details>"),
-                hasFile(refScript, "aria-current"),
-                hasFile(apiIndex, "<script src=\"../assets/reference.js\"></script>"),
+        let stored = fn(path) => HostedDocs::lookup(generated, path) ?: ""
+        let page = fn(path) => HostedDocs::page(generated, path) ?: ""
+        let tree = "<div id=\"tree\"><ul class=\"nav\" data-group=\"Function\"><li><a href=\"../index.html#group-function\">Browse all 2</a></li></ul></div></details>"
+        checkAll("ReleaseDocs::generate extracts verified source, shares the page frame, themes CSS and rejects broken output (#104)", [
+                // Every page is served with the whole sidebar, no other page's link and the script that fills it.
+                RequestTests::allHold([apiIndex, childPage], fn(path) => contains(page(path), tree) && !contains(stored(path), "Browse all") && !contains(page(path), "aria-current")
+                    && contains(page(path), "<script src=\"../assets/site.js\"")),
+                page(apiIndex) == (replace(rawHtml, ownLink("index", "App"), "") ?: ""),
+                page(childPage) == (replace(childHtml, ownLink("app-run", "Run"), "") ?: ""),
+                page("index.html") == rootHtml && stored("index.html") == rootHtml,
+                stored(siteScript) == "fill();",
+                page(HostedDocs::frameKey) == stored(HostedDocs::frameKey) && contains(stored(HostedDocs::frameKey), tree),
                 (HostedDocs::lookup(generated, themeCss) ?: "") == HostedDocs::packagesThemeCss,
                 Fixture::code(HostedDocs::lookup(generated, ".osprey-html-pages.json")) == HostedDocs::unavailable,
                 missingIndex == "docs.no-index: the compiler wrote no api/index.html",
@@ -199,6 +248,7 @@ module ScanTests {
                 diagnosed == docsFailed + ": app.osp: unknown symbol path `Messages::ignoring` | app.osp: unknown symbol path `Messages::dispatch` | three",
                 tampered != ""
         ])
+        sharedFrameCheck()
         // The page names why: an oversized raw dump says its measured size against the raw safety limit, while
         // large packages whose deduplicated bundle fits under 16 MB succeed (Nimblesite/osprey#494).
         let exited = fn(status, stderr) => Fixture::code(runFull(status, stderr, [apiIndex], release.id.digest, bytes, none, ""))
@@ -235,7 +285,7 @@ module ScanTests {
                 let exact = fn(req) => if Names::display(ManifestModel::packageOf(req)) == "@team/dep" { served(dep) } else { Error { message: "cycle refetched" } }
                 checkAll("ReleaseDocs::generate compiles against the verified dependency closure [PACKAGE-HOSTED-API-DOCS] (#161)", [
                         depHex != "",
-                        contains(HostedDocs::lookup(withDeps(exact, depHex) ?: "", apiIndex) ?: "", "reference.js"),
+                        contains(HostedDocs::lookup(withDeps(exact, depHex) ?: "", apiIndex) ?: "", siteScript),
                         Fixture::code(withDeps(exact, depHex)) == "",
                         Fixture::code(withDeps(exact, "0000")) == "derived.wrong",
                         Fixture::code(withDeps(fn(_req) => served(depRelease("@team/other/1.3", replace(depManifest, "@team/dep", "@team/other") ?: "")), depHex)) == unresolved,
