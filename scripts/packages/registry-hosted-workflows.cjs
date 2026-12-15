@@ -16,6 +16,7 @@ const twin = '55555555-5555-4555-8555-555555555555';
 const stranger = '77777777-7777-4777-8777-777777777777';
 const grants = `/v1/packages/${pkg}/workflow-publishers`;
 const badGrant = 'Check the workflow path (.github/workflows/<file>.yml), ref (refs/heads/<branch> or refs/tags/<prefix>*) and days (1 to 365).';
+const notAdmin = 'Only the package administrator can grant a workflow, only for the bound repository, and only with their enrolled passkey.';
 const failed = 'The passkey step was cancelled or failed. Try again.';
 const b64u = bytes => Buffer.from(bytes).toString('base64url');
 
@@ -151,11 +152,11 @@ async function usualWorkflow(page, website, state) {
   }
   assert.equal(state.posts.length, sent, 'a differing grant sends nothing');
   state.answers.push(403);
-  await grantWith(page, {}, 'Only the package administrator can grant a workflow, only for the bound repository, and only with their enrolled passkey.');
+  await grantWith(page, {}, notAdmin);
   assert.equal(state.posts.at(-1).body, canonical.replace('"environment":""', '"environment":"registry-release"'));
   state.answers.push(403);
   await different.check();
-  await grantWith(page, {'Workflow file':'.github/workflows/release.yml'}, 'Only the package administrator can grant a workflow, only for the bound repository, and only with their enrolled passkey.');
+  await grantWith(page, {'Workflow file':'.github/workflows/release.yml'}, notAdmin);
   assert.equal(JSON.parse(state.posts.at(-1).body).workflowPath, '.github/workflows/release.yml');
 }
 
@@ -176,7 +177,7 @@ const checkHostedWorkflows = browser => withHostedPage(browser, async ({page, we
   // No enrolled passkey, a refused administrator and a passkey the authenticator does not hold each stop before any grant.
   state.answers.push('none', 403, 'unknown');
   await grantWith(page, valid, 'Enrol a passkey first: release this package once from its release page, which enrols one.');
-  await grantWith(page, valid, 'Only the package administrator can grant a workflow, only for the bound repository, and only with their enrolled passkey.');
+  await grantWith(page, valid, notAdmin);
   await grantWith(page, valid, failed);
   assert.deepEqual(state.posts.map(p => [p.path, p.body]), Array(3).fill([grants + '/challenges', canonical]));
   // The enrolled passkey signs the exact grant; the page reloads listing it as active, with a Revoke control.
@@ -199,7 +200,7 @@ const checkHostedWorkflows = browser => withHostedPage(browser, async ({page, we
   // Unticked, the grant covers this package alone.
   state.answers.push(403);
   await page.getByLabel(every, {exact:true}).uncheck();
-  await grantWith(page, valid, 'Only the package administrator can grant a workflow, only for the bound repository, and only with their enrolled passkey.');
+  await grantWith(page, valid, notAdmin);
   assert.deepEqual([state.posts.at(-1).path, state.posts.at(-1).body], [grants + '/challenges', requestFor([pkg])]);
   // The settings page of the package bound elsewhere offers no other package.
   await open(page, website, '/packages/@osprey/synth/settings/', '@osprey/synth settings');

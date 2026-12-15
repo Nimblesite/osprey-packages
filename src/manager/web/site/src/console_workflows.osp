@@ -43,13 +43,17 @@ module ConsoleWorkflows {
         "package${if length(others) == 1 { "" } else { "s" }} bound to this repository: ${esc(join(mapList(others, fn(o) => JsonRead::textOf(o, "key")), ", "))}</label>"
     }
 
-    /// What most of the repository's packages already publish from, as the registry's account listing names it; null when
-    /// none does. It never comes from the page address, so a crafted link cannot choose the workflow a passkey signs.
-    fn usualOf(pkg) = JsonRead::field(pkg, "publishesFrom")
+    /// `[workflow, ref, environment]` most of the repository's packages already publish from, as the registry's account
+    /// listing names them; empty when none does. They never come from the page address, so a crafted link cannot choose
+    /// the workflow a passkey signs.
+    fn usualOf(pkg) = {
+        let usual = JsonRead::field(pkg, "publishesFrom")
+        if Json::isNull(usual) { [] } else { mapList([pathKey, refKey, envKey], fn(key) => JsonRead::textOf(usual, key)) }
+    }
 
     let differentValue = "different"
 
-    fn differentChoice(usual) = if Json::isNull(usual) { "" } else {
+    fn differentChoice(usual) = if isEmpty(usual) { "" } else {
         "<label><input type=\"checkbox\" name=\"differentWorkflow\" value=\"${differentValue}\"> Grant a different workflow from the one this repository's packages release from</label>"
     }
 
@@ -60,15 +64,15 @@ module ConsoleWorkflows {
         let branch = JsonRead::textOf(pkg, "branch")
         let repository = esc(JsonRead::textOf(pkg, repositoryIdKey))
         let usual = usualOf(pkg)
-        let ref = if Json::isNull(usual) { "refs/heads/${branch}" } else { JsonRead::textOf(usual, refKey) }
+        let ref = if isEmpty(usual) { "refs/heads/${branch}" } else { ConsoleData::field(usual, 1) }
         "<section><h2>Release from GitHub Actions</h2><p>A workflow in the bound repository (GitHub ID ${repository}) can release the exact commit it runs on, without a person present. " +
         "The registry names that repository in the grant as GitHub spells it; to release from another repository, change the source repository first. " +
         "It may release only from the ref you name here, and only while this grant is active.</p>" +
         "<div id=\"${target}\">${ConsolePages::loader(listAction, target, "")}</div>" +
         ConsolePages::form(grantAction, ConsolePages::errorSlot +
-            ConsolePages::field("workflow-path", "Workflow file", pathKey, JsonRead::textOf(usual, pathKey), "Path of the workflow file in that repository (for example .github/workflows/publish-packages.yml).", "required placeholder=\".github/workflows/publish-packages.yml\" ${textRules}") +
+            ConsolePages::field("workflow-path", "Workflow file", pathKey, ConsoleData::field(usual, 0), "Path of the workflow file in that repository (for example .github/workflows/publish-packages.yml).", "required placeholder=\".github/workflows/publish-packages.yml\" ${textRules}") +
             ConsolePages::field("workflow-ref", "Ref", refKey, ref, "refs/heads/<branch>, or refs/tags/<prefix>* for tag releases.", "required ${textRules}") +
-            ConsolePages::field("workflow-environment", "GitHub environment (optional)", envKey, JsonRead::textOf(usual, envKey), environmentHint, textRules) +
+            ConsolePages::field("workflow-environment", "GitHub environment (optional)", envKey, ConsoleData::field(usual, 2), environmentHint, textRules) +
             ConsolePages::field("workflow-days", "Days valid", "expiresDays", "365", "1 to 365.", "required type=\"number\" min=\"1\" max=\"365\"") +
             everyChoice(siblings(account, pkg)) + differentChoice(usual),
             "Grant with your passkey") +
@@ -85,17 +89,14 @@ module ConsoleWorkflows {
     /// Whether a box below the four fields is ticked: the form sends only ticked boxes, in page order.
     fn ticked(fields, value) = ConsoleData::field(fields, 4) == value || ConsoleData::field(fields, 5) == value
 
-    /// The fields name the repository's usual workflow, ref and environment, or it has none to differ from.
-    fn matchesUsual(usual, fields) = Json::isNull(usual) || (ConsoleData::field(fields, 0) == JsonRead::textOf(usual, pathKey)
-        && ConsoleData::field(fields, 1) == JsonRead::textOf(usual, refKey) && ConsoleData::field(fields, 2) == JsonRead::textOf(usual, envKey))
-
-    fn differs(usual) = "This repository's packages release from ${JsonRead::textOf(usual, pathKey)} on ${JsonRead::textOf(usual, refKey)} in environment ${JsonRead::textOf(usual, envKey)}. " +
+    fn differs(usual) = "This repository's packages release from ${ConsoleData::field(usual, 0)} on ${ConsoleData::field(usual, 1)} in environment ${ConsoleData::field(usual, 2)}. " +
     "Use those values, or tick the box to grant a different workflow."
 
     /// The grant challenge request. A grant the repository's own releases could never match is refused unless it is meant.
     fn granting(pkg, fields, account) = {
         let usual = usualOf(pkg)
-        if matchesUsual(usual, fields) || ticked(fields, differentValue) { sent(grantOf(pkg, fields, account), pkg, "/challenges", badGrant) }
+        let named = mapList([0, 1, 2], fn(i) => ConsoleData::field(fields, i))
+        if isEmpty(usual) || join(named, "\n") == join(usual, "\n") || ticked(fields, differentValue) { sent(grantOf(pkg, fields, account), pkg, "/challenges", badGrant) }
         else { ConsoleMessage::invalid(differs(usual)) }
     }
 
