@@ -34,6 +34,14 @@ module HostedDocs {
     /// The pinned compiler closes the sidebar tree and its menu together; nothing earlier in a page closes both.
     let navEnd = "</div></details>"
     let current = " aria-current=\"page\""
+    let collapsed = ">Browse all "
+    let listItem = "<li>"
+    let bodyStart = "<body>\n"
+    let mainStart = "<main "
+    /// Stands for the shared frame, straight after `bodyStart`: text the compiler escapes out of a page's title and description.
+    let framed = bodyStart + "<!--frame-->"
+    /// The bundle key of the shared frame. It has no servable extension, so no request can name it.
+    export let frameKey = "frame"
     let navScript = "\n(function(){var t=document.getElementById('tree');if(t&&!t.childNodes.length){var p=location.pathname.indexOf('/api/')>=0?'../assets/nav.html':'assets/nav.html';fetch(p,{credentials:'omit'}).then(function(r){return r.ok?r.text():''}).then(function(h){if(h){var d=new DOMParser().parseFromString(h,'text/html');var n=d.getElementById('tree');if(n){var m=document.importNode(n,true);m.querySelectorAll('a').forEach(function(a){if(a.href.split('#')[0]===location.href.split('#')[0])a.setAttribute('aria-current','page');});t.replaceWith(m);}}});}})();\n"
     let mimes = [
         Mime { ext: ".html", value: "text/html; charset=utf-8" },
@@ -79,15 +87,14 @@ module HostedDocs {
     export fn encodeBundle(files) = Canonical::serialize(Json::obj(
             mapList(files, fn(f: Release::File) => Json::strMember(f.relPath, f.content))))
 
-    /// Look up one exact relative path in a parsed docs bundle JSON object.
-    export fn lookup(bundleJson, relPath) = {
-        use doc <- andThen(Json::parse(bundleJson))
-        match Json::get(doc, relPath) {
-            Success { value: Json::Str { text } } => Success { value: text }
-            Success { value: _ } => Error { message: unavailable }
-            Error { message: _ } => Error { message: unavailable }
-        }
+    fn textAt(doc, key) = match Json::get(doc, key) {
+        Success { value: Json::Str { text } } => Success { value: text }
+        Success { value: _ } => Error { message: unavailable }
+        Error { message: _ } => Error { message: unavailable }
     }
+
+    /// Look up one exact relative path in a parsed docs bundle JSON object.
+    export fn lookup(bundleJson, relPath) = andThen(Json::parse(bundleJson), fn(doc) => textAt(doc, relPath))
 
     fn splitInlineScript(html, relPath) = {
         let first = splitOnce(html, inlineStart)
@@ -101,10 +108,18 @@ module HostedDocs {
         Extracted { html: html, script: "" }
     } else { splitInlineScript(html, relPath) }
 
+    fn withoutOwnItem(item) = if contains(item, current) { splitOnce(item, "</li>").tail } else { listItem + item }
+
+    /// A large package's sidebar lists only `Browse all` links and the page it is on: that page's own item is not shared.
+    fn sharedItems(nav) = match split(nav, listItem) ?: [] {
+        [lead, ...items] => if contains(nav, collapsed) { lead + join(mapList(items, withoutOwnItem), "") } else { nav }
+        _ => nav
+    }
+
     fn splitNav(html) = {
         let first = splitOnce(html, navStart)
         let second = splitOnce(first.tail, navEnd)
-        let shared = replace("${navStart}${second.head}</div>", current, "") ?: ""
+        let shared = replace("${navStart}${sharedItems(second.head)}</div>", current, "") ?: ""
         ExtractedNav { html: "${first.head}${navStart}${navEnd}${second.tail}", nav: shared }
     }
 
@@ -117,9 +132,33 @@ module HostedDocs {
     /// Attach the shared `assets/nav.html` loader when a sidebar was deduplicated.
     export fn referenceScript(script, nav) = if nav == "" { script } else { script + navScript }
 
+    /// The markup every `api/` page repeats between its body tag and its main content, or "" when `html` has none.
+    export fn frameOf(html) = {
+        let body = splitOnce(html, bodyStart).tail
+        if contains(body, mainStart) { Bytes::before(body, mainStart) } else { "" }
+    }
+
+    /// `html` with its frame replaced by a marker when it is exactly the shared `frame`; any other page stays whole.
+    export fn unframed(html, frame) = if frame == "" || frameOf(html) != frame { html }
+    else { replaceFirst(html, bodyStart + frame, framed) }
+
+    fn replaceFirst(text, from, to) = {
+        let parts = splitOnce(text, from)
+        parts.head + to + parts.tail
+    }
+
+    fn reframed(html, frame) = if frame == "" || !contains(html, framed) { html } else { replaceFirst(html, framed, bodyStart + frame) }
+
+    /// One servable file of a docs bundle as the compiler laid it out: a page stored without its frame gets it back.
+    export fn page(bundle, relPath) = {
+        use doc <- andThen(Json::parse(bundle))
+        use body <- andThen(textAt(doc, relPath))
+        Success { value: if endsWith(relPath, ".html") { reframed(body, textAt(doc, frameKey) ?: "") } else { body } }
+    }
+
     fn serveListed(target: Target, read) = {
         use bundle <- andThen(read(target.digest + docsKeySuffix))
-        use body <- andThen(lookup(bundle, target.relPath))
+        use body <- andThen(page(bundle, target.relPath))
         Success { value: Served { contentType: mimeType(target.relPath), body: body } }
     }
 

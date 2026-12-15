@@ -145,6 +145,46 @@ module ScanTests {
         Error { message } => Error { message: message }
     }
 
+    /// The v0.43 page shape: every page repeats the frame between its body tag and its main content.
+    fn framedPage(title, frame, main) = "<html><head><title>${title}</title></head>\n<body>\n${frame}<main id=\"content\">${main}</main>\n</body></html>"
+
+    /// Pages that repeat the first page's frame are stored without it and served whole; any other page is stored whole.
+    fn sharedFrameCheck() = {
+        let frame = "<a class=\"skip\" href=\"#content\">Skip</a><aside><div id=\"tree\"></div></details></aside>\n"
+        let marker = "<!--frame-->"
+        let pages = [
+            framedPage("one", frame, "First"), framedPage("two &lt;body&gt;${marker}", frame, "<p>${marker}</p><main >again</main>"),
+            framedPage("three", frame, "<body>\n${frame}"), framedPage("other", "<aside>Different</aside>", "${marker}"),
+            framedPage("bare", "", "None"), "<html><body>no main</body></html>", "<main before><body>\nno main after", ""
+        ]
+        let stored = mapList(pages, fn(html) => HostedDocs::unframed(html, HostedDocs::frameOf(listGet(pages, 0) ?: "")))
+        let served = fn(body) => HostedDocs::page(HostedDocs::encodeBundle([
+                    Release::File { relPath: apiIndex, content: body }, Release::File { relPath: refScript, content: "<body>\n" + marker },
+                    Release::File { relPath: HostedDocs::frameKey, content: frame }
+            ]) ?: "", apiIndex) ?: "unserved"
+        let size = fn(html) => byteLength(html)
+        let saved = byteLength(frame) - byteLength(marker)
+        let nav = fn(own, all) => "<div id=\"tree\"><ul class=\"nav\"><li>${all}</li><li><a href=\"${own}\" aria-current=\"page\">${own}</a></li></ul><ul><li>Last</li></ul></div></details>"
+        let navOf = fn(html) => HostedDocs::extractNav(html).nav
+        let browse = "<a href=\"x\">Browse all 5720</a>"
+        checkAll("docs pages share one frame and one sidebar, and are served whole", [
+                HostedDocs::frameOf(listGet(pages, 0) ?: "") == frame,
+                structuralEquals(mapList(pages, HostedDocs::frameOf), [frame, frame, frame, "<aside>Different</aside>", "", "", "", ""]),
+                structuralEquals(mapList(take3(stored), size), mapList(take3(pages), fn(html) => byteLength(html) - saved)),
+                structuralEquals(dropped3(stored), dropped3(pages)),
+                structuralEquals(mapList(stored, served), pages),
+                structuralEquals(mapList(pages, fn(html) => HostedDocs::unframed(html, "")), pages),
+                !HostedDocs::safeRelPath(HostedDocs::frameKey),
+                // A large package's sidebar holds only its own page's link, which no other page may show.
+                navOf(nav("a", browse)) == "<div id=\"tree\"><ul class=\"nav\"><li>${browse}</li></ul><ul><li>Last</li></ul></div>",
+                navOf(nav("a", browse)) == navOf(nav("b", browse)),
+                navOf(nav("a", "all")) == "<div id=\"tree\"><ul class=\"nav\"><li>all</li><li><a href=\"a\">a</a></li></ul><ul><li>Last</li></ul></div>"
+        ])
+    }
+
+    fn take3(items) = match items { [a, b, c, ..._rest] => [a, b, c] _ => items }
+    fn dropped3(items) = match items { [_, _, _, ...rest] => rest _ => items }
+
     fn releaseDocsCheck(release: Release::Served, bytes) = {
         // The page shape the pinned compiler writes: the sidebar tree ends `</div></details>` and marks its own page current.
         let rawHtml = "<html><body><details id=\"menu\" open><summary>Browse documentation</summary>\n<div id=\"tree\"><a class=\"overview-link\" href=\"../index.html\">Overview</a><details class=\"nav-group\" open><summary>Modules</summary><ul class=\"nav\"><li><a aria-current=\"page\" href=\"../api/index.html\">app</a></li></ul></details></div></details>\n<div class=\"side-footer\">Osprey API reference</div><script src=\"../assets/search-index.js\"></script>\n<script>initDocs();</script>\n</body></html>"
@@ -199,6 +239,7 @@ module ScanTests {
                 diagnosed == docsFailed + ": app.osp: unknown symbol path `Messages::ignoring` | app.osp: unknown symbol path `Messages::dispatch` | three",
                 tampered != ""
         ])
+        sharedFrameCheck()
         // The page names why: an oversized raw dump says its measured size against the raw safety limit, while
         // large packages whose deduplicated bundle fits under 16 MB succeed (Nimblesite/osprey#494).
         let exited = fn(status, stderr) => Fixture::code(runFull(status, stderr, [apiIndex], release.id.digest, bytes, none, ""))

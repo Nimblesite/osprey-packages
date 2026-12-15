@@ -20,6 +20,9 @@ module ReleaseDocs {
     /// The outcome a docs run claims before it starts: a run killed mid-compile leaves it, never a missing outcome.
     export let interrupted = "docs.interrupted: the docs run ended before it recorded an outcome"
 
+    /// The revision of this builder, recorded beside the compiler: raising it retries every failed release at once.
+    export let revision = "docs 2"
+
     /// One published dependency release: its digest and frozen bytes, verified here before use.
     export type Dependency = { digest: string, bytes: string }
 
@@ -60,7 +63,7 @@ module ReleaseDocs {
     fn writeAll(root, files) = foldList(files, Success { value: 0 }, fn(acc, file) =>
         andThen(acc, fn(_) => writeFileAt(root, file)))
 
-    type Collected = { files: List<Release::File>, script: string, nav: string }
+    type Collected = { files: List<Release::File>, script: string, nav: string, frame: string }
 
     /// Only `api/` pages share a sidebar: its links are relative, so the root page, one folder up, keeps its own.
     fn sharedNav(relPath, html) = if startsWith(relPath, "api/") { HostedDocs::extractNav(html) } else { HostedDocs::ExtractedNav { html: html, nav: "" } }
@@ -70,13 +73,15 @@ module ReleaseDocs {
         let noNav = sharedNav(relPath, noScript.html)
         let nextScript = if acc.script != "" { acc.script } else { noScript.script }
         let nextNav = if acc.nav != "" { acc.nav } else { noNav.nav }
-        Collected { files: listConcat(acc.files, [Release::File { relPath: relPath, content: noNav.html }]), script: nextScript, nav: nextNav }
+        let frame = if acc.frame != "" { acc.frame } else if startsWith(relPath, "api/") { HostedDocs::frameOf(noNav.html) } else { "" }
+        let page = Release::File { relPath: relPath, content: HostedDocs::unframed(noNav.html, frame) }
+        Collected { files: listConcat(acc.files, [page]), script: nextScript, nav: nextNav, frame: frame }
     }
 
     fn addFile(acc: Collected, relPath, text) = if endsWith(relPath, ".html") { addHtmlFile(acc, relPath, text) }
     else if relPath == "assets/theme.css" {
-        Collected { files: listConcat(acc.files, [Release::File { relPath: relPath, content: HostedDocs::packagesThemeCss }]), script: acc.script, nav: acc.nav }
-    } else { Collected { files: listConcat(acc.files, [Release::File { relPath: relPath, content: text }]), script: acc.script, nav: acc.nav } }
+        Collected { files: listConcat(acc.files, [Release::File { relPath: relPath, content: HostedDocs::packagesThemeCss }]), script: acc.script, nav: acc.nav, frame: acc.frame }
+    } else { Collected { files: listConcat(acc.files, [Release::File { relPath: relPath, content: text }]), script: acc.script, nav: acc.nav, frame: acc.frame } }
 
     fn collectOne(outDir, acc, rel) = {
         use found <- andThen(acc)
@@ -84,13 +89,14 @@ module ReleaseDocs {
         Success { value: addFile(found, rel, text) }
     }
 
-    fn collectOutputs(outDir, paths) = foldList(filterList(paths, HostedDocs::safeRelPath), Success { value: Collected { files: [], script: "", nav: "" } },
+    fn collectOutputs(outDir, paths) = foldList(filterList(paths, HostedDocs::safeRelPath), Success { value: Collected { files: [], script: "", nav: "", frame: "" } },
         fn(acc, rel) => collectOne(outDir, acc, rel))
 
     fn withSharedAssets(found: Collected) = {
         let script = HostedDocs::referenceScript(found.script, found.nav)
         let withJs = if script == "" { found.files } else { listConcat(found.files, [Release::File { relPath: "assets/reference.js", content: script }]) }
-        if found.nav == "" { withJs } else { listConcat(withJs, [Release::File { relPath: "assets/nav.html", content: found.nav }]) }
+        let withNav = if found.nav == "" { withJs } else { listConcat(withJs, [Release::File { relPath: "assets/nav.html", content: found.nav }]) }
+        if found.frame == "" { withNav } else { listConcat(withNav, [Release::File { relPath: HostedDocs::frameKey, content: found.frame }]) }
     }
 
     fn hasApiIndex(files) = match Release::fileAt(files, "api/index.html") {
