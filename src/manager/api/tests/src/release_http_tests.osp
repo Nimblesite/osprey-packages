@@ -176,6 +176,9 @@ module ReleaseHttpTests {
         ]
         let read = fn(object, suffix) => line(request(policy, catalog, HostedSource::direct(fn(_digest) => Success { value: object }), HostedLogin::noPasskeys(), noSession,
                 ReviewHttpTests::operations(), "GET", HostedSource::prefix + pin(served) + suffix, "", ""))
+        let whileBusy = fn(object) => line(request(policy, catalog, HostedSource::Source { read: fn(_digest) => Success { value: object }, prepared: fn(_digest, load) => load(),
+                    exclusive: fn(_work) => Error { message: MemoCell::busy } }, HostedLogin::noPasskeys(), noSession,
+                ReviewHttpTests::operations(), "GET", HostedSource::prefix + pin(served) + HostedSource::attachmentSuffix, "", ""))
         let suffixes = ["", HostedSource::attachmentSuffix, HostedSource::licenseSuffix, HostedSource::readmeSuffix]
         let notRefused = filterList(objects, fn(object) => !isEmpty(filterList(suffixes, fn(suffix) => !startsWith(read(object, suffix), "422|"))))
         let edited = altered(served, originalMain, editedMain)
@@ -185,7 +188,10 @@ module ReleaseHttpTests {
                 read(altered(served, "\"ordinal\":1}", "\"ordinal\":9}"), "") == problemLine(422, "release.identity-mismatch"),
                 read("not json", "") != problemLine(503, notReady),
                 isEmpty(filterList(objects, fn(object) => contains(read(object, HostedSource::attachmentSuffix), editedMain))),
-                read(Bundle::encode(served) ?: "", HostedSource::attachmentSuffix) == jsonOk(Bundle::encode(served) ?: "")
+                read(Bundle::encode(served) ?: "", HostedSource::attachmentSuffix) == jsonOk(Bundle::encode(served) ?: ""),
+                // Only a large bundle waits for the instance's one large verification; with that taken it is refused at once.
+                whileBusy(repeat(" ", HostedSource::largeBytes + 1) ?: "") == problemLine(503, notReady),
+                whileBusy(Bundle::encode(served) ?: "") == jsonOk(Bundle::encode(served) ?: "")
         ])
     }
 
@@ -278,11 +284,11 @@ module ReleaseHttpTests {
         && retried == download && MemoTests::seen(countCh) == 2
     }
 
-    fn flightSuccessOk(ask, o, dl, countCh, refusedSecond, otherDownload, download, queued, beforeRelease, afterRelease, cleared, first, second, third) =
-    flightSettled(queued, beforeRelease, afterRelease, cleared, 1)
-    && refusedSecond == problemLine(503, notReady) && first == download
-    && second == plainOk(licenseText) && third == plainOk(readmeText)
-    && ask(o + dl) == otherDownload && MemoTests::seen(countCh) == 2
+    fn flightSuccessOk(independent, otherDownload, download, queued, beforeRelease, afterRelease, cleared, first, second, third) =
+    flightSettled(queued, beforeRelease, afterRelease, cleared, 2)
+    && independent == otherDownload && first == download
+    && second == plainOk(licenseText)
+    && third == plainOk(readmeText)
 
     let flightMs = 60000
     let flightTimeout = "flight.timeout"
@@ -317,13 +323,13 @@ module ReleaseHttpTests {
         })
         let ask = fn(suffix) => line(request(policy, fn() => Success { value: both }, source, HostedLogin::noPasskeys(), noSession,
                 ReviewHttpTests::operations(), "GET", HostedSource::prefix + suffix, "", ""))
-        let settledAsk = fn(suffix) => Budget::settled(try Success { value: ask(s + suffix) })
-        let _leader = spawn(deadline: flightMs) { send(leaderCh, settledAsk(dl)) }
+        let _leader = spawn(deadline: flightMs) { send(leaderCh, Budget::settled(try Success { value: ask(s + dl) })) }
         let _arrived = arrived(enteredCh)
-        let refusedSecond = if failFirst { "" } else { ask(o + dl) }
-        let _followerOne = spawn(deadline: flightMs) { send(oneCh, settledAsk(HostedSource::licenseSuffix)) }
-        let _followerTwo = spawn(deadline: flightMs) { send(twoCh, settledAsk(HostedSource::readmeSuffix)) }
-        let _queued = waitUntil(memo, s, 2, countCh, 1)
+        let independent = if failFirst { otherDownload } else { ask(o + dl) }
+        let _followerOne = spawn(deadline: flightMs) { send(oneCh, Budget::settled(try Success { value: ask(s + HostedSource::licenseSuffix) })) }
+        let _followerTwo = spawn(deadline: flightMs) { send(twoCh, Budget::settled(try Success { value: ask(s + HostedSource::readmeSuffix) })) }
+        let limit = if failFirst { 1 } else { 2 }
+        let _queued = waitUntil(memo, s, 2, countCh, limit)
         let queued = SourceMemo::waiters(memo, s)
         let beforeRelease = MemoTests::seen(countCh)
         let _released = released(gateCh)
@@ -333,12 +339,12 @@ module ReleaseHttpTests {
         let afterRelease = MemoTests::seen(countCh)
         let cleared = SourceMemo::waiters(memo, s)
         let ok = if failFirst { flightFailureOk(ask, s, dl, countCh, download, queued, beforeRelease, afterRelease, cleared, first, second, third) }
-        else { flightSuccessOk(ask, o, dl, countCh, refusedSecond, otherDownload, download, queued, beforeRelease, afterRelease, cleared, first, second, third) }
+        else { flightSuccessOk(independent, otherDownload, download, queued, beforeRelease, afterRelease, cleared, first, second, third) }
         Success { value: ok }
     }
 
     fn singleFlightReplies(policy, s, o, dl, both, objects, download, otherDownload, edited) =
-    check("concurrent cold reads share one verification per digest and a second uncached digest gets fast 503 (#146)", true,
+    check("concurrent cold reads share one verification per digest and never block other digests (#146)", true,
         RequestTests::allHold([false, true], fn(failFirst) => singleFlightCase(policy, both, objects, s, o, dl, download, otherDownload, failFirst, edited)))
 
     let licenseText = "LICENSE\n\nMIT License\n"

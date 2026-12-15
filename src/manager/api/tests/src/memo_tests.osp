@@ -151,15 +151,15 @@ module MemoTests {
             ])
     })
 
-    /// A follower waiting on a slow leader fails closed at its deadline, a second uncached digest gets fast busy,
-    /// and a cached digest still hits immediately while the leader finishes and caches.
+    /// A follower waiting on a slow leader fails closed at its deadline while another uncached digest loads and
+    /// a cached one hits at once. One large verification runs at a time, and a fault in it frees the slot.
     fn sourceMemoWaitTimeout() = withSourceMemo("source memo wait timeout", fn(memo) => counter(fn(loads) => {
                 let digest = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
                 let cachedDigest = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
                 let secondCold = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
                 let _warmed = SourceMemo::prepared(memo, SourceMemo::budgetBytes, cachedDigest, fn() => Success { value: samplePrepared(cachedDigest) })
                 let outcome = boundedWaitOutcome(memo, loads, digest, cachedDigest, secondCold) ?: false
-                check("source memo: follower wait is bounded, 2nd cold digest gets fast busy, cached hit proceeds", true, outcome)
+                check("source memo: follower wait is bounded, other digests proceed, one large verification at a time", true, outcome)
     }))
 
     fn heldPrepared(entered, gate, loads, digest) = {
@@ -179,17 +179,26 @@ module MemoTests {
         Error { message } => message
     }
 
+    fn oneLarge(memo, digest) = {
+        let quick = fn() => Success { value: samplePrepared(digest) }
+        let nested = SourceMemo::exclusive(memo, fn() => SourceMemo::exclusive(memo, quick))
+        let faulted = SourceMemo::exclusive(memo, fn() => faultingLoad(digest, 0))
+        digestOrError(nested) == MemoCell::busy && startsWith(digestOrError(faulted), "source.fault:")
+        && digestOrError(SourceMemo::exclusive(memo, quick)) == digest
+        && digestOrError(SourceMemo::exclusive(memo, quick)) == digest
+    }
+
     fn boundedWaitOutcome(memo, loads, digest, cachedDigest, secondCold) = andThen(Channel(1), fn(entered) => andThen(Channel(1), fn(gate) => andThen(Channel(1), fn(done) => {
                     let _leader = spawn(deadline: 5000) { send(done, settledDigest(memo, digest, fn() => heldPrepared(entered, gate, loads, digest))) }
                     let _arrived = MemoCell::take(entered)
-                    let secondBusy = Fixture::code(countedPrepared(memo, loads, secondCold))
+                    let second = digestOrError(countedPrepared(memo, loads, secondCold))
                     let cachedHit = digestOrError(countedPrepared(memo, loads, cachedDigest))
                     let timedOut = Fixture::code(SourceMemo::preparedWith(memo, SourceMemo::budgetBytes, 50, digest, fn() => Success { value: samplePrepared(digest) }))
                     let _released = MemoCell::put(gate, 1, 0)
                     let led = Budget::awaited(done, 5000) ?: ""
                     let cached = digestOrError(countedPrepared(memo, loads, digest))
-                    Success { value: secondBusy == MemoCell::busy && cachedHit == cachedDigest && timedOut == MemoCell::busy
-                        && led == digest && cached == digest && seen(loads) == 1 && SourceMemo::waiters(memo, digest) == 0 }
+                    Success { value: second == secondCold && cachedHit == cachedDigest && timedOut == MemoCell::busy
+                        && led == digest && cached == digest && seen(loads) == 2 && oneLarge(memo, secondCold) && SourceMemo::waiters(memo, digest) == 0 }
     })))
 
     export fn run() = {

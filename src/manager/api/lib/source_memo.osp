@@ -4,11 +4,12 @@ namespace registry_api;
 /// `Bundle::verify` accepts the stored bytes, the download, license, README and metadata they yield stay valid for the
 /// life of the process. Only successes are kept: a refusal or an outage may come from a damaged or missing stored
 /// object, so it is read again next time. Entries hold at most `budget` bytes, the least recently stored leaving first.
-/// Concurrent misses for the same digest share one in-flight verification (single-flight), cached hits never wait
-/// behind it, and at most one uncached verification runs per instance so a second cold digest fails closed fast (503)
-/// instead of saturating CPU and memory. Every wait and cell lock is bounded, and a leader fault still clears its
-/// flight so waiters never wedge. The fresh public catalog still authorizes every request before the memo is asked,
-/// so a withdrawn release stops at once.
+/// Concurrent misses for the same digest share one in-flight verification (single-flight), while hits and misses for
+/// other digests never wait behind it. One large bundle is verified at a time per instance: each takes most of a
+/// minute of CPU and hundreds of megabytes, so a second is refused at once (503). Every wait is bounded, and a leader
+/// fault still clears its flight. The `Channel(1)` cell is held only to inspect or update entries and in-flight
+/// waiters, never across an object read or a verification. The fresh public catalog still authorizes every request
+/// before the memo is asked, so a withdrawn release stops at once.
 module SourceMemo {
     /// The production budget: 32 MiB of prepared answers, a sixty-fourth of the API's memory.
     export let budgetBytes = 33554432
@@ -17,11 +18,11 @@ module SourceMemo {
     type Kept = { entries: List<HostedSource::Prepared>, used: int, full: bool }
     type Outcome = Ready { value: HostedSource::Prepared } | Failed { message: string }
     type Flight = { digest: string, waiters: List<Channel<Outcome>> }
-    type Store = { entries: List<HostedSource::Prepared>, flights: List<Flight> }
+    type Store = { entries: List<HostedSource::Prepared>, flights: List<Flight>, large: bool }
     type Ticket = Hit { value: HostedSource::Prepared } | Lead | Wait { channel: Channel<Outcome> } | Direct | Busy
     type Claim = { store: Store, ticket: Ticket }
 
-    export fn create() = MemoCell::holding(Store { entries: [], flights: [] })
+    export fn create() = MemoCell::holding(Store { entries: [], flights: [], large: false })
 
     fn toOutcome(result: Result<HostedSource::Prepared, string>) = match result {
         Success { value } => Ready { value: value }
@@ -60,9 +61,7 @@ module SourceMemo {
         Success { value } => Claim { store: store, ticket: Hit { value: value } }
         Error { message: _ } => match flightOf(store.flights, digest) {
             Success { value: _ } => joinFlight(store, digest)
-            Error { message: _ } => if isEmpty(store.flights) {
-                Claim { store: store { flights: [Flight { digest: digest, waiters: [] }] }, ticket: Lead }
-            } else { Claim { store: store, ticket: Busy } }
+            Error { message: _ } => Claim { store: store { flights: listAppend(store.flights, Flight { digest: digest, waiters: [] }) }, ticket: Lead }
         }
     }
 
@@ -96,7 +95,7 @@ module SourceMemo {
                 Success { value } => updatedEntries(store.entries, budget, value)
                 Error { message: _ } => store.entries
             }
-            let _woke = notify(pending, MemoCell::put(cell, Store { entries: entries, flights: flights }, toOutcome(result)))
+            let _woke = notify(pending, MemoCell::put(cell, store { entries: entries, flights: flights }, toOutcome(result)))
             result
         }
     }
@@ -124,6 +123,15 @@ module SourceMemo {
     /// `digest`'s prepared release from the memo, else from one in-flight `load()` shared by concurrent callers.
     export fn prepared(cell, budget, digest, load: fn() -> Result<HostedSource::Prepared, string>) = preparedWith(cell, budget, waitMs, digest, load)
 
+    /// `work` as the instance's one large verification, or `busy` at once while another runs.
+    export fn exclusive(cell, work: fn() -> Result<HostedSource::Prepared, string>) = andThen(MemoCell::take(cell), fn(store: Store) =>
+        if MemoCell::put(cell, store { large: true }, store.large) { Error { message: MemoCell::busy } } else { released(cell, runLoad(work)) })
+
+    fn released(cell, result: Result<HostedSource::Prepared, string>) = match MemoCell::take(cell) {
+        Success { value: store } => MemoCell::put(cell, store { large: false }, result)
+        Error { message: _ } => result
+    }
+
     /// `read`'s objects behind the memo in `cell`, holding at most `budget` bytes.
-    export fn source(cell, budget, read) = HostedSource::Source { read: read, prepared: fn(digest, load) => prepared(cell, budget, digest, load) }
+    export fn source(cell, budget, read) = HostedSource::Source { read: read, prepared: fn(digest, load) => prepared(cell, budget, digest, load), exclusive: fn(work) => exclusive(cell, work) }
 }

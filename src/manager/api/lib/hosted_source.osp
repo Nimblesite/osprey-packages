@@ -33,12 +33,16 @@ module HostedSource {
     export type Prepared = { id: Identity::ReleaseId, body: string, license: string, readme: string, summary: string }
     /// A listed release's prepared answers, and whether the request downloads it.
     export type Verified = { prepared: Prepared, download: bool }
-    /// Digest-addressed object reads, and the memo that answers a digest's prepared release or calls `load` (#146).
-    export type Source = { read: fn(string) -> Result<string, string>, prepared: fn(string, fn() -> Result<Prepared, string>) -> Result<Prepared, string> }
+    /// Digest-addressed object reads, the memo that answers a digest's prepared release or calls `load` (#146), and the
+    /// gate that runs a large bundle's verification alone or refuses it.
+    export type Source = { read: fn(string) -> Result<string, string>, prepared: fn(string, fn() -> Result<Prepared, string>) -> Result<Prepared, string>,
+        exclusive: fn(fn() -> Result<Prepared, string>) -> Result<Prepared, string> }
+    /// Bundles above this many bytes are verified one at a time; every other published release is under 2 MB.
+    export let largeBytes = 8388608
     type Listed = { key: string, entry: Json::Value }
 
     /// `read` with no memo: every request verifies the stored bundle again.
-    export fn direct(read) = Source { read: read, prepared: fn(_digest, load) => load() }
+    export fn direct(read) = Source { read: read, prepared: fn(_digest, load) => load(), exclusive: fn(work) => work() }
 
     fn field(value, label) = JsonRead::field(value, label)
     fn text(value, label) = JsonRead::text(field(value, label))
@@ -61,16 +65,18 @@ module HostedSource {
     export fn prepare(release: Release::Served) = andThen(Bundle::encode(release), fn(body) => andThen(Catalog::releaseJson(release), fn(summary) =>
             Success { value: Prepared { id: release.id, body: body, license: licenseText(release), readme: readmeText(release), summary: summary } }))
 
-    fn loaded(read, digest) = match read(digest) {
+    fn verified(bundle, digest) = match Bundle::verify(bundle, digest) {
+        Success { value: release } => prepare(release)
+        Error { message } => Error { message: refused + message }
+    }
+
+    fn loaded(source: Source, digest) = match source.read(digest) {
         Error { message: _ } => Error { message: unavailableCode }
-        Success { value } => match Bundle::verify(value, digest) {
-            Success { value: release } => prepare(release)
-            Error { message } => Error { message: refused + message }
-        }
+        Success { value } => if byteLength(value) > largeBytes { source.exclusive(fn() => verified(value, digest)) } else { verified(value, digest) }
     }
 
     /// Every hit is checked against the listing again: the catalog, not the memo, names the release.
-    fn readListed(listed: Listed, digest, download, source: Source) = andThen(source.prepared(digest, fn() => loaded(source.read, digest)),
+    fn readListed(listed: Listed, digest, download, source: Source) = andThen(source.prepared(digest, fn() => loaded(source, digest)),
         fn(prepared) => if matches(prepared.id, listed) { Success { value: Verified { prepared: prepared, download: download } } }
         else { Error { message: refused + "release.identity-mismatch" } })
 
