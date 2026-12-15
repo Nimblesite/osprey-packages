@@ -17,6 +17,8 @@ module Surface {
     export let network = "io/network"
     /// The capability of the keyboard and terminal-control builtins.
     export let terminal = "io/terminal"
+    /// The capability of raw `extern` declarations under a declared native `[system.*]` capability.
+    export let native = "io/native"
 
     /// One ambient builtin and the capability it belongs to.
     export type Named = { builtin: string, capability: string }
@@ -90,15 +92,19 @@ module Surface {
     fn declares(s: Scan, capability) = capability != "" && (listContains(declarers, s.previous) || (s.typescript && listContains(typescriptDeclarers, s.previous)) || (s.dart && listContains(dartDeclarers, s.previous)))
 
     fn closedWord(s, word) = {
-        // Implements [PACKAGE-CAPABILITY-CONFINEMENT]: native calls have no classified grant.
-        let capability = if s.previous == nativeDeclaration || (s.python && word == "extern" && s.previous == "@") { "io/unknown" } else { capabilityOf(word) }
+        // Implements [PACKAGE-CAPABILITY-CONFINEMENT]: raw native declarations are unclassified
+        // unless the release declares a native [system.*] capability.
+        let native = s.previous == nativeDeclaration || (s.python && word == "extern" && s.previous == "@")
+        let wordCap = capabilityOf(word)
+        let capability = if native { "io/unknown" } else { wordCap }
         let name = if s.previous == nativeDeclaration { "extern" } else { word }
+        let shadowed = if s.previous == nativeDeclaration { wordCap != "" } else { declares(s, capability) }
         s {
             start: -1, previous: if !s.python && word == "extern" && s.boundary { nativeDeclaration } else { word },
             boundary: s.boundary && word == "export",
-            found: if capability == "" { s.found } else { listAppend(s.found, capability) },
+            found: if capability == "" || capability == "io/unknown" { s.found } else { listAppend(s.found, capability) },
             unknown: if capability == "io/unknown" { listAppend(s.unknown, name) } else { s.unknown },
-            declared: if declares(s, capability) { listAppend(s.declared, word) } else { s.declared }
+            declared: if shadowed { listAppend(s.declared, word) } else { s.declared }
         }
     }
 
@@ -178,7 +184,7 @@ module Surface {
 
     // A TypeScript identifier may spell its letters as `\u` escapes, which the
     // whole-word match cannot read, so any code backslash is unclassifiable.
-    fn unclassified(s: Scan) = s { found: listAppend(s.found, "io/unknown"), unknown: listAppend(s.unknown, "\\u") }
+    fn unclassified(s: Scan) = s { unknown: listAppend(s.unknown, "\\u") }
 
     fn dartIdentStart(b) = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
 
@@ -221,7 +227,21 @@ module Surface {
 
     fn declaredIn(s: Scan) = s.declared
 
-    fn foundIn(s: Scan) = s.found
+    /// True when a `[system.*]` capability names a native host library (not an ambient `io/*`
+    /// capability and not `python/interop`), so raw `extern` declarations classify under it.
+    export fn isNativeSystemCapability(capability) = capability != "" && !startsWith(capability, "io/") && capability != "python/interop"
+
+    /// True when `systemCapabilities` declares at least one native host capability.
+    export fn hasNativeSystem(systemCapabilities) = foldList(systemCapabilities, false, fn(ok, c) => ok || isNativeSystemCapability(c))
+
+    fn unknownFor(s: Scan, allowExtern) = if allowExtern { filterList(s.unknown, fn(name) => name != "extern") } else { s.unknown }
+
+    /// A classified `extern` can bind any host symbol (`system`, `fopen`, `socket`), so it is the
+    /// ambient `io/native`: only the consumer root's explicit grant admits it, never the
+    /// publisher's own `[system.*]` declaration ([PACKAGE-CAPABILITY-CONFINEMENT], #211).
+    fn nativeFound(s: Scan, allowExtern) = if allowExtern && listContains(s.unknown, "extern") { listAppend(s.found, native) } else { s.found }
+
+    fn foundFor(s, allowExtern) = if isEmpty(unknownFor(s, allowExtern)) { nativeFound(s, allowExtern) } else { listAppend(nativeFound(s, allowExtern), "io/unknown") }
 
     /// Sorted and duplicate-free: a surface is a set.
     fn canonicalOrEmpty(capabilities) = listSort(Order::distinctStrings(capabilities))
@@ -242,13 +262,11 @@ module Surface {
     fn scannedFile(f) = scanFrom(contentOf(f), fileStart(f))
 
     /// The capabilities one source text names, as a canonical set.
-    export fn ofText(text) = canonicalOrEmpty(foundIn(scanned(text)))
+    export fn ofText(text) = canonicalOrEmpty(foundFor(scanned(text), false))
 
     /// The builtin names one source text declares with `fn`, `let` or `mut`,
     /// as a canonical set; a published package may declare none.
     export fn declaredBuiltins(text) = canonicalOrEmpty(declaredIn(scanned(text)))
-
-    fn unknownIn(s: Scan) = s.unknown
 
     /// The first source file of a tree with a name `namesOf` picks from its scan, as `<path> <name>`
     /// (printable, bounded), or "" when no source file has one.
@@ -261,9 +279,16 @@ module Surface {
     /// The first source file declaring a builtin's name, and that name, as `<path> <name>`; "" when none does.
     export fn firstShadowed(fileList) = firstNamed(fileList, declaredIn)
 
-    /// The first source file naming what the scan cannot classify (a raw `extern`, an unknown
-    /// `term` builtin, an escaped TypeScript identifier `\\u`), as `<path> <name>`; "" when none does.
-    export fn firstUnclassified(fileList) = firstNamed(fileList, unknownIn)
+    /// The first source file naming what the scan cannot classify under `systemCapabilities`
+    /// (a raw `extern` without a declared native `[system.*]` capability, an unknown `term`
+    /// builtin, or an escaped TypeScript identifier `\\u`), as `<path> <name>`; "" when none does.
+    export fn firstUnclassifiedFor(fileList, systemCapabilities) = {
+        let allow = hasNativeSystem(systemCapabilities)
+        firstNamed(fileList, fn(s) => unknownFor(s, allow))
+    }
+
+    /// The first source file naming what the scan cannot classify with no declared native `[system.*]`.
+    export fn firstUnclassified(fileList) = firstUnclassifiedFor(fileList, [])
 
     // A `.d.ts` file declares types only and is never compiled (the Osprey TypeScript-flavor spec).
     fn typescriptSource(path) = endsWith(path, ".ts") && !endsWith(path, ".d.ts")
@@ -275,13 +300,21 @@ module Surface {
     fn pathOf(f: Release::File) = f.relPath
     fn contentOf(f: Release::File) = f.content
 
+    fn ofFilesWith(fileList, allowExtern) = canonicalOrEmpty(foldList(fileList, [], fn(acc, f) => if isSource(pathOf(f)) { listConcat(acc, foundFor(scannedFile(f), allowExtern)) } else { acc }))
+
     /// The capabilities a tree's source files name, as a canonical set.
-    export fn ofFiles(fileList) = canonicalOrEmpty(foldList(fileList, [], fn(acc, f) => if isSource(pathOf(f)) { listConcat(acc, foundIn(scannedFile(f))) } else { acc }))
+    export fn ofFiles(fileList) = ofFilesWith(fileList, false)
+
+    /// The source files whose scan finds an unclassified builtin under `systemCapabilities`.
+    export fn unclassifiedPathsFor(fileList, systemCapabilities) = {
+        let allow = hasNativeSystem(systemCapabilities)
+        mapList(filterList(fileList, fn(f) => isSource(pathOf(f)) && !isEmpty(unknownFor(scannedFile(f), allow))), pathOf)
+    }
 
     /// The source files whose scan finds an unclassified builtin, so a refusal can name them.
-    export fn unclassifiedPaths(fileList) = mapList(filterList(fileList, fn(f) => isSource(pathOf(f)) && listContains(foundIn(scannedFile(f)), "io/unknown")), pathOf)
+    export fn unclassifiedPaths(fileList) = unclassifiedPathsFor(fileList, [])
 
-    /// The surface of a release: its source scan plus its `[system.*]`
-    /// capabilities, as a canonical set.
-    export fn ofRelease(fileList, systemCapabilities) = canonicalOrEmpty(listConcat(ofFiles(fileList), systemCapabilities))
+    /// The surface of a release: its source scan (classifying raw `extern` under any declared
+    /// native `[system.*]` capability) plus its `[system.*]` capabilities, as a canonical set.
+    export fn ofRelease(fileList, systemCapabilities) = canonicalOrEmpty(listConcat(ofFilesWith(fileList, hasNativeSystem(systemCapabilities)), systemCapabilities))
 }

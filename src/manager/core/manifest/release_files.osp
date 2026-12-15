@@ -17,19 +17,30 @@ module ReleaseFiles {
     /// receiver spelled out when reading that shared field.
     fn withDigest(id: Identity::ReleaseId, digest) = id { digest: digest }
 
-    fn assetDeclarations(files) = {
-        let manifests = filterList(files, fn(f: Release::File) => f.relPath == "osprey.toml")
-        match listGet(manifests, 0) {
-            Success { value } => match Toml::parse(value.content) {
-                Success { value } => ManifestDeps::assets(value)
-                Error => Error { message: "release.manifest-invalid" }
-            }
-            Error => Success { value: [] }
+    fn manifestFile(files) = Release::fileAt(files, "osprey.toml")
+
+    fn assetDeclarations(files) = match manifestFile(files) {
+        Success { value } => match Toml::parse(value.content) {
+            Success { value } => ManifestDeps::assets(value)
+            Error { message: _ } => Error { message: "release.manifest-invalid" }
         }
+        Error { message: _ } => Success { value: [] }
+    }
+
+    /// Declared `[system.*]` capabilities from the tree's `osprey.toml`; empty if missing or invalid (fail closed).
+    export fn systemCapabilities(files) = match manifestFile(files) {
+        Success { value } => match Toml::parse(value.content) {
+            Success { value } => match ManifestDeps::systems(value) {
+                Success { value } => mapList(value, fn(r: ManifestModel::SystemRequirement) => r.capability)
+                Error { message: _ } => []
+            }
+            Error { message: _ } => []
+        }
+        Error { message: _ } => []
     }
 
     fn assetCode(entries, asset: ManifestModel::Asset) = match mapGet(entries, asset.path) {
-        Error => "source.asset-missing ${asset.path}"
+        Error { message: _ } => "source.asset-missing ${asset.path}"
         Success { value } => if value.byteLength != asset.byteLength { "source.asset-length ${asset.path}" }
         else if Digests::format(value.digest) != asset.digest { "source.asset-digest ${asset.path}" }
         else { "" }
@@ -56,7 +67,7 @@ module ReleaseFiles {
 
     fn formatCode(kinds, file: Release::File, bytes) = match mapGet(kinds, file.relPath) {
         Success { value } => AssetFormats::code(value, file.content, bytes)
-        Error => ""
+        Error { message: _ } => ""
     }
 
     /// A file's tree entry, hashed from its bytes once a declared asset's
@@ -114,7 +125,7 @@ module ReleaseFiles {
     /// A scan refusal names the first file and the name it found, so the publisher sees what to change.
     fn surfaceCode(files) = {
         let shadowed = named("source.shadowed-builtin", Surface::firstShadowed(files))
-        if shadowed != "" { shadowed } else { named("source.unclassified-builtin", Surface::firstUnclassified(files)) }
+        if shadowed != "" { shadowed } else { named("source.unclassified-builtin", Surface::firstUnclassifiedFor(files, systemCapabilities(files))) }
     }
 
     fn treeCode(files) = {

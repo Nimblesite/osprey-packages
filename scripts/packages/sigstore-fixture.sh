@@ -277,6 +277,7 @@ oidc workflow workflow=.github/workflows/other.yml
 oidc dev ref=refs/heads/dev
 oidc stranger repo=evil/net
 oidc prod environment=prod
+oidc renewed environment=prod
 oidc osprey environment=prod
 oidc osprey-open environment=prod
 oidc revoked

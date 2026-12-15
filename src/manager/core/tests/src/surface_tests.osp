@@ -147,6 +147,13 @@ module SurfaceTests {
             assembleRefused([file("osprey.toml", minimalProject), file("src/a.osp", "fn writeFile(p, c) = 0\n")], "source.shadowed-builtin src/a.osp writeFile")
     ])
 
+    let tsEscape = "const a = read\\u0046ile(p)"
+    let pyExtern = "# osprey: flavor=python\n@extern\ndef puts(text: str) -> int: ..."
+    let ferrouiCap = "ferroui/c-api"
+    let pyInterop = "python/interop"
+    let externRefusal = "source.unclassified-builtin src/a.osp extern"
+    let ioNative = "io/native"
+
     fn ts(text) = [file("src/a.ts", text)]
 
     /// TypeScript-flavor sources are scanned with TypeScript's own lexing:
@@ -163,12 +170,12 @@ module SurfaceTests {
             surfaceOfFiles(ts("/* readFile */ const a = 1"), []),
             surfaceOfFiles(ts("/* \" */ input() /* \" */"), ioTerminal),
             surfaceOfFiles(ts("// readFile\nconst a = 1"), []),
-            surfaceOfFiles(ts("const a = read\\u0046ile(p)"), ioUnknown),
+            surfaceOfFiles(ts(tsEscape), ioUnknown),
             surfaceOfFiles([file("types/a.d.ts", "declare function readFile(p: string): string")], []),
             declaresShadow(ts("function readFile(p: string): string { return p }")),
             declaresShadow(ts("const input = 1")),
             declaresNoShadow(ts("const text = input()")),
-            assembleRefused([file("osprey.toml", minimalProject), file("src/a.ts", "const a = read\\u0046ile(p)")], "source.unclassified-builtin src/a.ts \\u")
+            assembleRefused([file("osprey.toml", minimalProject), file("src/a.ts", tsEscape)], "source.unclassified-builtin src/a.ts \\u")
     ])
 
     fn dart(text) = [file("src/a.dart", text)]
@@ -215,7 +222,7 @@ module SurfaceTests {
             surfaceOf(externPuts, ioUnknown),
             surfaceOf(mlPuts, ioUnknown),
             surfaceOf("extern // declaration continues\nfn puts(text: string) -> int", ioUnknown),
-            surfaceOf("# osprey: flavor=python\n@extern\ndef puts(text: str) -> int: ...", ioUnknown),
+            surfaceOf(pyExtern, ioUnknown),
             surfaceOf("# osprey: flavor=python\n@ extern\ndef puts(text: str) -> int: ...", ioUnknown),
             surfaceOf("// extern fn puts\nfn text() = \"extern\"", []),
             surfaceOf("let external = 1", []),
@@ -226,7 +233,7 @@ module SurfaceTests {
             Surface::firstUnclassified([file("README.md", mlPuts), file("src/b.osp", "fn b() = input()"),
                     file(hostSlice, "extern native_slice (key : string) -> string"), file("src/a.osp", unknownMain)]) == "${hostSlice} extern",
             Surface::firstUnclassified([file("src/a.osp", "fn a() = 1\nfn main() = termAgrees(1) + termOther()")]) == "src/a.osp termAgrees",
-            Surface::firstUnclassified([file("src/a.py", "# osprey: flavor=python\n@extern\ndef puts(text: str) -> int: ...")]) == "src/a.py extern",
+            Surface::firstUnclassified([file("src/a.py", pyExtern)]) == "src/a.py extern",
             Surface::firstUnclassified([file("src/a.osp", "fn main() = input()"), file("src/b.ts", "const a = 1")]) == "",
             Surface::firstShadowed([file("src/a.osp", "fn load(p) = readFile(p)"), file("src/b.osp", "let input = 2\nfn readFile(p) = p")]) == "src/b.osp input",
             assembleRefused([file("src/a.osp", unknownMain)], "source.unclassified-builtin src/a.osp termUnclassified")
@@ -283,6 +290,55 @@ module SurfaceTests {
         ])
     }
 
+    fn assembleAccepted(files) = match ReleaseFiles::assemble("@a/b/1.1", files) {
+        Success { value: _ } => true
+        Error { message: _ } => false
+    }
+
+    fn nativeSystemBindings() = {
+        let ferrouiManifest = minimalProject + "\n[system.ferroui]\ncapability = \"${ferrouiCap}\"\nmin_revision = 0\n"
+        let pyOnlyManifest = minimalProject + "\n[system.python]\ncapability = \"${pyInterop}\"\nmin_revision = 312\n"
+        let ioSystemManifest = minimalProject + "\n[system.bad]\ncapability = \"io/files\"\nmin_revision = 0\n"
+        let ffiFile = file("src/a.osp", externPuts)
+        let ffiMlFile = file("src/b.ospml", mlPuts)
+        let ffiPyFile = file("src/c.py", pyExtern)
+        let mixedAmbient = file("src/a.osp", externPuts + "\nfn load(p) = readFile(p)")
+        let mixedUnknown = file("src/a.osp", externPuts + "\n" + unknownMain)
+        let mixedTs = file("src/a.ts", tsEscape)
+        let ffiCap = [ferrouiCap]
+        let refusedWith = fn(manifest, src, expected) => assembleRefused([file("osprey.toml", manifest), src], expected)
+        checkAll("FFI extern declarations classify under declared native [system.*] capabilities only", [
+                Surface::isNativeSystemCapability(ferrouiCap),
+                Surface::isNativeSystemCapability("sqlite/c-api"),
+                Surface::isNativeSystemCapability("zlib"),
+                !Surface::isNativeSystemCapability(""),
+                !Surface::isNativeSystemCapability(pyInterop),
+                !Surface::isNativeSystemCapability("io/files"),
+                !Surface::isNativeSystemCapability("io/unknown"),
+                Surface::hasNativeSystem([pyInterop, ferrouiCap]),
+                !Surface::hasNativeSystem([pyInterop, "io/files"]),
+                surfaceOfRelease([ffiFile, ffiMlFile, ffiPyFile], ffiCap, [ferrouiCap, ioNative]),
+                surfaceOfRelease([mixedAmbient], ffiCap, [ferrouiCap, "io/files", ioNative]),
+                surfaceOfRelease([mixedUnknown], ffiCap, [ferrouiCap, ioNative, "io/unknown"]),
+                surfaceOfRelease([ffiFile, mixedTs], ffiCap, [ferrouiCap, ioNative, "io/unknown"]),
+                surfaceOfRelease([file("src/a.osp", "fn hi() = 1")], ffiCap, ffiCap),
+                surfaceOfRelease([file("src/a.osp", "// extern fn system\nfn hi() = \"extern\"")], ffiCap, ffiCap),
+                surfaceOfRelease([ffiFile], [], ioUnknown),
+                surfaceOfRelease([ffiFile], [pyInterop], ["io/unknown", pyInterop]),
+                surfaceOfRelease([ffiFile], ["io/files"], ["io/files", "io/unknown"]),
+                structuralEquals(Surface::unclassifiedPathsFor([ffiFile, file("src/bad.osp", unknownMain)], ffiCap), ["src/bad.osp"]),
+                structuralEquals(Surface::unclassifiedPathsFor([ffiFile, file("src/bad.osp", unknownMain)], []), ["src/a.osp", "src/bad.osp"]),
+                assembleAccepted([file("osprey.toml", ferrouiManifest), ffiFile, ffiMlFile]),
+                refusedWith(minimalProject, ffiFile, externRefusal),
+                refusedWith(pyOnlyManifest, ffiFile, externRefusal),
+                refusedWith(ioSystemManifest, ffiFile, externRefusal),
+                refusedWith(ferrouiManifest, mixedUnknown, "source.unclassified-builtin src/a.osp termUnclassified"),
+                assembleRefused([file("osprey.toml", ferrouiManifest), ffiFile, mixedTs], "source.unclassified-builtin src/a.ts \\u"),
+                refusedWith(ferrouiManifest, file("src/a.osp", "extern fn readFile(p: string) -> string"), "source.shadowed-builtin src/a.osp readFile"),
+                refusedWith(ferrouiManifest, file("src/a.ospml", "extern readFile (p : string) -> string"), "source.shadowed-builtin src/a.ospml readFile")
+        ])
+    }
+
     /// Every surface test.
     export fn run() = testCases([
             Fixtures::case("surface: table equals the fixture", tableMatchesFixture),
@@ -296,6 +352,7 @@ module SurfaceTests {
             Fixtures::case("surface: contextual native identifiers", nativeNames),
             Fixtures::case("surface: native declaration boundaries", nativeBoundaries),
             Fixtures::case("surface: native declaration whitespace", nativeWhitespace),
+            Fixtures::case("surface: FFI native system capability bindings", nativeSystemBindings),
             Fixtures::case("surface: TypeScript-flavor sources", typescriptSources),
             Fixtures::case("surface: Dart-flavor sources", dartSources),
             Fixtures::case("surface: sample-registry goldens", sampleSurfaces),
