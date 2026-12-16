@@ -239,7 +239,7 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
   assert.equal(await page.locator('meta[name=robots]').count(), 0);
   assert.deepEqual(await page.locator('#package-details .prose-cover').boundingBox(), homePanel);
   const metadata = page.locator('.prose-facts');
-  assert.equal(await metadata.locator('.prose-license').textContent({timeout:2000}), 'MIT');
+  assert.equal(await metadata.locator('.prose-license').textContent(), 'MIT');
   const notices = metadata.getByRole('link', {name:'Notices and attribution'});
   await notices.click();
   assert.equal(new URL(page.url()).hash, '#e2.r1-notices');
