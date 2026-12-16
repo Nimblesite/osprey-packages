@@ -134,4 +134,4 @@ Measured on PR #228 CI (`49647431663`: **6m24s = 384s**) + Deploy (`49648748967`
 | `Deploy / Audit` | ~325s | Reran full CI even when merged tree == passing PR head tree | Reuse PR CI only on exact git tree match + passing `ci.yml` `CI` job |
 | `Deploy / Database migration` | 247s | Rebuilt .NET AOT migrator image (216s) + applied unchanged `schema.yaml` | Skip build and apply only when context + migrator match the last applied migration; never reuse an image by tag |
 | `Deploy / Build website` | 56s | Uncached Osprey toolchain + slow `setup-wasm` | Add `toolchain-cache` + faster `setup-wasm` |
-| `Deploy / Build API image` | 81s | Uncached BuildKit layers | Add BuildKit GHA cache (`cache-from`/`cache-to`) |
+| `Deploy / Build API image` | 81s | Uncached BuildKit layers | None: production images are always built from the commit, never from cached layers |
