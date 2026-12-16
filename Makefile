@@ -329,7 +329,7 @@ target/osprey-registry-scan target/osprey-registry-collect: target/osprey-regist
 
 REGISTRY_HOSTED_IMAGE ?= osprey-registry-hosted:local
 REGISTRY_HOSTED_DOCKERFILE = src/manager/ops/Dockerfile
-REGISTRY_HOSTED_CONTEXT = Makefile scripts/osprey-toolchain.sh scripts/packages/registry-pool.sh scripts/packages/registry-scan-once.sh src/manager/api src/manager/core $(REGISTRY_HOSTED_DOCKERFILE)
+REGISTRY_HOSTED_CONTEXT = Makefile scripts/osprey-toolchain.sh scripts/packages/registry-pool.sh scripts/packages/registry-front.sh scripts/packages/registry-front.cfg scripts/packages/registry-scan-once.sh src/manager/api src/manager/core $(REGISTRY_HOSTED_DOCKERFILE)
 
 .PHONY: _registry-hosted-image _registry-hosted-image-push _registry-hosted-image-check _registry-hosted-context _registry-hosted-context-check
 # _registry-hosted-context: Print the paths the API image is built from (deploy.sh's Cloud Build archive).

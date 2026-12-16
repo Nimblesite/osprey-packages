@@ -19,8 +19,8 @@ COPY --from=build /workspace/target/osprey-registry-scan /usr/local/bin/osprey-r
 COPY --from=build /workspace/target/osprey-registry-collect /usr/local/bin/osprey-registry-collect
 COPY --from=build /workspace/target/osprey/osprey /usr/local/bin/osprey
 COPY --from=build /workspace/scripts/packages/registry-pool.sh /usr/local/bin/registry-pool
-COPY --from=build /workspace/src/manager/api/front/registry-front.sh /usr/local/bin/registry-front
-COPY --from=build /workspace/src/manager/api/front/haproxy.cfg /etc/osprey-registry/haproxy.cfg
+COPY --from=build /workspace/scripts/packages/registry-front.sh /usr/local/bin/registry-front
+COPY --from=build /workspace/scripts/packages/registry-front.cfg /etc/osprey-registry/haproxy.cfg
 COPY --from=build /workspace/scripts/packages/registry-scan-once.sh /usr/local/bin/registry-scan-once
 COPY --from=build /workspace/src/manager/api/trust/sigstore /etc/osprey-registry/trust/sigstore
 RUN ln -s registry-scan-once /usr/local/bin/registry-collect-once
