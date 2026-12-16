@@ -60,6 +60,25 @@ module ConformanceTests {
 
     fn kind(path) = kindOf(path) ?: "missing"
 
+    /// Both ways to start a program hand it exactly the words given, in the folder named, and report its status.
+    fn nativeExec() = {
+        let script = "pwd; for word in \"$@\"; do printf '<%s>' \"$word\"; done; printf warn >&2; exit 3"
+        let hostile = ["a b", "it's", "$(touch pwned)", "`id`", "", "*", "é\\", "--flag=\"x\""]
+        let expected = Host::Run { status: 3, stdout: "/\n" + join(mapList(hostile, fn(w) => "<${w}>"), ""), stderr: "warn" }
+        let words = listConcat(["-c", script, "sh"], hostile)
+        let absent = "osprey-no-such-program"
+        let missing = Native::direct(absent, [], "")
+        let shelled = fn(program, args, folder) => Native::process()(fn() => perform Host::Process.exec(program, args, folder))
+        checkAll("a program receives its words exactly, from the OS and from the shell", [
+                structuralEquals(Native::direct("sh", words, "/"), expected),
+                structuralEquals(shelled("sh", words, "/"), expected),
+                Native::direct("sh", ["-c", "cat"], "").stdout == "",
+                trim(Native::direct("sh", ["-c", "head -c 300000 /dev/zero | wc -c"], "").stdout) == "300000",
+                missing.status == 127, contains(missing.stderr, absent),
+                shelled(absent, [], "").status == 127
+        ])
+    }
+
     /// `ensure` is `mkdir -p` without a shell (#127): nested, absolute, repeated and slash-trailing paths all land as
     /// directories, and a path under a regular file is refused as `host.mkdir`.
     fn nativeEnsure() = {
@@ -180,6 +199,48 @@ module ConformanceTests {
     /// 512 KiB of quotes, backslashes, tabs, two-byte UTF-8 and newlines, so every walker takes its escape branches.
     fn largeText() = repeat("row \"q\" \\ \t é.\n", 32768) ?: ""
 
+    /// The time comes from the operating system, in whole seconds, and a broken clock is refused, never 0.
+    fn nativeClock() = {
+        let before = intDiv(nowUnixMillis(), 1000)
+        let seen = Native::process()(fn() => Host::utcSeconds()) ?: 0
+        let after = intDiv(nowUnixMillis(), 1000)
+        let at = fn(millis) => handler Host::Process {
+            run command => Host::Run { status: 1, stdout: "", stderr: "unexpected ${command}" }
+            utcMillis => millis
+        }(fn() => Host::utcSeconds())
+        checkAll("the clock starts no program and fails closed", [
+                seen >= before && seen <= after,
+                structuralEquals(mapList([1795740000999, 1000, 999, 0, -5000], fn(millis) => at(millis) ?: -1), [1795740000, 1, -1, -1, -1])
+        ])
+    }
+
+    fn drawn(count) = Native::auth()(fn() => perform Host::Auth.random(count)) ?: []
+
+    /// Login's secret bytes come from the operating system, as many as asked and never the same twice.
+    fn nativeSecrets() = {
+        let first = drawn(50)
+        checkAll("secret bytes are exact, in range and fresh", [
+                length(first) == 50, length(drawn(50)) == 50, isEmpty(drawn(-1)), isEmpty(drawn(65537)),
+                foldList(first, true, fn(ok, b) => ok && b >= 0 && b < 256), !structuralEquals(first, drawn(50)),
+                Native::auth()(fn() => perform Host::Auth.system()) == osName()
+        ])
+    }
+
+    fn removed(path) = Native::files()(fn() => perform Host::Files.remove(path)) ?: -1
+
+    /// `remove` is `rm -f` without a shell (#199): a file goes, an absent one is fine, a directory is refused and kept.
+    fn nativeRemove() = {
+        let file = ensureRoot + "/it's $(x).txt"
+        let rooted = ensure(ensureRoot + "/kept") ?: -1
+        let wrote = writeFile(file, "x") ?: -1
+        checkAll("native remove needs no shell and never removes a directory", [
+                rooted == 0, wrote == 1, removed(file) == 0, kind(file) == "missing", removed(file) == 0,
+                removed(ensureRoot + "/kept") == -1, kind(ensureRoot + "/kept") == "dir",
+                (Native::process()(fn() => perform Host::Process.find("sh")) ?: "") != "",
+                (Native::process()(fn() => perform Host::Process.find("osprey-no-such-program")) ?: "none") == "none"
+        ])
+    }
+
     fn readBack(path, text) = Native::files()(fn() => andThen(perform Host::Files.write(path, text), fn(_wrote) => perform Host::Files.read(path)))
 
     fn catted(path) = Native::process()(fn() => perform Host::Process.run("cat " + path))
@@ -239,6 +300,10 @@ module ConformanceTests {
         test("conformance: available word builtins are not blocked", bitwiseInventory)
         test("conformance: classification", classification)
         test("conformance: checked-in tree", fn() => Native::process()(checkedInTree))
+        test("native host: a program receives its words exactly (#199)", nativeExec)
+        test("native host: the clock starts no program", nativeClock)
+        test("native host: login's secret bytes start no program", nativeSecrets)
+        test("native host: remove needs no shell (#199)", nativeRemove)
         test("native host: ensure creates directories without a shell", nativeEnsure)
         test("native host: unanswered requests end in http.transport naming them (#213)", nativeRetries)
         test("native host: 429 replies are resent (#213)", nativeThrottled)

@@ -22,10 +22,15 @@ module Consume {
     let portFile = "target/live-edge-port"
     /// The live suite's stand-in for the published-source bucket the API mounts at `/run/registry-source`.
     export let publishedDir = "target/live-published"
-    let config = "{\"apiHost\":\"api.example.test\",\"websiteOrigin\":\"https://packages.example.test\",\"edgeSecret\":\"fixture-edge-secret-at-least-32-bytes\"}"
+    export let edgeConfig = "{\"apiHost\":\"api.example.test\",\"websiteOrigin\":\"https://packages.example.test\",\"edgeSecret\":\"fixture-edge-secret-at-least-32-bytes\"}"
     let edgeHeaders = "X-Edge-Host: 127.0.0.1\r\nX-Edge-Secret: fixture-edge-secret-at-least-32-bytes"
 
     fn reply(status, body) = HttpResponse { status: status, headers: "", contentType: "application/json", streamFd: -1, isComplete: true, partialBody: body }
+
+    fn orBadGateway(result, run) = match result {
+        Success { value } => run(value)
+        Error { message: _ } => reply(502, "")
+    }
 
     fn relayed(response) = {
         let answer = reply(httpResponseStatus(response), httpResponseBody(response) ?: "")
@@ -34,26 +39,15 @@ module Consume {
     }
 
     fn forwarded(client, path) = {
-        let answer = match httpGetResponse(client, path, edgeHeaders) {
-            Success { value } => relayed(value)
-            Error { message: _ } => reply(502, "")
-        }
+        let answer = orBadGateway(httpGetResponse(client, path, edgeHeaders), relayed)
         let _closed = httpCloseClient(client) ?: -1
         answer
     }
 
-    fn toApi(port, path) = match httpCreateClient("http://127.0.0.1:${trim(port)}", 5000) {
-        Success { value } => forwarded(value, path)
-        Error { message: _ } => reply(502, "")
-    }
+    fn toApi(port, path) = orBadGateway(httpCreateClient("http://127.0.0.1:${trim(port)}", 5000), fn(client) => forwarded(client, path))
 
     /// The edge's part: one GET forwarded to the API named in `portFile`, with the edge's headers.
-    export fn edge(method, path, _headers, _body) = if method != "GET" { reply(405, "") } else {
-        match readFile(portFile) {
-            Success { value } => toApi(value, path)
-            Error { message: _ } => reply(502, "")
-        }
-    }
+    export fn edge(method, path, _headers, _body) = if method != "GET" { reply(405, "") } else { orBadGateway(readFile(portFile), fn(port) => toApi(port, path)) }
 
     /// The client's report for `fetch <digest>` from the edge on `edgePort`, run in a fresh directory.
     fn fetchThrough(edgePort, digest) = perform Host::Process.run(join([
@@ -69,7 +63,7 @@ module Consume {
     fn served(edgePort, key, version, digest, tampered) = {
         let good = fetchThrough(edgePort, digest)
         let bad = fetchThrough(edgePort, tampered)
-        reported(fetchedOk(good, key, version, digest) && refused(bad), "consume: ${good.stdout}${good.stderr} | ${bad.stdout}${bad.stderr}")
+        reported(fetchedOk(good, key, version, digest) && refused(bad), "consume: ${good.stdout}${good.stderr} | ${bad.stdout}${bad.stderr} | API: ${edge("GET", "/v1/releases/${digest}/source", "", "").partialBody}")
     }
 
     fn failedWith(text) = {
@@ -100,14 +94,14 @@ module Consume {
     }
 
     /// The real API on `ports`, its probe on `probe`, answering `catalog` and `source` with sign-in unavailable while `active()` runs.
-    export fn servingFrom(ports, probe, catalog, source, active) = andThen(HostedService::config(config), fn(policy) =>
+    export fn servingFrom(ports, probe, catalog, source, active) = andThen(HostedService::config(edgeConfig), fn(policy) =>
         HostedService::withListeners(perform Daemon.token(), policy { allowedHost: "127.0.0.1" }, "", "127.0.0.1", ports, probe, catalog, source,
             fn() => HostedLogin::unavailable(), fn(_path, _headers) => HostedLogin::unavailable(), fn(_method, _token) => HostedLogin::unavailable(),
             HostedLogin::noPasskeys(), HostedLogin::noReviews(), active))
 
     /// The real API on `port`, serving `catalog` and the published-source directory through its release memo while `active(port)` runs.
     fn serving(catalog, active) = {
-        let port = 20000 + (random() ?: 0) % 12000
+        let port = FixtureJobs::ephemeralPort()
         andThen(SourceMemo::create(), fn(memo) => andThen(SourceMemo::create(), fn(details) => servingFrom([port], port + 1, catalog,
                     SourceMemo::withDetails(SourceMemo::source(memo, SourceMemo::budgetBytes, fn(pin) => HostedSource::mounted(publishedDir, pin)), details, fn(pin) => HostedSource::mountedDetails(publishedDir, pin)),
                     fn() => Success { value: active(port) })))

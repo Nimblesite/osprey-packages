@@ -13,6 +13,9 @@ module Host {
     /// ([PACKAGE-HARDENING] C6).
     export fn shellWord(text) = "'" + (replace(text, "'", "'\\''") ?: text) + "'"
 
+    /// `program` and `args` as one shell command, each word quoted on its own.
+    export fn shellWords(program, args) = join(mapList(listPrepend(args, program), shellWord), " ")
+
     /// Whole-file reads and writes; failures carry the OS reason. A binary
     /// asset path (`ManifestModel::binaryPath`) reads and writes as the
     /// standard base64 of its bytes, and `write` answers the bytes written.
@@ -69,21 +72,29 @@ module Host {
     /// The hosted registry's authenticated boundary ([PACKAGE-HOSTED-CLI-LOGIN]):
     /// `post` sends one body to `base` + `path` with extra header lines, and
     /// `callback` listens once on `127.0.0.1:port` and answers the request path
-    /// the browser's redirect reached it with.
+    /// the browser's redirect reached it with. `random` draws secret bytes from the
+    /// operating system, and `system` names it (`macos`, `linux`, `windows`).
     export effect Auth {
         post: fn(string, string, string, string) -> Result<Reply, string>
         callback: fn(int) -> Result<string, string>
+        random: fn(int) -> Result<List<int>, string>
+        system: fn() -> string
     }
 
-    /// Run one shell command to completion and capture its streams.
+    /// Run one shell command, or one program with exactly these arguments in a folder ("" for the current
+    /// one), to completion and capture its streams; `find` answers where a program is on PATH,
+    /// and `utcMillis` the wall clock.
     export effect Process {
         run: fn(string) -> Run
+        exec: fn(string, List<string>, string) -> Run
+        find: fn(string) -> Result<string, string>
+        utcMillis: fn() -> int
     }
 
+    /// Unix seconds, or `host.clock-unavailable`; starts no program, as the API reads it on every request.
     export fn utcSeconds() = {
-        let result = perform Process.run("date -u +%s")
-        let seconds = parseInt(trim(result.stdout)) ?: 0
-        if result.status == 0 && seconds > 0 { Success { value: seconds } }
+        let seconds = intDiv(perform Process.utcMillis(), 1000)
+        if seconds > 0 { Success { value: seconds } }
         else { Error { message: "host.clock-unavailable" } }
     }
 

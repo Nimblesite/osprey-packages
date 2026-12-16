@@ -63,10 +63,20 @@ module RegistryFixture {
     export fn existsAmong(reads, path) = Fixture::existsIn(reads, path)
     export fn unexpectedRemove(path) = Error { message: "fixture: unexpected remove ${path}" }
 
+    /// A command that must start its program directly never reaches a shell (#199).
+    export fn unexpectedShell(command) = Host::Run { status: -1, stdout: "", stderr: "fixture: unexpected shell ${command}" }
+    /// A program a command under test must not start.
+    export fn unexpectedProgram(program) = Host::Run { status: -1, stdout: "", stderr: "fixture: unexpected program ${program}" }
+    fn built() = Host::Run { status: 0, stdout: "built\n", stderr: "" }
+
+    fn refusedAuth() = Error { message: "fixture: no auth" }
+
     /// The hosted boundary of a folder-registry run: every authenticated call is refused.
     export fn noAuth() = handler Host::Auth {
-        post _base _path _body _headers => Error { message: "fixture: no auth" }
-        callback _port => Error { message: "fixture: no auth" }
+        post _base _path _body _headers => refusedAuth()
+        callback _port => refusedAuth()
+        random _count => refusedAuth()
+        system => "linux"
     }
 
     /// Compose the four fixture handlers, and a refusing hosted boundary, around one command.
@@ -128,7 +138,12 @@ module RegistryFixture {
         let process = handler Host::Process {
             run command => {
                 ran = listAppend(ran, command)
-                Host::Run { status: 0, stdout: "built\n", stderr: "" }
+                built()
+            }
+            find program => Error { message: "fixture: no ${program}" }
+            exec program args _folder => {
+                ran = listAppend(ran, Host::shellWords(program, args))
+                built()
             }
         }
         let report = dispatchOver(process, files, tree, web, args)
@@ -165,6 +180,8 @@ module RegistryFixture {
         }
         let process = handler Host::Process {
             run command => Host::Run { status: 0, stdout: "", stderr: "fixture: ${label} never runs ${command}" }
+            exec program _args _folder => unexpectedProgram(program)
+            find program => Error { message: "fixture: no ${program}" }
         }
         dispatchOver(process, files, tree, web, args)
     }

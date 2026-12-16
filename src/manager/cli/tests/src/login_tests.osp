@@ -2,7 +2,6 @@ namespace registry_tests;
 import registry_host::Host
 import registry_cli::Login
 import registry_cli::Reports
-import registry::Bytes
 import registry_cli::Folds
 import registry::Dsse
 
@@ -17,20 +16,17 @@ module LoginTests {
     let origin = "https://api.example.test"
     let token = "opaque-token_1.2~x"
     let expiry = "2026-11-28T10:00:00Z"
-    let mac = "Darwin"
-    let linux = "Linux"
+    let mac = "macos"
+    let linux = "linux"
     let stateRefused = "auth.cli-state"
     let replyRefused = "auth.cli-reply"
 
     /// What one run did: its report, the commands it ran and the requests it posted.
     type Run = { report: Reports::Report, ran: List<string>, posted: List<string> }
 
-    /// The host one run sees: the kernel name, the entropy command's reply,
+    /// The host one run sees: the operating system, the random bytes,
     /// the browser's and the store's exit status, and the callback and token replies.
-    type Scene = { system: string, entropy: Host::Run, browser: int, store: int, callback: Result<string, string>, reply: Host::Reply }
-
-    /// Bytes 0..49, as `od -An -v -tx1` prints them, sixteen to a line.
-    fn odText() = join(mapList(range(0, 4) |> toList, fn(row) => join(mapList(range(row * 16, if row == 3 { 50 } else { row * 16 + 16 }) |> toList, fn(b) => " ${Bytes::hexByte(b)}"), "")), "\n") + "\n"
+    type Scene = { system: string, entropy: Result<List<int>, string>, browser: int, store: int, callback: Result<string, string>, reply: Host::Reply }
 
     fn bytesFrom(from, count) = range(from, from + count) |> toList
 
@@ -46,11 +42,9 @@ module LoginTests {
     fn goodReply() = okReply("{\"accessToken\":\"${token}\",\"expiresAt\":\"${expiry}\"}")
 
     /// The healthy macOS scene: every host command succeeds.
-    fn healthy() = Scene { system: mac, entropy: Host::Run { status: 0, stdout: odText(), stderr: "" }, browser: 0, store: 0, callback: goodCallback(), reply: goodReply() }
+    fn healthy() = Scene { system: mac, entropy: Success { value: bytesFrom(0, 50) }, browser: 0, store: 0, callback: goodCallback(), reply: goodReply() }
 
-    fn answer(h: Scene, command) = if startsWith(command, "od ") { h.entropy }
-    else if command == "uname -s" { Host::Run { status: 0, stdout: "${h.system}\n", stderr: "" } }
-    else if startsWith(command, "open ") || startsWith(command, "xdg-open ") { Host::Run { status: h.browser, stdout: "", stderr: "" } }
+    fn answer(h: Scene, command) = if startsWith(command, "open ") || startsWith(command, "xdg-open ") { Host::Run { status: h.browser, stdout: "", stderr: "" } }
     else { Host::Run { status: h.store, stdout: "", stderr: "" } }
 
     fn runOn(h, args) = {
@@ -61,6 +55,8 @@ module LoginTests {
                 ran = listAppend(ran, command)
                 answer(h, command)
             }
+            exec program _args _folder => RegistryFixture::unexpectedProgram(program)
+            find program => Error { message: "fixture: no ${program}" }
         }
         let auth = handler Host::Auth {
             post base path body headers => {
@@ -68,6 +64,8 @@ module LoginTests {
                 Success { value: h.reply }
             }
             callback p => if p == port { h.callback } else { Error { message: "fixture: wrong port ${p}" } }
+            random count => if count == 50 { h.entropy } else { Error { message: "fixture: wrong count ${count}" } }
+            system => h.system
         }
         let report = process(fn() => auth(fn() => Login::run(args)))
         Run { report: report, ran: ran, posted: posted }
@@ -81,6 +79,9 @@ module LoginTests {
     fn failed(r, status, code) = r.report.status == status && line(r, 0) == code
     /// The run refused with `code` and stored nothing.
     fn refusedWith(r, code) = failed(r, 1, code) && isEmpty(stores(r))
+
+    /// The run stopped with `code` before it ran a command or posted anything.
+    fn untouched(r, status, code) = failed(r, status, code) && isEmpty(r.ran) && isEmpty(r.posted)
 
     /// The RFC 7636 appendix B vector.
     fn challenge() = check("login: S256 challenge of the RFC 7636 vector", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", Login::challengeOf("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"))
@@ -167,13 +168,15 @@ module LoginTests {
 
     /// Failed entropy opens nothing; a failed browser waits for nothing; a failed store reports it.
     fn hostFailures() = {
-        let noEntropy = loginOn(fn(base) => base { entropy: Host::Run { status: 1, stdout: "", stderr: "denied" } })
-        let short = loginOn(fn(base) => base { entropy: Host::Run { status: 0, stdout: " 00 01\n", stderr: "" } })
+        let noEntropy = loginOn(fn(base) => base { entropy: Error { message: "denied" } })
+        let short = loginOn(fn(base) => base { entropy: Success { value: [0, 1] } })
         let noBrowser = loginOn(fn(base) => base { browser: 1 })
         let noStore = loginOn(fn(base) => base { store: 1 })
+        let windows = loginOn(fn(base) => base { system: "windows" })
         checkAll("host failures fail closed", [
-                failed(noEntropy, 1, "auth.cli-entropy") && length(noEntropy.ran) == 1,
-                failed(short, 1, "auth.cli-entropy") && isEmpty(short.posted),
+                untouched(noEntropy, 1, "auth.cli-entropy"),
+                untouched(short, 1, "auth.cli-entropy"),
+                untouched(windows, 1, "auth.cli-windows"),
                 refusedWith(noBrowser, "auth.cli-browser") && isEmpty(noBrowser.posted),
                 failed(noStore, 1, "auth.cli-store") && length(noStore.posted) == 1
         ])
@@ -188,11 +191,8 @@ module LoginTests {
                 fallback.report.status == 0,
                 line(fallback, 0) == "logged in to ${Login::defaultOrigin}",
                 startsWith(listGet(fallback.posted, 0) ?: "", "${Login::defaultOrigin}/v1/auth/cli/token|"),
-                failed(bogus, 2, "login.usage") && isEmpty(bogus.ran),
-                foldList(badOrigins, true, fn(ok, bad) => ok && {
-                        let r = runOn(healthy(), ["--registry", bad])
-                        refusedWith(r, "auth.cli-origin") && isEmpty(r.ran) && isEmpty(r.posted)
-                })
+                untouched(bogus, 2, "login.usage"),
+                foldList(badOrigins, true, fn(ok, bad) => ok && untouched(runOn(healthy(), ["--registry", bad]), 1, "auth.cli-origin"))
         ])
     }
 

@@ -10,7 +10,7 @@ import registry::Sha256
 
 /// `osprey-pkg login [--registry <api-origin>]`: the CLI half of
 /// [PACKAGE-HOSTED-CLI-LOGIN]. It draws a PKCE verifier, a state and a
-/// loopback port from the kernel's CSPRNG, opens the browser at
+/// loopback port from the operating system's secure random source, opens the browser at
 /// `GET /v1/auth/cli/start` with the S256 challenge, waits once on
 /// `127.0.0.1:{port}` for the redirect, refuses a callback whose state
 /// differs or whose code is malformed, exchanges the one-use code with
@@ -26,6 +26,9 @@ module Login {
     let deniedCode = "auth.cli-denied"
     let replyCode = "auth.cli-reply"
     let storeCode = "auth.cli-store"
+    /// Windows gives the client no way to file a token without showing it to other programs (#199),
+    /// so login stops there before a browser opens or a token is issued.
+    let windowsRefusal = ["auth.cli-windows", "Signing in does not work on Windows yet. Use macOS, Linux or WSL."]
     let registryFlag = "--registry"
     /// The hosted API origin when no `--registry` flag is given.
     export let defaultOrigin = "https://packages-api.ospreylang.dev"
@@ -44,16 +47,13 @@ module Login {
 
     // ---- entropy and PKCE (RFC 7636) ----
 
-    fn hexOf(stdout) = join(split(replace(stdout, "\n", " ") ?: stdout, " ") ?: [], "")
+    fn exactly(bytes: List<int>, count) = if length(bytes) == count { Success { value: bytes } } else { Error { message: entropyCode } }
 
-    fn entropyOf(run: Host::Run, count) = {
-        let hex = hexOf(run.stdout)
-        if run.status == 0 && byteLength(hex) == count * 2 && Bytes::lowerHexBetween(hex, 0, byteLength(hex)) { Success { value: Bytes::fromHex(hex) } }
-        else { Error { message: entropyCode } }
+    /// `count` secret bytes from the operating system, or `auth.cli-entropy`.
+    fn entropy(count) = match perform Host::Auth.random(count) {
+        Success { value } => exactly(value, count)
+        Error { message: _ } => Error { message: entropyCode }
     }
-
-    /// `count` bytes from the kernel's CSPRNG, or `auth.cli-entropy`.
-    fn entropy(count) = entropyOf(perform Host::Process.run("od -An -v -tx1 -N${count} /dev/urandom"), count)
 
     /// The S256 challenge of `verifier`.
     export fn challengeOf(verifier) = Dsse::base64Url(Sha256::digest(Bytes::ofString(verifier)))
@@ -76,7 +76,9 @@ module Login {
     /// The browser URL that starts the login: no secret but the one-way challenge.
     export fn startUrl(origin, a: Attempt) = "${origin}/v1/auth/cli/start?code_challenge=${challengeOf(a.verifier)}&code_challenge_method=S256&state=${a.stateToken}&redirect_uri=${escaped(redirectUri(a.port))}"
 
-    fn opener() = if trim(perform Host::Process.run("uname -s").stdout) == "Darwin" { "open" } else { "xdg-open" }
+    export fn isDarwin() = perform Host::Auth.system() == "macos"
+
+    fn opener() = if isDarwin() { "open" } else { "xdg-open" }
 
     fn opened(url) = if perform Host::Process.run("${opener()} ${Host::shellWord(url)}").status == 0 { Success { value: url } } else { Error { message: browserCode } }
 
@@ -164,9 +166,7 @@ module Login {
         "secret-tool lookup service ${service} origin ${Host::shellWord(origin)}"
     }
 
-    export fn isDarwin() = opener() == "open"
-
-    fn stored(origin, t: Token) = if perform Host::Process.run(storeCommand(opener() == "open", origin, t.accessToken)).status == 0 { Success { value: t } } else { Error { message: storeCode } }
+    fn stored(origin, t: Token) = if perform Host::Process.run(storeCommand(isDarwin(), origin, t.accessToken)).status == 0 { Success { value: t } } else { Error { message: storeCode } }
 
     // ---- the command ----
 
@@ -177,7 +177,9 @@ module Login {
 
     fn report(origin, result) = Reports::checked(result, fn(t: Token) => Reports::success(["logged in to ${origin}", Reports::field("expires", t.expiresAt), Reports::field("credential", "${service} in the OS credential store")]))
 
-    fn withOrigin(origin) = if !validOrigin(origin) { Reports::failure([originCode]) } else { report(origin, andThen(fresh(), fn(a) => withAttempt(origin, a))) }
+    fn withOrigin(origin) = if !validOrigin(origin) { Reports::failure([originCode]) }
+    else if perform Host::Auth.system() == "windows" { Reports::failure(windowsRefusal) }
+    else { report(origin, andThen(fresh(), fn(a) => withAttempt(origin, a))) }
 
     /// The whole command.
     export fn run(args) = Flags::dispatch(args, [registryFlag], [], usageCode, usageText, fn(parsed) => withOrigin(Flags::given(parsed, registryFlag, defaultOrigin)))

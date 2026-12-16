@@ -1,7 +1,6 @@
 namespace registry_live_tests;
 import registry::Bytes
 import registry_host::Host
-import registry::Bundle
 import registry::Canonical
 import registry::Digests
 import registry::Json
@@ -130,6 +129,8 @@ module ScanWorkerTests {
         } else { inserted(calls, pinned, path, body) }
     }
 
+    fn defaultStore(id, digest, bytes, stored, read, docs) = mountedStore(id, digest, bytes, agentSettings, false, stored, read, docs)
+
     /// The scanner's publish run through the real object-store client while Cloud Storage refuses the first insert:
     /// the in-run retry publishes it at once (#153). Answers the run's result and the insert count, as "<job>|<inserts>".
     export fn storeFlaky(id, digest, bytes) = match MemoCell::holding(0) {
@@ -137,7 +138,7 @@ module ScanWorkerTests {
         Success { value: calls } => {
             let stored = fn(pinned: string, frozen: string) -> Result<string, string> => flakyStorage(calls, pinned)(fn() =>
                 CloudObjects::create("live-registry", "", pinned, frozen, fn() => Error { message: storeOutage }))
-            let run = mountedStore(id, digest, bytes, agentSettings, false, stored, readPublished, fixtureDocs)(ScanJob::publish) ?: ""
+            let run = defaultStore(id, digest, bytes, stored, readPublished, fixtureDocs)(ScanJob::publish) ?: ""
             "${run}|${MemoCell::take(calls) ?: -1}"
         }
     }
@@ -148,10 +149,10 @@ module ScanWorkerTests {
     export fn publishedDown(id, digest, bytes) = withPublished(id, digest, bytes, outage)
 
     /// A scanner whose published-bundle reads answer `read`.
-    export fn withPublished(id, digest, bytes, read: fn(string) -> Result<string, string>) = mountedStore(id, digest, bytes, agentSettings, false, storedFixture, read, fixtureDocs)
+    export fn withPublished(id, digest, bytes, read: fn(string) -> Result<string, string>) = defaultStore(id, digest, bytes, storedFixture, read, fixtureDocs)
 
     /// A scanner whose docs are real: the released compiler, the published dependency closure and the served directory.
-    export fn documenting(id, digest, bytes) = mountedStore(id, digest, bytes, agentSettings, false, storedFixture, readPublished, builtDocs)
+    export fn documenting(id, digest, bytes) = defaultStore(id, digest, bytes, storedFixture, readPublished, builtDocs)
 
     /// An unavailable claim operation fails scanning while the real restricted worker can still publish.
     export fn claimOutageReported(id, digest, bytes) = match mounted(id, digest, bytes, agentSettings, true)(fn() => agent("unavailable")(fn() => ScanJob::cycle(""))) {
@@ -166,15 +167,10 @@ module ScanWorkerTests {
     && CatalogWriter::piped("registry_publication_collector",
         "SELECT registry.remember_publication_source('${job(n)}',98,88); SELECT registry.submit_frozen_version('${job(n)}',md5('package1')::uuid,1,${n},'${digest}',md5('person1')::uuid,'MIT','Test package','[]','[]');").status == 0
 
-    fn scenarioWith(config, n, verdict, expected) = match release(n) {
-        Error { message: _ } => false
-        Success { value } => {
-            let digest = Release::digestOf(value)
-            let bytes = Bundle::encode(value) ?: ""
+    fn scenarioWith(config, n, verdict, expected) = FixtureJobs::withEncoded(release(n), fn(digest, bytes) => {
             let payload = if n == 5 { bytes + " " } else { bytes }
             submit(n, digest) && (scannedWith(config, job(n), digest, payload, verdict) ?: "pending") == expected
-        }
-    }
+    })
     fn scenario(n, verdict, expected) = scenarioWith(agentSettings, n, verdict, expected)
     let manualPolicy = "INSERT INTO registry.scan_configuration VALUES (1,'manual-review') ON CONFLICT (id) DO UPDATE SET agent_revision=excluded.agent_revision"
     let agentPolicy = "UPDATE registry.scan_configuration SET agent_revision=replace(agent_revision,'manual-review','11111111-1111-4111-8111-111111111111@sha256:b292314792fa398e9f72b73d3ade6903f806c5c708f00a50ff4807167b2d088f')"

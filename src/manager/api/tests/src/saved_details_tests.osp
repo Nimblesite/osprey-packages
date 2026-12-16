@@ -46,16 +46,17 @@ module SavedDetailsTests {
         let download = ReleaseHttpTests::jsonOk(bundle ?: "")
         let forged = forgeries(served, other, saved)
         let dl = HostedSource::attachmentSuffix
+        let servedBy = fn(b, d) => answers(policy, served, holding(b, d))
         checkAll("saved release details answer without the bundle and are never believed", [
                 saved != "", !contains(saved, ReleaseHttpTests::originalMain),
-                answers(policy, served, holding(gone, proof)) == expected(served),
+                servedBy(gone, proof) == expected(served),
                 asked(policy, served, holding(gone, proof), dl) == outage(),
                 asked(policy, served, holding(bundle, proof), dl) == download,
-                answers(policy, served, holding(gone, gone)) == outages(),
-                answers(policy, served, holding(bundle, gone)) == expected(served),
+                servedBy(gone, gone) == outages(),
+                servedBy(bundle, gone) == expected(served),
                 length(forged) == 15, isEmpty(filterList(forged, fn(text) => text == saved)),
-                isEmpty(filterList(forged, fn(text) => answers(policy, served, holding(gone, Success { value: text })) != outages())),
-                isEmpty(filterList(forged, fn(text) => answers(policy, served, holding(bundle, Success { value: text })) != expected(served)))
+                RequestTests::allHold(forged, fn(text) => servedBy(gone, Success { value: text }) == outages()),
+                RequestTests::allHold(forged, fn(text) => servedBy(bundle, Success { value: text }) == expected(served))
         ])
     }
 
@@ -69,11 +70,8 @@ module SavedDetailsTests {
     /// which keeps its whole body.
     fn memoized(policy, served) = {
         let bundle = Bundle::encode(served)
-        match MemoCell::holding(0) {
-            Error { message } => check("bundle read count", "ok", message)
-            Success { value: bundles } => match MemoCell::holding(0) {
-                Error { message } => check("details read count", "ok", message)
-                Success { value: details } => constructed(SourceMemo::create(), "bundle memo", fn(memo) => constructed(SourceMemo::create(), "details memo", fn(cell) => {
+        constructed(MemoCell::holding(0), "bundle read count", fn(bundles) => constructed(MemoCell::holding(0), "details read count", fn(details) =>
+                constructed(SourceMemo::create(), "bundle memo", fn(memo) => constructed(SourceMemo::create(), "details memo", fn(cell) => {
                             let source = SourceMemo::withDetails(SourceMemo::source(memo, SourceMemo::budgetBytes, counted(bundles, bundle)), cell, counted(details, ReleaseDetails::encode(served)))
                             let first = answers(policy, served, source)
                             let again = answers(policy, served, source)
@@ -82,9 +80,7 @@ module SavedDetailsTests {
                             checkAll("saved details are proven once and never stand in for a download", [first == expected(served), again == first, before == 0,
                                     download == ReleaseHttpTests::jsonOk(bundle ?: ""), answers(policy, served, source) == first,
                                     MemoTests::seen(bundles) == 1, MemoTests::seen(details) == 1])
-                }))
-            }
-        }
+        }))))
     }
 
     fn releases(policy) = constructed(ReleaseHttpTests::fixture(), "fixture release", fn(served) =>

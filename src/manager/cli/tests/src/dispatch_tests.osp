@@ -6,22 +6,35 @@ import registry::Capabilities
 /// The frontend against fixture hosts: no process, file or terminal is touched.
 module DispatchTests {
     fn healthyProcess() = handler Host::Process {
-        run command => match command {
-            "printf ok" => Host::Run { status: 0, stdout: "ok", stderr: "" }
-            "command -v osprey" => Host::Run { status: 0, stdout: "/usr/local/bin/osprey\n", stderr: "" }
-            _ => Host::Run { status: 127, stdout: "", stderr: "not found" }
-        }
+        run command => RegistryFixture::unexpectedShell(command)
+        exec program args folder => answered("sh '-c' 'echo ok'", "ok\n", program, args, folder)
+        find program => if program == "osprey" { Success { value: "/usr/local/bin/osprey" } } else if program == "sh" { Success { value: "/bin/sh" } } else { absent(program) }
+    }
+
+    fn absent(program) = Error { message: "fixture: no ${program}" }
+
+    fn answered(expected, output, program, args, folder) = if folder == "" && "${program} ${join(mapList(args, Host::shellWord), " ")}" == expected {
+        Host::Run { status: 0, stdout: output, stderr: "" }
+    } else { RegistryFixture::unexpectedProgram(program) }
+
+    /// Windows without a POSIX shell: the system's own answers, with its line endings.
+    fn windowsProcess() = handler Host::Process {
+        run command => RegistryFixture::unexpectedShell(command)
+        exec program args folder => answered("cmd '/d' '/c' 'echo ok'", "ok\r\n", program, args, folder)
+        find program => if program == "osprey" { Success { value: "C:\\osprey\\osprey.exe" } } else { absent(program) }
     }
 
     fn healthyFiles() = handler Host::Files {
         read _path => Success { value: "osprey doctor probe" }
         exists _path => Success { value: true }
-        remove path => Error { message: "fixture: unexpected remove ${path}" }
+        remove path => if path == ".osprey/scratch/doctor.probe" { Success { value: 0 } } else { RegistryFixture::unexpectedRemove(path) }
         write _path content => Success { value: byteLength(content) }
     }
 
     fn brokenProcess() = handler Host::Process {
-        run _command => Host::Run { status: 1, stdout: "", stderr: "denied" }
+        run command => RegistryFixture::unexpectedShell(command)
+        exec _program _args _folder => Host::Run { status: 1, stdout: "", stderr: "denied" }
+        find program => absent(program)
     }
 
     fn brokenFiles() = handler Host::Files {
@@ -77,6 +90,14 @@ module DispatchTests {
         ])
     }
 
+    fn doctorOnWindows() = {
+        let report = RegistryFixture::runHosted(windowsProcess(), healthyFiles(), healthyTree(), healthyWeb(), fn() => Dispatch::run(["doctor"]))
+        checkAll("doctor needs no POSIX shell (#199)", [
+                report.status == 0,
+                structuralEquals(mapList([0, 1, 2], fn(k) => Fixture::line(report, k)), ["process: ok", "files: ok", "compiler: C:\\osprey\\osprey.exe"])
+        ])
+    }
+
     fn doctorBroken() = {
         let report = RegistryFixture::runHosted(brokenProcess(), brokenFiles(), healthyTree(), healthyWeb(), fn() => Dispatch::run(["doctor"]))
         checkAll("doctor names each failing probe", [
@@ -127,6 +148,7 @@ module DispatchTests {
         test("dispatch: --json rendering", jsonRendering)
         test("dispatch: --version and version (#180)", versionReport)
         test("dispatch: doctor on a healthy host", doctorHealthy)
+        test("dispatch: doctor on Windows", doctorOnWindows)
         test("dispatch: doctor on a broken host", doctorBroken)
     }
 }

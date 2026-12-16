@@ -16,6 +16,12 @@ module Native {
         Error { message } => Error { message: message }
     }
 
+    /// 0 for a success, or its error under `code`.
+    fn zeroed(result, code) = match result {
+        Success { value: _ } => Success { value: 0 }
+        Error { message } => Error { message: "${code}: ${message}" }
+    }
+
     /// One byte past the largest asset total, so an oversized file reads long and is refused, never truncated to fit.
     let binaryLimit = 26214401
 
@@ -40,7 +46,8 @@ module Native {
         read path => readPath(path)
         write path content => writePath(path, content)
         exists path => fileExists(path)
-        remove path => pathOk("rm -f --", path, "host.remove")
+        /// An absent file is already removed; a link goes without its target, and a directory is refused.
+        remove path => zeroed(removeFile(path), "host.remove")
     }
 
     fn quiet(_pid, _kind, text) = {
@@ -71,9 +78,28 @@ module Native {
         else { Host::Run { status: -1, stdout: "", stderr: "host.capture-cleanup" } }
     }
 
-    /// Process answered by the system shell.
+    /// `program` started by the operating system with exactly `args`: no shell reads them, and its stdin is empty.
+    export fn direct(program, args, folder) = match runArgv(program, args, folder) {
+        Success { value } => {
+            let result = Host::Run { status: runStatus(value), stdout: Bytes::owned(runStdout(value)), stderr: Bytes::owned(runStderr(value)) }
+            let _freed = runFree(value) ?: 0
+            result
+        }
+        Error { message } => Host::Run { status: 127, stdout: "", stderr: message }
+    }
+
+    /// The same run through the POSIX shell, whose child keeps this process's stdin.
+    fn throughShell(program, args, folder) = {
+        let command = Host::shellWords(program, args)
+        capture(if folder == "" { command } else { "cd ${Host::shellWord(folder)} && ${command}" })
+    }
+
+    /// Process answered by the system shell; Windows has no POSIX shell, so `exec` starts the program itself (#199).
     export fn process() = handler Host::Process {
         run command => capture(command)
+        exec program args folder => if onWindows() { direct(program, args, folder) } else { throughShell(program, args, folder) }
+        find program => relay(findOnPath(program))
+        utcMillis => nowUnixMillis()
     }
 
     /// A failed shell command's error: `code` and its trimmed stderr.
@@ -110,13 +136,6 @@ module Native {
         Error { message } => if steps <= 0 { Error { message: "host.exists: ${message}" } }
         else if parentOf(path) == normal(path) { Error { message: "host.exists: ${message}" } }
         else { andThen(existsWithin(parentOf(path), steps - 1), fn(present) => if present { Error { message: "host.exists: ${message}" } } else { Success { value: false } }) }
-    }
-
-    /// Run `command` over the shell-quoted `path`: status 0 is `0`, anything
-    /// else is `code` with stderr.
-    fn pathOk(command, path, code) = {
-        let run = capture("${command} ${Host::shellWord(path)}")
-        if run.status == 0 { Success { value: 0 } } else { failure(code, run) }
     }
 
     fn relative(line) = if startsWith(line, "./") { drop(line, 2) } else { line }
@@ -211,10 +230,7 @@ module Native {
 
     /// `mkdir -p` through the runtime's `makeDir`, one level at a time, with no shell, so it also works on Windows (#127).
     fn ensured(dir) = foldList(ancestry(dir), Success { value: 0 }, fn(made, prefix) =>
-        andThen(made, fn(_level) => match makeDir(prefix) {
-                Success { value: _ } => Success { value: 0 }
-                Error { message } => Error { message: "host.mkdir: ${message}" }
-    }))
+        andThen(made, fn(_level) => zeroed(makeDir(prefix), "host.mkdir")))
 
     /// Tree answered by the system `find` and the runtime's `makeDir`.
     export fn tree() = handler Host::Tree {
@@ -346,21 +362,21 @@ module Native {
         partialBody: body
     }
 
-    fn shellStatus(command) = status(spawnProcess(command, quiet))
-
     fn saveCallback(dir, path) = {
         let stage = dir + "/pending"
         match writeFile(stage, path) {
             Error { message: _ } => browserReply(503, "")
-            Success { value: _ } => if shellStatus("mv -- " + Host::shellWord(stage) + " " + Host::shellWord(dir + "/redirect")) == 0 {
-                browserReply(200, "Return to the terminal to finish signing in.\n")
-            } else { browserReply(503, "") }
+            Success { value: _ } => match renamePath(stage, dir + "/redirect") {
+                Success { value: _ } => browserReply(200, "Return to the terminal to finish signing in.\n")
+                Error { message: _ } => browserReply(503, "")
+            }
         }
     }
 
-    fn claimCallback(dir, path) = if shellStatus("mkdir -- " + Host::shellWord(dir + "/claim")) == 0 {
-        saveCallback(dir, path)
-    } else { browserReply(409, "") }
+    fn claimCallback(dir, path) = match makeDirExclusive(dir + "/claim") {
+        Success { value: _ } => saveCallback(dir, path)
+        Error { message: _ } => browserReply(409, "")
+    }
 
     fn acceptCallback(dir, method, path) = if method == "GET" && startsWith(path, Host::loginCallbackPath + "?") {
         claimCallback(dir, path)
@@ -390,26 +406,31 @@ module Native {
         }
     }
 
-    /// `next()` when the shell `command` exits 0; `code` otherwise.
-    fn shellOr(command, code, next) = if shellStatus(command) == 0 { next() } else { Error { message: code } }
-
     fn inPrivateDirectory(port, dir) = {
         let answer = listenForCallback(port, dir)
-        shellOr("rm -rf -- " + Host::shellWord(dir), "auth.cli-cleanup", fn() => answer)
+        match removeTree(dir) {
+            Success { value: _ } => answer
+            Error { message: _ } => Error { message: "auth.cli-cleanup" }
+        }
     }
 
-    /// Atomic exclusive creation prevents a collision from sharing another callback's directory.
+    /// The callback waits in an owner-only folder no other login can hold: creating it fails if it exists.
     fn awaitCallback(port) = {
         use a <- andThen(random())
         use b <- andThen(random())
-        let dir = "/tmp/osprey-login-${toString(a)}-${toString(b)}"
-        shellOr("mkdir -m 700 -- " + Host::shellWord(dir), "auth.cli-storage", fn() => inPrivateDirectory(port, dir))
+        let dir = "${tempDir()}/osprey-login-${a}-${b}"
+        match makeDirExclusive(dir) {
+            Success { value: _ } => inPrivateDirectory(port, dir)
+            Error { message: _ } => Error { message: "auth.cli-storage" }
+        }
     }
 
     /// Auth answered by the runtime HTTP client and a one-shot loopback listener.
     export fn auth() = handler Host::Auth {
         post base path body headers => posted(base, path, body, headers)
         callback port => awaitCallback(port)
+        random count => relay(secureRandomBytes(count))
+        system => osName()
     }
 
     /// Console answered by standard output.

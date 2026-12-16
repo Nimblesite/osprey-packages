@@ -31,7 +31,7 @@ fn seed() = join([
 
 let fixtureClient = "psql -XqAt --no-password -p 18873 -U registry_check -d postgres -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -c "
 
-fn onFixture(command) = perform Host::Process.run("case \"$PGHOST\" in /tmp/osprey-registry.*) " + command + ";; *) exit 1;; esac")
+fn onFixture(command) = Ownership::run(command)
 /// `sql` as one psql command on the fixture's owner connection.
 fn fixtureRun(sql) = onFixture(fixtureClient + Host::shellWord(sql))
 fn fixtureScript(client, script) = onFixture("printf '%s' " + Host::shellWord(script) + " | " + client)
@@ -39,7 +39,7 @@ fn execute(sql) = {
     let tx = "BEGIN; SET LOCAL search_path TO registry, pg_catalog; " + seed() + sql + "; ROLLBACK;"
     fixtureRun(tx)
 }
-fn succeeded(run, expected) = run.status == 0 && trim(run.stdout) == expected
+fn succeeded(run, expected) = Ownership::succeeded(run, expected)
 fn answer(sql, expected) = succeeded(execute(sql), expected)
 fn refused(sql, sqlState) = {
     let run = execute(sql)
@@ -148,12 +148,14 @@ fn catalogRequest(port) = andThen(httpCreateClient("http://127.0.0.1:${port}", 5
 })
 
 fn catalogListener() = {
+    /// An earlier suite's release leaves the catalog marked out of date, and an API with a stale catalog serves nothing.
+    let cleaned = CatalogWriter::cleaned()
     let setup = "INSERT INTO registry.public_catalog VALUES(1,now(),now()+interval '10 minutes','${catalogRow}')"
     let created = fixtureRun(setup + ";" + fixtureBrowserBinding())
-    let config = "{\"apiHost\":\"api.example.test\",\"websiteOrigin\":\"https://packages.example.test\",\"edgeSecret\":\"fixture-edge-secret-at-least-32-bytes\"}"
-    let port = 20000 + (random() ?: 0) % 12000
-    let served = andThen(HostedService::config(config), fn(policy) => HostedService::withListeners(perform Consume::Daemon.token(), policy { allowedHost: "127.0.0.1" }, "content.example.test", "127.0.0.1", [port], port + 1, fixtureCatalog, HostedSource::direct(fixtureSource), openLogin, loginCallback, browserSession, HostedLogin::noPasskeys(), Journey::operations(readIdentity, runRuntime), fn() => catalogRequest(port)))
-    checkAll("restricted PostgreSQL login behind public HTTP ingress", [created.status == 0, (served ?: -1) == 0])
+    if created.status != 0 { print("hosted API fixture: ${created.stderr}") } else {}
+    let port = FixtureJobs::ephemeralPort()
+    let served = andThen(HostedService::config(Consume::edgeConfig), fn(policy) => HostedService::withListeners(perform Consume::Daemon.token(), policy { allowedHost: "127.0.0.1" }, "content.example.test", "127.0.0.1", [port], port + 1, fixtureCatalog, HostedSource::direct(fixtureSource), openLogin, loginCallback, browserSession, HostedLogin::noPasskeys(), Journey::operations(readIdentity, runRuntime), fn() => catalogRequest(port)))
+    checkAll("restricted PostgreSQL login behind public HTTP ingress", [cleaned, created.status == 0, (served ?: -1) == 0])
 }
 
 let sessionSubject = "b5e3374e-43f6-5448-52f7-751dfc529100"
@@ -196,7 +198,7 @@ fn issuerScope(issuer, cookie) = sessionSql() + "SET LOCAL SESSION AUTHORIZATION
 
 let issuerOrigin = "https://supabase.example.test/auth/v1"
 /// A `sha256:` digest of 64 copies of `fill`, the shape every fixture cookie and state digest takes.
-fn digest(fill) = "sha256:" + (repeat(fill, 64) ?: "")
+fn digest(fill) = FixtureJobs::digestOf(fill)
 fn issuerDigest() = digest("1")
 fn issuerCreated() = {
     let result = execute(issuerScope(issuerOrigin, issuerDigest()) + issued() + "RESET SESSION AUTHORIZATION; SELECT count(id) FROM browser_sessions;")

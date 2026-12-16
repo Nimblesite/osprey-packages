@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# The released client locks, fetches and offline-verifies a hosted package on this platform's real file
-# system, and refuses a tampered install (osprey-packages#199: on Windows every host file operation ran POSIX
+# The released client locks, fetches, offline-verifies and builds against a hosted package on this platform's
+# real file system, and refuses a tampered install (osprey-packages#199: on Windows every host file operation ran POSIX
 # shell under cmd.exe, so fetch failed with host.exists).
-# Usage: check-fetch.sh <osprey-pkg binary>
+# Usage: check-fetch.sh <osprey-pkg binary> <osprey compiler>
 set -euo pipefail
 client=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+compiler=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
+# A native Windows program cannot open an MSYS2 path.
+! command -v cygpath >/dev/null || compiler=$(cygpath -m "$compiler")
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/src"
@@ -25,12 +28,19 @@ step() {
     printf 'ok: %s\n' "$label"
 }
 
+report=$(cd "$work" && "$client" doctor)
+for line in "process: ok" "files: ok"; do
+    printf '%s\n' "$report" | grep -F "$line" >/dev/null || { printf 'doctor does not report "%s":\n%s\n' "$line" "$report" >&2; exit 1; }
+done
+printf 'ok: doctor\n'
 step ok "lock" lock
 grep -F '"name":"json"' "$work/osprey.lock" >/dev/null || { echo "lock does not pin @osprey/json" >&2; exit 1; }
 rm -rf "$work/.osprey/packages"
 step ok "fetch into an empty install" fetch
 step ok "fetch again (already installed)" fetch
 step ok "offline verify" verify --offline
+step ok "build with the fetched package" build --compiler "$compiler"
+[ -n "$(find "$work/.osprey/build" -type f ! -name osprey.toml)" ] || { echo "build reported success and wrote no program" >&2; exit 1; }
 installed=$(find "$work/.osprey/packages" -path '*/src/*' -type f | head -1)
 [ -n "$installed" ] || { echo "fetch installed no source" >&2; exit 1; }
 printf '\n// tampered\n' >> "$installed"

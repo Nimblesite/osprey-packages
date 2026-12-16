@@ -40,7 +40,7 @@ module ReleaseHttpTests {
     let unlisted = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
     /// A digest no projection lists.
     let absent = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
-    let manifest = "[project]\nname = \"one\"\nsource_roots = [\"src\"]\n[package]\nname = \"@team/one\"\nlicense = \"MIT\"\nsummary = \"Fixture\"\nkeywords = [\"test\"]\n"
+    export let manifest = "[project]\nname = \"one\"\nsource_roots = [\"src\"]\n[package]\nname = \"@team/one\"\nlicense = \"MIT\"\nsummary = \"Fixture\"\nkeywords = [\"test\"]\n"
     let json = "application/json"
     let problem = "application/problem+json"
     let unavailable = HostedLogin::unavailable
@@ -96,9 +96,11 @@ module ReleaseHttpTests {
     export fn line(response) = "${response.status}|${response.contentType}|${response.partialBody}"
     export fn problemLine(status, code) = "${status}|${problem}|{\"code\":\"${code}\",\"status\":${status}}"
 
-    /// The session probe: the fixture token is live, `revoked` is refused, anything else is unavailable.
-    fn probed(_method, probed) = if probed == token { Success { value: HostedLogin::csrfToken(token) } }
-    else if probed == revoked { Error { message: HostedLogin::sessionRequired } } else { unavailable() }
+    /// A session probe: `ReviewHttpTests::token` is live, `revokedToken` is refused, anything else is unavailable.
+    export fn sessionProbe(revokedToken) = fn(_method, candidate) => if candidate == token { Success { value: HostedLogin::csrfToken(token) } }
+    else if candidate == revokedToken { Error { message: HostedLogin::sessionRequired } } else { unavailable() }
+
+    fn probed(method, candidate) = sessionProbe(revoked)(method, candidate)
 
     /// The reviews whose publisher console routine refuses with `code`.
     fn refusing(code) = {
@@ -136,14 +138,15 @@ module ReleaseHttpTests {
         let privateDownload = get(opaqueCookie, HostedSource::attachmentSuffix)
         let notModified = get("\r\nIf-None-Match: " + etag, "")
         let sourceNotModified = get("\r\nIf-None-Match: " + sourceEtag, HostedSource::attachmentSuffix)
+        let immutableText = fn(r, text) => line(r) == plainOk(text) && contains(r.headers, immutable)
         checkAll("a listed release serves its metadata, source download, license and README immutably, and nothing else", [
                 line(metadata) == jsonOk(metaBody),
                 contains(metadata.headers, immutable) && contains(metadata.headers, "ETag: ${etag}\r\n"),
                 line(download) == jsonOk(Bundle::encode(served) ?: ""), contains(download.headers, attachment) && contains(download.headers, immutable) && contains(download.headers, "ETag: ${sourceEtag}\r\n"),
                 notMod(sourceNotModified),
                 !contains(privateDownload.headers, "ETag:"),
-                line(license) == plainOk(licenseText) && contains(license.headers, immutable),
-                line(readme) == plainOk(readmeText) && contains(readme.headers, immutable),
+                immutableText(license, licenseText),
+                immutableText(readme, readmeText),
                 noReadme == problemLine(404, "release.readme-unavailable"),
                 line(get("", "/other")) == problemLine(404, unknownRelease),
                 notMod(notModified),
@@ -309,9 +312,6 @@ module ReleaseHttpTests {
 
     /// Concurrent cold reads for the same digest share one verification while independent digests proceed unblocked.
     /// Each read runs on its own budgeted fiber and answers on its own channel.
-    fn singleFlightCase(policy, both, objects, s, o, dl, download, otherDownload, failFirst, edited) =
-    flightOutcome(policy, both, objects, s, o, dl, download, otherDownload, failFirst, edited) ?: false
-
     fn flightOutcome(policy, both, objects, s, o, dl, download, otherDownload, failFirst, edited) = {
         use countCh <- andThen(MemoCell::holding(0))
         use enteredCh <- andThen(Channel(1))
@@ -327,11 +327,12 @@ module ReleaseHttpTests {
         })
         let ask = fn(suffix) => line(request(policy, fn() => Success { value: both }, source, HostedLogin::noPasskeys(), noSession,
                 ReviewHttpTests::operations(), "GET", HostedSource::prefix + suffix, "", ""))
-        let _leader = spawn(deadline: flightMs) { send(leaderCh, Budget::settled(try Success { value: ask(s + dl) })) }
+        let launch = fn(ch, target) => spawn(deadline: flightMs) { send(ch, Budget::settled(try Success { value: ask(target) })) }
+        let _leader = launch(leaderCh, s + dl)
         let _arrived = arrived(enteredCh)
         let independent = if failFirst { otherDownload } else { ask(o + dl) }
-        let _followerOne = spawn(deadline: flightMs) { send(oneCh, Budget::settled(try Success { value: ask(s + HostedSource::licenseSuffix) })) }
-        let _followerTwo = spawn(deadline: flightMs) { send(twoCh, Budget::settled(try Success { value: ask(s + HostedSource::readmeSuffix) })) }
+        let _followerOne = launch(oneCh, s + HostedSource::licenseSuffix)
+        let _followerTwo = launch(twoCh, s + HostedSource::readmeSuffix)
         let limit = if failFirst { 1 } else { 2 }
         let _queued = waitUntil(memo, s, 2, countCh, limit)
         let queued = SourceMemo::waiters(memo, s)
@@ -349,7 +350,7 @@ module ReleaseHttpTests {
 
     fn singleFlightReplies(policy, s, o, dl, both, objects, download, otherDownload, edited) =
     check("concurrent cold reads share one verification per digest and never block other digests (#146)", true,
-        RequestTests::allHold([false, true], fn(failFirst) => singleFlightCase(policy, both, objects, s, o, dl, download, otherDownload, failFirst, edited)))
+        RequestTests::allHold([false, true], fn(failFirst) => flightOutcome(policy, both, objects, s, o, dl, download, otherDownload, failFirst, edited) ?: false))
 
     export let licenseText = "LICENSE\n\nMIT License\n"
     export let readmeText = "# One\n\nSafe docs.\n"

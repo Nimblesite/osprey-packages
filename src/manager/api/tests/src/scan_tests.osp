@@ -107,7 +107,7 @@ module ScanTests {
         Error { message: _ } => false
     }
 
-    let manifest = "[project]\nname = \"one\"\nsource_roots = [\"src\"]\n[package]\nname = \"@team/one\"\nlicense = \"MIT\"\nsummary = \"Fixture\"\nkeywords = [\"test\"]\n"
+    let manifest = ReleaseHttpTests::manifest
 
     /// The docs command runs under a time limit; its output is then measured against the served bundle limit.
     fn bounded(cmd) = startsWith(cmd, "timeout 120 ") && endsWith(cmd, "--docs-format html --docs-no-builtins")
@@ -198,13 +198,15 @@ module ScanTests {
         ]) ?: ""
         let code = fn(key) => Fixture::code(HostedDocs::lookup(bundled("x"), key))
         let huge = "{\"api/a.html\":\"first\",\"api/aa.html\":\"" + (repeat("\\\"<p>,", 2300000) ?: "") + "\",broken,\"api/b.html\":\"second\"}"
+        let looked = fn(b, k) => HostedDocs::lookup(b, k) ?: ""
+        let missing = fn(b, k) => Fixture::code(HostedDocs::lookup(b, k)) == HostedDocs::unavailable
         checkAll("one docs entry is read exactly, whatever its text holds", [
                 byteLength(control) == 31 * 8,
-                RequestTests::allHold(large, fn(text) => byteLength(text) > 1900000 && (HostedDocs::lookup(bundled(text), "api/a.html") ?: "") == text && (HostedDocs::lookup(bundled(text), "api/b.html") ?: "") == "second"),
-                RequestTests::allHold(["x", "u0041", "/", "u007f"], fn(escape) => Fixture::code(HostedDocs::lookup("{\"api/a.html\":\"a${slash}${escape}\"}", "api/a.html")) == HostedDocs::unavailable),
+                RequestTests::allHold(large, fn(text) => byteLength(text) > 1900000 && looked(bundled(text), "api/a.html") == text && looked(bundled(text), "api/b.html") == "second"),
+                RequestTests::allHold(["x", "u0041", "/", "u007f"], fn(escape) => missing("{\"api/a.html\":\"a${slash}${escape}\"}", "api/a.html")),
                 RequestTests::allHold(listAppend(texts, control), fn(text) => structuralEquals(mapList(["api/a.html", "api/b.html", "z.html"], fn(key) => HostedDocs::lookup(bundled(text), key) ?: "missing"), [text, "second", text])),
                 RequestTests::allHold(["", "api", "b.html", "api/c.html", "x\",\"z.html", "\"", slash, "api/a.html\":\"x"], fn(key) => code(key) == HostedDocs::unavailable),
-                RequestTests::allHold(["", "{}", "not json", "{\"api/a.html\":1}"], fn(bundle) => Fixture::code(HostedDocs::lookup(bundle, "api/a.html")) == HostedDocs::unavailable),
+                RequestTests::allHold(["", "{}", "not json", "{\"api/a.html\":1}"], fn(bundle) => missing(bundle, "api/a.html")),
                 // A full parse of a bundle this size takes minutes and refuses this one, so reading an entry must do neither.
                 structuralEquals(mapList(["api/a.html", "api/b.html"], fn(key) => HostedDocs::lookup(huge, key) ?: "missing"), ["first", "second"])
         ])

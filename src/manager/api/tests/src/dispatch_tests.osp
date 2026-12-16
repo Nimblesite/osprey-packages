@@ -1,5 +1,4 @@
 namespace registry_api_tests;
-import registry::Kms
 import registry_host::Host
 import registry_api::ScanDispatch
 import registry_api::Supabase
@@ -12,7 +11,7 @@ module DispatchTests {
     fn dispatchWith(variable, wake, target, status, body) = {
         handle Supabase::Provider {
             request method base path headers payload =>
-            if Kms::isMetadataRequest(method, base, path, headers) && payload == "" {
+            if Fixture::isMetadataGet(method, base, path, headers, payload) {
                 Fixture::reply(200, "{\"token_type\":\"Bearer\",\"access_token\":\"fixture\"}")
             } else if method == "POST" && base == "https://run.googleapis.com" && path == "/v2/" + job + ":run"
             && headers == "Authorization: Bearer fixture\r\nContent-Type: application/json" && payload == "{}" { Fixture::reply(status, body) }
@@ -26,16 +25,18 @@ module DispatchTests {
 
     fn dispatch(target, status, body) = dispatchWith("REGISTRY_SCAN_RESOURCE", ScanDispatch::mounted, target, status, body)
 
-    fn collect(variable, target) = dispatchWith(variable, ScanDispatch::collector, target, 200, "{\"name\":\"" + op + "\"}")
+    fn nameJson(value) = "{\"name\":\"${value}\"}"
+
+    fn collect(variable, target) = dispatchWith(variable, ScanDispatch::collector, target, 200, nameJson(op))
 
     export fn run() = test("the API wakes the collector and the collector wakes the scanner [PACKAGE-SECURITY-SCAN-VERDICT] [PACKAGE-HOSTED-PUBLISH-FLOW]", fn() => {
-            let accepted = "{\"name\":\"" + op + "\"}"
+            let accepted = nameJson(op)
             checkAll("Cloud Run accepts a fixed job with no caller overrides", [
                     dispatch(job, 200, accepted) == op,
                     dispatch(job, 403, accepted) == "refused", dispatch(job, 503, accepted) == "refused",
                     dispatch(job, 200, "{}") == "refused", dispatch(job, 200, "invalid") == "refused",
-                    dispatch(job, 200, "{\"name\":\"" + op + "\",\"error\":{}}") == "refused",
-                    dispatch(job, 200, "{\"name\":\"" + job + "\"}") == "refused",
+                    dispatch(job, 200, "{\"name\":\"${op}\",\"error\":{}}") == "refused",
+                    dispatch(job, 200, nameJson(job)) == "refused",
                     dispatch(job + "?x", 200, accepted) == "refused", dispatch("", 200, accepted) == "refused",
                     collect(collectVariable, job) == op,
                     collect("REGISTRY_SCAN_RESOURCE", job) == "refused",
