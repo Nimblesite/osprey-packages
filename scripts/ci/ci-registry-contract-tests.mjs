@@ -120,7 +120,7 @@ function withRegistryFixture(body) {
   test('hosted registry browser and database tests gate CI on prebuilt inputs', () => {
     const build = job('build'), site = job('build-site'), editor = job('build-editor'), tests = job('build-hosted-tests'), policy = job('test-policy'), hosted = job('test-hosted')
     for (const [text, pattern] of [
-      [build, /make target\/osprey-pkg target\/osprey-registry _registry-migration-tool/],
+      [build, /make -j3 target\/osprey-pkg target\/osprey-registry _registry-migration-tool/],
       [build, /target\/osprey-registry\n/],
       [site, /make _registry-website-fixture/], [site, /target\/registry-site-build\/hosted-fixture\//],
       [editor, /needs: \[build\]/], [editor, /make -o target\/osprey-pkg target\/package-workspace\.wasm/],
