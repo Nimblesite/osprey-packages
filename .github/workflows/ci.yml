@@ -205,33 +205,9 @@ jobs:
     timeout-minutes: 20
     steps:
       - *checkout
-      - name: Hash release proof inputs and pinned toolchain
-        id: key
-        run: echo "key=$(scripts/packages/release-proofs-key.sh)" >> "$GITHUB_OUTPUT"
-      - name: Restore verified release proof stamp for exact input hash
-        id: stamp
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: target/release-proofs-stamp
-          key: release-proofs-pass-${{ runner.os }}-${{ steps.key.outputs.key }}
-      - if: steps.stamp.outputs.cache-hit != 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: target/osprey
-          key: osprey-${{ runner.os }}-${{ hashFiles('scripts/osprey-toolchain.sh') }}
-      - if: steps.stamp.outputs.cache-hit != 'true'
-        name: The pinned Osprey toolchain
-        run: |
-          scripts/packages/check-released-osprey.sh
-          make _toolchain
-      - if: steps.stamp.outputs.cache-hit != 'true'
-        name: Restore compiled Lean model oleans
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: target/release-proofs-oleans
-          key: release-proofs-oleans-${{ runner.os }}-${{ hashFiles('scripts/osprey-toolchain.sh') }}
-      - if: steps.stamp.outputs.cache-hit != 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - *toolchain-cache
+      - *toolchain
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.elan
@@ -239,20 +215,11 @@ jobs:
           restore-keys: proofs-${{ runner.os }}-
       - name: Check the hosted release predicates with Osprey IR-to-Lean
         run: |
-          if [ "${{ steps.stamp.outputs.cache-hit }}" = true ] &&
-             [ -f target/release-proofs-stamp/verified.sha256 ] &&
-             [ "$(cat target/release-proofs-stamp/verified.sha256)" = "${{ steps.key.outputs.key }}" ]; then
-            echo "Release predicate proofs already verified for exact input digest ${{ steps.key.outputs.key }}"
-            exit 0
-          fi
           # Ubuntu's own archive only: the image also lists vendor apt sources we install nothing from, and one answering 403 fails the job.
           sudo find /etc/apt/sources.list.d -type f ! -name 'ubuntu*' -delete
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends elan llvm-18-tools llvm-18 mlir-18-tools
-          RELEASE_PROOFS_OLEAN_CACHE="$PWD/target/release-proofs-oleans" LLVM_BIN=/usr/lib/llvm-18/bin \
-            scripts/packages/run-with-budget.sh release-proofs 180 -- make _release-proofs
-          mkdir -p target/release-proofs-stamp
-          printf '%s\n' "${{ steps.key.outputs.key }}" > target/release-proofs-stamp/verified.sha256
+          LLVM_BIN=/usr/lib/llvm-18/bin scripts/packages/run-with-budget.sh release-proofs 180 -- make _release-proofs
 
   test-policy:
     name: "Tests: migrations and table policies"

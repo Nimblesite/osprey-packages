@@ -84,7 +84,7 @@ test('deploy skips database migration only when context and migrator match last 
   const makeRemote = (overrides = {}) => {
     const files = { ...localFiles, Makefile: Buffer.from(makefile), 'src/manager/ops/Dockerfile.migrator': Buffer.from(dockerfile), ...overrides };
     return async (path, ref) => {
-      assert.equal(ref, LAST_SHA);
+      if (ref !== LAST_SHA) return Buffer.from('another schema');
       if (!(path in files)) throw new Error('missing');
       return files[path];
     };
@@ -101,6 +101,16 @@ test('deploy skips database migration only when context and migrator match last 
     return { jobs: [{ name: 'Database migration', status: 'completed', conclusion: dbConclusion }] };
   };
 
+  // A deploy that failed after (or inside) its migration left the database on ITS schema, not the last green deploy's.
+  const afterNewer = (dbConclusion) => async (path) => {
+    if (!path.includes('/workflows/pages.yml/runs')) {
+      return { jobs: [{ name: 'Database migration', status: 'completed', conclusion: path.includes('/runs/98/') ? dbConclusion : 'success' }] };
+    }
+    const green = (await makeApi()(path)).workflow_runs;
+    if (path.includes('status=success')) return { workflow_runs: green };
+    return { workflow_runs: [{ ...green[1], id: 98, conclusion: 'failure', head_sha: '4'.repeat(40) }, ...green] };
+  };
+
   const base = {
     eventName: 'push', ref: 'refs/heads/main', sha: MERGED_SHA, repo: REPO, currentRunId: 100,
     migrationPaths: paths, localFiles, migratorKey: key, apiJson: makeApi(), readFileAtRef: makeRemote(),
@@ -112,6 +122,9 @@ test('deploy skips database migration only when context and migrator match last 
     ['Makefile migrator pin changed', { readFileAtRef: makeRemote({ Makefile: Buffer.from(makefile.replace('abc', 'zzz')) }) }],
     ['workflow_dispatch', { eventName: 'workflow_dispatch' }],
     ['prior DB job failed', { apiJson: makeApi('failure') }],
+    ['newest deploy changed the database, then failed', { apiJson: afterNewer('success') }],
+    ['newest migration failed part-way', { apiJson: afterNewer('failure') }],
+    ['newest migration was cancelled', { apiJson: afterNewer('cancelled') }],
   ]) {
     assert.equal((await decideMigrationSkip({ ...base, ...overrides })).skip, false, `must run migration on ${label}`);
   }

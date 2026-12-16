@@ -290,7 +290,7 @@ _registry-browser-verify:
 _registry-infra-check: export TF_DATA_DIR = $(CURDIR)/target/registry-infra/data
 _registry-infra-check:
 	ruby scripts/packages/check-action-pins.rb
-	shellcheck -S warning src/manager/ops/deploy.sh src/manager/ops/deploy-supabase.sh scripts/packages/check-website-release.sh scripts/packages/check-registry-logins.sh scripts/packages/test-deploy-main-only.sh scripts/packages/run-with-budget.sh scripts/packages/release-proofs-key.sh
+	shellcheck -S warning src/manager/ops/deploy.sh src/manager/ops/deploy-supabase.sh scripts/packages/check-website-release.sh scripts/packages/check-registry-logins.sh scripts/packages/test-deploy-main-only.sh scripts/packages/run-with-budget.sh
 	scripts/packages/test-deploy-main-only.sh
 	node scripts/packages/test-edge-worker.mjs
 	node scripts/packages/test-docs-and-diagrams.mjs
@@ -348,7 +348,7 @@ _registry-hosted-image _registry-hosted-image-push:
 	@set -eu; mkdir -p target; context=$$(mktemp target/registry-hosted-context.XXXXXX); \
 	  trap 'rm -f -- "$$context"' EXIT; revision=$$(git rev-parse HEAD); \
 	  git archive --format=tar --output="$$context" "$$revision" $(REGISTRY_HOSTED_CONTEXT); \
-	  docker buildx build --platform linux/amd64 $(registry_image_export) $(REGISTRY_HOSTED_BUILDX_FLAGS) --file $(REGISTRY_HOSTED_DOCKERFILE) \
+	  docker buildx build --platform linux/amd64 $(registry_image_export) --file $(REGISTRY_HOSTED_DOCKERFILE) \
 	    --label "org.opencontainers.image.revision=$$revision" --tag "$(REGISTRY_HOSTED_IMAGE)" - < "$$context"
 
 # _registry-hosted-image-check: Smoke-test the Linux image with mounted config and both listener ports.

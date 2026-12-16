@@ -1,10 +1,10 @@
 // Compute the migrator image key and decide whether Deploy may skip Cloud Build
 // schema apply because every migration context file and the migrator definition
-// match the last successful main deployment byte-for-byte. Fails closed.
+// match the last applied main migration byte-for-byte. Fails closed.
 import { createHash } from 'node:crypto';
 import { appendFileSync, readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { findPassingJob, githubFetch, requireMainPush } from './check-deploy-ci-reuse.mjs';
+import { findJob, githubFetch, requireMainPush } from './check-deploy-ci-reuse.mjs';
 
 const SHA_RE = /^[0-9a-f]{40}$/;
 const sha256 = (data) => createHash('sha256').update(data).digest('hex');
@@ -60,26 +60,27 @@ export async function decideMigrationSkip({
       return { skip: false, reason: 'empty migration context' };
     }
     const localFp = migrationFingerprint(migrationPaths, localFiles, migratorKey);
-    const runsReply = await apiJson(`/repos/${repo}/actions/workflows/pages.yml/runs?branch=main&status=success&per_page=20`);
+    const runsReply = await apiJson(`/repos/${repo}/actions/workflows/pages.yml/runs?branch=main&status=completed&per_page=20`);
     const runs = Array.isArray(runsReply?.workflow_runs) ? runsReply.workflow_runs : [];
     const priorRuns = runs.filter(
       (run) =>
         run &&
         String(run.id) !== String(currentRunId || '') &&
         run.status === 'completed' &&
-        run.conclusion === 'success' &&
         run.head_branch === 'main' &&
         run.path === '.github/workflows/pages.yml' &&
         SHA_RE.test(run.head_sha || ''),
     );
+    // The newest deploy whose migration job started decides, even if that deploy failed later: the database holds ITS schema.
     let lastDeploy = null;
     for (const run of priorRuns) {
-      if (await findPassingJob(apiJson, repo, run.id, 'Database migration')) {
-        lastDeploy = run;
-        break;
-      }
+      const job = await findJob(apiJson, repo, run.id, 'Database migration');
+      if (!job || job.conclusion === 'skipped') continue;
+      if (job.conclusion !== 'success') return { skip: false, reason: `the last migration (deploy ${run.id}) ended ${job.conclusion}` };
+      lastDeploy = run;
+      break;
     }
-    if (!lastDeploy) return { skip: false, reason: 'no prior successful main deploy with Database migration found' };
+    if (!lastDeploy) return { skip: false, reason: 'no prior main deploy with a Database migration found' };
 
     const lastSha = lastDeploy.head_sha;
     const needed = [...new Set([...migrationPaths, 'Makefile', 'src/manager/ops/Dockerfile.migrator'])];
@@ -96,13 +97,13 @@ export async function decideMigrationSkip({
       return {
         skip: false,
         lastDeploySha: lastSha,
-        reason: `migration inputs changed since successful deploy ${lastDeploy.id} (${lastSha.slice(0, 8)})`,
+        reason: `migration inputs changed since deploy ${lastDeploy.id} (${lastSha.slice(0, 8)})`,
       };
     }
     return {
       skip: true,
       lastDeploySha: lastSha,
-      reason: `migration inputs and migrator (${migratorKey}) match successful deploy ${lastDeploy.id} (${lastSha.slice(0, 8)})`,
+      reason: `migration inputs and migrator (${migratorKey}) match deploy ${lastDeploy.id} (${lastSha.slice(0, 8)})`,
     };
   } catch (error) {
     return { skip: false, reason: `fail-closed on lookup error: ${error?.message || String(error)}` };

@@ -15,10 +15,10 @@ export function requireMainPush(eventName, ref, sha) {
   return '';
 }
 
-export async function findPassingJob(apiJson, repo, runId, jobName) {
+export async function findJob(apiJson, repo, runId, jobName) {
   const jobsReply = await apiJson(`/repos/${repo}/actions/runs/${runId}/jobs?per_page=100`);
   const jobs = Array.isArray(jobsReply?.jobs) ? jobsReply.jobs : [];
-  return jobs.find((job) => job?.name === jobName && job.status === 'completed' && job.conclusion === 'success') || null;
+  return jobs.find((job) => job?.name === jobName && job.status === 'completed') || null;
 }
 
 export async function decideCiReuse({ eventName, ref, sha, repo, api }) {
@@ -74,7 +74,7 @@ export async function decideCiReuse({ eventName, ref, sha, repo, api }) {
         run.repository?.full_name === repo,
     );
     for (const run of passing) {
-      if (await findPassingJob(api, repo, run.id, 'CI')) {
+      if ((await findJob(api, repo, run.id, 'CI'))?.conclusion === 'success') {
         return {
           skip: true,
           runId: String(run.id),

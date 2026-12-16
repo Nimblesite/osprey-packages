@@ -28,9 +28,9 @@ function port(container, number) {
 }
 
 // One request's status, Cache-Control and body [PACKAGE-HOSTED-AUTH].
-function read(portNumber, path, headers = {}) {
+function read(portNumber, path, headers = {}, timeout = 2000) {
   return new Promise((resolve, reject) => {
-    const http = request({ hostname: '127.0.0.1', port: portNumber, path, headers, timeout: 2000 }, response => {
+    const http = request({ hostname: '127.0.0.1', port: portNumber, path, headers, timeout }, response => {
       const chunks = [];
       response.on('data', chunk => chunks.push(chunk));
       response.once('error', reject);
@@ -43,8 +43,9 @@ function read(portNumber, path, headers = {}) {
 }
 const get = async (portNumber, path, headers) => (await read(portNumber, path, headers)).status;
 
+// The fixture database is dead, so warmup spends two 5 s connection attempts first. Cloud Run's startup probe allows 60 s.
 async function ready(container, management) {
-  for (let attempt = 0; attempt < 40; attempt++) {
+  for (let attempt = 0; attempt < 240; attempt++) {
     if (await get(management, '/v1/ready').catch(() => 0) === 200) return;
     if (docker(['inspect', '--format', '{{.State.Running}}', container]) !== 'true') break;
     await delay(250);
@@ -94,11 +95,14 @@ try {
   assert.deepEqual([signedOut.status, signedOut.cacheControl, signedOut.body], [200, 'no-store', '{"authenticated":false}']);
   // ... while every other session route still answers 401.
   assert.equal(await get(ingress, '/v1/account', trusted), 401);
-  assert.equal(await get(ingress, '/v1/packages', trusted), 503);
+  // A dead database answers 503 after its two 5 s attempts, and the lane beside it answers at once [PACKAGE-HOSTED-LANES].
+  const waiting = read(ingress, '/v1/packages', trusted, 12000);
+  assert.equal((await read(ingress, '/v1/auth/session', trusted, 1000)).status, 200);
+  assert.equal((await waiting).status, 503);
   assert.equal(docker(['exec', container, 'sh', '-ec', 'find /tmp/.osprey/scratch -type f -print']), '');
   // [PACKAGE-HOSTED-DB-POOL]: the instance pooler runs, private to the API user.
   assert.equal(docker(['exec', container, 'sh', '-ec', 'stat -c %a /tmp/registry-pool; test -S /tmp/registry-pool/.s.PGSQL.6432 && kill -0 "$(cat /tmp/registry-pool/pgbouncer.pid)" && echo up']), '700\nup');
-  // [PACKAGE-HOSTED-LANES]: the proxy runs, and a request it cannot place is the API's own kind of 503.
+  // [PACKAGE-HOSTED-LANES]: the proxy runs.
   assert.equal(docker(['exec', container, 'sh', '-ec', 'kill -0 "$(cat /tmp/registry-front.pid)" && echo up']), 'up');
   assert.ok(!docker(['logs', container]).includes(edge));
   console.log('Cloud Run image smoke passed for the non-root process, mounted configuration and isolated listener ports.');

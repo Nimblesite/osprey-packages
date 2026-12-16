@@ -126,12 +126,12 @@ Measured on PR #228 CI (`49647431663`: **6m24s = 384s**) + Deploy (`49648748967`
 | `Analysis` | 179s | Unused `setup-wasm` (8–27s), uncached `deslop` binary | Remove `setup-wasm`, cache `deslop` binary |
 | `Build` | 54s | Did not upload `target/osprey-registry` | Upload `target/osprey-registry` for `cli-e2e` reuse |
 | `Build hosted fixture` / `editor` | 46s / 69s | `setup-wasm` ran `apt-get install lld` + re-extracted tarballs (8–32s each) | Skip `apt-get` when `wasm-ld` present, fast extract |
-| `Proofs: release predicates` | 114s | 92s apt + Lean every run, uncached | Input-hashed verified proof cache + `.olean` cache on miss |
+| `Proofs: release predicates` | 114s | 92s apt + Lean every run, uncached | None: runs beside slower jobs, so a cache saves no waiting and would let a stored file stand in for a proof |
 | `Tests: cli` | 144s | Rebuilt `api`, 35.6s dead-port sleeps, serial publication refusals | `OSPREY_REGISTRY_SERVER`, zero-retry health probe, parallel subtests |
 | `Tests: core` / `api` | 49s / 69s | Unused `setup-uv` (~12s), real retry sleeps, double `openssl` shells | Restrict `setup-uv` to `cli`, zero-ms test pauses, single-shell verify |
 | `Tests: migrations` | 38s | Unused `setup-dotnet` (~8s; migrator is Native AOT) | Remove `setup-dotnet` |
 | `Tests: hosted registry` | 266s | Serialized PG + Chromium + 87s browser waits + unused `setup-dotnet` | Parallel 3-shard matrix (`publication`, `workflow-and-db`, `browser`), Playwright only on `browser`, drop `setup-dotnet` |
 | `Deploy / Audit` | ~325s | Reran full CI even when merged tree == passing PR head tree | Reuse PR CI only on exact git tree match + passing `ci.yml` `CI` job |
-| `Deploy / Database migration` | 247s | Rebuilt .NET AOT migrator image (216s) + applied unchanged `schema.yaml` | Reuse migrator image by `rev-<hash>`; skip apply only when context + migrator match last successful deploy |
+| `Deploy / Database migration` | 247s | Rebuilt .NET AOT migrator image (216s) + applied unchanged `schema.yaml` | Skip build and apply only when context + migrator match the last applied migration; never reuse an image by tag |
 | `Deploy / Build website` | 56s | Uncached Osprey toolchain + slow `setup-wasm` | Add `toolchain-cache` + faster `setup-wasm` |
 | `Deploy / Build API image` | 81s | Uncached BuildKit layers | Add BuildKit GHA cache (`cache-from`/`cache-to`) |
