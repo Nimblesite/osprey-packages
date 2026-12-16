@@ -269,7 +269,7 @@ _registry-migration-verify _registry-policy-verify _registry-live-db-verify:
 	    PATH="$$pg:$$PATH" PGDATABASE=upgrade bash scripts/packages/test-publication-authority-race.sh; \
 	  fi; \
 	  if [ "$@" != _registry-policy-verify ]; then \
-	    $(if $(REGISTRY_COVERAGE),mkdir -p $(REGISTRY_COVERAGE);) $(OSPREY) test src/manager/api/tests/live --memory=$(API_MEMORY) $(call registry_coverage,api-tests-live); \
+	    $(if $(REGISTRY_COVERAGE),mkdir -p $(REGISTRY_COVERAGE);) $(OSPREY) test src/manager/api/tests/live --memory=$(API_MEMORY) $(call registry_coverage,api-tests-live$(if $(REGISTRY_LIVE_SHARD),-$(REGISTRY_LIVE_SHARD))); \
 	  fi
 
 .PHONY: _registry-integration-check _registry-integration-verify _registry-browser-verify
@@ -290,10 +290,9 @@ _registry-browser-verify:
 _registry-infra-check: export TF_DATA_DIR = $(CURDIR)/target/registry-infra/data
 _registry-infra-check:
 	ruby scripts/packages/check-action-pins.rb
-	shellcheck -S warning src/manager/ops/deploy.sh src/manager/ops/deploy-supabase.sh scripts/packages/check-website-release.sh scripts/packages/check-registry-logins.sh scripts/packages/test-deploy-main-only.sh
+	shellcheck -S warning src/manager/ops/deploy.sh src/manager/ops/deploy-supabase.sh scripts/packages/check-website-release.sh scripts/packages/check-registry-logins.sh scripts/packages/test-deploy-main-only.sh scripts/packages/run-with-budget.sh scripts/packages/release-proofs-key.sh
 	scripts/packages/test-deploy-main-only.sh
 	node scripts/packages/test-edge-worker.mjs
-	node scripts/packages/test-docs-and-diagrams.mjs
 	node scripts/packages/test-docs-and-diagrams.mjs
 	terraform -chdir=$(REGISTRY_TERRAFORM) fmt -recursive -check
 	terraform -chdir=$(REGISTRY_TERRAFORM) init -backend=false -lockfile=readonly -input=false
@@ -349,7 +348,7 @@ _registry-hosted-image _registry-hosted-image-push:
 	@set -eu; mkdir -p target; context=$$(mktemp target/registry-hosted-context.XXXXXX); \
 	  trap 'rm -f -- "$$context"' EXIT; revision=$$(git rev-parse HEAD); \
 	  git archive --format=tar --output="$$context" "$$revision" $(REGISTRY_HOSTED_CONTEXT); \
-	  docker buildx build --platform linux/amd64 $(registry_image_export) --file $(REGISTRY_HOSTED_DOCKERFILE) \
+	  docker buildx build --platform linux/amd64 $(registry_image_export) $(REGISTRY_HOSTED_BUILDX_FLAGS) --file $(REGISTRY_HOSTED_DOCKERFILE) \
 	    --label "org.opencontainers.image.revision=$$revision" --tag "$(REGISTRY_HOSTED_IMAGE)" - < "$$context"
 
 # _registry-hosted-image-check: Smoke-test the Linux image with mounted config and both listener ports.

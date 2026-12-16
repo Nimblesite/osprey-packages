@@ -231,7 +231,10 @@ need src/manager/ops/deploy.sh '--ref main'
 echo "deploys run from main only: 11 deploy.sh steps refused, 5 guards present"
 
 # [PACKAGE-HOSTED-RELEASE] No deployment can reach an external mutation until
-# the same workflow run executes the full CI against its own merged revision.
+# CI has passed on the exact merged git tree (either reused from a verified
+# pull_request ci.yml run with identical tree SHA, or re-run in this workflow).
+node --test "$root/scripts/packages/test-deploy-pipeline.mjs"
+
 ruby -ryaml - "$root" <<'RUBY'
 root = ARGV.fetch(0)
 deploy = YAML.safe_load_file("#{root}/.github/workflows/pages.yml").fetch("jobs")
@@ -240,7 +243,17 @@ triggers = ci.fetch(true) { ci.fetch("on") }
 abort "CI must expose workflow_call" unless triggers.key?("workflow_call")
 audit = deploy.fetch("audit")
 abort "Expected same-SHA reusable CI" unless audit.fetch("uses") == "./.github/workflows/ci.yml" &&
-  audit.fetch("needs") == "main-only" && audit.keys.sort == %w[name needs uses]
+  audit.fetch("needs") == "main-only" &&
+  audit.fetch("if") == "needs.main-only.outputs.skip_audit != 'true'" &&
+  audit.keys.sort == %w[if name needs uses]
+gate = deploy.fetch("audit-gate")
+abort "Expected fail-closed audit-gate joining main-only and audit" unless gate.fetch("needs").sort == %w[audit main-only] &&
+  gate.fetch("if") == "always()"
+gate_run = gate.fetch("steps").map { |s| s["run"].to_s }.join("\n")
+abort "audit-gate must require main-only success and either verified reuse or audit success" unless
+  gate_run.include?('test "${{ needs.main-only.result }}" = success') &&
+  gate_run.include?('test -n "${{ needs.main-only.outputs.reuse_run_id }}"') &&
+  gate_run.include?('test "${{ needs.audit.result }}" = success')
 image = deploy.fetch("image")
 abort "Expected an immutable image receipt before migration" unless deploy.fetch("database")["needs"] == "image" &&
   image.fetch("outputs")["reviewed_image"] == '${{ steps.push.outputs.image }}'
@@ -249,10 +262,10 @@ rollout = api.fetch("steps").find { |step| step["id"] == "rollout" }
 abort "Rollout must wait for migration and use the reviewed image" unless api.fetch("needs").sort == %w[database image] &&
   rollout.fetch("env")["REVIEWED_IMAGE"] == '${{ needs.image.outputs.reviewed_image }}'
 abort "Pages deployment must wait for the API" unless deploy.fetch("deploy").fetch("needs").include?("api")
-depends_on_audit = lambda do |job|
-  job == "audit" || Array(deploy.fetch(job)["needs"]).any? { |parent| depends_on_audit.call(parent) }
+depends_on_gate = lambda do |job|
+  job == "audit-gate" || Array(deploy.fetch(job)["needs"]).any? { |parent| depends_on_gate.call(parent) }
 end
 %w[build deploy verify image database api].each do |job|
-  abort "#{job} can proceed without a successful CI audit" if deploy.fetch(job).key?("if") || !depends_on_audit.call(job)
+  abort "#{job} can proceed without a successful CI audit gate" if deploy.fetch(job).key?("if") || !depends_on_gate.call(job)
 end
 RUBY
