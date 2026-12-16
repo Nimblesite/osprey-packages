@@ -92,6 +92,7 @@ jobs:
             test "${{ needs.audit.result }}" = success
           fi
 
+  # A skipped `audit` skips every job below it, at any depth, unless the job states its own condition.
   build:
     name: Build the website
     runs-on: ubuntu-24.04
@@ -100,6 +101,7 @@ jobs:
       REGISTRY_API_ORIGIN: https://packages-api.ospreylang.dev
       REGISTRY_CONTENT_ORIGIN: https://packages-content.ospreylang.dev
     needs: audit-gate
+    if: ${{ !cancelled() && needs.audit-gate.result == 'success' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -120,6 +122,7 @@ jobs:
   deploy:
     name: Deploy
     needs: [build, api]
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.api.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -135,6 +138,7 @@ jobs:
   verify:
     name: Verify the public website bytes
     needs: deploy
+    if: ${{ !cancelled() && needs.deploy.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -157,6 +161,7 @@ jobs:
   database:
     name: Database migration
     needs: image
+    if: ${{ !cancelled() && needs.image.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     environment: registry-production
@@ -221,6 +226,7 @@ jobs:
   image:
     name: Build the API image
     needs: audit-gate
+    if: ${{ !cancelled() && needs.audit-gate.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: registry-production
@@ -254,6 +260,7 @@ jobs:
   api:
     name: Roll out the reviewed API image
     needs: [image, database]
+    if: ${{ !cancelled() && needs.image.result == 'success' && needs.database.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: registry-production
@@ -282,3 +289,20 @@ jobs:
           curl --fail --silent --show-error --max-time 30 -H 'Cookie: registry-deploy-probe=1' \
             https://packages-api.ospreylang.dev/v1/packages |
             jq -es 'length == 1 and (.[0].packages | type == "array")' >/dev/null
+
+  # A skipped job leaves a run green, so this one fails unless every deploy job really ran.
+  shipped:
+    name: Every deploy job ran
+    needs: [build, deploy, verify, image, database, api]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Require every deploy job
+        run: |
+          test "${{ needs.build.result }}" = success
+          test "${{ needs.deploy.result }}" = success
+          test "${{ needs.verify.result }}" = success
+          test "${{ needs.image.result }}" = success
+          test "${{ needs.database.result }}" = success
+          test "${{ needs.api.result }}" = success
