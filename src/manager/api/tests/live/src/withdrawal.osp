@@ -1,9 +1,12 @@
 namespace registry_live_tests;
 import registry::Bytes
 import registry::Checked
+import registry::Digests
 import registry::JsonRead
 import registry::PublicCatalog
 import registry_api::OneShot
+import registry_api::ReleaseDetails
+import registry_host::Host
 import registry_scan::ScanJob
 
 /// [PACKAGE-HOSTED-ROUTES-CATALOG] (#149): the scanner re-verifies each listed release's stored bundle. One that
@@ -58,10 +61,13 @@ module Withdrawal {
             CatalogWriter::refreshed(), listing(key) == "${newer},${digest}|"]
     }
 
+    /// A release published before details were saved: none are stored until its next re-verification [PACKAGE-HOSTED-RELEASE-DETAILS].
+    fn undetailed(digest) = (perform Host::Process.run("rm -f ${Consume::publishedDir}/${Digests::hexOf(digest)}${ReleaseDetails::objectSuffix}")).status == 0 && !Consume::detailed(digest)
+
     /// The withdrawal and return of published `job` at `digest`, `listed()` saying whether the catalog lists it as before.
     export fn steps(job, digest, bytes, listed) = {
         let good = ScanWorkerTests::readPublished
-        [swept(job, digest, bytes, good), verdict(job, "served:"), !dirty(), nothingDue(job, digest, bytes),
+        [undetailed(digest), swept(job, digest, bytes, good), Consume::detailed(digest), verdict(job, "served:"), !dirty(), nothingDue(job, digest, bytes),
             aged(), swept(job, digest, bytes, tampered), verdict(job, "refused:${mismatch}"), dirty(), unlisted(digest),
             startsWith(source(digest), "404|") && contains(source(digest), "catalog.unknown-release"),
             aged(), swept(job, digest, bytes, down), verdict(job, "refused:${mismatch}"), !dirty(), unlisted(digest),

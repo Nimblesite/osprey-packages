@@ -155,18 +155,20 @@ module MountedSessions {
     }
 
     /// The pool's files are private, the local services carry no credential, and a malformed mount starts nothing.
-    fn hardened() = checkAll("the pooler's config is private and fails closed", [
-            shell("stat -c %a \"$PGHOST/pool\" 2>/dev/null || stat -f %Lp \"$PGHOST/pool\"") == "700",
-            shell("stat -c %a \"$PGHOST/pool/pgbouncer.ini\" 2>/dev/null || stat -f %Lp \"$PGHOST/pool/pgbouncer.ini\"") == "600",
-            shell("grep -c '^host=' \"$PGHOST/pool/pg_service.conf\"") == "5",
-            shell("grep -ci password \"$PGHOST/pool/pg_service.conf\"") == "0",
-            shell("grep -c '^pool_mode = transaction$' \"$PGHOST/pool/pgbouncer.ini\"") == "1",
-            shell("grep -c '^server_tls_sslmode = verify-full$' \"$PGHOST/pool/pgbouncer.ini\"") == "1",
-            shell("grep -c '^listen_addr =$' \"$PGHOST/pool/pgbouncer.ini\"") == "1",
-            Ownership::run("printf '[x]\\nhost=a b\\n' > \"$PGHOST/bad.conf\" && " + pool + " \"$PGHOST/bad.conf\" \"$PGHOST/ca.pem\" \"$PGHOST/bad\" echo started").stdout == "",
-            Ownership::run("printf '[x]\\ndbname=postgres\\n' > \"$PGHOST/nouser.conf\" && " + pool + " \"$PGHOST/nouser.conf\" \"$PGHOST/ca.pem\" \"$PGHOST/nouser\"").status != 0,
-            Ownership::run(pool + " \"$PGHOST/missing.conf\" \"$PGHOST/ca.pem\" \"$PGHOST/missing\"").status != 0
-    ])
+    fn hardened() = {
+        let poolSettings = ["pool_mode = transaction", "server_tls_sslmode = verify-full", "listen_addr =",
+            "server_check_delay = 5", "server_fast_close = 1", "tcp_keepalive = 1", "tcp_keepidle = 30", "tcp_keepintvl = 10", "tcp_keepcnt = 3"]
+        checkAll("the pooler's config is private and fails closed", [
+                shell("stat -c %a \"$PGHOST/pool\" 2>/dev/null || stat -f %Lp \"$PGHOST/pool\"") == "700",
+                shell("stat -c %a \"$PGHOST/pool/pgbouncer.ini\" 2>/dev/null || stat -f %Lp \"$PGHOST/pool/pgbouncer.ini\"") == "600",
+                shell("grep -c '^host=' \"$PGHOST/pool/pg_service.conf\"") == "5",
+                shell("grep -ci password \"$PGHOST/pool/pg_service.conf\"") == "0",
+                foldList(poolSettings, true, fn(ok, setting) => ok && shell("grep -c '^" + setting + "$' \"$PGHOST/pool/pgbouncer.ini\"") == "1"),
+                Ownership::run("printf '[x]\\nhost=a b\\n' > \"$PGHOST/bad.conf\" && " + pool + " \"$PGHOST/bad.conf\" \"$PGHOST/ca.pem\" \"$PGHOST/bad\" echo started").stdout == "",
+                Ownership::run("printf '[x]\\ndbname=postgres\\n' > \"$PGHOST/nouser.conf\" && " + pool + " \"$PGHOST/nouser.conf\" \"$PGHOST/ca.pem\" \"$PGHOST/nouser\"").status != 0,
+                Ownership::run(pool + " \"$PGHOST/missing.conf\" \"$PGHOST/ca.pem\" \"$PGHOST/missing\"").status != 0
+        ])
+    }
 
     export fn exercise() = {
         check("pooled service files written and pooler started", 0, configure().status)

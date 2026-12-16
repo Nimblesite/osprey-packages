@@ -47,12 +47,12 @@ variable "image" {
 }
 
 variable "max_instances" {
-  description = "Cost ceiling, not a performance knob. Two: one instance verifying a cold 24 MB release must not 429 every other request."
+  description = "Cost ceiling. Three: two instances verifying large releases still leave one for everyone else. Keep equal to roll-registry-image.sh."
   type        = number
-  default     = 2
+  default     = 3
   validation {
-    condition     = var.max_instances >= 1 && var.max_instances <= 2 && floor(var.max_instances) == var.max_instances
-    error_message = "Use an explicit integer instance cap between one and fifty."
+    condition     = var.max_instances >= 1 && var.max_instances <= 3 && floor(var.max_instances) == var.max_instances
+    error_message = "Use an explicit integer instance cap between one and three."
   }
 }
 

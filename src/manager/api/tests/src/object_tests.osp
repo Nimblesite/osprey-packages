@@ -3,6 +3,7 @@ import registry::Kms
 import registry_host::Host
 import registry_api::HostedDocs
 import registry_api::HostedSource
+import registry_api::ReleaseDetails
 import registry_api::CloudObjects
 import registry_api::Supabase
 
@@ -52,6 +53,7 @@ module ObjectTests {
         }
     }
 
+    let badDigest = "digest.algorithm"
     fn store(id, name, status, same) = transport(name, status)(fn() => CloudObjects::create(bucket, id, pin, "frozen",
             fn() => if same { Success { value: "matched" } } else { Error { message: "conflict" } })) ?: "refused"
 
@@ -65,6 +67,8 @@ module ObjectTests {
     fn compareExisting(root) = {
         let path = root + "/" + hexName()
         let docsPath = root + "/" + drop(pin, 7) + ".docs.json"
+        let detailsPath = root + "/" + drop(pin, 7) + ReleaseDetails::objectSuffix
+        let oversized = repeat(" ", ReleaseDetails::maxBytes + 1) ?: ""
         let docsKey = pin + HostedDocs::docsKeySuffix
         let docsBody = "{\"api/index.html\":\"<h1>ok</h1>\"}"
         /// Whether `content` lands on disk and a retry at `status` answers `expected`.
@@ -78,14 +82,17 @@ module ObjectTests {
                 landed("short", 0, "refused"),
                 landed("forged", 0, "refused"),
                 landed("frozen", 0, path), retry(root, 1) == "refused",
-                (HostedSource::mounted(root, pin) ?: "") == "frozen", Fixture::code(HostedSource::mounted(root, "../outside")) == "digest.algorithm",
+                (HostedSource::mounted(root, pin) ?: "") == "frozen", Fixture::code(HostedSource::mounted(root, "../outside")) == badDigest,
                 Fixture::code(writeFile(docsPath, docsBody)) == "",
                 (HostedSource::mounted(root, docsKey) ?: "") == docsBody,
-                Fixture::code(HostedSource::mounted(root, "../outside/docs")) == "digest.algorithm",
+                Fixture::code(HostedSource::mounted(root, "../outside/docs")) == badDigest,
+                Fixture::code(HostedSource::mountedDetails(root, pin)) == "source.unavailable", Fixture::code(HostedSource::mountedDetails(root, "../outside")) == badDigest,
+                Fixture::code(writeFile(detailsPath, "{}")) == "", (HostedSource::mountedDetails(root, pin) ?: "") == "{}",
+                Fixture::code(writeFile(detailsPath, oversized)) == "", Fixture::code(HostedSource::mountedDetails(root, pin)) == "details.too-large",
                 HostedDocs::safeRelPath("api/index.html"), HostedDocs::safeRelPath("assets/theme.css"), HostedDocs::safeRelPath("assets/reference.js"),
                 isEmpty(filterList(badRelPaths, HostedDocs::safeRelPath))
         ])
-        let removed = perform Host::Process.run("rm -f " + Host::shellWord(path) + " " + Host::shellWord(docsPath) + " && rmdir " + Host::shellWord(root))
+        let removed = perform Host::Process.run("rm -f " + Host::shellWord(path) + " " + Host::shellWord(docsPath) + " " + Host::shellWord(detailsPath) + " && rmdir " + Host::shellWord(root))
         check("private fixture directory removed", 0, removed.status)
     }
 

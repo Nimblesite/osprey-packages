@@ -45,24 +45,28 @@ module ReleaseHttpTests {
     let problem = "application/problem+json"
     let unavailable = HostedLogin::unavailable
     /// No session routine: every probe is unavailable.
-    fn noSession(_method, _token) = unavailable()
+    export fn noSession(_method, _token) = unavailable()
     let unknownRelease = "catalog.unknown-release"
-    let notReady = "registry.not-ready"
+    export let notReady = "registry.not-ready"
     let editedMain = "fn main() = 2"
-    let originalMain = "fn main() = 1"
+    export let originalMain = "fn main() = 1"
     let mainPath = "src/main.osp"
-    let unmounted = "fixture.unmounted"
+    export let unmounted = "fixture.unmounted"
     let settingsLabel = "hosted settings"
     let other = "fixture.other"
 
     /// The fixture release `@team/one` 1.1: a manifest, one program, a license document and a README.
-    fn fixture() = ReleaseFiles::assemble("@team/one/1.1", [
+    export fn fixture() = ReleaseFiles::assemble("@team/one/1.1", [
             Release::File { relPath: "osprey.toml", content: manifest },
             Release::File { relPath: mainPath, content: "fn main() = 1\n" },
             Release::File { relPath: "LICENSE", content: "MIT License\n" },
             Release::File { relPath: "README.md", content: readmeText }])
 
-    fn pin(served) = Release::digestOf(served)
+    /// The fixture's next release, `@team/one` 1.2: no license document and no README.
+    export fn successor() = ReleaseFiles::assemble("@team/one/1.2", [Release::File { relPath: "osprey.toml", content: manifest },
+            Release::File { relPath: mainPath, content: editedMain + "\n" }])
+
+    export fn pin(served) = Release::digestOf(served)
 
     /// The projection entry of one release of `@team/one`.
     fn entry(digest, epoch, ordinal) = "{\"digest\":\"${digest}\",\"epoch\":${epoch},\"licenseExpression\":\"MIT\",\"notices\":[],\"ordinal\":${ordinal},\"publisherId\":\"${publisher}\",\"publisherName\":\"Fixture\"}"
@@ -71,7 +75,7 @@ module ReleaseHttpTests {
     fn listing(entries) = "{\"packages\":[{\"key\":\"@team/one\",\"keywords\":[\"test\"],\"releases\":[${join(entries, ",")}],\"summary\":\"Fixture\",\"warnings\":[]}]}"
 
     /// The projection listing `served` beside the `unlisted` release.
-    fn projection(served) = listing([entry(pin(served), served.id.epoch, served.id.ordinal), entry(unlisted, served.id.epoch, served.id.ordinal + 1)])
+    export fn projection(served) = listing([entry(pin(served), served.id.epoch, served.id.ordinal), entry(unlisted, served.id.epoch, served.id.ordinal + 1)])
 
     /// The mounted objects: `served`'s bundle for its own digest, nothing for any other.
     fn objects(served) = fn(digest) => if digest == pin(served) { Bundle::encode(served) } else { Error { message: unmounted } }
@@ -80,7 +84,7 @@ module ReleaseHttpTests {
 
     /// One request through the public ingress over the fixture edge: `catalog` and `source` serve the catalog,
     /// `passkeys`, `session` and `reviews` answer the private routes; no identity is configured.
-    fn request(policy, catalog, source, passkeys, session, reviews, verb, path, headers, body) = HostedRepositories::closed()(fn() =>
+    export fn request(policy, catalog, source, passkeys, session, reviews, verb, path, headers, body) = HostedRepositories::closed()(fn() =>
         HostedService::publicRequest(policy, "", verb, path, EdgeResponseTests::edge + headers, body, catalog, source,
             unavailable, fn(_path, _headers) => unavailable(), session, passkeys, reviews))
 
@@ -89,8 +93,8 @@ module ReleaseHttpTests {
         HostedSource::direct(fn(_digest) => Error { message: unmounted }), passkeys, session, reviews, verb, path, headers, body)
 
     /// `status|content-type|body` of one reply.
-    fn line(response) = "${response.status}|${response.contentType}|${response.partialBody}"
-    fn problemLine(status, code) = "${status}|${problem}|{\"code\":\"${code}\",\"status\":${status}}"
+    export fn line(response) = "${response.status}|${response.contentType}|${response.partialBody}"
+    export fn problemLine(status, code) = "${status}|${problem}|{\"code\":\"${code}\",\"status\":${status}}"
 
     /// The session probe: the fixture token is live, `revoked` is refused, anything else is unavailable.
     fn probed(_method, probed) = if probed == token { Success { value: HostedLogin::csrfToken(token) } }
@@ -108,8 +112,8 @@ module ReleaseHttpTests {
     fn publicGet(policy, served, target, headers) = request(policy, fn() => Success { value: projection(served) }, mounted(served),
         HostedLogin::noPasskeys(), noSession, ReviewHttpTests::operations(), "GET", target, headers, "")
 
-    fn jsonOk(body) = "200|${json}|" + body
-    fn plainOk(body) = "200|text/plain; charset=utf-8|" + body
+    export fn jsonOk(body) = "200|${json}|" + body
+    export fn plainOk(body) = "200|text/plain; charset=utf-8|" + body
     fn notMod(r) = line(r) == "304|${json}|" && contains(r.headers, immutable)
 
     fn releaseReplies(policy, served) = {
@@ -176,7 +180,7 @@ module ReleaseHttpTests {
         ]
         let read = fn(object, suffix) => line(request(policy, catalog, HostedSource::direct(fn(_digest) => Success { value: object }), HostedLogin::noPasskeys(), noSession,
                 ReviewHttpTests::operations(), "GET", HostedSource::prefix + pin(served) + suffix, "", ""))
-        let whileBusy = fn(object) => line(request(policy, catalog, HostedSource::Source { read: fn(_digest) => Success { value: object }, prepared: fn(_digest, load) => load(),
+        let whileBusy = fn(object) => line(request(policy, catalog, HostedSource::Source { read: fn(_digest) => Success { value: object }, details: HostedSource::noDetails, prepared: fn(_digest, load) => load(),
                     exclusive: fn(_work) => Error { message: MemoCell::busy } }, HostedLogin::noPasskeys(), noSession,
                 ReviewHttpTests::operations(), "GET", HostedSource::prefix + pin(served) + HostedSource::attachmentSuffix, "", ""))
         let suffixes = ["", HostedSource::attachmentSuffix, HostedSource::licenseSuffix, HostedSource::readmeSuffix]
@@ -347,8 +351,8 @@ module ReleaseHttpTests {
     check("concurrent cold reads share one verification per digest and never block other digests (#146)", true,
         RequestTests::allHold([false, true], fn(failFirst) => singleFlightCase(policy, both, objects, s, o, dl, download, otherDownload, failFirst, edited)))
 
-    let licenseText = "LICENSE\n\nMIT License\n"
-    let readmeText = "# One\n\nSafe docs.\n"
+    export let licenseText = "LICENSE\n\nMIT License\n"
+    export let readmeText = "# One\n\nSafe docs.\n"
     let themeCss = "body{margin:0}"
     let htmlType = "text/html; charset=utf-8"
     let settings = "{\"apiHost\":\"api.example.test\",\"websiteOrigin\":\"https://packages.example.test\",\"edgeSecret\":\"test-only-secret-with-at-least-32-bytes\"}"
@@ -410,8 +414,7 @@ module ReleaseHttpTests {
                 unreadable(policy, value)
                 tamperedObjects(policy, value)
                 docsReplies(policy, value)
-                match ReleaseFiles::assemble("@team/one/1.2", [Release::File { relPath: "osprey.toml", content: manifest },
-                        Release::File { relPath: mainPath, content: editedMain + "\n" }]) {
+                match successor() {
                     Success { value: other } => memoReplies(policy, value, other)
                     Error { message } => check("second fixture release", "assembled", message)
                 }
@@ -473,7 +476,7 @@ module ReleaseHttpTests {
         ])
     }
 
-    fn configured(check) = constructed(HostedService::config(settings), settingsLabel, check)
+    export fn configured(check) = constructed(HostedService::config(settings), settingsLabel, check)
 
     export fn run() = {
         test("hosted releases: metadata, download, license and unreadable bytes over the public request", releases)

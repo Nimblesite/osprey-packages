@@ -116,12 +116,19 @@ module ConformanceTests {
         _ => false
     }
 
-    fn marksOf(root, path) = mapList(["1", "2", "3"], fn(n) => "${root}/${replace(path, "/", "_") ?: path}-${n}")
+    fn marksFor(root, path, steps) = mapList(steps, fn(n) => "${root}/${replace(path, "/", "_") ?: path}-${n}")
+    fn marksOf(root, path) = marksFor(root, path, ["1", "2", "3"])
+    fn busyMarks(root, path) = marksFor(root, path, ["1", "2"])
 
-    /// `/always` is refused with 429 forever; any other path is refused for its first three requests, then
-    /// answered with its method. Every 429 carries `Retry-After: 0`, so the client resends at once.
-    fn throttling(root, method, path) = if path == "/always" || marked(marksOf(root, path)) {
-        throttleReply(429, "Retry-After: 0\r\n", "")
+    let retryNow = "Retry-After: 0\r\n"
+
+    /// `/always` is refused with 429 forever, `/always-503` with 503 forever; `/busy*` refuses its first two
+    /// requests with 503 and any other path refuses its first three with 429, then answers with its method.
+    fn throttling(root, method, path) = if path == "/always" { throttleReply(429, retryNow, "") }
+    else if path == "/always-503" || (startsWith(path, "/busy") && marked(busyMarks(root, path))) {
+        throttleReply(503, retryNow, "")
+    } else if !startsWith(path, "/busy") && marked(marksOf(root, path)) {
+        throttleReply(429, retryNow, "")
     } else { throttleReply(200, "", method) }
 
     fn replied(result, status, body) = match result {
@@ -129,11 +136,16 @@ module ConformanceTests {
         Error { message: _ } => false
     }
 
-    fn throttledChecks(root, base) = checkAll("a 429 is resent until answered, GET and POST alike, and returned once the retries run out (#213)", [
+    fn throttledChecks(root, base) = checkAll("429 is resent on GET/POST and 503 is resent on GET only (#213)", [
             replied(get(base), 200, "GET"),
             replied(post(base, "/v1/ci/intents/x/authorize"), 200, "POST"),
             replied(getAt(base, "/always"), 429, ""),
-            foldList(listConcat(marksOf(root, "/v1/health"), marksOf(root, "/v1/ci/intents/x/authorize")), true, fn(ok, mark) => ok && kind(mark) == "file")
+            replied(getAt(base, "/busy"), 200, "GET"),
+            replied(getAt(base, "/always-503"), 503, ""),
+            replied(post(base, "/busy-post"), 503, ""),
+            kind("${root}/_busy-post-1") == "file",
+            kind("${root}/_busy-post-2") != "file",
+            foldList(listConcat(listConcat(marksOf(root, "/v1/health"), marksOf(root, "/v1/ci/intents/x/authorize")), busyMarks(root, "/busy")), true, fn(ok, mark) => ok && kind(mark) == "file")
     ])
 
     fn throttledOn(root, port) = match httpCreateServer(port, "127.0.0.1") {

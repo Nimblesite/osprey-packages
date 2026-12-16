@@ -41,5 +41,5 @@ if present collect; then
 fi
 # The rollout owns the request timeout and memory too (terraform is not applied here): a 24 MB release takes
 # over 90 s of one vCPU to verify cold (#146), and 512Mi OOM-killed that verification.
-# Keep these equal to `timeout`, `memory`, `cpu` and `startup_cpu_boost` in gcp.tf.
-gcloud run services update "$service" "${options[@]}" --timeout=300 --memory=2Gi --cpu=2 --cpu-boost
+# Keep these equal to `timeout`, `memory`, `cpu`, `startup_cpu_boost` and `max_instances` in terraform/.
+gcloud run services update "$service" "${options[@]}" --timeout=300 --memory=2Gi --cpu=2 --cpu-boost --max-instances=3
