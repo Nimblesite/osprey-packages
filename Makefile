@@ -235,6 +235,15 @@ _registry-migration-context:
 	@echo src/manager/ops/supabase/migrations/schema.yaml src/manager/ops/supabase/supabase-root-2021.crt \
 	  src/manager/ops/cloudbuild-migrate.yaml scripts/packages/registry-table-inventory.sql scripts/packages/check-registry-tables.rb
 
+# _registry-live-tests-build: Build the hosted test program without running a test; the verify targets below reuse it.
+.PHONY: _registry-live-tests-build
+_registry-live-tests-build _registry-live-db-verify _registry-migration-verify: export OSPREY_TEST_CACHE_DIR = $(abspath target/hosted-tests)
+live_coverage = $(call registry_coverage,api-tests-live$(if $(REGISTRY_LIVE_SHARD),-$(REGISTRY_LIVE_SHARD)))
+_registry-live-tests-build: $(TOOLCHAIN)
+	$(if $(REGISTRY_COVERAGE),mkdir -p $(REGISTRY_COVERAGE))
+	$(OSPREY) test src/manager/api/tests/live --memory=$(API_MEMORY) --filter build-only $(live_coverage)
+	test -n "$$(ls target/hosted-tests)"
+
 .PHONY: _registry-migration-verify _registry-policy-verify _registry-live-db-verify
 _registry-migration-verify _registry-policy-verify _registry-live-db-verify:
 	@test -x "$(REGISTRY_MIGRATOR)" && { [ "$@" = _registry-policy-verify ] || { test -x "$(OSPREY)" && test -x target/osprey-pkg; }; }
@@ -270,7 +279,7 @@ _registry-migration-verify _registry-policy-verify _registry-live-db-verify:
 	  fi; \
 	  if [ "$@" != _registry-policy-verify ]; then \
 	    node scripts/packages/test-registry-front.mjs; \
-	    $(if $(REGISTRY_COVERAGE),mkdir -p $(REGISTRY_COVERAGE);) $(OSPREY) test src/manager/api/tests/live --memory=$(API_MEMORY) $(call registry_coverage,api-tests-live$(if $(REGISTRY_LIVE_SHARD),-$(REGISTRY_LIVE_SHARD))); \
+	    $(if $(REGISTRY_COVERAGE),mkdir -p $(REGISTRY_COVERAGE);) $(OSPREY) test src/manager/api/tests/live --memory=$(API_MEMORY) $(live_coverage); \
 	  fi
 
 .PHONY: _registry-integration-check _registry-integration-verify _registry-browser-verify

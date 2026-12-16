@@ -78,11 +78,14 @@ jobs:
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
         with:
           dotnet-version: '10.0.x'
+      - name: Read the migration tool's pinned revision and digest
+        id: migrator
+        run: awk '/^REGISTRY_MIGRATOR_(REV|SHA256) = /{pin = pin "-" $3} END {if (length(pin) != 106) exit 1; print "pin=" pin}' Makefile >> "$GITHUB_OUTPUT"
       - name: Cache the compiled migration tool (keyed on its pinned revision in Makefile)
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/registry-tools
-          key: registry-tools-${{ runner.os }}-${{ hashFiles('Makefile') }}
+          key: registry-tools-${{ runner.os }}${{ steps.migrator.outputs.pin }}
       - name: Build the client, folder registry and pinned migration tool
         run: make target/osprey-pkg target/osprey-registry _registry-migration-tool
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -110,6 +113,24 @@ jobs:
         with:
           name: website-fixture
           path: target/registry-site-build/hosted-fixture/
+          retention-days: 1
+          if-no-files-found: error
+
+  # The three hosted shards run one test program. It is built here once and handed to them in this run only:
+  # Osprey finds a build by the hash of its sources, compiler and options, so a changed input builds again.
+  build-hosted-tests:
+    name: Build hosted tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - *toolchain-cache
+      - *toolchain
+      - run: make _registry-live-tests-build REGISTRY_COVERAGE=target/coverage
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: hosted-tests
+          path: target/hosted-tests/
           retention-days: 1
           if-no-files-found: error
 
@@ -239,7 +260,7 @@ jobs:
 
   test-hosted:
     name: "Tests: hosted registry (${{ matrix.shard }})"
-    needs: [build, build-site]
+    needs: [build, build-site, build-hosted-tests]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
@@ -254,6 +275,10 @@ jobs:
         with:
           name: build
           path: target
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: hosted-tests
+          path: target/hosted-tests
       - if: matrix.shard == 'browser'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -299,9 +324,9 @@ jobs:
           test -x /usr/lib/postgresql/16/bin/postgres
           chmod u+x target/osprey-pkg target/registry-tools/*/bin/DataProviderMigrate
           if [ "${{ matrix.shard }}" = browser ]; then
-            REGISTRY_LIVE_SHARD=browser scripts/packages/run-with-budget.sh hosted-browser 180 -- make _registry-integration-verify REGISTRY_COVERAGE=target/coverage
+            REGISTRY_LIVE_SHARD=browser scripts/packages/run-with-budget.sh hosted-browser 120 -- make _registry-integration-verify REGISTRY_COVERAGE=target/coverage
           else
-            REGISTRY_LIVE_SHARD="${{ matrix.shard }}" scripts/packages/run-with-budget.sh "hosted-${{ matrix.shard }}" 150 -- make _registry-live-db-verify REGISTRY_COVERAGE=target/coverage
+            REGISTRY_LIVE_SHARD="${{ matrix.shard }}" scripts/packages/run-with-budget.sh "hosted-${{ matrix.shard }}" 100 -- make _registry-live-db-verify REGISTRY_COVERAGE=target/coverage
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -330,7 +355,7 @@ jobs:
   ci:
     name: CI
     if: always()
-    needs: [analysis, build, build-site, build-editor, test, test-web, test-policy, proofs, test-hosted, coverage]
+    needs: [analysis, build, build-site, build-hosted-tests, build-editor, test, test-web, test-policy, proofs, test-hosted, coverage]
     runs-on: ubuntu-latest
     steps:
       - name: Require every job
@@ -338,6 +363,7 @@ jobs:
           test "${{ needs.analysis.result }}" = success
           test "${{ needs.build.result }}" = success
           test "${{ needs.build-site.result }}" = success
+          test "${{ needs.build-hosted-tests.result }}" = success
           test "${{ needs.build-editor.result }}" = success
           test "${{ needs.test.result }}" = success
           test "${{ needs.test-web.result }}" = success
