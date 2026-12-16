@@ -63,7 +63,7 @@ jobs:
           terraform_wrapper: false
       - name: Deploy script lint and Terraform validation (no state backend)
         run: make _registry-infra-check
-      - name: "Analysis: --warnings-as-errors, osprey fmt, deslop under 2.4%"
+      - name: "Analysis: --warnings-as-errors, osprey fmt, deslop under 2.3%"
         run: make _lint
 
   build:
@@ -78,13 +78,16 @@ jobs:
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
         with:
           dotnet-version: '10.0.x'
+      - name: Read the migration tool's pinned revision and digest
+        id: migrator
+        run: awk '/^REGISTRY_MIGRATOR_(REV|SHA256) = /{pin = pin "-" $3} END {if (length(pin) != 106) exit 1; print "pin=" pin}' Makefile >> "$GITHUB_OUTPUT"
       - name: Cache the compiled migration tool (keyed on its pinned revision in Makefile)
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/registry-tools
-          key: registry-tools-${{ runner.os }}-${{ hashFiles('Makefile') }}
+          key: registry-tools-${{ runner.os }}${{ steps.migrator.outputs.pin }}
       - name: Build the client, folder registry and pinned migration tool
-        run: make target/osprey-pkg target/osprey-registry _registry-migration-tool
+        run: make -j3 target/osprey-pkg target/osprey-registry _registry-migration-tool
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: build
@@ -110,6 +113,27 @@ jobs:
         with:
           name: website-fixture
           path: target/registry-site-build/hosted-fixture/
+          retention-days: 1
+          if-no-files-found: error
+
+  # The three hosted shards run one test program. It is built here once and handed to them in this run only:
+  # Osprey finds a build by the hash of its sources, compiler, options and PATH, so a changed input builds again.
+  # The shards therefore run with this job's PATH, kept beside the build.
+  build-hosted-tests:
+    name: Build hosted tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - *toolchain-cache
+      - *toolchain
+      - run: |
+          make _registry-live-tests-build REGISTRY_COVERAGE=target/coverage
+          printf '%s' "$PATH" > target/hosted-tests/path
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: hosted-tests
+          path: target/hosted-tests/
           retention-days: 1
           if-no-files-found: error
 
@@ -239,7 +263,7 @@ jobs:
 
   test-hosted:
     name: "Tests: hosted registry (${{ matrix.shard }})"
-    needs: [build, build-site]
+    needs: [build, build-site, build-hosted-tests]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
@@ -254,6 +278,10 @@ jobs:
         with:
           name: build
           path: target
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: hosted-tests
+          path: target/hosted-tests
       - if: matrix.shard == 'browser'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -270,19 +298,13 @@ jobs:
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ hashFiles('scripts/package-lock.json') }}
-      # A stalled apt mirror or browser download fails this step within minutes instead of consuming the
-      # whole job's budget. System libraries install once: `timeout` cannot reap apt-get, so a retried
-      # `install --with-deps` died on the dpkg lock its own first attempt still held (#188). apt now waits
-      # for any lock, and only the browser download (skipped on a cache hit) is retried.
-      # Only Ubuntu's archive is read: Microsoft's preinstalled source answered 403 and failed a deploy (run 49525633765).
+      # A stalled browser download fails this step within minutes instead of consuming the whole job's budget.
+      # The image's own Google Chrome already brings the system libraries Chromium loads, so apt installs none.
       - if: matrix.shard == 'browser'
         name: Install the locked browser harness
         timeout-minutes: 6
         run: |
           npm ci --prefix scripts
-          echo 'DPkg::Lock::Timeout "120";' | sudo tee /etc/apt/apt.conf.d/90-lock-timeout > /dev/null
-          sudo find /etc/apt/sources.list.d -type f ! -name 'ubuntu*' -delete
-          timeout 200 npx --prefix scripts playwright install-deps chromium
           for attempt in 1 2; do
             timeout 75 npx --prefix scripts playwright install chromium && exit 0
             echo "playwright browser download attempt $attempt stalled or failed"
@@ -290,19 +312,22 @@ jobs:
           exit 1
       - name: Exercise the packaged catalog and account flows with PostgreSQL
         run: |
-          if [ "${{ matrix.shard }}" != browser ]; then
-            sudo find /etc/apt/sources.list.d -type f ! -name 'ubuntu*' -delete
-            sudo apt-get update -qq
-          fi
+          # Only Ubuntu's archive is read: Microsoft's preinstalled source answered 403 and failed a deploy (run 49525633765).
+          echo 'DPkg::Lock::Timeout "120";' | sudo tee /etc/apt/apt.conf.d/90-lock-timeout > /dev/null
+          sudo find /etc/apt/sources.list.d -type f ! -name 'ubuntu*' -delete
+          sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends pgbouncer haproxy
-          export PATH="/usr/lib/postgresql/16/bin:/usr/sbin:$PATH"
           test -x /usr/lib/postgresql/16/bin/postgres
-          chmod u+x target/osprey-pkg target/registry-tools/*/bin/DataProviderMigrate
+          sudo ln -sf /usr/lib/postgresql/16/bin/* /usr/local/bin/
+          [ /usr/local/bin/node -ef "$(command -v node)" ] || sudo ln -sf "$(command -v node)" /usr/local/bin/node
+          export PATH="$(cat target/hosted-tests/path)"
+          chmod u+x target/osprey-pkg target/registry-tools/*/bin/DataProviderMigrate target/hosted-tests/suite-*
           if [ "${{ matrix.shard }}" = browser ]; then
-            REGISTRY_LIVE_SHARD=browser scripts/packages/run-with-budget.sh hosted-browser 180 -- make _registry-integration-verify REGISTRY_COVERAGE=target/coverage
+            REGISTRY_LIVE_SHARD=browser scripts/packages/run-with-budget.sh hosted-browser 120 -- make _registry-integration-verify REGISTRY_COVERAGE=target/coverage
           else
-            REGISTRY_LIVE_SHARD="${{ matrix.shard }}" scripts/packages/run-with-budget.sh "hosted-${{ matrix.shard }}" 150 -- make _registry-live-db-verify REGISTRY_COVERAGE=target/coverage
+            REGISTRY_LIVE_SHARD="${{ matrix.shard }}" scripts/packages/run-with-budget.sh "hosted-${{ matrix.shard }}" 100 -- make _registry-live-db-verify REGISTRY_COVERAGE=target/coverage
           fi
+          test "$(find target/hosted-tests -name 'suite-*' | wc -l)" -eq 1 || { echo "this shard rebuilt the hosted tests instead of running the build it was given" >&2; exit 1; }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: coverage-hosted-${{ matrix.shard }}
@@ -330,7 +355,7 @@ jobs:
   ci:
     name: CI
     if: always()
-    needs: [analysis, build, build-site, build-editor, test, test-web, test-policy, proofs, test-hosted, coverage]
+    needs: [analysis, build, build-site, build-hosted-tests, build-editor, test, test-web, test-policy, proofs, test-hosted, coverage]
     runs-on: ubuntu-latest
     steps:
       - name: Require every job
@@ -338,6 +363,7 @@ jobs:
           test "${{ needs.analysis.result }}" = success
           test "${{ needs.build.result }}" = success
           test "${{ needs.build-site.result }}" = success
+          test "${{ needs.build-hosted-tests.result }}" = success
           test "${{ needs.build-editor.result }}" = success
           test "${{ needs.test.result }}" = success
           test "${{ needs.test-web.result }}" = success

@@ -196,8 +196,7 @@ async function signInJourney(page, state, website, session) {
   session.value = 401;
   await openRedirect(page, website, '/publishers/new/?next=package', '/signin/');
   assert.equal(await page.evaluate(() => sessionStorage.getItem('registry-return')), '/publishers/new/?next=package');
-  await page.getByRole('link', {name:'Sign in with GitHub', exact:true}).click();
-  await page.waitForURL(website + '/publishers/new/?next=package');
+  await followTo(page, 'link', 'Sign in with GitHub', website + '/publishers/new/?next=package');
   await page.getByLabel('Handle', {exact:true}).waitFor();
   assert.equal(session.value, 200);
   lastCall(state, 'GET', '/v1/auth/github/start');

@@ -118,7 +118,8 @@ module Publish {
     /// `next` with the manifest's publishable package key, or the refusal when it names none.
     fn withPublicationKey(mf, next) = Reports::checked(ManifestEdit::publicationKey(mf, noPackageCode), next)
 
-    fn withManifest(cmd, mf) = withPublicationKey(mf, fn(key) => withKey(cmd, mf, key))
+    /// The project's manifest, its publishable key, then `next(cmd, mf, key)`.
+    fn withManifest(cmd, next) = Project::withManifestAt(cmd.project, fn(mf) => withPublicationKey(mf, fn(key) => next(cmd, mf, key)))
 
     // ---- hosted release intent ([PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE]) ----
 
@@ -196,8 +197,6 @@ module Publish {
 
     fn withHostedKey(cmd, source, key) = Reports::checked(storedToken(cmd.registry), fn(token) => requestHosted(cmd, key, source, token))
 
-    fn withHostedManifest(cmd, source, mf) = withPublicationKey(mf, fn(key) => withHostedKey(cmd, source, key))
-
     /// Whether the command line names a `commit:`, `tag:` or `branch:` source.
     fn namesSource(cmd: CommandLine) = cmd.commit != "" || cmd.tag != "" || cmd.branch != ""
 
@@ -206,7 +205,7 @@ module Publish {
     fn runHosted(cmd) = {
         let source = sourceRef(cmd)
         if source == "" { Reports::usageFor(usageCode, usageText) }
-        else { Project::withManifestAt(cmd.project, fn(mf) => withHostedManifest(cmd, source, mf)) }
+        else { withManifest(cmd, fn(c, _mf, key) => withHostedKey(c, source, key)) }
     }
 
     // ---- GitHub Actions CI release ([PACKAGE-HOSTED-PUBLISH-CI]) ----
@@ -292,12 +291,12 @@ module Publish {
     fn runCi(cmd) = if cmd.folder != "" || namesSource(cmd) {
         Reports::usageFor(usageCode, usageText)
     } else {
-        Project::withManifestAt(cmd.project, fn(mf) => withPublicationKey(mf, fn(key) => checkedCi(cmd, mf, key)))
+        withManifest(cmd, checkedCi)
     }
 
     fn withCommand(cmd) = if cmd.ci { runCi(cmd) }
     else if cmd.folder != "" {
-        if hasHostedFlag(cmd) { Reports::usageFor(usageCode, usageText) } else { Project::withCommand(cmd, withManifest) }
+        if hasHostedFlag(cmd) { Reports::usageFor(usageCode, usageText) } else { withManifest(cmd, withKey) }
     } else if cmd.registry != "" { runHosted(cmd) } else { Reports::usageFor(usageCode, usageText) }
 
     /// The whole command.

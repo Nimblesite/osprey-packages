@@ -118,20 +118,22 @@ function withRegistryFixture(body) {
 
 {
   test('hosted registry browser and database tests gate CI on prebuilt inputs', () => {
-    const build = job('build'), site = job('build-site'), editor = job('build-editor'), policy = job('test-policy'), hosted = job('test-hosted')
+    const build = job('build'), site = job('build-site'), editor = job('build-editor'), tests = job('build-hosted-tests'), policy = job('test-policy'), hosted = job('test-hosted')
     for (const [text, pattern] of [
-      [build, /make target\/osprey-pkg target\/osprey-registry _registry-migration-tool/],
+      [build, /make -j3 target\/osprey-pkg target\/osprey-registry _registry-migration-tool/],
       [build, /target\/osprey-registry\n/],
       [site, /make _registry-website-fixture/], [site, /target\/registry-site-build\/hosted-fixture\//],
       [editor, /needs: \[build\]/], [editor, /make -o target\/osprey-pkg target\/package-workspace\.wasm/],
       [policy, /needs: \[build\]/], [policy, /make _registry-policy-verify/],
-      [hosted, /needs: \[build, build-site\]\n/], [hosted, /shard: \[publication, workflow-and-db, browser\]/],
+      [hosted, /needs: \[build, build-site, build-hosted-tests\]\n/], [hosted, /shard: \[publication, workflow-and-db, browser\]/],
+      [tests, /make _registry-live-tests-build REGISTRY_COVERAGE=target\/coverage/], [tests, /name: hosted-tests\s+path: target\/hosted-tests\//],
+      [hosted, /name: hosted-tests\s+path: target\/hosted-tests\n/], [build, /key: registry-tools-\$\{\{ runner\.os \}\}\$\{\{ steps\.migrator\.outputs\.pin \}\}/],
       [hosted, /name: website-fixture\s+path: target\/registry-site-build\/hosted-fixture/],
       [hosted, /name: coverage-hosted-\$\{\{ matrix\.shard \}\}/]
     ]) assert.match(text, pattern)
     for (const [text, pattern] of [
       [build, /setup-wasm|_registry-website-fixture|package-workspace\.wasm/],
-      [site, /needs:|package-workspace\.wasm/],
+      [site, /needs:|package-workspace\.wasm/], [tests, /needs:|actions\/cache|restore-keys/],
       [policy, /website-fixture|playwright|setup-wasm|setup-dotnet/],
       [hosted, /make _registry-(?:website-fixture|migration-tool|policy-verify)|setup-dotnet/]
     ]) assert.doesNotMatch(text, pattern)
@@ -141,14 +143,14 @@ function withRegistryFixture(body) {
     for (const budgeted of [job('test'), job('test-web'), job('test-policy'), hosted, job('proofs')]) {
       assert.match(budgeted, /scripts\/packages\/run-with-budget\.sh/, 'every CI test/proof job enforces a time budget')
     }
-    assert.match(job('ci'), /needs: \[analysis, build, build-site, build-editor, test, test-web, test-policy, proofs, test-hosted, coverage\]/)
-    for (const required of ['build-site', 'build-editor', 'test-web', 'test-policy']) {
+    assert.match(job('ci'), /needs: \[analysis, build, build-site, build-hosted-tests, build-editor, test, test-web, test-policy, proofs, test-hosted, coverage\]/)
+    for (const required of ['build-site', 'build-hosted-tests', 'build-editor', 'test-web', 'test-policy']) {
       assert.ok(job('ci').includes(`needs.${required}.result`), `${required} blocks promotion on failure`)
     }
     assert.match(job('ci'), /if: always\(\)/)
   })
 
-  test('phase 1 gates analysis: warnings are errors, sources are formatted, duplication stays under 2.4%', () => {
+  test('phase 1 gates analysis: warnings are errors, sources are formatted, duplication stays under 2.3%', () => {
     const analysis = job('analysis')
     assert.ok(analysis.includes('run: make _lint'), 'phase 1 analysis gates lint')
     assert.doesNotMatch(analysis, /needs:/, 'analysis runs beside the build in phase 1')
@@ -162,7 +164,7 @@ function withRegistryFixture(body) {
     const editor = job('build-editor')
     assert.ok(editor.includes('make -o target/osprey-pkg target/package-workspace.wasm'), 'CI builds the workspace editor')
     assert.doesNotMatch(editor + analysis, /::warning::|continue-on-error|\bif (!|test|\[)|\|\| true/, 'a project that cannot be analysed or built fails CI')
-    assert.match(readFileSync('.deslop.toml', 'utf8'), /max_duplication_percent = 2\.4/)
+    assert.match(readFileSync('.deslop.toml', 'utf8'), /max_duplication_percent = 2\.3/)
     assert.doesNotMatch(readFileSync('Makefile', 'utf8'), /--no-warnings/, 'no build silences warnings')
   })
 
