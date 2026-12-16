@@ -150,7 +150,7 @@ function withRegistryFixture(body) {
     assert.match(job('ci'), /if: always\(\)/)
   })
 
-  test('phase 1 gates analysis: warnings are errors, sources are formatted, duplication stays under 2.4%', () => {
+  test('phase 1 gates analysis: warnings are errors, sources are formatted, duplication stays under 2.3%', () => {
     const analysis = job('analysis')
     assert.ok(analysis.includes('run: make _lint'), 'phase 1 analysis gates lint')
     assert.doesNotMatch(analysis, /needs:/, 'analysis runs beside the build in phase 1')
@@ -164,7 +164,7 @@ function withRegistryFixture(body) {
     const editor = job('build-editor')
     assert.ok(editor.includes('make -o target/osprey-pkg target/package-workspace.wasm'), 'CI builds the workspace editor')
     assert.doesNotMatch(editor + analysis, /::warning::|continue-on-error|\bif (!|test|\[)|\|\| true/, 'a project that cannot be analysed or built fails CI')
-    assert.match(readFileSync('.deslop.toml', 'utf8'), /max_duplication_percent = 2\.4/)
+    assert.match(readFileSync('.deslop.toml', 'utf8'), /max_duplication_percent = 2\.3/)
     assert.doesNotMatch(readFileSync('Makefile', 'utf8'), /--no-warnings/, 'no build silences warnings')
   })
 

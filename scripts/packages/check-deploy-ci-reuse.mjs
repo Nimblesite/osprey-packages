@@ -8,6 +8,11 @@ import { pathToFileURL } from 'node:url';
 
 const SHA_RE = /^[0-9a-f]{40}$/;
 
+// True when `moduleUrl` is the script node was asked to run (not an import).
+export function isDirectRun(moduleUrl) {
+  return !!process.argv[1] && pathToFileURL(process.argv[1]).href === moduleUrl;
+}
+
 export function requireMainPush(eventName, ref, sha) {
   if (eventName !== 'push') return `event is ${eventName || 'unknown'}, not push`;
   if (ref !== 'refs/heads/main') return `ref is ${ref || 'unknown'}, not refs/heads/main`;
@@ -120,6 +125,4 @@ async function main() {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  await main();
-}
+if (isDirectRun(import.meta.url)) await main();

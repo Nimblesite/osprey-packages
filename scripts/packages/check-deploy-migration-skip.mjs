@@ -3,8 +3,7 @@
 // match the last applied main migration byte-for-byte. Fails closed.
 import { createHash } from 'node:crypto';
 import { appendFileSync, readFileSync } from 'node:fs';
-import { pathToFileURL } from 'node:url';
-import { findJob, githubFetch, requireMainPush } from './check-deploy-ci-reuse.mjs';
+import { findJob, githubFetch, isDirectRun, requireMainPush } from './check-deploy-ci-reuse.mjs';
 
 const SHA_RE = /^[0-9a-f]{40}$/;
 const sha256 = (data) => createHash('sha256').update(data).digest('hex');
@@ -148,6 +147,4 @@ async function main() {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  await main();
-}
+if (isDirectRun(import.meta.url)) await main();

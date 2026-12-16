@@ -202,6 +202,8 @@ export function parseTypeFromArticle(articleRoot, slug = '') {
   return { fullName, shortName, slug, kind: 'struct', fields: [], variants: [], aliasTarget: null };
 }
 
+const fieldLines = (fields, indent) => fields.map((f) => `${indent}${f.name}: ${f.rawType}`);
+
 /**
  * Format parsed type declarations into canonical typeDiagram DSL source.
  */
@@ -214,9 +216,7 @@ export function formatTypeDiagramDsl(types) {
         if (v.fields.length === 0) {
           lines.push(`  ${v.name} {}`);
         } else {
-          lines.push(`  ${v.name} {`);
-          for (const f of v.fields) lines.push(`    ${f.name}: ${f.rawType}`);
-          lines.push('  }');
+          lines.push(`  ${v.name} {`, ...fieldLines(v.fields, '    '), '  }');
         }
       }
       lines.push('}');
@@ -224,9 +224,7 @@ export function formatTypeDiagramDsl(types) {
     } else if (t.kind === 'alias' && t.aliasTarget) {
       blocks.push(`alias ${t.shortName} = ${t.aliasTarget.rawType}`);
     } else {
-      const lines = [`type ${t.shortName} {`];
-      for (const f of t.fields) lines.push(`  ${f.name}: ${f.rawType}`);
-      lines.push('}');
+      const lines = [`type ${t.shortName} {`, ...fieldLines(t.fields, '  '), '}'];
       blocks.push(lines.join('\n'));
     }
   }
