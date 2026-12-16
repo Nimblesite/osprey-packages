@@ -265,7 +265,17 @@ abort "Pages deployment must wait for the API" unless deploy.fetch("deploy").fet
 depends_on_gate = lambda do |job|
   job == "audit-gate" || Array(deploy.fetch(job)["needs"]).any? { |parent| depends_on_gate.call(parent) }
 end
-%w[build deploy verify image database api].each do |job|
-  abort "#{job} can proceed without a successful CI audit gate" if deploy.fetch(job).key?("if") || !depends_on_gate.call(job)
+# GitHub skips a job when ANY ancestor was skipped, unless the job states its own condition: run 49758944933 reused the
+# pull request's CI, skipped every deploy job and still ended green. Each job names its parents; `shipped` reports the truth.
+shipping = %w[build deploy verify image database api]
+shipping.each do |job|
+  parents = Array(deploy.fetch(job)["needs"])
+  abort "#{job} can proceed without a successful CI audit gate" unless depends_on_gate.call(job)
+  expected = "${{ !cancelled() && #{parents.map { |parent| "needs.#{parent}.result == 'success'" }.join(" && ")} }}"
+  abort "#{job} must run exactly when its parents succeeded: if: #{expected}" unless deploy.fetch(job)["if"] == expected
 end
+shipped = deploy.fetch("shipped")
+shipped_run = shipped.fetch("steps").map { |step| step["run"].to_s }.join("\n")
+abort "A deploy that skipped a job must end red" unless shipped.fetch("needs").sort == shipping.sort && shipped.fetch("if") == "always()" &&
+  shipping.all? { |job| shipped_run.include?("test \"${{ needs.#{job}.result }}\" = success") }
 RUBY
