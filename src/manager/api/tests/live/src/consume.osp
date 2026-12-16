@@ -99,13 +99,18 @@ module Consume {
         }
     }
 
-    /// The real API on `port`, serving `catalog` and the published-source directory through its release memo with
-    /// sign-in unavailable, while `active(port)` runs.
+    /// The real API on `ports`, its probe on `probe`, answering `catalog` and `source` with sign-in unavailable while `active()` runs.
+    export fn servingFrom(ports, probe, catalog, source, active) = andThen(HostedService::config(config), fn(policy) =>
+        HostedService::withListeners(perform Daemon.token(), policy { allowedHost: "127.0.0.1" }, "", "127.0.0.1", ports, probe, catalog, source,
+            fn() => HostedLogin::unavailable(), fn(_path, _headers) => HostedLogin::unavailable(), fn(_method, _token) => HostedLogin::unavailable(),
+            HostedLogin::noPasskeys(), HostedLogin::noReviews(), active))
+
+    /// The real API on `port`, serving `catalog` and the published-source directory through its release memo while `active(port)` runs.
     fn serving(catalog, active) = {
         let port = 20000 + (random() ?: 0) % 12000
-        andThen(HostedService::config(config), fn(policy) => andThen(SourceMemo::create(), fn(memo) => andThen(SourceMemo::create(), fn(details) => HostedService::withListeners(perform Daemon.token(), policy { allowedHost: "127.0.0.1" }, "", "127.0.0.1", port, port + 1,
-                        catalog, SourceMemo::withDetails(SourceMemo::source(memo, SourceMemo::budgetBytes, fn(pin) => HostedSource::mounted(publishedDir, pin)), details, fn(pin) => HostedSource::mountedDetails(publishedDir, pin)), fn() => HostedLogin::unavailable(), fn(_path, _headers) => HostedLogin::unavailable(),
-                        fn(_method, _token) => HostedLogin::unavailable(), HostedLogin::noPasskeys(), HostedLogin::noReviews(), fn() => Success { value: active(port) }))))
+        andThen(SourceMemo::create(), fn(memo) => andThen(SourceMemo::create(), fn(details) => servingFrom([port], port + 1, catalog,
+                    SourceMemo::withDetails(SourceMemo::source(memo, SourceMemo::budgetBytes, fn(pin) => HostedSource::mounted(publishedDir, pin)), details, fn(pin) => HostedSource::mountedDetails(publishedDir, pin)),
+                    fn() => Success { value: active(port) })))
     }
 
     /// Whether the served directory holds saved details that prove `digest` [PACKAGE-HOSTED-RELEASE-DETAILS].

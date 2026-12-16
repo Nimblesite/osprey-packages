@@ -7,14 +7,18 @@ const { checkHostedRelease } = require('./registry-hosted-release.cjs');
 const { checkHostedSpinners } = require('./registry-hosted-spinners.cjs');
 const { checkHostedWorkflows } = require('./registry-hosted-workflows.cjs');
 const checkHostedAccount = async (browser, livePort) => {
-  await withHostedPage(browser, fixture => checkPackagedAccount(fixture, livePort));
-  if (!livePort) await checkHostedPasskey(browser);
-  if (!livePort) {
-    await checkHostedCatalog(browser);
-    await checkHostedRelease(browser);
-    await checkHostedSpinners(browser);
-    await checkHostedWorkflows(browser);
+  if (livePort) {
+    await withHostedPage(browser, fixture => checkPackagedAccount(fixture, livePort));
+    return;
   }
+  await Promise.all([
+    withHostedPage(browser, fixture => checkPackagedAccount(fixture, livePort)),
+    checkHostedPasskey(browser),
+    checkHostedCatalog(browser),
+    checkHostedRelease(browser),
+    checkHostedSpinners(browser),
+    checkHostedWorkflows(browser),
+  ]);
 };
 async function checkPackagedAccount({page, website, api, failures}, livePort) {
   await page.route('https://www.ospreylang.dev/**', route => route.abort('blockedbyclient'));
@@ -235,7 +239,7 @@ async function checkPackagedAccount({page, website, api, failures}, livePort) {
   assert.equal(await page.locator('meta[name=robots]').count(), 0);
   assert.deepEqual(await page.locator('#package-details .prose-cover').boundingBox(), homePanel);
   const metadata = page.locator('.prose-facts');
-  assert.equal(await metadata.locator('.prose-license').textContent({timeout:2000}), 'MIT');
+  assert.equal(await metadata.locator('.prose-license').textContent(), 'MIT');
   const notices = metadata.getByRole('link', {name:'Notices and attribution'});
   await notices.click();
   assert.equal(new URL(page.url()).hash, '#e2.r1-notices');

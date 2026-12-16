@@ -152,7 +152,7 @@ fn catalogListener() = {
     let created = fixtureRun(setup + ";" + fixtureBrowserBinding())
     let config = "{\"apiHost\":\"api.example.test\",\"websiteOrigin\":\"https://packages.example.test\",\"edgeSecret\":\"fixture-edge-secret-at-least-32-bytes\"}"
     let port = 20000 + (random() ?: 0) % 12000
-    let served = andThen(HostedService::config(config), fn(policy) => HostedService::withListeners(perform Consume::Daemon.token(), policy { allowedHost: "127.0.0.1" }, "content.example.test", "127.0.0.1", port, port + 1, fixtureCatalog, HostedSource::direct(fixtureSource), openLogin, loginCallback, browserSession, HostedLogin::noPasskeys(), Journey::operations(readIdentity, runRuntime), fn() => catalogRequest(port)))
+    let served = andThen(HostedService::config(config), fn(policy) => HostedService::withListeners(perform Consume::Daemon.token(), policy { allowedHost: "127.0.0.1" }, "content.example.test", "127.0.0.1", [port], port + 1, fixtureCatalog, HostedSource::direct(fixtureSource), openLogin, loginCallback, browserSession, HostedLogin::noPasskeys(), Journey::operations(readIdentity, runRuntime), fn() => catalogRequest(port)))
     checkAll("restricted PostgreSQL login behind public HTTP ingress", [created.status == 0, (served ?: -1) == 0])
 }
 
@@ -564,8 +564,9 @@ fn expectLogin(client, edge, approved) = match httpGetResponse(client, HostedLog
     }
 }
 
-fn suites() = {
-    let _cleared = onFixture("rm -rf " + Host::shellWord(Consume::publishedDir))
+fn wantShard(shard, name) = shard == "" || shard == "all" || shard == name
+
+fn workflowAndDbSuites() = {
     test("restricted pre-authentication connection", restrictedLoginJourney)
     test("live browser session identity and logout", stableSessionChecks)
     test("restricted browser session issuance", restrictedSessionIssue)
@@ -573,9 +574,9 @@ fn suites() = {
     test("first GitHub sign-in registers an account", Registration::check)
     test("a registered person creates an organization and package", Ownership::check)
     test("publishers edit, invite, govern members and grant releases", Publishers::governance)
+    test("a slow request never delays another", Lanes::exercise)
     test("mounted database adapters use restricted PostgreSQL services", MountedSessions::exercise)
     test("GitHub Actions workflow grants, OIDC identity and Sigstore authorization on PostgreSQL", fn() => ScanWorkerTests::withScanPolicy(WorkflowCi::run))
-    test("an approved version reaches the public catalog", fn() => ScanWorkerTests::withScanPolicy(Publication::check))
     test("idle browser sessions", idleSessionJourney)
     test("live browser session expiry and revocation", sessionLifetimeChecks)
     test("browser sessions start closed", fn() => checkAll("browser sessions use forced row security", [answer("SELECT relrowsecurity AND relforcerowsecurity FROM pg_class WHERE oid = 'registry.browser_sessions'::regclass", "t")]))
@@ -583,11 +584,29 @@ fn suites() = {
     test("public catalog writer", CatalogWriter::check)
     test("public catalog lists eligible releases", CatalogReleases::check)
     test("verified public catalog", publicCatalog)
-    test("PostgreSQL-backed hosted API", catalogListener)
     test("publisher delegation storage", constraints)
     test("private schema bootstrap", bootstrap)
     test("pending GitHub login", loginFlow)
     test("concurrent GitHub callbacks", simultaneousCallbacks)
+    0
+}
+
+fn suites() = {
+    let _cleared = onFixture("rm -rf " + Host::shellWord(Consume::publishedDir))
+    let shard = trim(env("REGISTRY_LIVE_SHARD") ?: "")
+    let _db = if wantShard(shard, "workflow-and-db") { workflowAndDbSuites() } else { 0 }
+    let _pub = if wantShard(shard, "publication") {
+        test("an approved version reaches the public catalog", fn() => ScanWorkerTests::withScanPolicy(Publication::check))
+        0
+    } else { 0 }
+    let _browser = if wantShard(shard, "browser") {
+        test("PostgreSQL-backed hosted API", catalogListener)
+        0
+    } else { 0 }
+    let _invalid = if !listContains(["", "all", "publication", "workflow-and-db", "browser"], shard) {
+        test("unknown REGISTRY_LIVE_SHARD", fn() => check("known shard", "publication|workflow-and-db|browser", shard))
+        0
+    } else { 0 }
     0
 }
 

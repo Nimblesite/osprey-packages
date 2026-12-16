@@ -66,6 +66,17 @@ The registry runs Cloudflare → Cloud Run → Supabase with a host-rewrite Work
 
 The Osprey runtime has no PostgreSQL client, so each API transaction is one `psql` run. A run MUST NOT open its own upstream connection: every API instance starts a local PgBouncer (`scripts/packages/registry-pool.sh`, the image entrypoint) before the API. It reads the mounted service file, keeps one warm connection per restricted login to the Supabase transaction pooler over `sslmode=verify-full` TLS, and pools in transaction mode, which matches one `BEGIN … COMMIT` per run. `psql` reaches it through a Unix socket in a `0700` directory under `/tmp`, with no TCP listener. The local service file carries no password, and each service name still maps to exactly one login, so `[PACKAGE-OWNERSHIP-RLS]` is unchanged. A malformed service file stops the instance before it serves. `src/manager/api/tests/live` runs the production journey through the same script and asserts that sequential transactions reuse one backend.
 
+## Request lanes `[PACKAGE-HOSTED-LANES]`
+
+An Osprey HTTP listener runs one request at a time, even while that request only waits ([Nimblesite/osprey#397](https://github.com/Nimblesite/osprey/issues/397)). One slow request MUST NOT delay another, so an instance serves requests through lanes:
+
+1. The API opens 16 listeners (`HostedService::lanes`) on loopback ports 9001 to 9016. They share one pool of 16 workers.
+2. HAProxy (`scripts/packages/registry-front.cfg`) holds port 8080 and gives each request to an idle lane, one request per lane. With every lane busy, a request waits in the proxy for the next free one. Cloud Run admits 16 requests per instance, so the three numbers MUST stay equal.
+3. The proxy never sends a request twice and makes no routing, authorization or package decision.
+4. Cloud Run's probes pass through the proxy to the probe listener, so an instance whose proxy died is replaced. A refused proxy config stops the instance before it serves.
+
+`src/manager/api/tests/live` runs the API behind this config: with 15 slow requests in progress, the catalog, a refusal and the probe each answer within a second.
+
 ## Spend cap `[PACKAGE-HOSTED-SPEND-CAP]`
 
 GCP spend cannot run past the monthly budget (A$50, in the billing account's currency). One project-wide budget emails at 50%, 90% and 100% and publishes every notification to Pub/Sub. A declarative Cloud Workflow (`src/manager/ops/spend-cap/workflow.yaml`) receives each notification through Eventarc and, once cost reaches the budget, unlinks billing from the project, which stops every paid resource in it. Its identity holds Project Billing Manager and nothing else of consequence. `make deploy` creates the cap before any other resource. Cloud Run is capped at three instances with request-based CPU billing, so normal traffic stays far below the budget; Cloudflare runs on the free plan. Supabase bills separately at fixed Micro compute per project, behind the organization's spend cap.
@@ -445,6 +456,8 @@ Pin external actions referenced in repository workflows and composite actions to
 Build a native Osprey API container and static WASM artifact from one reviewed commit, with immutable image/artifact digests and a manifest binding compiler, policy, schema, frontend, API and tests. Deploy the identical artifacts to production, the only environment, with pinned secret versions; a test environment, if one is ever needed, is an exact paused copy of production. Runtime secrets are in Secret Manager and Supabase's provider configuration; deployment uses short-lived federated CI identity with separate deploy/migration/runtime permissions. No secrets enter an image, build argument, log or frontend.
 
 Both operator and workflow image rollouts must update a provisioned scanner job to the same immutable image digest before updating the API. A missing scanner configuration or failed job update stops the rollout. Bind the digest to the build that pushed the reviewed commit. The workflow reads BuildKit’s exporter metadata; the operator reads the successful Cloud Build result for the exact requested image. Both paths and Terraform require the environment’s exact Artifact Registry API image path. A commit-looking tag cannot authorize reuse. Pin the Cloud Build builder image by digest.
+
+A deploy needs the full CI passed on its exact git tree. It may use the pull request's own passing run instead of running CI again only when the merged commit and the pull request head have the same tree hash; any doubt or lookup error runs CI in full. The migration may be skipped only when the schema, its context files and the migrator are byte-for-byte those of the newest deploy whose migration ran, and that migration succeeded, even if that deploy failed later. A skipped migration also skips the live table-policy check; a manually dispatched deploy always runs both. Proof results, production image layers and migrator images are never taken from a cache.
 
 The release dispatch must bind the workflow to the same main commit used for migration. Watch only the run returned by that dispatch and fail if its identity is unavailable.
 

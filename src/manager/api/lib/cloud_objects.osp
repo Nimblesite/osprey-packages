@@ -9,7 +9,7 @@ module CloudObjects {
 
     /// Insert attempts for one object: a transient refusal (429, 5xx or a transport error) is retried after
     /// 250, 500 and 1000 ms, so an approved release is not left for the hourly run (#153).
-    let pausesMs = [250, 500, 1000]
+    export let pausesMs = [250, 500, 1000]
     export let attempts = 4
 
     fn transient(status) = status == 429 || status >= 500
@@ -28,25 +28,29 @@ module CloudObjects {
         Error { message: _ } => true
     }
 
+    fn waitMs(ms) = if ms > 0 { let _slept = sleep(ms) } else {}
+
     /// One insert, then, after each remaining pause, another while the refusal stays transient.
     fn attempted(bucket, name, bytes, token, existing, pauses) = {
         let reply = insert(bucket, name, bytes, token)
         if !retryable(reply) { stored(reply, name, existing) } else { match pauses {
                 [ms, ...rest] => {
-                    sleep(ms)
+                    waitMs(ms)
                     attempted(bucket, name, bytes, token, existing, rest)
                 }
                 _ => Error { message: failure }
             } }
     }
 
-    fn created(bucket, name, bytes, token, existing) = attempted(bucket, name, bytes, token, existing, pausesMs)
-
-    export fn createWithSuffix(bucket, job, digest, suffix, bytes, existing) = if byteLength(bucket) < 3 || byteLength(bucket) > 63
+    fn createWithSuffixPauses(bucket, job, digest, suffix, bytes, existing, pauses) = if byteLength(bucket) < 3 || byteLength(bucket) > 63
     || !Bytes::everyByte(bucket, fn(b) => Bytes::isLowerDigitIn(b, [Bytes::hyphen]))
     || (job != "" && !Bytes::canonicalUuid(job)) { Error { message: failure } }
     else { andThen(Digests::parse(digest), fn(pin) => andThen(LoginKms::credentials(), fn(token) =>
-                created(bucket, (if job == "" { "" } else { job + "%2F" }) + Digests::hexOf(pin) + suffix, bytes, token, existing))) }
+                attempted(bucket, (if job == "" { "" } else { job + "%2F" }) + Digests::hexOf(pin) + suffix, bytes, token, existing, pauses))) }
+
+    export fn createWithSuffix(bucket, job, digest, suffix, bytes, existing) = createWithSuffixPauses(bucket, job, digest, suffix, bytes, existing, pausesMs)
+
+    export fn createWithPauses(bucket, job, digest, bytes, existing, pauses) = createWithSuffixPauses(bucket, job, digest, ".json", bytes, existing, pauses)
 
     export fn create(bucket, job, digest, bytes, existing) = createWithSuffix(bucket, job, digest, ".json", bytes, existing)
 

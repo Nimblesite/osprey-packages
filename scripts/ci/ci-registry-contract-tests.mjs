@@ -121,20 +121,26 @@ function withRegistryFixture(body) {
     const build = job('build'), site = job('build-site'), editor = job('build-editor'), policy = job('test-policy'), hosted = job('test-hosted')
     for (const [text, pattern] of [
       [build, /make target\/osprey-pkg target\/osprey-registry _registry-migration-tool/],
+      [build, /target\/osprey-registry\n/],
       [site, /make _registry-website-fixture/], [site, /target\/registry-site-build\/hosted-fixture\//],
       [editor, /needs: \[build\]/], [editor, /make -o target\/osprey-pkg target\/package-workspace\.wasm/],
       [policy, /needs: \[build\]/], [policy, /make _registry-policy-verify/],
-      [hosted, /needs: \[build, build-site\]\n/], [hosted, /name: website-fixture\s+path: target\/registry-site-build\/hosted-fixture/]
+      [hosted, /needs: \[build, build-site\]\n/], [hosted, /shard: \[publication, workflow-and-db, browser\]/],
+      [hosted, /name: website-fixture\s+path: target\/registry-site-build\/hosted-fixture/],
+      [hosted, /name: coverage-hosted-\$\{\{ matrix\.shard \}\}/]
     ]) assert.match(text, pattern)
     for (const [text, pattern] of [
       [build, /setup-wasm|_registry-website-fixture|package-workspace\.wasm/],
       [site, /needs:|package-workspace\.wasm/],
-      [policy, /website-fixture|playwright|setup-wasm/],
-      [hosted, /make _registry-(?:website-fixture|migration-tool|policy-verify)/]
+      [policy, /website-fixture|playwright|setup-wasm|setup-dotnet/],
+      [hosted, /make _registry-(?:website-fixture|migration-tool|policy-verify)|setup-dotnet/]
     ]) assert.doesNotMatch(text, pattern)
     const restoreBinaries = hosted.indexOf('chmod u+x target/osprey-pkg target/registry-tools/*/bin/DataProviderMigrate')
     assert.ok(restoreBinaries >= 0 && restoreBinaries < hosted.indexOf('make _registry-integration-verify'))
     assert.match(makeRecipe('_registry-integration-verify').join('\n'), /REGISTRY_BROWSER_CHECK=1 \$\(MAKE\) _registry-live-db-verify/)
+    for (const budgeted of [job('test'), job('test-web'), job('test-policy'), hosted, job('proofs')]) {
+      assert.match(budgeted, /scripts\/packages\/run-with-budget\.sh/, 'every CI test/proof job enforces a time budget')
+    }
     assert.match(job('ci'), /needs: \[analysis, build, build-site, build-editor, test, test-web, test-policy, proofs, test-hosted, coverage\]/)
     for (const required of ['build-site', 'build-editor', 'test-web', 'test-policy']) {
       assert.ok(job('ci').includes(`needs.${required}.result`), `${required} blocks promotion on failure`)

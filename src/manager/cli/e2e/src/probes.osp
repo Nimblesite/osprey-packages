@@ -17,6 +17,7 @@ import registry_cli::Fetch
 import registry_cli::Lockfile
 import registry_cli::Install
 import registry_host::Host
+import registry_host::Native
 
 /// What the end-to-end run observes, as expected/actual pairs: the live
 /// server's reply to every endpoint against the pure router's answer for the
@@ -76,19 +77,28 @@ module Probes {
 
     fn configText(cwd) = "{\"address\":\"127.0.0.1\",\"port\":${port()},\"root\":\"${cwd}/${managerDir}/cli/e2e/sample-registry\"}"
 
-    /// Build the server binary and start it in the work directory, where it
+    fn prebuiltServer() = configured("OSPREY_REGISTRY_SERVER", "")
+
+    fn prepareServer(cwd, bin) = {
+        let prebuilt = prebuiltServer()
+        if prebuilt != "" { sh("cp ${Host::shellWord(prebuilt)} ${Host::shellWord(bin)} && chmod +x ${Host::shellWord(bin)}") }
+        else { sh("${Host::shellWord(compiler(cwd))} build ${Host::shellWord(cwd + "/" + managerDir + "/api")} --no-warnings -o ${Host::shellWord(bin)} --memory=${Host::shellWord(memory())}") }
+    }
+
+    /// Build or copy the server binary and start it in the work directory, where it
     /// reads `registry-server.json`; `exec` keeps the recorded PID the server's.
     /// The publication tests reuse the binary from `.osprey/e2e/registry-server`.
     fn start(cwd) = {
+        let bin = "${work()}/registry-server"
         let _made = perform Host::Tree.ensure(work())
         let _written = perform Host::Files.write("${work()}/registry-server.json", configText(cwd))
-        let built = sh("${Host::shellWord(compiler(cwd))} build ${Host::shellWord(cwd + "/" + managerDir + "/api")} --no-warnings -o ${Host::shellWord(work() + "/registry-server")} --memory=${Host::shellWord(memory())}")
-        let _shared = sh("mkdir -p .osprey/e2e && cp ${work()}/registry-server .osprey/e2e/registry-server")
+        let built = prepareServer(cwd, bin)
+        let _shared = sh("mkdir -p .osprey/e2e && cp ${Host::shellWord(bin)} .osprey/e2e/registry-server")
         let _started = sh("(cd ${work()} && exec ./registry-server > server.log 2>&1) & echo $! > ${work()}/server.pid")
         built.status
     }
 
-    fn healthy(at) = match perform Host::Web.get(at, "/v1/health") {
+    fn healthy(at) = match Native::webWith([], [], [])(fn() => perform Host::Web.get(at, "/v1/health")) {
         Success { value } => value.status == 200
         Error { message: _ } => false
     }
@@ -340,7 +350,7 @@ module Probes {
         [
             observation("python consumer lock pins the uv plane", "python: locked ${dir}/.osprey/python", lastLine(locked)),
             observation("python consumer lock carries root.python", "true", "${pythonPinned(dir)}"),
-            observation("python consumer fetch succeeds", "0", "${fetched.status}"),
+            observation("python consumer fetch succeeds", "0", if fetched.status == 0 { "0" } else { "${fetched.status} ${join(fetched.lines, " / ")}" }),
             observation("python build preserves canonical source files", "true", "${unchanged}"),
             observation("python build preserves root source files", "true", "${samePythonFiles(original, rootPythonFiles(dir))}"),
             observation("Python import survives mirror cleanup", "0 42", "${imported.status} ${trim(imported.stdout)}"),

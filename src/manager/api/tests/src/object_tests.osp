@@ -42,13 +42,15 @@ module ObjectTests {
         reply(MemoTests::seen(calls), failing, status)
     }
 
+    let noPauses = [0, 0, 0]
+
     /// The stored name (or "refused") and how many inserts it took.
     fn flakyStore(failing, status) = match Channel(1) {
         Error { message: _ } => "no channel"
         Success { value: calls } => {
             send(calls, 0)
-            let stored = flaky(calls, failing, status)(fn() => CloudObjects::create(bucket, "", pin, "frozen",
-                    fn() => Error { message: "conflict" })) ?: "refused"
+            let stored = flaky(calls, failing, status)(fn() => CloudObjects::createWithPauses(bucket, "", pin, "frozen",
+                    fn() => Error { message: "conflict" }, noPauses)) ?: "refused"
             "${stored} after ${recv(calls)}"
         }
     }
@@ -109,9 +111,11 @@ module ObjectTests {
                     store("", hexName(), 412, true) == "matched",
                     store("", hexName(), 412, false) == "refused",
                     store("", hexName(), 403, true) == "refused",
-                    store("", hexName(), 503, true) == "refused"
+                    (transport(hexName(), 503)(fn() => CloudObjects::createWithPauses(bucket, "", pin, "frozen", fn() => Success { value: "matched" }, noPauses)) ?: "refused") == "refused"
         ]))
         test("transient object-store refusals are retried within the run, never left for the hourly run (#153)", fn() => checkAll("retries", [
+                    structuralEquals(CloudObjects::pausesMs, [250, 500, 1000]),
+                    CloudObjects::attempts == length(CloudObjects::pausesMs) + 1,
                     flakyStore(1, 503) == "${hexName()} after 2",
                     flakyStore(3, 429) == "${hexName()} after 4",
                     flakyStore(2, 0) == "${hexName()} after 3",

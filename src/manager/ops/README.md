@@ -23,6 +23,7 @@ flowchart LR
 | `deploy.sh` | The operator command behind `make deploy` |
 | `Dockerfile` | Native linux/amd64 API image, non-root, PostgreSQL client 17, PgBouncer |
 | `scripts/packages/registry-pool.sh` | Entrypoint: starts the instance's PgBouncer from the mounted service file, then the API |
+| `scripts/packages/registry-front.sh` | Starts HAProxy (`registry-front.cfg`) in front of the API's 16 request lanes, then the API [PACKAGE-HOSTED-LANES] |
 
 ## Generated, never typed
 

@@ -269,7 +269,7 @@ _registry-migration-verify _registry-policy-verify _registry-live-db-verify:
 	    PATH="$$pg:$$PATH" PGDATABASE=upgrade bash scripts/packages/test-publication-authority-race.sh; \
 	  fi; \
 	  if [ "$@" != _registry-policy-verify ]; then \
-	    $(if $(REGISTRY_COVERAGE),mkdir -p $(REGISTRY_COVERAGE);) $(OSPREY) test src/manager/api/tests/live --memory=$(API_MEMORY) $(call registry_coverage,api-tests-live); \
+	    $(if $(REGISTRY_COVERAGE),mkdir -p $(REGISTRY_COVERAGE);) $(OSPREY) test src/manager/api/tests/live --memory=$(API_MEMORY) $(call registry_coverage,api-tests-live$(if $(REGISTRY_LIVE_SHARD),-$(REGISTRY_LIVE_SHARD))); \
 	  fi
 
 .PHONY: _registry-integration-check _registry-integration-verify _registry-browser-verify
@@ -290,10 +290,9 @@ _registry-browser-verify:
 _registry-infra-check: export TF_DATA_DIR = $(CURDIR)/target/registry-infra/data
 _registry-infra-check:
 	ruby scripts/packages/check-action-pins.rb
-	shellcheck -S warning src/manager/ops/deploy.sh src/manager/ops/deploy-supabase.sh scripts/packages/check-website-release.sh scripts/packages/check-registry-logins.sh scripts/packages/test-deploy-main-only.sh
+	shellcheck -S warning src/manager/ops/deploy.sh src/manager/ops/deploy-supabase.sh scripts/packages/check-website-release.sh scripts/packages/check-registry-logins.sh scripts/packages/test-deploy-main-only.sh scripts/packages/run-with-budget.sh
 	scripts/packages/test-deploy-main-only.sh
 	node scripts/packages/test-edge-worker.mjs
-	node scripts/packages/test-docs-and-diagrams.mjs
 	node scripts/packages/test-docs-and-diagrams.mjs
 	terraform -chdir=$(REGISTRY_TERRAFORM) fmt -recursive -check
 	terraform -chdir=$(REGISTRY_TERRAFORM) init -backend=false -lockfile=readonly -input=false
@@ -330,7 +329,7 @@ target/osprey-registry-scan target/osprey-registry-collect: target/osprey-regist
 
 REGISTRY_HOSTED_IMAGE ?= osprey-registry-hosted:local
 REGISTRY_HOSTED_DOCKERFILE = src/manager/ops/Dockerfile
-REGISTRY_HOSTED_CONTEXT = Makefile scripts/osprey-toolchain.sh scripts/packages/registry-pool.sh scripts/packages/registry-scan-once.sh src/manager/api src/manager/core $(REGISTRY_HOSTED_DOCKERFILE)
+REGISTRY_HOSTED_CONTEXT = Makefile scripts/osprey-toolchain.sh scripts/packages/registry-pool.sh scripts/packages/registry-front.sh scripts/packages/registry-front.cfg scripts/packages/registry-scan-once.sh src/manager/api src/manager/core $(REGISTRY_HOSTED_DOCKERFILE)
 
 .PHONY: _registry-hosted-image _registry-hosted-image-push _registry-hosted-image-check _registry-hosted-context _registry-hosted-context-check
 # _registry-hosted-context: Print the paths the API image is built from (deploy.sh's Cloud Build archive).

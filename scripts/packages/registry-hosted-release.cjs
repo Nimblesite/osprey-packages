@@ -214,20 +214,81 @@ async function createJourney(page, state, website) {
   await submitTo(page, state, website, 'package-create', 'Create package', packagePath + '/settings/', 'POST', `/v1/organizations/${org}/packages`, '{"name":"net"}');
 }
 
+// Intercept timers >= 1000 ms so tests assert exact production delays without sleeping:
+// 'fast' fires a bounded quota in 1 ms (retry loops); 'manual' holds callbacks until flushed after each UI state.
+async function installFastTimers(page) {
+  await page.addInitScript(() => {
+    const realSetTimeout = window.setTimeout.bind(window);
+    window.__pendingTimers = [];
+    window.__flushNextTimer = () => {
+      const next = window.__pendingTimers.shift();
+      if (!next) return false;
+      next();
+      return true;
+    };
+    const recordDelay = ms => {
+      const recorded = JSON.parse(sessionStorage.getItem('__test_delays') || '[]');
+      recorded.push(ms);
+      sessionStorage.setItem('__test_delays', JSON.stringify(recorded));
+    };
+    window.setTimeout = (fn, delay = 0, ...args) => {
+      const ms = Number(delay) || 0;
+      const mode = sessionStorage.getItem('__test_timer_mode') || '';
+      if (ms >= 1000 && mode === 'manual') {
+        recordDelay(ms);
+        const id = realSetTimeout(() => {}, 600000);
+        window.__pendingTimers.push(() => { clearTimeout(id); fn(...args); });
+        return id;
+      }
+      const quota = Number(sessionStorage.getItem('__test_timer_quota') || '0');
+      if (ms >= 1000 && mode === 'fast' && quota > 0) {
+        sessionStorage.setItem('__test_timer_quota', String(quota - 1));
+        recordDelay(ms);
+        return realSetTimeout(fn, 1, ...args);
+      }
+      return realSetTimeout(fn, ms, ...args);
+    };
+  });
+}
+
+async function armFastTimers(page, quota) {
+  await page.evaluate(n => {
+    sessionStorage.setItem('__test_timer_mode', 'fast');
+    sessionStorage.setItem('__test_timer_quota', String(n));
+    sessionStorage.setItem('__test_delays', '[]');
+  }, quota);
+}
+
+async function armManualTimers(page) {
+  await page.evaluate(() => {
+    sessionStorage.setItem('__test_timer_mode', 'manual');
+    sessionStorage.setItem('__test_timer_quota', '0');
+    sessionStorage.setItem('__test_delays', '[]');
+    window.__pendingTimers = [];
+  });
+}
+
+async function flushTimer(page) {
+  await page.waitForFunction(() => window.__pendingTimers.length > 0);
+  assert.equal(await page.evaluate(() => window.__flushNextTimer()), true);
+}
+
+const recordedDelays = page => page.evaluate(() => JSON.parse(sessionStorage.getItem('__test_delays') || '[]'));
+
 async function linkRepository(page, state, website) {
   await page.getByLabel('Repository', {exact:true}).waitFor();
   assert.equal(await page.getByRole('link', {name:'Give the registry GitHub App access to it', exact:true}).getAttribute('href'), installUrl);
   await checkControls(page);
   await chooseRepository(page);
   await fill(page, 'Subdirectory', 'packages/net');
-  // The collector's GitHub check can take longer than a cold start: six pending answers (about 21 s) still end bound.
+  // The collector's GitHub check can take longer than a cold start: six pending answers still end bound with the exact production backoff schedule.
   state.pendingBinding = {id:pkg, times:6};
-  page.setDefaultTimeout(60000);
+  await armFastTimers(page, 6);
   await submitTo(page, state, website, 'repository-link', 'Connect source repository', packagePath + '/release/', 'POST', `/v1/packages/${pkg}/repository`, '{"branch":"main","repositoryId":"4242","subdirectory":"packages/net"}');
   const attempts = state.calls.filter(call => call.method === 'POST' && call.path === `/v1/packages/${pkg}/repository`);
-  page.setDefaultTimeout(10000);
   assert.equal(attempts.length, 7, 'one click keeps retrying the exact binding while independent verification is pending');
   assert.equal(new Set(attempts.map(call => call.body)).size, 1, 'every retry sends the same binding');
+  assert.deepEqual(await recordedDelays(page), [1500, 3000, 5000, 8000, 12000, 16000], 'pending binding retries use the production backoff schedule');
 }
 
 // [PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE-PANEL]: one panel, the branch head preselected with no input, one tap to the passkey step.
@@ -574,20 +635,25 @@ async function followStatus(page, state, website) {
   state.publication = [[404, {code:'publication.unknown-submission', status:404}], receipt('pending-scan'), receipt('awaiting-admin')];
   const reads = () => state.calls.filter(call => call.method === 'GET' && call.path === `/v1/publications/${intent}`).length;
   const before = reads();
+  await armManualTimers(page);
   await page.goto(`${website}/packages/@acme/net/release/?release=${intent}`);
   const status = page.locator('#release-status');
   await status.getByText('Signed. The registry is fetching this commit from GitHub. This status updates on its own.', {exact:true}).waitFor();
-  await status.getByText('Fetched and frozen. The security scan is running.', {exact:true}).waitFor({timeout:15000});
+  await flushTimer(page);
+  await status.getByText('Fetched and frozen. The security scan is running.', {exact:true}).waitFor();
   assert.equal(await status.locator('[role=status] .prose-spinner, .prose-loading').count(), 0, 'a follow-up check never blanks the status');
-  await status.getByText('Scan passed. Waiting for a release reviewer to approve it.', {exact:true}).waitFor({timeout:15000});
+  await flushTimer(page);
+  await status.getByText('Scan passed. Waiting for a release reviewer to approve it.', {exact:true}).waitFor();
   assert.match(await status.locator('dl').innerText(), /Version\s+e1\.r3/);
   assert.equal(reads() - before, 3, 'one read per stage, without reloading the page');
+  assert.deepEqual(await recordedDelays(page), [10000, 10000, 10000], 'status follow-up polls on its 10 s cadence');
   state.publication = [];
 }
 
 const checkHostedRelease = browser => withHostedPage(browser, async ({page, website, api, failures}) => {
   const state = fixture();
   const session = {value:401};
+  await installFastTimers(page);
   await routeApi(page, api, website, state, session);
   await openRedirect(page, website, '/packages/mine/', '/signin/');
   await page.getByRole('link', {name:'Sign in with GitHub', exact:true}).waitFor();
@@ -608,6 +674,7 @@ const checkHostedRelease = browser => withHostedPage(browser, async ({page, webs
   await openRedirect(page, website, '/release/', '/packages/mine/');
   await page.getByRole('heading', {name:'Your packages', exact:true}).waitFor();
   assert.deepEqual(failures, []);
+  await page.close();
 });
 
 module.exports = { checkHostedRelease, submit, submitSeeing, submitAndLand, grantPublish, previewShows };
