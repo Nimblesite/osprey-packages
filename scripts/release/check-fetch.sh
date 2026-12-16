@@ -28,6 +28,11 @@ step() {
     printf 'ok: %s\n' "$label"
 }
 
+report=$(cd "$work" && "$client" doctor)
+for line in "process: ok" "files: ok"; do
+    printf '%s\n' "$report" | grep -F "$line" >/dev/null || { printf 'doctor does not report "%s":\n%s\n' "$line" "$report" >&2; exit 1; }
+done
+printf 'ok: doctor\n'
 step ok "lock" lock
 grep -F '"name":"json"' "$work/osprey.lock" >/dev/null || { echo "lock does not pin @osprey/json" >&2; exit 1; }
 rm -rf "$work/.osprey/packages"

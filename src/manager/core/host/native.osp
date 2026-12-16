@@ -40,7 +40,11 @@ module Native {
         read path => readPath(path)
         write path content => writePath(path, content)
         exists path => fileExists(path)
-        remove path => pathOk("rm -f --", path, "host.remove")
+        /// An absent file is already removed; a link goes without its target, and a directory is refused.
+        remove path => match removeFile(path) {
+            Success { value: _ } => Success { value: 0 }
+            Error { message } => Error { message: "host.remove: ${message}" }
+        }
     }
 
     fn quiet(_pid, _kind, text) = {
@@ -91,6 +95,7 @@ module Native {
     export fn process() = handler Host::Process {
         run command => capture(command)
         exec program args folder => if onWindows() { direct(program, args, folder) } else { throughShell(program, args, folder) }
+        find program => relay(findOnPath(program))
     }
 
     /// A failed shell command's error: `code` and its trimmed stderr.
@@ -127,13 +132,6 @@ module Native {
         Error { message } => if steps <= 0 { Error { message: "host.exists: ${message}" } }
         else if parentOf(path) == normal(path) { Error { message: "host.exists: ${message}" } }
         else { andThen(existsWithin(parentOf(path), steps - 1), fn(present) => if present { Error { message: "host.exists: ${message}" } } else { Success { value: false } }) }
-    }
-
-    /// Run `command` over the shell-quoted `path`: status 0 is `0`, anything
-    /// else is `code` with stderr.
-    fn pathOk(command, path, code) = {
-        let run = capture("${command} ${Host::shellWord(path)}")
-        if run.status == 0 { Success { value: 0 } } else { failure(code, run) }
     }
 
     fn relative(line) = if startsWith(line, "./") { drop(line, 2) } else { line }

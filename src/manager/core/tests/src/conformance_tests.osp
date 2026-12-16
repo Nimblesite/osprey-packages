@@ -199,6 +199,21 @@ module ConformanceTests {
     /// 512 KiB of quotes, backslashes, tabs, two-byte UTF-8 and newlines, so every walker takes its escape branches.
     fn largeText() = repeat("row \"q\" \\ \t é.\n", 32768) ?: ""
 
+    fn removed(path) = Native::files()(fn() => perform Host::Files.remove(path)) ?: -1
+
+    /// `remove` is `rm -f` without a shell (#199): a file goes, an absent one is fine, a directory is refused and kept.
+    fn nativeRemove() = {
+        let file = ensureRoot + "/it's $(x).txt"
+        let rooted = ensure(ensureRoot + "/kept") ?: -1
+        let wrote = writeFile(file, "x") ?: -1
+        checkAll("native remove needs no shell and never removes a directory", [
+                rooted == 0, wrote == 1, removed(file) == 0, kind(file) == "missing", removed(file) == 0,
+                removed(ensureRoot + "/kept") == -1, kind(ensureRoot + "/kept") == "dir",
+                (Native::process()(fn() => perform Host::Process.find("sh")) ?: "") != "",
+                (Native::process()(fn() => perform Host::Process.find("osprey-no-such-program")) ?: "none") == "none"
+        ])
+    }
+
     fn readBack(path, text) = Native::files()(fn() => andThen(perform Host::Files.write(path, text), fn(_wrote) => perform Host::Files.read(path)))
 
     fn catted(path) = Native::process()(fn() => perform Host::Process.run("cat " + path))
@@ -259,6 +274,7 @@ module ConformanceTests {
         test("conformance: classification", classification)
         test("conformance: checked-in tree", fn() => Native::process()(checkedInTree))
         test("native host: a program receives its words exactly (#199)", nativeExec)
+        test("native host: remove needs no shell (#199)", nativeRemove)
         test("native host: ensure creates directories without a shell", nativeEnsure)
         test("native host: unanswered requests end in http.transport naming them (#213)", nativeRetries)
         test("native host: 429 replies are resent (#213)", nativeThrottled)

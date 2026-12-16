@@ -1,17 +1,23 @@
 namespace registry_cli;
 import registry_host::Host
 import registry::Capabilities
+import registry::Checked
 
 /// `osprey doctor`: report what this host can do for the package system and
 /// which capabilities are still blocked. It never installs anything.
 /// Implements the local half of `[PACKAGE-MANIFEST]` doctor behavior.
 module Doctor {
-    let probePath = ".osprey/scratch/doctor.probe"
+    let probeDir = ".osprey/scratch"
+    let probePath = "${probeDir}/doctor.probe"
     let probeText = "osprey doctor probe"
 
+    /// Start the platform's own shell directly: `sh`, or `cmd` where there is none (#199).
+    fn echoed() = if Checked::succeeded(perform Host::Process.find("sh")) { perform Host::Process.exec("sh", ["-c", "echo ok"], "") }
+    else { perform Host::Process.exec("cmd", ["/d", "/c", "echo ok"], "") }
+
     fn processLine() = {
-        let run = perform Host::Process.run("printf ok")
-        Reports::field("process", if run.status == 0 && run.stdout == "ok" { "ok" } else { "failed (status ${run.status})" })
+        let run = echoed()
+        Reports::field("process", if run.status == 0 && trim(run.stdout) == "ok" { "ok" } else { "failed (status ${run.status})" })
     }
 
     fn readBack(written) = match written {
@@ -22,13 +28,16 @@ module Doctor {
         Error { message } => "write failed: ${message}"
     }
 
-    fn filesLine() = Reports::field("files", readBack(perform Host::Files.write(probePath, probeText)))
-
-    /// One `command -v` probe as a `label: path` line, or `missing` guidance.
-    fn toolLine(label, tool, missing) = {
-        let found = perform Host::Process.run("command -v ${tool}")
-        Reports::field(label, if found.status == 0 { trim(found.stdout) } else { missing })
+    fn filesLine() = {
+        let seen = readBack(andThen(perform Host::Tree.ensure(probeDir), fn(_made) => perform Host::Files.write(probePath, probeText)))
+        Reports::field("files", match perform Host::Files.remove(probePath) {
+                Success { value: _ } => seen
+                Error { message } => if seen == "ok" { "remove failed: ${message}" } else { seen }
+        })
     }
+
+    /// Where `tool` is on PATH as a `label: path` line, or `missing` guidance.
+    fn toolLine(label, tool, missing) = Reports::field(label, perform Host::Process.find(tool) ?: missing)
 
     fn compilerLine() = toolLine("compiler", "osprey", "missing (osprey is not on PATH)")
 
@@ -38,6 +47,6 @@ module Doctor {
 
     fn blockedLines() = mapList(Capabilities::blocked(), fn(c) => Reports::field("blocked", "${c.id} (${c.summary})"))
 
-    /// The whole report; the scratch directory exists once `process` has run.
+    /// The whole report.
     export fn report() = Reports::success(listConcat([processLine(), filesLine(), compilerLine(), uvLine()], blockedLines()))
 }
