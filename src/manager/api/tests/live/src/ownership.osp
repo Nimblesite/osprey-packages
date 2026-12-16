@@ -15,29 +15,37 @@ module Ownership {
     export fn run(command) = perform Host::Process.run("case \"$PGHOST\" in /tmp/osprey-registry.*) " + command + ";; *) exit 1;; esac")
     export fn psql(role) = "psql -XqAt --no-password -p 18873 -U ${role} -d postgres -v ON_ERROR_STOP=1"
     export fn owner(statement) = run(psql("registry_check") + " -c " + Host::shellWord(statement))
-    export fn answers(statement, expected) = {
-        let result = owner(statement)
-        result.status == 0 && trim(result.stdout) == expected
-    }
-    fn cookie(fill) = "sha256:" + (repeat(fill, 64) ?: "")
+    export fn succeeded(result, expected) = result.status == 0 && trim(result.stdout) == expected
+    export fn answers(statement, expected) = succeeded(owner(statement), expected)
 
     export type Person = { digest: string, subject: string, github: string }
 
+    /// Issue a browser session via the issuer role for `fill`/`subject`/`provider`, answering the trimmed id or "refused"/"failed".
+    export fn issueSession(fill, subject, provider, sealed) = match BrowserSessions::issueScript(FixtureJobs::digestOf(fill), issuer, subject, provider, "github-${provider}", sealed) {
+        Error { message: _ } => Error { message: "refused" }
+        Success { value } => {
+            let result = CatalogWriter::piped("registry_session_issuer", value)
+            if result.status == 0 { Success { value: trim(result.stdout) } } else { Error { message: "failed" } }
+        }
+    }
+
     /// Register `github` through the issuer; the session scope the API sets for it, or an empty digest.
     export fn person(fill, subject, github) = {
-        let registered = match BrowserSessions::issueScript(cookie(fill), issuer, subject, github, "github-${github}", "sealed-ownership") {
+        let registered = match issueSession(fill, subject, github, "sealed-ownership") {
+            Success { value: _ } => true
             Error { message: _ } => false
-            Success { value } => run("printf '%s' " + Host::shellWord(value) + " | " + psql("registry_session_issuer")).status == 0
         }
-        Person { digest: if registered { cookie(fill) } else { "" }, subject: subject, github: github }
+        Person { digest: if registered { FixtureJobs::digestOf(fill) } else { "" }, subject: subject, github: github }
     }
 
     /// `call` as the session runtime in `who`'s verified scope: its single answer, "" for NULL, "error" when refused.
     export fn asSession(who: Person, call) = {
         let scope = "SET LOCAL registry.session_digest = '${who.digest}'; SET LOCAL registry.session_issuer = '${issuer}'; SET LOCAL registry.session_subject = '${who.subject}'; SET LOCAL registry.session_provider = '${who.github}';"
         let script = "BEGIN; ${scope} SELECT ${call}; COMMIT;"
-        answer(run("printf '%s' " + Host::shellWord(script) + " | " + psql("registry_session_runtime")))
+        answer(CatalogWriter::piped("registry_session_runtime", script))
     }
+    /// `who`'s account listing JSON document.
+    export fn accountListing(who: Person) = asSession(who, "registry.account_listing()")
     /// The JSON value at `path` (`a/0/b`) of a JSON answer, or null when the answer is not JSON.
     export fn at(answer, path) = match Json::parse(answer) {
         Success { value } => JsonRead::at(value, path)
@@ -88,13 +96,14 @@ module Ownership {
         let takenHandle = asSession(eve, "registry.create_organization('atlas', 'Impostor')") == ""
         let strangerPackage = asSession(eve, "registry.create_package('${org}', 'net')") == ""
         let pkg = asSession(ada, "registry.create_package('${org}', 'net')")
-        let adaId = trim(owner("SELECT ${principalOf("7101")}").stdout)
-        let eveId = trim(owner("SELECT ${principalOf("7102")}").stdout)
+        let principalId = fn(github) => trim(owner("SELECT ${principalOf(github)}").stdout)
+        let adaId = principalId("7101")
+        let eveId = principalId("7102")
         let admin = answers("SELECT p.state || ' ' || m.principal_id::text FROM registry.packages p JOIN registry.memberships m ON m.id = p.admin_membership_id WHERE p.id = '${pkg}'", "active " + adaId)
         let publisher = collector("registry.can_submit_version('${adaId}', '${pkg}')") == "t"
         let notPublisher = collector("registry.can_submit_version('${eveId}', '${pkg}')") == "f"
         let takenName = asSession(ada, "registry.create_package('${org}', 'net')") == ""
-        let anonymous = asSession(ada { digest: cookie("9") }, "registry.create_organization('ghost', 'Ghost')") == "" && answers("SELECT count(*) FROM registry.organizations WHERE handle = 'ghost'", "0")
+        let anonymous = asSession(ada { digest: FixtureJobs::digestOf("9") }, "registry.create_organization('ghost', 'Ghost')") == "" && answers("SELECT count(*) FROM registry.organizations WHERE handle = 'ghost'", "0")
         checkAll("a registered person owns a new organization and package", [ada.digest != "", eve.digest != "", Bytes::canonicalUuid(org), custodian, takenHandle,
                 strangerPackage, Bytes::canonicalUuid(pkg), admin, publisher, notPublisher, takenName, anonymous])
         checkAll("the owner founds a publisher and packages for a signed-in person [PACKAGE-OWNERSHIP-RLS]", [founded(eveId), foundingHeld(adaId, eveId), foundingRefused(ada, eveId)])

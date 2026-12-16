@@ -403,27 +403,28 @@ module Publication {
     /// fails the first publish run and leaves it queued, the retry publishes it although Cloud Storage refuses its first
     /// insert with a 503 (#153), and the second, whose digest is now taken and so can never publish, leaves the approved
     /// queue (#132).
-    fn twinApproved(ada, rex, org) = match twinFrozen(1) {
-        Error { message: _ } => false
-        Success { value: first } => {
-            let digest = Release::digestOf(first)
-            let bytes = Bundle::encode(first) ?: ""
-            let later = Bundle::encode(twinFrozen(2) ?: first) ?: ""
+    fn twinApproved(ada, rex, org) = FixtureJobs::withEncoded(twinFrozen(1), fn(digest, bytes) => {
+            let later = match twinFrozen(2) {
+                Success { value } => Bundle::encode(value) ?: ""
+                Error { message: _ } => bytes
+            }
+            let receiptStatus = fn(id) => Ownership::textAt(Ownership::asSession(ada, "registry.publication_receipt('${id}')"), "status")
             withBoundJob(ada, org, "twin", twinRepository, "", twinKey, fn(pkg, bound, job) => {
                     let frozenFirst = collect(digest, bytes) == job
                     let twin = Ownership::asSession(ada, "registry.request_release('${pkg}','${commit}',1,2)")
-                    let steps = [bound, frozenFirst, Passkeys::signAgain(ada, twin, twinKey), collect(digest, later) == twin,
-                        scannedAs(job, digest, bytes), scannedAs(twin, digest, later), approval(rex, job, digest) == job, approval(rex, twin, digest) == twin,
-                        collect(digest, bytes) == job, collect(digest, later) == twin, storeOutage(job, digest, bytes), queuedFirst(job),
-                        Ownership::answers("SELECT count(*) FROM registry.releases WHERE package_id='${pkg}'", "0"), ScanWorkerTests::storeFlaky(job, digest, bytes) == "${job}|2",
-                        queuedRelease() == "", publishing(twin, digest, later) == "idle",
-                        Ownership::textAt(Ownership::asSession(ada, "registry.publication_receipt('${twin}')"), "status") == "unchanged",
-                        Ownership::textAt(Ownership::asSession(ada, "registry.publication_receipt('${job}')"), "status") == "approved",
-                        Ownership::answers("SELECT count(*) FROM registry.releases WHERE package_id='${pkg}'", "1")]
+                    let steps = listConcat(
+                        [bound, frozenFirst, Passkeys::signAgain(ada, twin, twinKey), collect(digest, later) == twin],
+                        listConcat(approvedCollection(rex, job, digest, bytes),
+                            listConcat(approvedCollection(rex, twin, digest, later), [
+                                    storeOutage(job, digest, bytes), queuedFirst(job),
+                                    Ownership::answers("SELECT count(*) FROM registry.releases WHERE package_id='${pkg}'", "0"), ScanWorkerTests::storeFlaky(job, digest, bytes) == "${job}|2",
+                                    queuedRelease() == "", publishing(twin, digest, later) == "idle",
+                                    receiptStatus(twin) == "unchanged", receiptStatus(job) == "approved",
+                                    Ownership::answers("SELECT count(*) FROM registry.releases WHERE package_id='${pkg}'", "1")
+                    ])))
                     eachStep("an object-store outage leaves the approved version queued, a transient refusal is retried within the publish run (#153); its approved twin leaves the queue (#132)", steps)
             })
-        }
-    }
+    })
     /// A refused tree's log line names the bound subdirectory, the file count and the files the scan cannot classify.
     fn refusalNamed() = {
         let tree = listConcat(nativeFiles(), [Release::File { relPath: "host/slices.ospml", content: "extern native_slice (key : string) -> string\n" },
@@ -443,8 +444,8 @@ module Publication {
     fn bind(who, pkg, repository, branch) = bindDirectory(who, pkg, toString(repository), branch, "")
     fn bindDirectory(who, pkg, repository, branch, dir) = {
         let args = "'${pkg}',${repository},'${branch}','${dir}'"
-        let requested = Ownership::asSession(who, "registry.request_binding_check(" + args + ")")
-        if requested == "new" && attestBinding(who.github) { Ownership::asSession(who, "registry.bind_repository(" + args + ")") }
+        let runCall = fn(routine) => Ownership::asSession(who, "registry.${routine}(" + args + ")")
+        if runCall("request_binding_check") == "new" && attestBinding(who.github) { runCall("bind_repository") }
         else { "" }
     }
     /// The worker publishes nothing of `job`, and the scanner's own `publish_approved_release(job, summary)` call is refused.

@@ -17,7 +17,8 @@ module Publishers {
     fn answer(who, invitation, to) = Ownership::asSession(who, "registry.answer_invitation('${invitation}','${to}')")
     fn revokeMember(w: World, member) = Ownership::asSession(w.ada, "registry.revoke_membership('${w.org}','${member}')")
     fn permissionList(who, org, pkg) = Ownership::asSession(who, "registry.package_permission_list('${org}','${pkg}')")
-    fn pendingCount(who) = JsonRead::number(Ownership::at(Ownership::asSession(who, "registry.account_listing()"), "pendingInvitations"))
+    fn pendingCount(who) = JsonRead::number(Ownership::at(Ownership::accountListing(who), "pendingInvitations"))
+    fn textIs(doc, path, expected) = Ownership::textAt(doc, path) == expected
 
     fn founded() = {
         let ada = Ownership::person("a", "7a1f0e8e-1c1d-4f3a-9b5e-1e2d3c4b5a70", "7201")
@@ -39,9 +40,9 @@ module Publishers {
         let epoch = Ownership::answers("SELECT governance_epoch FROM registry.organizations WHERE id='${w.org}'", "2")
         checkAll("custodian edits a publisher while opaque foreign publishers stay hidden", [
                 Bytes::canonicalUuid(w.org), Bytes::canonicalUuid(w.otherOrg), Bytes::canonicalUuid(w.pkg), Bytes::canonicalUuid(w.otherPkg),
-                Ownership::textAt(detail, "handle") == "publisher-atlas", Ownership::textAt(detail, "members/0/githubLogin") == "github-7201",
+                textIs(detail, "handle", "publisher-atlas"), textIs(detail, "members/0/githubLogin", "github-7201"),
                 outsider == "", foreign == "", edited == w.org, foreignEdit == "",
-                Ownership::textAt(shown, "name") == "Atlas Engineering", Ownership::textAt(shown, "description") == "Publisher tools", epoch
+                textIs(shown, "name", "Atlas Engineering"), textIs(shown, "description", "Publisher tools"), epoch
         ])
     }
 
@@ -107,21 +108,24 @@ module Publishers {
     fn renew(w: World, who, grant, expiry) = Ownership::asSession(who, "registry.renew_package_permission('${w.org}','${w.pkg}','${grant}','${expiry}')")
     fn grantState(id) = trim(Ownership::owner("SELECT state || ' ' || COALESCE(expires_at::date::text, 'never') FROM registry.package_permissions WHERE id='${id}'").stdout)
 
+    fn renewCheck(w, grant, expiry, expectedState) = {
+        let out = renew(w, w.ada, grant, expiry)
+        { out: out, stateOk: grantState(grant) == expectedState }
+    }
+
     /// Renewal retires the grant for a successor with the new expiry; a refused renewal keeps the original.
     fn renewals(w, grant) = {
         let byMember = renew(w, w.eve, grant, "3000-01-01T00:00:00Z")
-        let past = renew(w, w.ada, grant, "2000-01-01T00:00:00Z")
-        let kept = grantState(grant)
-        let renewed = renew(w, w.ada, grant, "3000-01-01T00:00:00Z")
-        let retired = grantState(grant)
-        let successor = grantState(renewed)
+        let past = renewCheck(w, grant, "2000-01-01T00:00:00Z", "active 2999-01-01")
+        let renewed = renewCheck(w, grant, "3000-01-01T00:00:00Z", "revoked 2999-01-01")
+        let successor = grantState(renewed.out)
         let again = renew(w, w.ada, grant, "")
-        let foreign = Ownership::asSession(w.ada, "registry.renew_package_permission('${w.otherOrg}','${w.otherPkg}','${renewed}','')")
-        let open = renew(w, w.ada, renewed, "")
+        let foreign = Ownership::asSession(w.ada, "registry.renew_package_permission('${w.otherOrg}','${w.otherPkg}','${renewed.out}','')")
+        let open = renew(w, w.ada, renewed.out, "")
         checkAll("the administrator renews a grant into a successor and keeps the retired row", [
-                byMember == forbidden, past == conflict, kept == "active 2999-01-01",
-                Bytes::canonicalUuid(renewed), renewed != grant, retired == "revoked 2999-01-01", successor == "active 3000-01-01",
-                again == "", foreign == "", Bytes::canonicalUuid(open), grantState(renewed) == "revoked 3000-01-01", grantState(open) == "active never"
+                byMember == forbidden, past.out == conflict, past.stateOk,
+                Bytes::canonicalUuid(renewed.out), renewed.out != grant, renewed.stateOk, successor == "active 3000-01-01",
+                again == "", foreign == "", Bytes::canonicalUuid(open), grantState(renewed.out) == "revoked 3000-01-01", grantState(open) == "active never"
         ])
         open
     }
@@ -146,9 +150,9 @@ module Publishers {
 
     fn departure(w, member) = {
         let revoked = revokeMember(w, member)
+        let foreign = revokeMember(w, unknown)
         let detail = details(w.ada, w.org)
         let departed = details(w.eve, w.org)
-        let foreign = revokeMember(w, unknown)
         checkAll("revocation removes only the target live member and retains a custodian", [
                 revoked == member, !contains(detail, "github-7202"), contains(detail, "github-7201"), departed == "", foreign == "",
                 Ownership::answers("SELECT state || ' ' || authority_epoch FROM registry.memberships WHERE id='${member}'", "revoked 4")

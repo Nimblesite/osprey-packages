@@ -380,10 +380,7 @@ module WorkflowTests {
         jwksCachePermutations()
     }
 
-    fn withJwksCell(label, action) = match JwksMemo::create() {
-        Error { message } => check(label, "", message)
-        Success { value } => action(value)
-    }
+    fn withJwksCell(label, action) = constructed(JwksMemo::create(), label, action)
 
     fn jwksRotationCheck(goodKeys, emptyKeys) = MemoTests::counter(fn(fetches) => withJwksCell("jwks rotation cell", fn(rotCell) => {
                 let h = handler WorkflowOidc::Jwks {
@@ -418,12 +415,14 @@ module WorkflowTests {
                 let err = refusedWith(WorkflowOidc::keyFailed)
                 let other = "https://other.example.test"
                 let _r = jwksRotationCheck(good, empty)
-                let stepOk = fn(b, t, f) => jwksStep(cell, count, jwksOk, b, t, f)
-                let stepOther = fn(b) => jwksStep(cell, count, other, b, 1200, false)
-                let actual = join([stepOk(good, 1000, false), stepOk(empty, 1100, false), stepOk(empty, 1010, true),
-                        stepOk(empty, 1030, true), stepOk(good, 1330, false), stepOk(good, 1200, false),
-                        stepOther("not-json"), stepOther("{\"k\":\"" + (repeat("a", 65536) ?: "") + "\"}"),
-                        stepOk(good, -1, false)], ";")
+                let steps = [
+                    { o: jwksOk, b: good, t: 1000, f: false }, { o: jwksOk, b: empty, t: 1100, f: false },
+                    { o: jwksOk, b: empty, t: 1010, f: true }, { o: jwksOk, b: empty, t: 1030, f: true },
+                    { o: jwksOk, b: good, t: 1330, f: false }, { o: jwksOk, b: good, t: 1200, f: false },
+                    { o: other, b: "not-json", t: 1200, f: false }, { o: other, b: "{\"k\":\"${repeat("a", 65536) ?: ""}\"}", t: 1200, f: false },
+                    { o: jwksOk, b: good, t: -1, f: false }
+                ]
+                let actual = join(mapList(steps, fn(s) => jwksStep(cell, count, s.o, s.b, s.t, s.f)), ";")
                 let expected = join([good + "|1", good + "|1", err + "|1", empty + "|2", good + "|3", good + "|4", err + "|5", err + "|6", good + "|7"], ";")
                 check("jwks: cached within TTL, refreshed on rotation/expiry, errors never cached", expected, actual)
     }))

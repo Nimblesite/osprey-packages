@@ -29,11 +29,13 @@ module CatalogWriter {
             }
         }
     }
-    fn emptyCatalog(body) = match PublicCatalog::decode(body) {
-        Success { value } => isEmpty(value)
+    export fn decoded(body, holds) = match PublicCatalog::decode(body) {
+        Success { value } => holds(value)
         Error { message: _ } => false
     }
+    fn emptyCatalog(body) = decoded(body, fn(items) => isEmpty(items))
     fn refused(role, statement) = asRole(role, statement).status != 0
+    fn allRefused(role, statements) = isEmpty(filterList(statements, fn(s) => !refused(role, s)))
 
     fn unelevated() = answers("SELECT bool_or(rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb) FROM pg_roles WHERE rolname IN ('${writer}', '${reader}')", "f")
     fn tableRights() = answers("SELECT string_agg(table_name || ':' || privilege_type, ',' ORDER BY table_name, privilege_type) FROM information_schema.role_table_grants WHERE grantee = '${writer}'",
@@ -53,10 +55,13 @@ module CatalogWriter {
         let read = emptyCatalog(readerBody())
         let expired = sql("UPDATE registry.public_catalog SET verified_at = now() - interval '2 hours', expires_at = now() - interval '1 hour'").status == 0 && readerBody() == ""
         let renewed = refreshed() && emptyCatalog(readerBody())
-        let readerCannotWrite = refused(reader, "SELECT registry.refresh_public_catalog()") && refused(reader, "UPDATE registry.public_catalog SET body = 'x'")
-        let writerScoped = refused(writer, "INSERT INTO registry.public_catalog VALUES (2, now(), now() + interval '1 hour', '{}')")
-        && refused(writer, "DELETE FROM registry.public_catalog") && refused(writer, "SELECT count(*) FROM registry.memberships")
-        && refused(writer, "UPDATE registry.releases SET state = 'eligible'")
+        let readerCannotWrite = allRefused(reader, ["SELECT registry.refresh_public_catalog()", "UPDATE registry.public_catalog SET body = 'x'"])
+        let writerScoped = allRefused(writer, [
+                "INSERT INTO registry.public_catalog VALUES (2, now(), now() + interval '1 hour', '{}')",
+                "DELETE FROM registry.public_catalog",
+                "SELECT count(*) FROM registry.memberships",
+                "UPDATE registry.releases SET state = 'eligible'"
+        ])
         let clean = cleaned()
         checkAll("the catalog functions refresh an empty registry into a live, decodable row", [none, first, again, rows, live, read, expired, renewed,
                 unelevated(), tableRights(), executeRights(), invoker(), readerCannotWrite, writerScoped, clean])

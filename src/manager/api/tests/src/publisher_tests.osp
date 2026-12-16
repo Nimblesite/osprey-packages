@@ -18,15 +18,14 @@ module PublisherTests {
     let renewal = permissions + "/" + grant + "/renew"
     let expiry = "2030-01-01T00:00:00Z"
 
-    fn call(_token, routine, _casts, values) = if routine == "organization_details" {
-        Success { value: "{\"id\":\"${org}\",\"members\":[]}" }
-    } else if listContains(["pending_invitations", "package_permission_list"], routine) {
-        Success { value: noItems }
-    } else if routine == "invite_member" && structuralEquals(values, [org, "octocat"]) {
-        Success { value: invitation }
-    } else if routine == "renew_package_permission" && (structuralEquals(values, [org, pkg, grant, expiry]) || structuralEquals(values, [org, pkg, grant, ""])) {
-        Success { value: pkg }
-    } else { Success { value: member } }
+    fn call(_token, routine, _casts, values) = match ReviewHttpTests::publisherRead(org, routine) {
+        Success { value } => Success { value: value }
+        Error { message: _ } => if routine == "invite_member" && structuralEquals(values, [org, "octocat"]) {
+            Success { value: invitation }
+        } else if routine == "renew_package_permission" && (structuralEquals(values, [org, pkg, grant, expiry]) || structuralEquals(values, [org, pkg, grant, ""])) {
+            Success { value: pkg }
+        } else { Success { value: member } }
+    }
 
     fn route(method, path, body) = HostedPublishers::route(method, path, token, body, call)
     fn code(method, path, body) = Fixture::code(route(method, path, body))
@@ -39,21 +38,21 @@ module PublisherTests {
         let invite = patch + invitationsPath
         let role = patch + "/memberships/" + member + "/role"
         let bad = HostedPublishers::badRequest
+        let perm = fn(extra) => "{\"membershipId\":\"${member}\",\"permission\":\"publish-release\"${extra}}"
+        let badPost = fn(path, bodies) => routed("POST", path, listConcat(["not-json", "[]"], bodies), bad)
+        let grantPath = permissions + "/" + grant
         checkAll("publisher routes reject malformed identifiers and exact request bodies", [
                 routed("GET", "/v1/organizations/not-a-uuid", [""], bad),
                 routed("PATCH", patch, ["not-json", "[]", "\"text\"", "3", "null", "{\"name\":\"Atlas\",\"handle\":\"other\"}", "{\"name\":\"\"}",
-                        "{\"description\":\"" + (repeat("x", 513) ?: "") + "\"}", "{}"], bad),
-                routed("POST", invite, ["not-json", "[]", "{\"githubLogin\":\"bad_login\"}", "{\"githubLogin\":\"octocat\",\"role\":\"custodian\"}"], bad),
+                        "{\"description\":\"${repeat("x", 513) ?: ""}\"}", "{}"], bad),
+                badPost(invite, ["{\"githubLogin\":\"bad_login\"}", "{\"githubLogin\":\"octocat\",\"role\":\"custodian\"}"]),
                 routed("POST", "/v1/invitations/" + invitation + "/accept", ["{}"], bad),
-                routed("POST", role, ["not-json", "[]", "{\"role\":\"admin\"}", "{\"role\":\"member\",\"handle\":\"x\"}"], bad),
-                code("POST", permissions, "{\"membershipId\":\"${member}\",\"permission\":\"publish-release\"}") == "",
-                routed("POST", permissions, ["not-json", "[]", "{\"membershipId\":\"${member}\"}",
-                        "{\"membershipId\":\"${member}\",\"permission\":\"publish-release\",\"expiresAt\":null,\"extra\":1}",
-                        "{\"membershipId\":\"${member}\",\"permission\":\"yank-release\"}",
-                        "{\"membershipId\":\"${member}\",\"permission\":\"publish-release\",\"expiresAt\":\"tomorrow\"}",
-                        "{\"membershipId\":\"${member}\",\"permission\":\"publish-release\",\"expiresAt\":null}"], bad),
+                badPost(role, ["{\"role\":\"admin\"}", "{\"role\":\"member\",\"handle\":\"x\"}"]),
+                code("POST", permissions, perm("")) == "",
+                badPost(permissions, ["{\"membershipId\":\"${member}\"}", perm(",\"expiresAt\":null,\"extra\":1"),
+                        "{\"membershipId\":\"${member}\",\"permission\":\"yank-release\"}", perm(",\"expiresAt\":\"tomorrow\""), perm(",\"expiresAt\":null")]),
                 routed("POST", renewal, ["{\"expiresAt\":\"tomorrow\"}", "{\"expiresAt\":null}", "{\"expiresAt\":\"${expiry}\",\"permission\":\"publish-release\"}", "[]", "not json"], bad),
-                routed("POST", permissions + "/" + grant + "/extend", ["{}"], bad),
+                routed("POST", grantPath + "/extend", ["{}"], bad),
                 routed("POST", permissions + "/not-a-uuid/renew", ["{}"], bad)
         ])
         expiries()
@@ -75,12 +74,13 @@ module PublisherTests {
 
     fn routes() = {
         let accepted = "/v1/invitations/" + invitation + "/accept"
+        let grantPath = permissions + "/" + grant
         checkAll("publisher routes bind typed commands and preserve response documents", [
                 (route("GET", orgPath, "") ?: "") == "{\"id\":\"${org}\",\"members\":[]}",
                 (route("POST", orgPath + invitationsPath, "{\"githubLogin\":\"octocat\"}") ?: "") == "{\"id\":\"${invitation}\"}",
                 (route("POST", accepted, "") ?: "") == "{\"id\":\"${member}\"}",
                 (route("POST", orgPath + "/memberships/" + member + "/role", "{\"role\":\"custodian\"}") ?: "") == "{\"id\":\"${member}\"}",
-                (route("POST", permissions + "/" + grant + "/revoke", "") ?: "") == "{\"id\":\"${member}\"}",
+                (route("POST", grantPath + "/revoke", "") ?: "") == "{\"id\":\"${member}\"}",
                 (route("POST", renewal, "{\"expiresAt\":\"${expiry}\"}") ?: "") == "{\"id\":\"${pkg}\"}",
                 (route("POST", renewal, "{}") ?: "") == "{\"id\":\"${pkg}\"}",
                 (route("GET", "/v1/invitations", "") ?: "") == noItems,

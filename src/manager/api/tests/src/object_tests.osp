@@ -1,5 +1,4 @@
 namespace registry_api_tests;
-import registry::Kms
 import registry_host::Host
 import registry_api::HostedDocs
 import registry_api::HostedSource
@@ -18,7 +17,7 @@ module ObjectTests {
 
     fn transport(name, status) = handler Supabase::Provider {
         request method base path headers body =>
-        if Kms::isMetadataRequest(method, base, path, headers) && body == "" { token() }
+        if Fixture::isMetadataGet(method, base, path, headers, body) { token() }
         else if method == "POST" && base == "https://storage.googleapis.com" && headers == "Authorization: Bearer fixture\r\nContent-Type: application/json"
         && path == "/upload/storage/v1/b/test-registry/o?uploadType=media&ifGenerationMatch=0&name=" + name && body == "frozen" {
             Success { value: Supabase::Reply { status: status, body: "{}" } }
@@ -44,13 +43,14 @@ module ObjectTests {
 
     let noPauses = [0, 0, 0]
 
+    fn createFrozen(onConflict) = CloudObjects::createWithPauses(bucket, "", pin, "frozen", onConflict, noPauses) ?: "refused"
+
     /// The stored name (or "refused") and how many inserts it took.
     fn flakyStore(failing, status) = match Channel(1) {
         Error { message: _ } => "no channel"
         Success { value: calls } => {
             send(calls, 0)
-            let stored = flaky(calls, failing, status)(fn() => CloudObjects::createWithPauses(bucket, "", pin, "frozen",
-                    fn() => Error { message: "conflict" }, noPauses)) ?: "refused"
+            let stored = flaky(calls, failing, status)(fn() => createFrozen(fn() => Error { message: "conflict" }))
             "${stored} after ${recv(calls)}"
         }
     }
@@ -75,22 +75,24 @@ module ObjectTests {
         let docsBody = "{\"api/index.html\":\"<h1>ok</h1>\"}"
         /// Whether `content` lands on disk and a retry at `status` answers `expected`.
         let landed = fn(content, status, expected) => Fixture::code(writeFile(path, content)) == "" && retry(root, status) == expected
+        let mountCode = fn(target) => Fixture::code(HostedSource::mounted(root, target))
+        let detailsCode = fn(target) => Fixture::code(HostedSource::mountedDetails(root, target))
         let badRelPaths = ["", "/api/index.html", "api/index.html/", "../secret.html", "api/../x.html", "api//index.html", "api\\index.html",
             "api/index.json", "api/run.sh", "api/bin.exe", "api/file\n.html", repeat("a", 197) ?: "" + ".html"]
-        check("missing mounted release is unavailable", "source.unavailable", Fixture::code(HostedSource::mounted(root, pin)))
-        check("missing mounted docs is unavailable", HostedDocs::unavailable, Fixture::code(HostedSource::mounted(root, docsKey)))
+        check("missing mounted release is unavailable", "source.unavailable", mountCode(pin))
+        check("missing mounted docs is unavailable", HostedDocs::unavailable, mountCode(docsKey))
         check("missing object cannot acknowledge a retry", "refused", retry(root, 0))
         checkAll("an existing immutable object acknowledges only identical bytes; docs mount and path checks fail closed", [
                 landed("short", 0, "refused"),
                 landed("forged", 0, "refused"),
                 landed("frozen", 0, path), retry(root, 1) == "refused",
-                (HostedSource::mounted(root, pin) ?: "") == "frozen", Fixture::code(HostedSource::mounted(root, "../outside")) == badDigest,
+                (HostedSource::mounted(root, pin) ?: "") == "frozen", mountCode("../outside") == badDigest,
                 Fixture::code(writeFile(docsPath, docsBody)) == "",
                 (HostedSource::mounted(root, docsKey) ?: "") == docsBody,
-                Fixture::code(HostedSource::mounted(root, "../outside/docs")) == badDigest,
-                Fixture::code(HostedSource::mountedDetails(root, pin)) == "source.unavailable", Fixture::code(HostedSource::mountedDetails(root, "../outside")) == badDigest,
+                mountCode("../outside/docs") == badDigest,
+                detailsCode(pin) == "source.unavailable", detailsCode("../outside") == badDigest,
                 Fixture::code(writeFile(detailsPath, "{}")) == "", (HostedSource::mountedDetails(root, pin) ?: "") == "{}",
-                Fixture::code(writeFile(detailsPath, oversized)) == "", Fixture::code(HostedSource::mountedDetails(root, pin)) == "details.too-large",
+                Fixture::code(writeFile(detailsPath, oversized)) == "", detailsCode(pin) == "details.too-large",
                 HostedDocs::safeRelPath("api/index.html"), HostedDocs::safeRelPath("assets/theme.css"), HostedDocs::safeRelPath("assets/reference.js"),
                 isEmpty(filterList(badRelPaths, HostedDocs::safeRelPath))
         ])
@@ -111,7 +113,7 @@ module ObjectTests {
                     store("", hexName(), 412, true) == "matched",
                     store("", hexName(), 412, false) == "refused",
                     store("", hexName(), 403, true) == "refused",
-                    (transport(hexName(), 503)(fn() => CloudObjects::createWithPauses(bucket, "", pin, "frozen", fn() => Success { value: "matched" }, noPauses)) ?: "refused") == "refused"
+                    transport(hexName(), 503)(fn() => createFrozen(fn() => Success { value: "matched" })) == "refused"
         ]))
         test("transient object-store refusals are retried within the run, never left for the hourly run (#153)", fn() => checkAll("retries", [
                     structuralEquals(CloudObjects::pausesMs, [250, 500, 1000]),

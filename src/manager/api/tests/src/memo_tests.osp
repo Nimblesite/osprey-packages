@@ -77,39 +77,41 @@ module MemoTests {
     fn memoCase(c: Case) = withRenewal(c.rows, c.renew, fn(at, fetches, blind, renewals) =>
         check(c.name, c.expected, trace(at, fetches, blind, renewals, c.reads)))
 
+    fn caseOf(name, rows, renew, reads, expected) -> Case = { name: name, rows: rows, renew: renew, reads: reads, expected: expected }
+
     /// Every malformed timed row is refused on each read and never cached.
     fn malformed() = {
         let rows = ["5000", "5000 ", " " + body, "abc " + body, "-5 " + body, "0 " + body, "5000x " + body, "50.5 " + body]
-        let refused = fn(bad) => memoCase({ name: "malformed timed row refused: " + bad, rows: fn(_n) => Success { value: bad },
-                renew: failedRenewal, reads: [1000, 1000], expected: "${invalidProjection}|1|0;${invalidProjection}|2|0" })
+        let refused = fn(bad) => memoCase(caseOf("malformed timed row refused: " + bad, fn(_n) => Success { value: bad },
+                failedRenewal, [1000, 1000], "${invalidProjection}|1|0;${invalidProjection}|2|0"))
         let _checked = mapList(rows, refused)
         check("malformed timed rows checked", 8, length(rows))
     }
 
     /// The memo cases in run order: each read's answer, then the fetch and renewal counts.
     fn cases() -> List<Case> = [
-        { name: "memo: clock and upstream outage", rows: firstThen(Error { message: dbFailure }, Success { value: "bad-row" }), renew: failedRenewal,
-            reads: [blindRead, blindRead], expected: "${dbFailed}|1|0;${invalidProjection}|2|0" },
-        { name: "memo: expired renewal is refused", rows: fn(n) => Success { value: if n <= 2 { row(1000) } else { row(5000) } }, renew: successfulRenewal,
-            reads: [1000, 1001, 1002], expected: "!catalog.expired|2|1;${body}|3|1;${body}|3|1" },
-        { name: "memo: one read per refresh interval", rows: fixedRow(5000), renew: failedRenewal,
-            reads: [1000, 1000, 1030, 1059, 1060, 1119, 999], expected: "${body}|1|0;${body}|1|0;${body}|1|0;${body}|1|0;${body}|2|0;${body}|2|0;${body}|3|0" },
-        { name: "memo: never past expires_at", rows: firstThen(Success { value: row(1010) }, Error { message: dbFailure }), renew: failedRenewal,
-            reads: [1000, 1009, 1010, 1011], expected: "${body}|1|1;${body}|1|1;${dbFailed}|2|1;${dbFailed}|3|1" },
-        { name: "memo: failed clock reads directly", rows: fixedRow(5000), renew: failedRenewal,
-            reads: [blindRead, blindRead, 1000, 1001, blindRead], expected: "${body}|1|0;${body}|2|0;${body}|3|0;${body}|3|0;${body}|4|0" },
-        { name: "memo: failed reads are not cached", rows: firstThen(Error { message: dbFailure }, Success { value: row(5000) }), renew: failedRenewal,
-            reads: [1000, 1000, 1001], expected: "${dbFailed}|1|0;${body}|2|0;${body}|2|0" },
-        { name: "memo: body keeps its spaces", rows: fn(_n) => Success { value: "5000 {\"packages\": [ ]}" }, renew: failedRenewal,
-            reads: [1000, 1001], expected: "{\"packages\": [ ]}|1|0;{\"packages\": [ ]}|1|0" },
-        { name: "memo: missing row is refreshed", rows: firstThen(Success { value: "" }, Success { value: row(5000) }), renew: successfulRenewal,
-            reads: [1000, 1001], expected: "${body}|2|1;${body}|2|1" },
-        { name: "memo: missing row, failed refresh", rows: fn(_n) => Success { value: "" }, renew: failedRenewal,
-            reads: [1000, 1000], expected: "${refreshFailed}|1|1;${refreshFailed}|2|2" },
-        { name: "memo: renewal near expiry", rows: firstThen(Success { value: row(1300) }, Success { value: row(4600) }), renew: successfulRenewal,
-            reads: [1000, 1059, 1060], expected: "${body}|2|1;${body}|2|1;${body}|3|1" },
-        { name: "memo: failed renewal keeps the live row", rows: fixedRow(1300), renew: failedRenewal,
-            reads: [1000, 1030, 1300], expected: "${body}|1|1;${body}|1|1;${refreshFailed}|2|2" }
+        caseOf("memo: clock and upstream outage", firstThen(Error { message: dbFailure }, Success { value: "bad-row" }), failedRenewal,
+            [blindRead, blindRead], "${dbFailed}|1|0;${invalidProjection}|2|0"),
+        caseOf("memo: expired renewal is refused", fn(n) => Success { value: if n <= 2 { row(1000) } else { row(5000) } }, successfulRenewal,
+            [1000, 1001, 1002], "!catalog.expired|2|1;${body}|3|1;${body}|3|1"),
+        caseOf("memo: one read per refresh interval", fixedRow(5000), failedRenewal,
+            [1000, 1000, 1030, 1059, 1060, 1119, 999], "${body}|1|0;${body}|1|0;${body}|1|0;${body}|1|0;${body}|2|0;${body}|2|0;${body}|3|0"),
+        caseOf("memo: never past expires_at", firstThen(Success { value: row(1010) }, Error { message: dbFailure }), failedRenewal,
+            [1000, 1009, 1010, 1011], "${body}|1|1;${body}|1|1;${dbFailed}|2|1;${dbFailed}|3|1"),
+        caseOf("memo: failed clock reads directly", fixedRow(5000), failedRenewal,
+            [blindRead, blindRead, 1000, 1001, blindRead], "${body}|1|0;${body}|2|0;${body}|3|0;${body}|3|0;${body}|4|0"),
+        caseOf("memo: failed reads are not cached", firstThen(Error { message: dbFailure }, Success { value: row(5000) }), failedRenewal,
+            [1000, 1000, 1001], "${dbFailed}|1|0;${body}|2|0;${body}|2|0"),
+        caseOf("memo: body keeps its spaces", fn(_n) => Success { value: "5000 {\"packages\": [ ]}" }, failedRenewal,
+            [1000, 1001], "{\"packages\": [ ]}|1|0;{\"packages\": [ ]}|1|0"),
+        caseOf("memo: missing row is refreshed", firstThen(Success { value: "" }, Success { value: row(5000) }), successfulRenewal,
+            [1000, 1001], "${body}|2|1;${body}|2|1"),
+        caseOf("memo: missing row, failed refresh", fn(_n) => Success { value: "" }, failedRenewal,
+            [1000, 1000], "${refreshFailed}|1|1;${refreshFailed}|2|2"),
+        caseOf("memo: renewal near expiry", firstThen(Success { value: row(1300) }, Success { value: row(4600) }), successfulRenewal,
+            [1000, 1059, 1060], "${body}|2|1;${body}|2|1;${body}|3|1"),
+        caseOf("memo: failed renewal keeps the live row", fixedRow(1300), failedRenewal,
+            [1000, 1030, 1300], "${body}|1|1;${body}|1|1;${refreshFailed}|2|2")
     ]
 
     fn samplePrepared(digest) = HostedSource::Prepared {
@@ -122,10 +124,7 @@ module MemoTests {
         Success { value: samplePrepared(digest) }
     }
 
-    fn withSourceMemo(label, run) = match SourceMemo::create() {
-        Error { message } => check(label, "", message)
-        Success { value } => run(value)
-    }
+    fn withSourceMemo(label, run) = constructed(SourceMemo::create(), label, run)
 
     fn settledDigest(memo, digest, load) = Budget::settled(try andThen(SourceMemo::prepared(memo, SourceMemo::budgetBytes, digest, load),
             fn(p) => Success { value: p.id.digest }))

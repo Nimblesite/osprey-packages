@@ -172,11 +172,12 @@ module ProviderTests {
         ])
     }
 
+    fn isRefreshExchange(method, path, body) = method == "POST" && path == "/auth/v1/token?grant_type=refresh_token" && body == "{\"refresh_token\":\"fixture-old-refresh\"}"
+
     fn refreshFixture(config, status) = {
         handle Supabase::Provider {
             request method base path headers body => if base != config.supabaseOrigin { Error { message: unexpected } }
-            else if method == "POST" && path == "/auth/v1/token?grant_type=refresh_token" && body == "{\"refresh_token\":\"fixture-old-refresh\"}"
-            && contains(headers, "apikey: sb_publishable_fixture") {
+            else if isRefreshExchange(method, path, body) && contains(headers, "apikey: sb_publishable_fixture") {
                 refreshedReply(status)
             } else if userLookup(method, path, headers, fixtureToken) {
                 accountReply()
@@ -255,13 +256,14 @@ module ProviderTests {
 
     fn notBeforeDenials(config) = {
         let keys = "{\"keys\":[${es256Key}]}"
+        let nbfCode = fn(nbf) => code(jwtFixture(config, keys, fixtureTime, notBefore(nbf)))
         /// The denial of `nbf`: a claim inside the skew reaches the signature check; later or malformed claims never fetch a key.
-        let denied = fn(nbf, expected) => code(jwtFixture(config, keys, fixtureTime, notBefore(nbf))) == expected
+        let denied = fn(nbf, expected) => nbfCode(nbf) == expected
         checkAll("a not-before claim is honoured within the clock skew, before any signing key is fetched", [
                 denied("1795739990", badSignature), denied(toString(fixtureTime + 30), badSignature),
                 denied(toString(fixtureTime + 31), invalidJwt), denied("1795740519", invalidJwt),
-                foldList(["0", "-5", "\"1795740000\"", "null", "true", "[]"], true, fn(valid, nbf) => denied(nbf, invalidJwt) && valid),
-                foldList(["1795740000.5", "1e3"], true, fn(valid, nbf) => startsWith(code(jwtFixture(config, keys, fixtureTime, notBefore(nbf))), "json.non-integer@") && valid)
+                RequestTests::allHold(["0", "-5", "\"1795740000\"", "null", "true", "[]"], fn(nbf) => denied(nbf, invalidJwt)),
+                RequestTests::allHold(["1795740000.5", "1e3"], fn(nbf) => startsWith(nbfCode(nbf), "json.non-integer@"))
         ])
     }
 
@@ -276,7 +278,7 @@ module ProviderTests {
         request method base path headers payload => if base != oauth.supabaseOrigin { Error { message: unexpected } }
         else if method == "GET" && path == jwksPath && headers == "" { Success { value: Supabase::Reply { status: 200, body: "{\"keys\":[${es256Key}]}" } } }
         else if userLookup(method, path, headers, es256Token) { accountReply() }
-        else if method == "POST" && path == "/auth/v1/token?grant_type=refresh_token" && payload == "{\"refresh_token\":\"fixture-old-refresh\"}" {
+        else if isRefreshExchange(method, path, payload) {
             refreshedReply(status)
         } else { Error { message: unexpected } }
     }
