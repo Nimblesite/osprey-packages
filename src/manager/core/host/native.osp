@@ -16,6 +16,12 @@ module Native {
         Error { message } => Error { message: message }
     }
 
+    /// 0 for a success, or its error under `code`.
+    fn zeroed(result, code) = match result {
+        Success { value: _ } => Success { value: 0 }
+        Error { message } => Error { message: "${code}: ${message}" }
+    }
+
     /// One byte past the largest asset total, so an oversized file reads long and is refused, never truncated to fit.
     let binaryLimit = 26214401
 
@@ -41,10 +47,7 @@ module Native {
         write path content => writePath(path, content)
         exists path => fileExists(path)
         /// An absent file is already removed; a link goes without its target, and a directory is refused.
-        remove path => match removeFile(path) {
-            Success { value: _ } => Success { value: 0 }
-            Error { message } => Error { message: "host.remove: ${message}" }
-        }
+        remove path => zeroed(removeFile(path), "host.remove")
     }
 
     fn quiet(_pid, _kind, text) = {
@@ -227,10 +230,7 @@ module Native {
 
     /// `mkdir -p` through the runtime's `makeDir`, one level at a time, with no shell, so it also works on Windows (#127).
     fn ensured(dir) = foldList(ancestry(dir), Success { value: 0 }, fn(made, prefix) =>
-        andThen(made, fn(_level) => match makeDir(prefix) {
-                Success { value: _ } => Success { value: 0 }
-                Error { message } => Error { message: "host.mkdir: ${message}" }
-    }))
+        andThen(made, fn(_level) => zeroed(makeDir(prefix), "host.mkdir")))
 
     /// Tree answered by the system `find` and the runtime's `makeDir`.
     export fn tree() = handler Host::Tree {
@@ -429,6 +429,8 @@ module Native {
     export fn auth() = handler Host::Auth {
         post base path body headers => posted(base, path, body, headers)
         callback port => awaitCallback(port)
+        random count => relay(secureRandomBytes(count))
+        system => osName()
     }
 
     /// Console answered by standard output.
