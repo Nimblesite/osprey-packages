@@ -28,7 +28,7 @@ module ProviderTests {
     fn fixture(config, token, status, body) = {
         handle Supabase::Provider {
             request method base path headers payload => if userLookup(method, path, headers, token) && base == config.supabaseOrigin && payload == "" {
-                Success { value: Supabase::Reply { status: status, body: body } }
+                Fixture::reply(status, body)
             } else { Error { message: unexpected } }
         }
         Supabase::verify(config, token)
@@ -80,9 +80,9 @@ module ProviderTests {
             else if method == "POST" && path == "/auth/v1/token?grant_type=pkce"
             && payload == "{\"auth_code\":\"fixture-code\",\"code_verifier\":\"${verifier}\"}"
             && contains(headers, "apikey: ${config.publishableKey}") {
-                Success { value: Supabase::Reply { status: 200, body: "{\"access_token\":\"fixture-token\",\"refresh_token\":\"fixture-refresh\",\"expires_in\":600}" } }
+                Fixture::ok("{\"access_token\":\"fixture-token\",\"refresh_token\":\"fixture-refresh\",\"expires_in\":600}")
             } else if userLookup(method, path, headers, fixtureToken) {
-                Success { value: Supabase::Reply { status: 200, body: account(subject, identities) } }
+                Fixture::ok(account(subject, identities))
             } else { Error { message: unexpected } }
         }
         Supabase::exchange(config, "fixture-code", verifier)
@@ -123,7 +123,7 @@ module ProviderTests {
     fn jwksFixture(config, keySet) = handler Supabase::Provider {
         request method base path headers payload => if method == "GET" && base == config.supabaseOrigin
         && path == jwksPath && headers == "" && payload == "" {
-            Success { value: Supabase::Reply { status: 200, body: keySet } }
+            Fixture::ok(keySet)
         } else { Error { message: unexpected } }
     }
 
@@ -206,14 +206,14 @@ module ProviderTests {
     })
 
     /// Supabase's answer to the account lookup.
-    fn accountReply() = Success { value: Supabase::Reply { status: 200, body: githubAccount() } }
+    fn accountReply() = Fixture::ok(githubAccount())
 
     /// octocat's stored session with `access`, `refresh` and GitHub account `github`.
     fn storedSession(access, refresh, github) = Supabase::Session { accessToken: access, refreshToken: refresh, expiresIn: 600,
         identity: Supabase::Identity { authSubject: subject, githubId: github, githubLogin: "octocat" } }
 
     /// Supabase's rotated session answering a refresh with `status`.
-    fn refreshedReply(status) = Success { value: Supabase::Reply { status: status, body: "{\"access_token\":\"fixture-token\",\"refresh_token\":\"fixture-next-refresh\",\"expires_in\":600}" } }
+    fn refreshedReply(status) = Fixture::reply(status, "{\"access_token\":\"fixture-token\",\"refresh_token\":\"fixture-next-refresh\",\"expires_in\":600}")
 
     /// Login settings around `oauth` with no keys and no forge app.
     fn settingsOf(oauth) = HostedLogin::Settings { oauth: oauth, key: "", sessionKey: "", forge: ForgeGithub::App { id: "", key: "", slug: "" } }
@@ -223,9 +223,9 @@ module ProviderTests {
         let stored = storedSession(access, "fixture-refresh", github)
         handle Supabase::Provider {
             request method base path headers payload => if base != oauth.supabaseOrigin || payload != "" || method != "GET" { Error { message: unexpected } }
-            else if path == jwksPath && headers == "" { Success { value: Supabase::Reply { status: 200, body: keys } } }
+            else if path == jwksPath && headers == "" { Fixture::ok(keys) }
             else if userLookup(method, path, headers, es256Token) {
-                if userStatus == 200 { accountReply() } else { Success { value: Supabase::Reply { status: userStatus, body: "{\"error_code\":\"bad_jwt\"}" } } }
+                if userStatus == 200 { accountReply() } else { Fixture::reply(userStatus, "{\"error_code\":\"bad_jwt\"}") }
             }
             else { Error { message: unexpected } }
         }
@@ -269,14 +269,15 @@ module ProviderTests {
 
     /// The fixture clock at `at`; every other command is the session store's psql, answering `row`.
     fn storeClock(at, row) = handler Host::Process {
-        run command => Host::Run { status: 0, stdout: if command == "date -u +%s" { toString(at) } else { row }, stderr: "" }
+        run _command => Host::Run { status: 0, stdout: row, stderr: "" }
+        utcMillis => at * 1000
     }
 
     /// The provider once the stored access token expired: the signing keys and the account, and the refresh
     /// exchange answering `status`.
     fn refreshProvider(oauth, status) = handler Supabase::Provider {
         request method base path headers payload => if base != oauth.supabaseOrigin { Error { message: unexpected } }
-        else if method == "GET" && path == jwksPath && headers == "" { Success { value: Supabase::Reply { status: 200, body: "{\"keys\":[${es256Key}]}" } } }
+        else if method == "GET" && path == jwksPath && headers == "" { Fixture::ok("{\"keys\":[${es256Key}]}") }
         else if userLookup(method, path, headers, es256Token) { accountReply() }
         else if isRefreshExchange(method, path, payload) {
             refreshedReply(status)
