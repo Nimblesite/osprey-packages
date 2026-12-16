@@ -362,21 +362,21 @@ module Native {
         partialBody: body
     }
 
-    fn shellStatus(command) = status(spawnProcess(command, quiet))
-
     fn saveCallback(dir, path) = {
         let stage = dir + "/pending"
         match writeFile(stage, path) {
             Error { message: _ } => browserReply(503, "")
-            Success { value: _ } => if shellStatus("mv -- " + Host::shellWord(stage) + " " + Host::shellWord(dir + "/redirect")) == 0 {
-                browserReply(200, "Return to the terminal to finish signing in.\n")
-            } else { browserReply(503, "") }
+            Success { value: _ } => match renamePath(stage, dir + "/redirect") {
+                Success { value: _ } => browserReply(200, "Return to the terminal to finish signing in.\n")
+                Error { message: _ } => browserReply(503, "")
+            }
         }
     }
 
-    fn claimCallback(dir, path) = if shellStatus("mkdir -- " + Host::shellWord(dir + "/claim")) == 0 {
-        saveCallback(dir, path)
-    } else { browserReply(409, "") }
+    fn claimCallback(dir, path) = match makeDirExclusive(dir + "/claim") {
+        Success { value: _ } => saveCallback(dir, path)
+        Error { message: _ } => browserReply(409, "")
+    }
 
     fn acceptCallback(dir, method, path) = if method == "GET" && startsWith(path, Host::loginCallbackPath + "?") {
         claimCallback(dir, path)
@@ -406,20 +406,23 @@ module Native {
         }
     }
 
-    /// `next()` when the shell `command` exits 0; `code` otherwise.
-    fn shellOr(command, code, next) = if shellStatus(command) == 0 { next() } else { Error { message: code } }
-
     fn inPrivateDirectory(port, dir) = {
         let answer = listenForCallback(port, dir)
-        shellOr("rm -rf -- " + Host::shellWord(dir), "auth.cli-cleanup", fn() => answer)
+        match removeTree(dir) {
+            Success { value: _ } => answer
+            Error { message: _ } => Error { message: "auth.cli-cleanup" }
+        }
     }
 
-    /// Atomic exclusive creation prevents a collision from sharing another callback's directory.
+    /// The callback waits in an owner-only folder no other login can hold: creating it fails if it exists.
     fn awaitCallback(port) = {
         use a <- andThen(random())
         use b <- andThen(random())
-        let dir = "/tmp/osprey-login-${toString(a)}-${toString(b)}"
-        shellOr("mkdir -m 700 -- " + Host::shellWord(dir), "auth.cli-storage", fn() => inPrivateDirectory(port, dir))
+        let dir = "${tempDir()}/osprey-login-${a}-${b}"
+        match makeDirExclusive(dir) {
+            Success { value: _ } => inPrivateDirectory(port, dir)
+            Error { message: _ } => Error { message: "auth.cli-storage" }
+        }
     }
 
     /// Auth answered by the runtime HTTP client and a one-shot loopback listener.
