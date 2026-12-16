@@ -2,14 +2,13 @@ namespace registry_host;
 import registry::Bytes
 
 /// Hard links under a package tree on Windows, where the released runtime has no link count
-/// (osprey-packages#200, Nimblesite/osprey#519). The runtime starts every `spawnProcess` command as
-/// `cmd.exe /c`, and PowerShell, which every Windows ships, reports a file whose link count exceeds
-/// one as `LinkType` `HardLink`. Every failure is a refusal: no PowerShell, an unreadable tree or a
-/// root `cmd.exe` cannot quote all leave the walk unreadable, never silently link-free.
+/// (osprey-packages#200, Nimblesite/osprey#519). PowerShell, which every Windows ships, reports a file whose
+/// link count exceeds one as `LinkType` `HardLink`. It is started by its full path and with no shell, so a
+/// project cannot plant its own. Every failure is a refusal: no PowerShell, an unreadable tree or a root it
+/// cannot quote all leave the walk unreadable, never silently link-free.
 module WindowsLinks {
-    /// `cmd.exe` expands `%`/`!` and ends a quoted word at `"`; PowerShell 5.1 treats Unicode smart
-    /// quotes (`\u2018`..`\u201b`) as single-quote string terminators and backticks as escapes. Only
-    /// printable ASCII without `%`, `!`, `"`, `` ` `` is accepted; anything else fails closed.
+    /// PowerShell 5.1 treats Unicode smart quotes (`\u2018`..`\u201b`) as single-quote string terminators and
+    /// backticks as escapes. Only printable ASCII without `%`, `!`, `"`, `` ` `` is accepted; anything else fails closed.
     fn safeByte(b) = b >= 32 && b < 127 && b != 33 && b != 34 && b != 37 && b != 96
 
     export fn quotable(root) = byteLength(root) > 0 && Bytes::everyByte(root, safeByte)
@@ -17,16 +16,19 @@ module WindowsLinks {
     /// A PowerShell single-quoted literal: each `'` inside is doubled.
     fn psLiteral(text) = "'${join(split(text, "'") ?: [text], "''")}'"
 
-    /// The `cmd.exe` line that writes each hard-linked or reparse-point file under `root`, relative to
-    /// it, one per line, into `out`. `-ErrorAction Stop` makes an unreadable entry a non-zero exit.
-    export fn command(root, out) = {
-        let script = join([
+    /// Whether `path` names one file whatever the current folder is.
+    export fn absolute(path) = startsWith(path, "/") || startsWith(path, "\\\\") || contains(path, ":\\") || contains(path, ":/")
+
+    /// Windows' own PowerShell under `systemRoot`.
+    export fn powershell(systemRoot) = "${systemRoot}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+
+    /// PowerShell's arguments to print each hard-linked or reparse-point file under `root`, relative to
+    /// it, one per line. `-ErrorAction Stop` makes an unreadable entry a non-zero exit.
+    export fn words(root) = ["-NoProfile", "-NonInteractive", "-Command", join([
                 "$r = (Resolve-Path -LiteralPath ${psLiteral(root)}).ProviderPath.TrimEnd('\\');",
                 "Get-ChildItem -LiteralPath $r -Recurse -File -Force -ErrorAction Stop |",
                 "Where-Object { $_.LinkType -eq 'HardLink' -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |",
-                "ForEach-Object { $_.FullName.Substring($r.Length + 1) }"], " ")
-        "powershell -NoProfile -NonInteractive -Command \"${script}\" > \"${out}\""
-    }
+                "ForEach-Object { $_.FullName.Substring($r.Length + 1) }"], " ")]
 
     /// The hard-linked paths PowerShell listed, with `/` separators and no blank lines.
     export fn listed(stdout) = filterList(mapList(split(stdout, "\n") ?: [], fn(line) => replace(trim(line), "\\", "/") ?: trim(line)), fn(line) => line != "")
