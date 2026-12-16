@@ -168,6 +168,17 @@ function withRegistryFixture(body) {
     assert.doesNotMatch(readFileSync('Makefile', 'utf8'), /--no-warnings/, 'no build silences warnings')
   })
 
+  test('no build pulls from Docker Hub, which refuses shared runners, and every image is pinned by digest', () => {
+    const pinned = /^(mirror\.gcr\.io|mcr\.microsoft\.com)\/[^\s@]+@sha256:[0-9a-f]{64}$/
+    const workflow = readFileSync('.github/workflows/pages.yml', 'utf8')
+    const builders = [...workflow.matchAll(/docker\/setup-buildx-action@.*\n(?:\s+with:\n\s+driver-opts: image=(\S+))?/g)].map((found) => found[1] ?? 'Docker Hub default')
+    const dockerfiles = ['Dockerfile', 'Dockerfile.migrator'].map((name) => readFileSync(`src/manager/ops/${name}`, 'utf8'))
+    const stages = dockerfiles.flatMap((text) => [...text.matchAll(/^FROM \S+ AS (\S+)/gm)].map((found) => found[1]))
+    const bases = dockerfiles.flatMap((text) => [...text.matchAll(/^FROM (\S+)/gm)].map((found) => found[1])).filter((image) => !stages.includes(image))
+    assert.deepEqual([builders.length, bases.length], [2, 3])
+    for (const image of [...builders, ...bases]) assert.match(image, pinned)
+  })
+
   test('release proofs gate phase 1; osprey hunt stays a local target until the toolchain ships its KLEE runtime', () => {
     const proofs = job('proofs')
     assert.doesNotMatch(proofs, /needs:/)
