@@ -243,7 +243,7 @@ module Native {
         if seconds >= 0 && seconds <= maxRetryAfterSeconds { seconds * 1000 } else { -1 }
     }
 
-    fn retryAfterOn(status, response) = if status == 429 { retryAfter(response) } else { -1 }
+    fn retryAfterOn(status, response) = if status == 429 || status == 503 { retryAfter(response) } else { -1 }
 
     fn answerOf(response) = {
         let status = httpResponseStatus(response)
@@ -277,20 +277,27 @@ module Native {
     /// The pause before resending `answer`: its `Retry-After`, else the scheduled `wait`.
     fn pauseFor(answer: Answer, wait) = if answer.wait >= 0 { answer.wait } else { wait }
 
-    /// The reply to `request`, resent after each of `waits` while it is refused with 429.
+    /// The answer to `request`, resent after each of `waits` while it is refused with 429.
     fn throttled(base, label, request, waits) = match requested(base, label, request) {
-        Success { value } => if value.reply.status != 429 { Success { value: value.reply } } else { match waits {
+        Success { value } => if value.reply.status != 429 { Success { value: value } } else { match waits {
                 [wait, ...rest] => {
                     sleep(pauseFor(value, wait))
                     throttled(base, label, request, rest)
                 }
-                _ => Success { value: value.reply }
+                _ => Success { value: value }
             } }
         Error { message } => Error { message: message }
     }
 
+    /// Idempotent GET: retries transport failures and transient 503 replies (honouring `Retry-After`) up to `waits`.
     fn fetchedAfter(base, path, waits) = match throttled(base, "GET ${base}${path}", fn(client) => httpGetResponse(client, path, ""), throttleRetries) {
-        Success { value } => Success { value: value }
+        Success { value } => if value.reply.status != 503 { Success { value: value.reply } } else { match waits {
+                [wait, ...rest] => {
+                    sleep(pauseFor(value, wait))
+                    fetchedAfter(base, path, rest)
+                }
+                _ => Success { value: value.reply }
+            } }
         Error { message } => match waits {
             [wait, ...rest] => {
                 sleep(wait)
@@ -302,7 +309,10 @@ module Native {
 
     fn fetched(base, path) = fetchedAfter(base, path, readRetries)
 
-    fn posted(base, path, body, headers) = throttled(base, "POST ${base}${path}", fn(client) => httpPostResponse(client, path, body, headers), throttleRetries)
+    fn posted(base, path, body, headers) = match throttled(base, "POST ${base}${path}", fn(client) => httpPostResponse(client, path, body, headers), throttleRetries) {
+        Success { value } => Success { value: value.reply }
+        Error { message } => Error { message: message }
+    }
 
     /// Web answered by the runtime HTTP client.
     export fn web() = handler Host::Web {
