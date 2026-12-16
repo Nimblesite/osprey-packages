@@ -148,11 +148,14 @@ fn catalogRequest(port) = andThen(httpCreateClient("http://127.0.0.1:${port}", 5
 })
 
 fn catalogListener() = {
+    /// An earlier suite's release leaves the catalog marked out of date, and an API with a stale catalog serves nothing.
+    let cleaned = CatalogWriter::cleaned()
     let setup = "INSERT INTO registry.public_catalog VALUES(1,now(),now()+interval '10 minutes','${catalogRow}')"
     let created = fixtureRun(setup + ";" + fixtureBrowserBinding())
+    if created.status != 0 { print("hosted API fixture: ${created.stderr}") } else {}
     let port = FixtureJobs::ephemeralPort()
     let served = andThen(HostedService::config(Consume::edgeConfig), fn(policy) => HostedService::withListeners(perform Consume::Daemon.token(), policy { allowedHost: "127.0.0.1" }, "content.example.test", "127.0.0.1", [port], port + 1, fixtureCatalog, HostedSource::direct(fixtureSource), openLogin, loginCallback, browserSession, HostedLogin::noPasskeys(), Journey::operations(readIdentity, runRuntime), fn() => catalogRequest(port)))
-    checkAll("restricted PostgreSQL login behind public HTTP ingress", [created.status == 0, (served ?: -1) == 0])
+    checkAll("restricted PostgreSQL login behind public HTTP ingress", [cleaned, created.status == 0, (served ?: -1) == 0])
 }
 
 let sessionSubject = "b5e3374e-43f6-5448-52f7-751dfc529100"
