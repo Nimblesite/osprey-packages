@@ -1,0 +1,47 @@
+namespace registry_live_tests;
+import registry_api::HostedService
+import registry_api::HostedSource
+import registry_host::Host
+
+/// A slow request never delays another [PACKAGE-HOSTED-LANES]: the real API's lanes behind the production proxy config,
+/// with every lane but one held by a release whose stored bundle takes seconds to read.
+module Lanes {
+    let slowMs = 4000
+    let configFile = "target/live-front.cfg"
+    let pidFile = "target/live-front.pid"
+
+    /// Production's ports moved to a free range: lane 9001 becomes `base + 1`, the probe `base + 81`, 8080 `base + 100`.
+    fn configured(base) = perform Host::Process.run("awk -v base=${base} '/:(90[0-9][0-9]|808[01])$/ { n = split($0, part, \":\"); p = part[n]; sub(/:[0-9]+$/, \":\" (base + (p >= 9000 ? p - 9000 : p - 7980))) } { print }' src/manager/api/front/haproxy.cfg > ${configFile}")
+
+    /// `fifteen` slow requests at once, then a catalog read, an unknown path and the probe while they run, each as
+    /// `status|under a second`; last, how many slow ones answered and whether they ran side by side.
+    fn timed(base) = perform Host::Process.run(join([
+                "api=http://127.0.0.1:$((${base} + 100)); ready=http://127.0.0.1:$((${base} + 101))/v1/ready; d=$(mktemp -d); ",
+                "ask() { curl -s -m 30 -o /dev/null -H 'X-Edge-Host: 127.0.0.1' -H 'X-Edge-Secret: fixture-edge-secret-at-least-32-bytes' -w '%{http_code} %{time_total}\\n' \"$1\"; }; ",
+                "quick() { ask \"$1\" | awk '{ print $1 \"|\" ($2 < 1) }'; }; ",
+                "i=0; while [ $i -lt 15 ]; do ask $api/v1/releases/${fixtureDigest}/source > $d/$i & i=$((i + 1)); done; sleep 1; ",
+                "quick $api/v1/packages; quick $api/v1/unknown; quick $ready; wait; ",
+                "cat $d/* | awk '$1 == 503 && $2 >= 3.9 && $2 < 9 { n++ } END { print n \" side by side\" }'; rm -rf $d"
+            ], ""))
+
+    fn slowRead(_digest: string) -> Result<string, string> = {
+        sleep(slowMs)
+        Error { message: "fixture.slow" }
+    }
+
+    fn fronted(base) = {
+        let started = perform Host::Process.run("sh src/manager/api/front/registry-front.sh ${configFile} ${pidFile} true")
+        let observed = timed(base)
+        let stopped = perform Host::Process.run("kill $(cat ${pidFile}); rm -f ${configFile} ${pidFile}")
+        Success { value: "${started.status}|${stopped.status}\n${observed.stdout}${started.stderr}${observed.stderr}" }
+    }
+
+    export fn exercise() = {
+        let base = 20000 + (random() ?: 0) % 11000
+        let moved = configured(base)
+        let ports = range(base + 1, base + 1 + HostedService::lanes) |> toList
+        let seen = Consume::servingFrom(ports, base + 81, fn() => Success { value: catalogRow }, HostedSource::direct(slowRead), fn() => fronted(base))
+        checkAll("the proxy config moved to free ports", [moved.status == 0])
+        check("the catalog, a refusal and the probe answer while fifteen slow requests run side by side", "0|0\n200|1\n404|1\n200|1\n15 side by side\n", seen ?: "not serving")
+    }
+}

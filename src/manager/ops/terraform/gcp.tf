@@ -109,8 +109,9 @@ resource "google_cloud_run_v2_service" "api" {
   template {
     # Request timeout: a 24 MB release takes over 90 s of one vCPU to verify cold (#146). The edge gives up at 100 s,
     # but the listener keeps verifying to fill the release memo, so the client's retry is answered at once.
-    service_account                  = google_service_account.runtime.email
-    timeout                          = "300s"
+    service_account = google_service_account.runtime.email
+    timeout         = "300s"
+    # One request per API lane [PACKAGE-HOSTED-LANES].
     max_instance_request_concurrency = 16
     scaling {
       min_instance_count = 0

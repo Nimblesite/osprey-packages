@@ -10,10 +10,10 @@ module Listener {
     /// A worker queue item: either a request to answer or the shutdown sentinel from `stop`.
     type Work = Request { job: Job } | Stop
 
-    /// A running served listener: its server handle, worker queue and joined worker fibers.
-    export type Handle = { server: int, jobs: Channel<Work>, workers: List<Fiber<int>> }
+    /// Running served listeners: their server handles, shared worker queue and joined worker fibers.
+    export type Handle = { servers: List<int>, jobs: Channel<Work>, workers: List<Fiber<int>> }
 
-    /// Workers per listener: Cloud Run admits 16 concurrent requests per instance.
+    /// Workers shared by every lane: Cloud Run admits 16 concurrent requests per instance.
     let workers = 16
     let queueDepth = 64
     /// How long a request may wait for a free worker, then for its answer (Cloud Run's request timeout).
@@ -73,18 +73,34 @@ module Listener {
     /// A listener whose `callback` provably terminates by itself.
     export fn start(address, port, callback) = bound(address, port, callback)
 
-    /// A listener whose requests `respond` answers on `workers` daemon fibers started with `daemon`.
-    /// Binds first so a failed bind starts no worker threads.
-    export fn serve(daemon, address, port, respond) = {
+    fn closeAll(servers) = foldList(servers, 0, fn(failed, server) => match httpStopServer(server) {
+            Success { value: _ } => failed
+            Error { message: _ } => failed + 1
+    })
+
+    /// A listener on each of `ports`, or none: a refused bind closes the ones already open.
+    fn boundAll(address, ports, callback) = foldList(ports, Success { value: [] }, fn(opened, port) => andThen(opened, fn(servers) =>
+            match bound(address, port, callback) {
+                Success { value } => Success { value: listAppend(servers, value) }
+                Error { message } => {
+                    let _closed = closeAll(servers)
+                    Error { message: message }
+                }
+    }))
+
+    /// A listener on each of `ports` whose requests `respond` answers on `workers` shared daemon fibers started with
+    /// `daemon`. A listener runs one request at a time, so a server that must answer during a slow request opens
+    /// several [PACKAGE-HOSTED-LANES]. Binds first so a failed bind starts no worker threads.
+    export fn serve(daemon, address, ports, respond) = {
         use jobs <- andThen(Channel(queueDepth))
-        use server <- andThen(bound(address, port, handoff(jobs)))
+        use servers <- andThen(boundAll(address, ports, handoff(jobs)))
         let started = mapList(range(0, workers) |> toList, fn(_w) => spawnDaemon(daemon) { work(jobs, respond) })
-        Success { value: Handle { server: server, jobs: jobs, workers: started } }
+        Success { value: Handle { servers: servers, jobs: jobs, workers: started } }
     }
 
-    /// Stop the listener, signal every worker to exit and join them so their 256 MiB stacks are reclaimed.
+    /// Stop every listener, signal every worker to exit and join them so their 256 MiB stacks are reclaimed.
     export fn stop(listener: Handle) = {
-        let closed = httpStopServer(listener.server)
+        let closed = closeAll(listener.servers)
         forEachList(listener.workers, fn(_w) => send(listener.jobs, Stop))
         forEachList(listener.workers, fn(w) => {
                 let _done = await(w)
