@@ -1,0 +1,80 @@
+namespace registry_api;
+import registry::Bundle
+import registry::Bytes
+import registry::Checked
+import registry::Digests
+import registry::Identity
+import registry::Json
+import registry::JsonRead
+import registry::Canonical
+import registry::Names
+import registry::Paths
+import registry::Release
+import registry::ReleaseFiles
+import registry::Source
+
+/// The small object saved beside each published bundle [PACKAGE-HOSTED-RELEASE-DETAILS]: every file's path, size and
+/// SHA-256, which are exactly what a release digest hashes, and the text of the license documents and README. The API
+/// answers metadata, license and README from it without reading the bundle, and believes nothing in it: `decode`
+/// recomputes the release digest from the entries and each carried text's hash from its bytes.
+module ReleaseDetails {
+    let shape = "details.shape"
+    /// A README above this size is not served, so it is listed but not carried.
+    export let maxReadmeBytes = 262144
+    /// A larger saved object is ignored and the bundle verified instead.
+    export let maxBytes = 4194304
+    /// What follows the digest's hex in the saved object's name.
+    export let objectSuffix = ".details.json"
+
+    /// Whether a details object must carry the content of the file at `path`.
+    fn carried(path, size) = Paths::licenseDocument(path) || (Paths::readmeDocument(path) && size <= maxReadmeBytes)
+
+    fn entryOf(file) = andThen(Release::bytesOf(file), fn(bytes) => Success { value: Source::entryOf(file.relPath, bytes) })
+
+    fn entryValue(entry: Source::Entry) = Json::obj([
+            Json::strMember("digest", Digests::format(entry.digest)),
+            Json::strMember("path", entry.path),
+            Json::numMember("size", entry.byteLength)
+    ])
+
+    fn value(served: Release::Served, entries) = Json::obj([
+            Json::member("entries", Json::arr(mapList(entries, entryValue))),
+            Json::numMember("epoch", served.id.epoch),
+            Json::member("files", Json::arr(mapList(filterList(served.files, fn(file) => carried(file.relPath, Release::sizeOf(file))), Bundle::fileValue))),
+            Json::strMember("key", Names::display(served.id.key)),
+            Json::numMember("ordinal", served.id.ordinal)
+    ])
+
+    /// The canonical JSON of a verified release's details.
+    export fn encode(served: Release::Served) = andThen(Checked::collectAll(served.files, entryOf), fn(entries) => Canonical::serialize(value(served, entries)))
+
+    fn parsedEntry(item) = andThen(Digests::parse(JsonRead::textOf(item, "digest")), fn(digest) =>
+        andThen(JsonRead::requiredInt(item, "size", shape), fn(size) => andThen(JsonRead::requiredText(item, "path", shape), fn(path) =>
+                Success { value: Source::Entry { path: path, byteLength: size, digest: Bytes::fromHex(Digests::hexOf(digest)) } })))
+
+    /// The listed file with its carried content, which must hash to the entry; one that should be carried and is not refuses.
+    fn proven(contents, entry: Source::Entry) = match mapGet(contents, entry.path) {
+        Success { value: file } => andThen(entryOf(file), fn(found: Source::Entry) =>
+            if found.byteLength == entry.byteLength && Digests::format(found.digest) == Digests::format(entry.digest) { Success { value: file } }
+            else { Error { message: "details.content-mismatch" } })
+        Error { message: _ } => if carried(entry.path, entry.byteLength) { Error { message: "details.content-missing" } }
+        else { Success { value: Release::File { relPath: entry.path, content: "" } } }
+    }
+
+    fn matching(entries, digest) = andThen(Source::digest(entries), fn(found) =>
+        if found == digest { Success { value: entries } } else { Error { message: "details.digest-mismatch" } })
+
+    fn identified(doc, digest, files) = andThen(Names::parse(JsonRead::textOf(doc, "key")), fn(key) =>
+        andThen(JsonRead::requiredInt(doc, "epoch", shape), fn(epoch) => andThen(JsonRead::requiredInt(doc, "ordinal", shape), fn(ordinal) =>
+                Success { value: Release::Served { id: Identity::ReleaseId { key: key, epoch: epoch, ordinal: ordinal, digest: digest }, files: ReleaseFiles::sorted(files) } })))
+
+    fn ofDocument(doc, digest) = andThen(Checked::collectAll(JsonRead::itemsOf(doc, "entries"), parsedEntry), fn(listed) =>
+        andThen(matching(listed, digest), fn(entries) => andThen(Checked::collectAll(JsonRead::itemsOf(doc, "files"), Bundle::fileOf), fn(files) => {
+                    let contents = foldList(files, Map(), fn(index, file: Release::File) => mapSet(index, file.relPath, file))
+                    andThen(Checked::collectAll(entries, fn(entry) => proven(contents, entry)), fn(all) => identified(doc, digest, all))
+    })))
+
+    /// The release `digest` names, with every path and the carried texts, proven against that digest; every other
+    /// file's content is empty. The caller checks the key, epoch and ordinal against the listing, as for a bundle.
+    export fn decode(text, digest) = andThen(JsonRead::parsed(text, shape), fn(doc) => ofDocument(doc, digest))
+}

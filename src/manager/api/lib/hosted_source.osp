@@ -25,7 +25,7 @@ module HostedSource {
     }
 
     fn readmeText(release: Release::Served) = match listGet(filterList(release.files, fn(file) => Paths::readmeDocument(file.relPath)), 0) {
-        Success { value } => if byteLength(value.content) <= 262144 { value.content } else { "" }
+        Success { value } => if byteLength(value.content) <= ReleaseDetails::maxReadmeBytes { value.content } else { "" }
         Error { message: _ } => ""
     }
 
@@ -33,16 +33,20 @@ module HostedSource {
     export type Prepared = { id: Identity::ReleaseId, body: string, license: string, readme: string, summary: string }
     /// A listed release's prepared answers, and whether the request downloads it.
     export type Verified = { prepared: Prepared, download: bool }
-    /// Digest-addressed object reads, the memo that answers a digest's prepared release or calls `load` (#146), and the
-    /// gate that runs a large bundle's verification alone or refuses it.
-    export type Source = { read: fn(string) -> Result<string, string>, prepared: fn(string, fn() -> Result<Prepared, string>) -> Result<Prepared, string>,
+    /// Digest-addressed object reads, the memo that answers a digest's prepared release or calls `load` (#146), the gate
+    /// that runs a large bundle's verification alone or refuses it, and `details`: the answers a digest's saved details
+    /// prove [PACKAGE-HOSTED-RELEASE-DETAILS], with an empty `body`, so no download may use them.
+    export type Source = { read: fn(string) -> Result<string, string>, details: fn(string) -> Result<Prepared, string>, prepared: fn(string, fn() -> Result<Prepared, string>) -> Result<Prepared, string>,
         exclusive: fn(fn() -> Result<Prepared, string>) -> Result<Prepared, string> }
     /// Bundles above this many bytes are verified one at a time; every other published release is under 2 MB.
     export let largeBytes = 8388608
     type Listed = { key: string, entry: Json::Value }
 
+    /// No saved details: every answer comes from the verified bundle.
+    export fn noDetails(_digest: string) -> Result<Prepared, string> = Error { message: unavailableCode }
+
     /// `read` with no memo: every request verifies the stored bundle again.
-    export fn direct(read) = Source { read: read, prepared: fn(_digest, load) => load(), exclusive: fn(work) => work() }
+    export fn direct(read) = Source { read: read, details: noDetails, prepared: fn(_digest, load) => load(), exclusive: fn(work) => work() }
 
     fn field(value, label) = JsonRead::field(value, label)
     fn text(value, label) = JsonRead::text(field(value, label))
@@ -61,9 +65,14 @@ module HostedSource {
     /// Prefix of a permanent refusal: the stored bundle fails verification the same way on every read.
     export let refused = "refused "
 
+    fn answersOf(release: Release::Served, body) = andThen(Catalog::releaseJson(release), fn(summary) =>
+        Success { value: Prepared { id: release.id, body: body, license: licenseText(release), readme: readmeText(release), summary: summary } })
+
     /// The answers a verified `release` gives.
-    export fn prepare(release: Release::Served) = andThen(Bundle::encode(release), fn(body) => andThen(Catalog::releaseJson(release), fn(summary) =>
-            Success { value: Prepared { id: release.id, body: body, license: licenseText(release), readme: readmeText(release), summary: summary } }))
+    export fn prepare(release: Release::Served) = andThen(Bundle::encode(release), fn(body) => answersOf(release, body))
+
+    /// The metadata, license and README that saved `details` prove for `digest` [PACKAGE-HOSTED-RELEASE-DETAILS].
+    export fn summarized(details, digest) = andThen(ReleaseDetails::decode(details, digest), fn(release) => answersOf(release, ""))
 
     fn verified(bundle, digest) = match Bundle::verify(bundle, digest) {
         Success { value: release } => prepare(release)
@@ -75,8 +84,17 @@ module HostedSource {
         Success { value } => if byteLength(value) > largeBytes { source.exclusive(fn() => verified(value, digest)) } else { verified(value, digest) }
     }
 
+    /// Metadata, license and README come from proven saved details; a download, or details that are missing, damaged
+    /// or name another release, needs the verified bundle.
+    fn readListed(listed: Listed, digest, download, source: Source) = if download { readBundle(listed, digest, download, source) }
+    else { match source.details(digest) {
+            Success { value } => if matches(value.id, listed) { Success { value: Verified { prepared: value, download: download } } }
+            else { readBundle(listed, digest, download, source) }
+            Error { message: _ } => readBundle(listed, digest, download, source)
+        } }
+
     /// Every hit is checked against the listing again: the catalog, not the memo, names the release.
-    fn readListed(listed: Listed, digest, download, source: Source) = andThen(source.prepared(digest, fn() => loaded(source, digest)),
+    fn readBundle(listed: Listed, digest, download, source: Source) = andThen(source.prepared(digest, fn() => loaded(source, digest)),
         fn(prepared) => if matches(prepared.id, listed) { Success { value: Verified { prepared: prepared, download: download } } }
         else { Error { message: refused + "release.identity-mismatch" } })
 
@@ -101,28 +119,22 @@ module HostedSource {
         }
     }
 
-    fn mountedDocs(root, digest) = {
-        let raw = substring(digest, 0, byteLength(digest) - byteLength(HostedDocs::docsKeySuffix)) ?: ""
-        andThen(Digests::parse(raw), fn(pin) => readMountedDocs(root, pin))
-    }
+    /// `<hex><suffix>` under `root`, when its size is one `refusal` gives no code for.
+    fn readObject(root, digest, suffix, refusal: fn(int) -> string, missing) = andThen(Digests::parse(digest), fn(pin) => {
+            let path = root + "/" + Digests::hexOf(pin) + suffix
+            match fileSize(path) {
+                Success { value } => if refusal(value) == "" { Bytes::ownedRead(readFile(path)) } else { Error { message: refusal(value) } }
+                Error { message: _ } => Error { message: missing }
+            }
+    })
 
     /// Cloud Run mounts the published-only bucket read-only. Object names are digest-derived.
-    export fn mounted(root, digest) = if endsWith(digest, HostedDocs::docsKeySuffix) { mountedDocs(root, digest) }
-    else { andThen(Digests::parse(digest), fn(pin) => readMounted(root, pin)) }
+    export fn mounted(root, digest) = if endsWith(digest, HostedDocs::docsKeySuffix) {
+        readObject(root, substring(digest, 0, byteLength(digest) - byteLength(HostedDocs::docsKeySuffix)) ?: "", ".docs.json",
+            fn(size) => if size <= HostedDocs::maxBundleBytes { "" } else { HostedDocs::unavailable }, HostedDocs::unavailable)
+    } else { readObject(root, digest, ".json", fn(size) => if Bundle::sizeCode(size) == "" { "" } else { "source.too-large" }, unavailableCode) }
 
-    fn readMounted(root, digest) = {
-        let path = root + "/" + Digests::hexOf(digest) + ".json"
-        match fileSize(path) {
-            Success { value } => if Bundle::sizeCode(value) == "" { Bytes::ownedRead(readFile(path)) } else { Error { message: "source.too-large" } }
-            Error { message: _ } => Error { message: unavailableCode }
-        }
-    }
-
-    fn readMountedDocs(root, digest) = {
-        let path = root + "/" + Digests::hexOf(digest) + ".docs.json"
-        match fileSize(path) {
-            Success { value } => if value <= HostedDocs::maxBundleBytes { Bytes::ownedRead(readFile(path)) } else { Error { message: HostedDocs::unavailable } }
-            Error { message: _ } => Error { message: HostedDocs::unavailable }
-        }
-    }
+    /// A digest's saved details [PACKAGE-HOSTED-RELEASE-DETAILS] from the same mount.
+    export fn mountedDetails(root, digest) = readObject(root, digest, ReleaseDetails::objectSuffix,
+        fn(size) => if size <= ReleaseDetails::maxBytes { "" } else { "details.too-large" }, unavailableCode)
 }

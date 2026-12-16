@@ -1,0 +1,97 @@
+namespace registry_api_tests;
+import registry::Bundle
+import registry::Catalog
+import registry_api::HostedLogin
+import registry_api::HostedSource
+import registry_api::MemoCell
+import registry_api::ReleaseDetails
+import registry_api::SourceMemo
+
+/// Saved release details over the public request [PACKAGE-HOSTED-RELEASE-DETAILS]: they answer metadata, license and
+/// README without the bundle, prove themselves against the release digest, and never answer a download.
+module SavedDetailsTests {
+    let suffixes = ["", HostedSource::licenseSuffix, HostedSource::readmeSuffix]
+    let gone = Error { message: ReleaseHttpTests::unmounted }
+    fn outage() = ReleaseHttpTests::problemLine(503, ReleaseHttpTests::notReady)
+
+    fn asked(policy, served, source, suffix) = ReleaseHttpTests::line(ReleaseHttpTests::request(policy, fn() => Success { value: ReleaseHttpTests::projection(served) },
+            source, HostedLogin::noPasskeys(), ReleaseHttpTests::noSession, ReviewHttpTests::operations(), "GET", HostedSource::prefix + ReleaseHttpTests::pin(served) + suffix, "", ""))
+
+    /// A store holding `bundle` and `details`, with no memo.
+    fn holding(bundle, details) = {
+        let source = HostedSource::direct(fn(_digest) => bundle)
+        source { details: fn(digest) => andThen(details, fn(text) => HostedSource::summarized(text, digest)) }
+    }
+
+    fn answers(policy, served, source) = join(mapList(suffixes, fn(suffix) => asked(policy, served, source, suffix)), "\n")
+    fn expected(served) = join([ReleaseHttpTests::jsonOk(Catalog::releaseJson(served) ?: ""), ReleaseHttpTests::plainOk(ReleaseHttpTests::licenseText),
+            ReleaseHttpTests::plainOk(ReleaseHttpTests::readmeText)], "\n")
+    fn outages() = join(mapList(suffixes, fn(_suffix) => outage()), "\n")
+
+    /// Every way a saved object can be wrong: empty, misshapen, another release's, the bundle itself, or one field edited.
+    fn forgeries(served, other, saved) = {
+        let edit = fn(from, to) => replace(saved, from, to) ?: ""
+        ["", "{}", "[]", "not json", ReleaseDetails::encode(other) ?: "", Bundle::encode(served) ?: "",
+            edit("MIT License", "GPL License"), edit("Safe docs", "Evil docs"),
+            edit("{\"path\":\"LICENSE\",\"text\":\"MIT License\\n\"},", ""),
+            edit("\"path\":\"src/main.osp\"", "\"path\":\"src/evil.osp\""), edit("\"size\":12", "\"size\":13"),
+            edit("\"epoch\":1,", "\"epoch\":2,"), edit("\"ordinal\":1}", "\"ordinal\":9}"),
+            edit("\"key\":\"@team/one\"", "\"key\":\"@team/two\""), edit("\"entries\":[", "\"entries\":[{\"path\":\"x.osp\"},")]
+    }
+
+    fn proven(policy, served, other) = {
+        let saved = ReleaseDetails::encode(served) ?: ""
+        let proof = Success { value: saved }
+        let bundle = Bundle::encode(served)
+        let download = ReleaseHttpTests::jsonOk(bundle ?: "")
+        let forged = forgeries(served, other, saved)
+        let dl = HostedSource::attachmentSuffix
+        checkAll("saved release details answer without the bundle and are never believed", [
+                saved != "", !contains(saved, ReleaseHttpTests::originalMain),
+                answers(policy, served, holding(gone, proof)) == expected(served),
+                asked(policy, served, holding(gone, proof), dl) == outage(),
+                asked(policy, served, holding(bundle, proof), dl) == download,
+                answers(policy, served, holding(gone, gone)) == outages(),
+                answers(policy, served, holding(bundle, gone)) == expected(served),
+                length(forged) == 15, isEmpty(filterList(forged, fn(text) => text == saved)),
+                isEmpty(filterList(forged, fn(text) => answers(policy, served, holding(gone, Success { value: text })) != outages())),
+                isEmpty(filterList(forged, fn(text) => answers(policy, served, holding(bundle, Success { value: text })) != expected(served)))
+        ])
+    }
+
+    /// `read` counted in `count`.
+    fn counted(count, read) = fn(_digest) => {
+        MemoTests::bump(count)
+        read
+    }
+
+    /// Details are read and proven once, apart from the bundle's memo: the bundle is read only for the download,
+    /// which keeps its whole body.
+    fn memoized(policy, served) = {
+        let bundle = Bundle::encode(served)
+        match MemoCell::holding(0) {
+            Error { message } => check("bundle read count", "ok", message)
+            Success { value: bundles } => match MemoCell::holding(0) {
+                Error { message } => check("details read count", "ok", message)
+                Success { value: details } => constructed(SourceMemo::create(), "bundle memo", fn(memo) => constructed(SourceMemo::create(), "details memo", fn(cell) => {
+                            let source = SourceMemo::withDetails(SourceMemo::source(memo, SourceMemo::budgetBytes, counted(bundles, bundle)), cell, counted(details, ReleaseDetails::encode(served)))
+                            let first = answers(policy, served, source)
+                            let again = answers(policy, served, source)
+                            let before = MemoTests::seen(bundles)
+                            let download = asked(policy, served, source, HostedSource::attachmentSuffix)
+                            checkAll("saved details are proven once and never stand in for a download", [first == expected(served), again == first, before == 0,
+                                    download == ReleaseHttpTests::jsonOk(bundle ?: ""), answers(policy, served, source) == first,
+                                    MemoTests::seen(bundles) == 1, MemoTests::seen(details) == 1])
+                }))
+            }
+        }
+    }
+
+    fn releases(policy) = constructed(ReleaseHttpTests::fixture(), "fixture release", fn(served) =>
+        constructed(ReleaseHttpTests::successor(), "second fixture release", fn(other) => {
+                proven(policy, served, other)
+                memoized(policy, served)
+    }))
+
+    export fn run() = test("hosted releases: saved details answer without the bundle", fn() => ReleaseHttpTests::configured(releases))
+}

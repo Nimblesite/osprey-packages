@@ -32,7 +32,7 @@ image="region-docker.pkg.dev/project/registry/api@sha256:$(printf '%064d' 1)"
 roll() { : > "$ROLLOUT_LOG"; SCANNER_STATUS="$1" bash "$root/scripts/packages/roll-registry-image.sh" registry region project "$2"; }
 inventory="run jobs list --region=region --project=project --format=value(metadata.name)"
 update="--region=region --project=project --image=$image --quiet"
-service="run services update registry $update --timeout=300 --memory=2Gi --cpu=2 --cpu-boost"
+service="run services update registry $update --timeout=300 --memory=2Gi --cpu=2 --cpu-boost --max-instances=3"
 scan="run jobs update registry-scan $update --max-retries=2 --cpu=2 --update-env-vars=REGISTRY_COLLECT_RESOURCE=projects/project/locations/region/jobs/registry-collect --task-timeout=600s"
 scanAlone="run jobs update registry-scan $update --max-retries=2 --cpu=2"
 describe="run jobs describe registry-scan --region=region --project=project --format=value(spec.template.spec.template.spec.serviceAccountName)"

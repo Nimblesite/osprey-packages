@@ -5,6 +5,7 @@ import registry::Bytes
 import registry::Digests
 import registry::JsonRead
 import registry_api::OneShot
+import registry_api::ReleaseDetails
 import registry_host::Database
 
 /// Process one frozen scan job by UUID. A retry reads the same immutable job.
@@ -14,6 +15,7 @@ module ScanJob {
         bundle: fn(string, string) -> Result<string, string>
         settings: fn() -> Result<string, string>
         store: fn(string, string) -> Result<string, string>
+        details: fn(string, string) -> Result<string, string>
         docs: fn(string, string) -> Result<string, string>
         published: fn(string) -> Result<string, string>
         wake: fn() -> Result<string, string>
@@ -124,8 +126,22 @@ module ScanJob {
     fn judged(digest, outcome, reason) = andThen(query(Database::routine("record_release_check", ["", "", ""]), [digest, outcome, reason]),
         fn(row) => if Bytes::canonicalUuid(row) { Success { value: outcome } } else { Error { message: "publication.check-recorded" } })
 
+    /// Save `digest`'s details beside its bundle [PACKAGE-HOSTED-RELEASE-DETAILS]. The API answers from the bundle
+    /// without them, so a failure is logged, never blocks a release and is retried by the next recheck.
+    fn detailed(digest, release) = match andThen(ReleaseDetails::encode(release), fn(text) => perform Inputs.details(digest, text)) {
+        Success { value: _ } => "saved"
+        Error { message } => {
+            print("details: failed " + digest + " (" + message + ")")
+            message
+        }
+    }
+
+    /// A release that still verifies also gets its details saved, so one published before they existed gains them.
     fn verdict(digest, bytes) = match Bundle::verify(bytes, digest) {
-        Success { value: _ } => judged(digest, "served", "")
+        Success { value } => {
+            let _saved = detailed(digest, value)
+            judged(digest, "served", "")
+        }
         Error { message } => judged(digest, "refused", message)
     }
 
@@ -150,10 +166,12 @@ module ScanJob {
     fn fresh(id) = andThen(andThen(byId("stage_publication", id), Database::confirmedRow(id, "publication.stage-lease")),
         fn(_) => andThen(perform Inputs.wake(), fn(_) => ready(id, readinessPolls)))
 
-    /// Store the canonical bundle, stage it, publish `id` with the listing its frozen files yield, then build its docs.
-    fn released(id) = fn(dir, digest, bytes) => andThen(PublicationScan::listed(dir, digest, bytes), fn(found) =>
-        andThen(perform Inputs.store(digest, bytes), fn(_stored) => andThen(fresh(id),
-                fn(_) => andThen(published(id, found), fn(done) => documented(digest, bytes, done)))))
+    /// Store the canonical bundle and its details, stage it, publish `id` with the listing its frozen files yield, then build its docs.
+    fn released(id) = fn(dir, digest, bytes) => andThen(PublicationScan::listed(dir, digest, bytes), fn(found: PublicationScan::Opened) =>
+        andThen(perform Inputs.store(digest, bytes), fn(_stored) => {
+                let _saved = detailed(digest, found.release)
+                andThen(fresh(id), fn(_) => andThen(published(id, found.listing), fn(done) => documented(digest, bytes, done)))
+    }))
 
     fn release(doc) = {
         let id = JsonRead::textOf(doc, "id")
