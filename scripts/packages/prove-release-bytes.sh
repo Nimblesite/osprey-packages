@@ -33,9 +33,23 @@ ownership=__osp_12x72656769737472795f617069_15x486f737465644f776e657273686970
   -S "$out/api.ll" -o "$out/release.ll"
 cd "$out/$model"
 export LEAN_PATH="$PWD"
-for unit in OwnershipLedger LlvmSubset/{Syntax,Memory,Force,Arithmetic,Float64,Runtime,StringRuntime,Exec,Ledger,Soundness,Tactic} LlvmSubset; do
-  lean -DwarningAsError=true -o "$unit.olean" "$unit.lean"
-done
+toolchain_sha=$(shasum -a 256 "$root/scripts/osprey-toolchain.sh" | awk '{print $1}')
+olean_cache=${RELEASE_PROOFS_OLEAN_CACHE:-}
+if [[ -n "$olean_cache" && -f "$olean_cache/toolchain.sha256" && -f "$olean_cache/LlvmSubset.olean" ]] &&
+   [[ "$(cat "$olean_cache/toolchain.sha256")" == "$toolchain_sha" ]]; then
+  cp "$olean_cache"/*.olean .
+  cp "$olean_cache"/LlvmSubset/*.olean LlvmSubset/
+else
+  for unit in OwnershipLedger LlvmSubset/{Syntax,Memory,Force,Arithmetic,Float64,Runtime,StringRuntime,Exec,Ledger,Soundness,Tactic} LlvmSubset; do
+    lean -DwarningAsError=true -o "$unit.olean" "$unit.lean"
+  done
+  if [[ -n "$olean_cache" ]]; then
+    mkdir -p "$olean_cache/LlvmSubset"
+    cp ./*.olean "$olean_cache/"
+    cp LlvmSubset/*.olean "$olean_cache/LlvmSubset/"
+    printf '%s\n' "$toolchain_sha" > "$olean_cache/toolchain.sha256"
+  fi
+fi
 # One Lean file per theorem: the kernel checks one theorem on one core, so each gets its own process.
 proofs="$root/scripts/packages/proofs/ReleaseBytes.lean"
 mkdir "$out/parts"

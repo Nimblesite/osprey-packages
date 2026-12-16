@@ -71,7 +71,7 @@ The Osprey runtime has no PostgreSQL client, so each API transaction is one `psq
 An Osprey HTTP listener runs one request at a time, even while that request only waits ([Nimblesite/osprey#397](https://github.com/Nimblesite/osprey/issues/397)). One slow request MUST NOT delay another, so an instance serves requests through lanes:
 
 1. The API opens 16 listeners (`HostedService::lanes`) on loopback ports 9001 to 9016. They share one pool of 16 workers.
-2. HAProxy (`scripts/packages/registry-front.cfg`) holds port 8080 and gives each request to an idle lane, one request per lane. With every lane busy, a request waits in the proxy for the next free one. Cloud Run admits 16 requests per instance, so the three numbers MUST stay equal.
+2. HAProxy (`scripts/packages/registry-front.cfg`) holds port 8080 and gives each request to an idle lane, one request per lane. It runs one thread, because two threads can pick the same idle lane at once. With every lane busy, a request waits in the proxy for the next free one. Cloud Run admits 16 requests per instance, so the three numbers MUST stay equal.
 3. The proxy never sends a request twice and makes no routing, authorization or package decision.
 4. Cloud Run's probes pass through the proxy to the probe listener, so an instance whose proxy died is replaced. A refused proxy config stops the instance before it serves.
 
