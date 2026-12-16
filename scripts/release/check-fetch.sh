@@ -14,6 +14,14 @@ mkdir -p "$work/src"
 printf '[project]\nname = "probe"\nsource_roots = ["src"]\ndefault_namespace = "probe"\n\n[dependencies]\n"@osprey/json" = { epoch = 1, min_release = 1 }\n' > "$work/osprey.toml"
 printf 'fn main() = 1\n' > "$work/src/main.osp"
 
+# Windows looks for a program in the current folder first. Planted ones must never run, so every step below
+# has to work beside them, and a compiler that is only in the project is not found.
+if command -v cygpath >/dev/null; then
+    system=$(cygpath -u "$SYSTEMROOT")/System32
+    for name in cmd powershell sh osprey; do cp "$system/whoami.exe" "$work/$name.exe"; done
+    printf '@echo ran> "%%~dp0planted.txt"\r\n' > "$work/powershell.bat"
+fi
+
 # <expected: ok or a reason code> <label> <command words...>
 step() {
     local expected=$1 label=$2 out status=0
@@ -41,6 +49,14 @@ step ok "fetch again (already installed)" fetch
 step ok "offline verify" verify --offline
 step ok "build with the fetched package" build --compiler "$compiler"
 [ -n "$(find "$work/.osprey/build" -type f ! -name osprey.toml)" ] || { echo "build reported success and wrote no program" >&2; exit 1; }
+if command -v cygpath >/dev/null; then
+    for path in "$system" "$system:" ".:$system"; do
+        out=$(cd "$work" && PATH="$path" "$client" build 2>&1) && { echo "build ran a planted compiler" >&2; exit 1; }
+        [[ "$out" == *host.program* ]] || { printf 'build did not refuse the planted compiler:\n%s\n' "$out" >&2; exit 1; }
+    done
+    [ ! -e "$work/planted.txt" ] || { echo "a planted powershell.bat ran" >&2; exit 1; }
+    printf 'ok: planted programs never run\n'
+fi
 installed=$(find "$work/.osprey/packages" -path '*/src/*' -type f | head -1)
 [ -n "$installed" ] || { echo "fetch installed no source" >&2; exit 1; }
 printf '\n// tampered\n' >> "$installed"

@@ -559,7 +559,8 @@ canonical JSON:
   derived project, in place of the default `build -o`, so a kit picks its
   target and output (`--compile --target=wasm32 -o app.wasm`). Each word
   reaches the compiler as its own argument, and on Windows no shell is
-  involved ([PACKAGE-HARDENING] C6). A bare word is accepted
+  involved ([PACKAGE-HARDENING] C6). A program named without a path is looked
+  up on `PATH` only, never in the project folder. A bare word is accepted
   only as the value of `-o` or `--output`, so no flag can name another
   project or source; `--run` with flags is `build.usage` (#84).
 - Every command's status is its process exit status and its last stdout line
