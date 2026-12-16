@@ -269,6 +269,7 @@ _registry-migration-verify _registry-policy-verify _registry-live-db-verify:
 	    PATH="$$pg:$$PATH" PGDATABASE=upgrade bash scripts/packages/test-publication-authority-race.sh; \
 	  fi; \
 	  if [ "$@" != _registry-policy-verify ]; then \
+	    node scripts/packages/test-registry-front.mjs; \
 	    $(if $(REGISTRY_COVERAGE),mkdir -p $(REGISTRY_COVERAGE);) $(OSPREY) test src/manager/api/tests/live --memory=$(API_MEMORY) $(call registry_coverage,api-tests-live$(if $(REGISTRY_LIVE_SHARD),-$(REGISTRY_LIVE_SHARD))); \
 	  fi
 
