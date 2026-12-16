@@ -50,7 +50,7 @@ module Bytes {
     /// The printable-ASCII text of `bytes`, or "" when any byte is outside 1..127.
     export fn ascii(bytes) = if foldList(bytes, true, fn(ok, b) => ok && b > 0 && b < 128) { join(mapList(bytes, fn(b) => fromCodePoint(b) ?: ""), "") } else { "" }
 
-    let blockWindow = 8192
+    let blockWindow = 512
 
     fn sliceWindow(text, n, i, size) = {
         let stop = if i + size < n { i + size } else { n }
@@ -93,6 +93,19 @@ module Bytes {
             let after = listGet(text.parts, k + 1) ?: ""
             head + sliceWindow(after, byteLength(after), 0, from + width - blockWindow)
         }
+    }
+
+    /// The bytes of the text from `from` up to `to`, however many blocks they cross.
+    export fn spanIn(text: Blocks, from, to) = {
+        let first = intDiv(from, blockWindow)
+        let last = intDiv(to - 1, blockWindow)
+        if to <= from { "" } else { join(range(first, last + 1) |> map(fn(k) => partSpan(listGet(text.parts, k) ?: "", from - k * blockWindow, to - k * blockWindow)) |> toList, "") }
+    }
+
+    /// The bytes of one block between two offsets that may lie outside it.
+    fn partSpan(part, from, to) = {
+        let start = if from < 0 { 0 } else { from }
+        sliceWindow(part, byteLength(part), start, to - start)
     }
 
     fn chunkAt(chunks, i) = match listGet(chunks, intDiv(i, runWindow)) {
@@ -243,25 +256,29 @@ module Bytes {
     && everyByte(text, fn(b) => isAlnum(b) || b == hyphen)
 
     /// True when any byte of `text` satisfies `ok` (the empty text does not).
-    export fn anyByte(text, ok) = fold(range(0, byteLength(text)), false, fn(found, i) => found || ok(at(text, i)))
+    export fn anyByte(text, ok) = {
+        let blocks = blocksOf(text)
+        fold(range(0, blocks.size), false, fn(found, i) => found || ok(byteIn(blocks, i)))
+    }
 
     /// One pass of a substitution: the text written so far and the index just
     /// after the last replaced byte.
-    export type Substitution = { out: string, start: int }
+    export type Substitution = { out: List<string>, start: int }
 
     /// `text` from byte `from` up to `to`.
     export fn between(text, from, to) = take(drop(text, from), to - from)
 
-    fn substitutedAt(text, replace, acc: Substitution, i) = match replace(at(text, i)) {
+    fn substitutedAt(text, replace, acc: Substitution, i) = match replace(byteIn(text, i)) {
         "" => acc
-        replacement => Substitution { out: acc.out + between(text, acc.start, i) + replacement, start: i + 1 }
+        replacement => Substitution { out: listAppend(listAppend(acc.out, spanIn(text, acc.start, i)), replacement), start: i + 1 }
     }
 
     /// `text` with every byte `replace` answers for substituted, in one pass;
     /// `replace` answers `""` for the bytes kept verbatim.
     export fn substitute(text, replace) = {
-        let scanned = fold(range(0, byteLength(text)), Substitution { out: "", start: 0 }, fn(acc, i) => substitutedAt(text, replace, acc, i))
-        scanned.out + between(text, scanned.start, byteLength(text))
+        let blocks = blocksOf(text)
+        let scanned = fold(range(0, blocks.size), Substitution { out: [], start: 0 }, fn(acc, i) => substitutedAt(blocks, replace, acc, i))
+        join(listAppend(scanned.out, spanIn(blocks, scanned.start, blocks.size)), "")
     }
 
     /// `line` with every byte below 0x20 and the byte 0x7F replaced by `?`, so

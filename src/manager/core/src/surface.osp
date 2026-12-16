@@ -108,7 +108,7 @@ module Surface {
         }
     }
 
-    fn closed(text, s, i) = if s.start < 0 { s } else { closedWord(s, Bytes::between(text, s.start, i)) }
+    fn closed(text, s, i) = if s.start < 0 { s } else { closedWord(s, Bytes::spanIn(text, s.start, i)) }
 
     fn moved(s: Scan, mode, start, frames, skip) = s { mode: mode, start: start, frames: frames, skip: skip }
 
@@ -132,7 +132,9 @@ module Surface {
 
     fn atBoundary(s: Scan) = s { boundary: s.previous != continuation }
 
-    fn byte(text, i) = byteAt(text, i) ?: 0
+    // Read through blocks: `byteAt` measures its whole string on every call, so reading a large
+    // file with it cost the file's length per byte (#227).
+    fn byte(text, i) = Bytes::byteIn(text, i)
 
     fn triple(text, i, delimiter) = byte(text, i + 1) == delimiter && byte(text, i + 2) == delimiter
 
@@ -142,7 +144,7 @@ module Surface {
     /// True when bytes `i`, `i + 1` and `i + 2` of `text` are `lead`, `second` and `third`.
     fn tripleAt(text, i, lead, second, third) = byte(text, i) == lead && byte(text, i + 1) == second && byte(text, i + 2) == third
 
-    fn bomAt(text, i) = tripleAt(text, i, byte(bom, 0), byte(bom, 1), byte(bom, 2))
+    fn bomAt(text, i) = tripleAt(text, i, 239, 187, 191)
 
     // The vendored Python lexer also accepts U+200B (E2 80 8B) and U+2060
     // (E2 81 A0) between tokens.
@@ -150,8 +152,8 @@ module Surface {
 
     fn formattedPrefix(word) = {
         let prefix = toLowerCase(word)
-        fold(range(0, byteLength(prefix)), false, fn(found, i) => found || byte(prefix, i) == 102) &&
-        fold(range(0, byteLength(prefix)), true, fn(valid, i) => valid && listContains([102, 114, 117], byte(prefix, i)))
+        fold(range(0, byteLength(prefix)), false, fn(found, i) => found || (byteAt(prefix, i) ?: 0) == 102) &&
+        fold(range(0, byteLength(prefix)), true, fn(valid, i) => valid && listContains([102, 114, 117], byteAt(prefix, i) ?: 0))
     }
 
     fn dartRaw(text, s: Scan, i) = s.dart && s.start == i - 1 && byte(text, i - 1) == 114
@@ -247,8 +249,9 @@ module Surface {
     fn canonicalOrEmpty(capabilities) = listSort(Order::distinctStrings(capabilities))
 
     fn scanFrom(text, initial) = {
+        let blocks = Bytes::blocksOf(text)
         let n = byteLength(text)
-        closed(text, fold(range(0, n), initial, fn(s, i) => step(text, s, i)), n)
+        closed(blocks, fold(range(0, n), initial, fn(s, i) => step(blocks, s, i)), n)
     }
 
     fn scanned(text) = scanFrom(text, begin(text))

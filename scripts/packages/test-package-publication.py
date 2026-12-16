@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import resource
 import shutil
 import socket
 import subprocess
@@ -57,6 +58,8 @@ def command(*words, directory=None, env=None):
 # Wall-clock budget: refused connections return at once, so an attempt count
 # would give a loaded host only a few seconds to start the server.
 READY_SECONDS = 15
+# CPU time, not wall-clock time, so a loaded host changes nothing.
+CPU_SECONDS = 10
 
 
 def wait_ready(child, origin):
@@ -136,6 +139,15 @@ class PackagePublicationTests(unittest.TestCase):
             self.assertEqual((release / "src/main.osp").read_text(), 'fn main() = print("ok")\n')
             for name in CACHES:
                 self.assertFalse((release / name).exists(), f"Generated cache published: {name}")
+
+    def test_checking_a_large_source_costs_seconds_not_minutes(self):
+        """A 700 KB source took over 30 s of CPU when every byte read measured the whole file (#227)."""
+        with staged("osprey large source ") as (project, registry):
+            (project / "src/large.osp").write_text("".join(f"/// Entry {n}.\nexport fn entry{n}(input_{n}) = input_{n} + {n}\n" for n in range(11000)))
+            result = subprocess.run([client(), "--json", "publish", "--folder", str(registry), "--project", str(project)], text=True,
+                                    capture_output=True, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_CPU, (CPU_SECONDS, CPU_SECONDS)))
+            self.assertEqual(result.returncode, 0, f"exit {result.returncode}: {result.stdout}{result.stderr}")
+            self.assertTrue((registry / "@demo/proof/1.1/src/large.osp").exists())
 
     def test_add_remove_round_trip_keeps_offline_verification(self):
         with installed_package() as (consumer, _tree, origin, _child):

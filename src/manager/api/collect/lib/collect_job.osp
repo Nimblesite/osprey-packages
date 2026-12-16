@@ -1,6 +1,7 @@
 namespace registry_collect;
 import registry::Bundle
 import registry::Bytes
+import registry::Checked
 import registry::Json
 import registry::JsonRead
 import registry::Manifest
@@ -68,19 +69,16 @@ module CollectJob {
             number("epoch"), number("ordinal")) ?: ""
     }
 
+    /// A signature check keeps its intent `doc` on success and names the one refusal code on failure.
+    fn intentSigned(doc, proof) = Checked::orElseCode(proof, "publication.intent-signature", fn(_proof) => Success { value: doc })
+
     fn workflowSigned(trust, doc) = {
         let grant = WorkflowClaims::fromIntent(doc)
         let pae = WorkflowBundle::intentPae(workflowIntentJson(doc))
-        match WorkflowBundle::verify(trust, grant, JsonRead::textOf(doc, "commit"), pae, JsonRead::textOf(doc, "sigstoreBundle")) {
-            Success { value: _ } => Success { value: doc }
-            Error { message: _ } => Error { message: "publication.intent-signature" }
-        }
+        intentSigned(doc, WorkflowBundle::verify(trust, grant, JsonRead::textOf(doc, "commit"), pae, JsonRead::textOf(doc, "sigstoreBundle")))
     }
 
-    fn passkeySigned(doc, evidence) = match PublisherSigning::signedIntent(perform Inputs.origin(), PublisherSigning::openssl, evidence) {
-        Success { value: _ } => Success { value: doc }
-        Error { message: _ } => Error { message: "publication.intent-signature" }
-    }
+    fn passkeySigned(doc, evidence) = intentSigned(doc, PublisherSigning::signedIntent(perform Inputs.origin(), PublisherSigning::openssl, evidence))
 
     /// An @osprey workflow intent's second principal: the recorded passkey cosignature over the same intent
     /// [PACKAGE-HOSTED-PUBLISH-CI-COSIGN].

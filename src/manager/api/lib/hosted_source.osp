@@ -84,19 +84,20 @@ module HostedSource {
         Success { value } => if byteLength(value) > largeBytes { source.exclusive(fn() => verified(value, digest)) } else { verified(value, digest) }
     }
 
+    /// The catalog, not the memo, names the release: `prepared` once the listing names its id, otherwise `otherwise`.
+    fn listedOr(prepared, listed: Listed, download, otherwise) = if matches(prepared.id, listed) { Success { value: Verified { prepared: prepared, download: download } } }
+    else { otherwise() }
+
     /// Metadata, license and README come from proven saved details; a download, or details that are missing, damaged
     /// or name another release, needs the verified bundle.
     fn readListed(listed: Listed, digest, download, source: Source) = if download { readBundle(listed, digest, download, source) }
     else { match source.details(digest) {
-            Success { value } => if matches(value.id, listed) { Success { value: Verified { prepared: value, download: download } } }
-            else { readBundle(listed, digest, download, source) }
+            Success { value } => listedOr(value, listed, download, fn() => readBundle(listed, digest, download, source))
             Error { message: _ } => readBundle(listed, digest, download, source)
         } }
 
-    /// Every hit is checked against the listing again: the catalog, not the memo, names the release.
     fn readBundle(listed: Listed, digest, download, source: Source) = andThen(source.prepared(digest, fn() => loaded(source, digest)),
-        fn(prepared) => if matches(prepared.id, listed) { Success { value: Verified { prepared: prepared, download: download } } }
-        else { Error { message: refused + "release.identity-mismatch" } })
+        fn(prepared) => listedOr(prepared, listed, download, fn() => Error { message: refused + "release.identity-mismatch" }))
 
     fn fetch(matches, digest, download, source) = match listGet(matches, 0) {
         Error { message: _ } => Error { message: unknownRelease }
