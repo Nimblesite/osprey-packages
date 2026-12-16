@@ -36,9 +36,12 @@ step() {
     printf 'ok: %s\n' "$label"
 }
 
-report=$(cd "$work" && "$client" doctor)
-for line in "process: ok" "files: ok"; do
-    printf '%s\n' "$report" | grep -F "$line" >/dev/null || { printf 'doctor does not report "%s":\n%s\n' "$line" "$report" >&2; exit 1; }
+# With this PATH, and on Windows also with only the system's own programs, where there is no `sh`.
+for path in "$PATH" ${system:+"$system"}; do
+    report=$(cd "$work" && PATH="$path" "$client" doctor)
+    for line in "process: ok" "files: ok"; do
+        [[ "$report" == *"$line"* ]] || { printf 'doctor does not report "%s" with PATH %s:\n%s\n' "$line" "$path" "$report" >&2; exit 1; }
+    done
 done
 printf 'ok: doctor\n'
 step ok "lock" lock
