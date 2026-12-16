@@ -60,6 +60,25 @@ module ConformanceTests {
 
     fn kind(path) = kindOf(path) ?: "missing"
 
+    /// Both ways to start a program hand it exactly the words given, in the folder named, and report its status.
+    fn nativeExec() = {
+        let script = "pwd; for word in \"$@\"; do printf '<%s>' \"$word\"; done; printf warn >&2; exit 3"
+        let hostile = ["a b", "it's", "$(touch pwned)", "`id`", "", "*", "é\\", "--flag=\"x\""]
+        let expected = Host::Run { status: 3, stdout: "/\n" + join(mapList(hostile, fn(w) => "<${w}>"), ""), stderr: "warn" }
+        let words = listConcat(["-c", script, "sh"], hostile)
+        let absent = "osprey-no-such-program"
+        let missing = Native::direct(absent, [], "")
+        let shelled = fn(program, args, folder) => Native::process()(fn() => perform Host::Process.exec(program, args, folder))
+        checkAll("a program receives its words exactly, from the OS and from the shell", [
+                structuralEquals(Native::direct("sh", words, "/"), expected),
+                structuralEquals(shelled("sh", words, "/"), expected),
+                Native::direct("sh", ["-c", "cat"], "").stdout == "",
+                trim(Native::direct("sh", ["-c", "head -c 300000 /dev/zero | wc -c"], "").stdout) == "300000",
+                missing.status == 127, contains(missing.stderr, absent),
+                shelled(absent, [], "").status == 127
+        ])
+    }
+
     /// `ensure` is `mkdir -p` without a shell (#127): nested, absolute, repeated and slash-trailing paths all land as
     /// directories, and a path under a regular file is refused as `host.mkdir`.
     fn nativeEnsure() = {
@@ -239,6 +258,7 @@ module ConformanceTests {
         test("conformance: available word builtins are not blocked", bitwiseInventory)
         test("conformance: classification", classification)
         test("conformance: checked-in tree", fn() => Native::process()(checkedInTree))
+        test("native host: a program receives its words exactly (#199)", nativeExec)
         test("native host: ensure creates directories without a shell", nativeEnsure)
         test("native host: unanswered requests end in http.transport naming them (#213)", nativeRetries)
         test("native host: 429 replies are resent (#213)", nativeThrottled)

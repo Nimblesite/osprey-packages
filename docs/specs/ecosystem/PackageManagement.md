@@ -557,8 +557,9 @@ canonical JSON:
   extra inputs. A target-less `fetch` without a lock is `install.no-lock`.
 - `build -- <compiler flags>` hands the flags to the compiler after the
   derived project, in place of the default `build -o`, so a kit picks its
-  target and output (`--compile --target=wasm32 -o app.wasm`). Each word is
-  shell-quoted on its own ([PACKAGE-HARDENING] C6). A bare word is accepted
+  target and output (`--compile --target=wasm32 -o app.wasm`). Each word
+  reaches the compiler as its own argument, and on Windows no shell is
+  involved ([PACKAGE-HARDENING] C6). A bare word is accepted
   only as the value of `-o` or `--output`, so no flag can name another
   project or source; `--run` with flags is `build.usage` (#84).
 - Every command's status is its process exit status and its last stdout line

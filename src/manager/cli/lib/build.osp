@@ -16,7 +16,7 @@ import registry::Names
 /// ([PACKAGE-LOCAL-OVERRIDE]). Only a dependency's `source_roots`,
 /// `python_sources` and `typescript_sources` enter the derived project; its `entry`, `[modules]` and
 /// `[system]` never do ([PACKAGE-HARDENING] C6). Words after `--` replace the default `build -o`:
-/// each reaches the compiler as its own quoted word after the derived project, and a bare word is
+/// each reaches the compiler as its own word after the derived project, and a bare word is
 /// accepted only as the value of `-o` or `--output`, so no flag names another project or source (#84).
 /// Implements the build half of
 /// [PACKAGE-FOLDER-REGISTRY].
@@ -76,27 +76,20 @@ module Build {
     fn writeDerived(cmd: CommandLine, manifest, pms) = andThen(perform Host::Tree.ensure(Project::pathAt(cmd.project, DerivedProject::dir)),
         fn(_dir) => andThen(perform Host::Files.write(Project::pathAt(cmd.project, DerivedProject::path), DerivedProject::text(manifest, pms)), fn(_written) => Success { value: 0 }))
 
-    /// The compiler and the derived project, each one shell-quoted word ([PACKAGE-HARDENING] C6).
-    fn compilerWord(cmd: CommandLine) = Host::shellWord(cmd.compiler)
-    fn derivedWord(cmd: CommandLine) = Host::shellWord(Project::pathAt(cmd.project, buildDir))
-
-    /// The compiler invocation, every variable word shell-quoted ([PACKAGE-HARDENING] C6).
-    fn command(cmd, manifest) = if cmd.docsDir != "" {
-        "${compilerWord(cmd)} --docs ${derivedWord(cmd)} --docs-format html --docs-no-builtins --docs-dir ${Host::shellWord(cmd.docsDir)}"
-    } else if cmd.test {
-        "${compilerWord(cmd)} test ${derivedWord(cmd)}"
-    } else if !isEmpty(cmd.compilerArgs) {
-        join(listConcat([compilerWord(cmd), derivedWord(cmd)], mapList(cmd.compilerArgs, Host::shellWord)), " ")
-    } else if cmd.run {
-        "${compilerWord(cmd)} ${derivedWord(cmd)} --run"
-    } else {
-        "${compilerWord(cmd)} build ${derivedWord(cmd)} -o ${Host::shellWord(Project::pathAt(cmd.project, buildDir + "/" + manifest.projectName))}"
+    /// The compiler's arguments: each reaches it exactly as given, as its own word ([PACKAGE-HARDENING] C6).
+    fn compilerWords(cmd: CommandLine, manifest) = {
+        let derived = Project::pathAt(cmd.project, buildDir)
+        if cmd.docsDir != "" { ["--docs", derived, "--docs-format", "html", "--docs-no-builtins", "--docs-dir", cmd.docsDir] }
+        else if cmd.test { ["test", derived] }
+        else if !isEmpty(cmd.compilerArgs) { listPrepend(cmd.compilerArgs, derived) }
+        else if cmd.run { [derived, runFlag] }
+        else { ["build", derived, "-o", Project::pathAt(cmd.project, buildDir + "/" + manifest.projectName)] }
     }
 
     fn outputLines(output) = filterList(split(output, "\n") ?: [], fn(line) => line != "")
 
     fn runCompiler(cmd, manifest) = {
-        let run = perform Host::Process.run(command(cmd, manifest))
+        let run = perform Host::Process.exec(cmd.compiler, compilerWords(cmd, manifest), "")
         let output = outputLines(run.stdout)
         let lines = if run.status == 0 { output } else { listConcat(output, outputLines(run.stderr)) }
         Reports::Report { status: run.status, lines: lines }

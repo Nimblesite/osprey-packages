@@ -71,9 +71,26 @@ module Native {
         else { Host::Run { status: -1, stdout: "", stderr: "host.capture-cleanup" } }
     }
 
-    /// Process answered by the system shell.
+    /// `program` started by the operating system with exactly `args`: no shell reads them, and its stdin is empty.
+    export fn direct(program, args, folder) = match runArgv(program, args, folder) {
+        Success { value } => {
+            let result = Host::Run { status: runStatus(value), stdout: Bytes::owned(runStdout(value)), stderr: Bytes::owned(runStderr(value)) }
+            let _freed = runFree(value) ?: 0
+            result
+        }
+        Error { message } => Host::Run { status: 127, stdout: "", stderr: message }
+    }
+
+    /// The same run through the POSIX shell, whose child keeps this process's stdin.
+    fn throughShell(program, args, folder) = {
+        let command = Host::shellWords(program, args)
+        capture(if folder == "" { command } else { "cd ${Host::shellWord(folder)} && ${command}" })
+    }
+
+    /// Process answered by the system shell; Windows has no POSIX shell, so `exec` starts the program itself (#199).
     export fn process() = handler Host::Process {
         run command => capture(command)
+        exec program args folder => if onWindows() { direct(program, args, folder) } else { throughShell(program, args, folder) }
     }
 
     /// A failed shell command's error: `code` and its trimmed stderr.
