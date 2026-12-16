@@ -85,6 +85,8 @@ module ConformanceTests {
 
     fn getAt(base, path) = Native::web()(fn() => perform Host::Web.get(base, path))
 
+    fn fastGet(base, path) = Native::webWith([0, 0], [0, 0, 0, 0], [0, 0, 0, 0])(fn() => perform Host::Web.get(base, path))
+
     fn post(base, path) = Native::auth()(fn() => perform Host::Auth.post(base, path, "{}", "Content-Type: application/json\r\n"))
 
     fn failsWith(result, prefix) = match result {
@@ -93,8 +95,14 @@ module ConformanceTests {
     }
 
     /// A request nobody answers ends in `http.transport` naming the method and URL (#213); a GET only after its retries.
-    fn nativeRetries() = checkAll("native requests to a closed port end in http.transport naming the request", [
-            failsWith(get("http://127.0.0.1:9"), "http.transport: GET http://127.0.0.1:9/v1/health: "),
+    fn nativeRetries() = checkAll("native requests to a closed port end in http.transport naming the request and pin retry schedules", [
+            structuralEquals(Native::readRetries, [2000, 5000]),
+            structuralEquals(Native::busyRetries, [1000, 2000, 4000, 8000]),
+            structuralEquals(Native::throttleRetries, [1000, 4000, 10000, 20000]),
+            Native::busyPause(1000, 4000) == 4000,
+            Native::busyPause(10000, 4000) == 10000,
+            Native::busyPause(-1, 2000) == 2000,
+            failsWith(fastGet("http://127.0.0.1:9", "/v1/health"), "http.transport: GET http://127.0.0.1:9/v1/health: "),
             failsWith(post("http://127.0.0.1:9", "/v1/ci/packages/@osprey/x/intents"), "http.transport: POST http://127.0.0.1:9/v1/ci/packages/@osprey/x/intents: ")
     ])
 
@@ -118,11 +126,11 @@ module ConformanceTests {
 
     fn marksFor(root, path, steps) = mapList(steps, fn(n) => "${root}/${replace(path, "/", "_") ?: path}-${n}")
     fn marksOf(root, path) = marksFor(root, path, ["1", "2", "3"])
-    fn busyMarks(root, path) = marksFor(root, path, ["1", "2"])
+    fn busyMarks(root, path) = marksFor(root, path, ["1", "2", "3", "4"])
 
     let retryNow = "Retry-After: 0\r\n"
 
-    /// `/always` is refused with 429 forever, `/always-503` with 503 forever; `/busy*` refuses its first two
+    /// `/always` is refused with 429 forever, `/always-503` with 503 forever; `/busy*` refuses its first four
     /// requests with 503 and any other path refuses its first three with 429, then answers with its method.
     fn throttling(root, method, path) = if path == "/always" { throttleReply(429, retryNow, "") }
     else if path == "/always-503" || (startsWith(path, "/busy") && marked(busyMarks(root, path))) {
@@ -140,8 +148,8 @@ module ConformanceTests {
             replied(get(base), 200, "GET"),
             replied(post(base, "/v1/ci/intents/x/authorize"), 200, "POST"),
             replied(getAt(base, "/always"), 429, ""),
-            replied(getAt(base, "/busy"), 200, "GET"),
-            replied(getAt(base, "/always-503"), 503, ""),
+            replied(fastGet(base, "/busy"), 200, "GET"),
+            replied(fastGet(base, "/always-503"), 503, ""),
             replied(post(base, "/busy-post"), 503, ""),
             kind("${root}/_busy-post-1") == "file",
             kind("${root}/_busy-post-2") != "file",

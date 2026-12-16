@@ -1,4 +1,5 @@
 """Real-client publication and installed-source integrity regressions."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import json
 import os
@@ -214,19 +215,29 @@ class PackagePublicationTests(unittest.TestCase):
 
 class PackageFetchIntegrityTests(unittest.TestCase):
     def test_refetch_cannot_succeed_with_a_corrupt_tree(self):
-        for kind in ("extra", "direct-extra", "modified", "symlink", "hardlink", "offline"):
-            with self.subTest(kind=kind), installed_package() as (project, tree, origin, child):
+        kinds = ("extra", "direct-extra", "modified", "symlink", "hardlink", "offline")
+
+        def exercise(kind):
+            with installed_package() as (project, tree, origin, child):
                 corrupt(kind, project, tree, child)
                 report = (command("fetch", "@demo/proof", "--registry", origin, directory=project)
                           if kind == "direct-extra" else command("fetch", "--registry", origin, "--project", project))
                 verified = command("verify", "--offline", "--project", project)
+                main_text = (tree / "src/main.osp").read_text() if (tree / "src/main.osp").exists() else None
+                outside_text = (project / "outside.txt").read_text() if (project / "outside.txt").exists() else None
+                return kind, report, verified, main_text, outside_text
+
+        with ThreadPoolExecutor(max_workers=len(kinds)) as pool:
+            outcomes = list(pool.map(exercise, kinds))
+        for kind, report, verified, main_text, outside_text in outcomes:
+            with self.subTest(kind=kind):
                 self.assertTrue(report["status"] != 0 or verified["status"] == 0,
                                 f"Successful fetch left a corrupt tree: {report}; {verified}")
                 if kind == "modified":
                     self.assertEqual((report["status"], verified["status"]), (0, 0))
-                    self.assertEqual((tree / "src/main.osp").read_text(), 'fn main() = print("ok")\n')
+                    self.assertEqual(main_text, 'fn main() = print("ok")\n')
                 if kind in ("symlink", "hardlink"):
-                    self.assertEqual((project / "outside.txt").read_text(), "preserve\n",
+                    self.assertEqual(outside_text, "preserve\n",
                                      "Fetch must never overwrite a file outside the package through a link")
                 if kind in ("symlink", "hardlink", "offline"):
                     self.assertNotEqual(report["status"], 0, report)
@@ -263,15 +274,16 @@ class ExitStatusTests(unittest.TestCase):
             (missing / "osprey.toml").write_text(MANIFEST + '[dependencies]\n"@demo/absent"={epoch=1,min_release=1}\n')
             cases = [(missing, ["lock", "--registry", "http://127.0.0.1:9"]), (project, ["fetch"]), (project, ["build"]),
                      (project, ["verify", "--offline"]), (project, ["no-such-command"])]
-            for directory, words in cases:
-                for mode in ([], ["--json"]):
-                    with self.subTest(words=words, mode=mode):
-                        result = run(*mode, *words, "--project", directory)
-                        self.assertNotEqual(result.returncode, 0, result.stdout)
-                        last = result.stdout.splitlines()[-1]
-                        self.assertEqual(last, f"status: {result.returncode}", result.stdout)
-                        if mode:
-                            self.assertEqual(json.loads(result.stdout.splitlines()[0])["status"], result.returncode)
+            invocations = [(directory, words, mode) for directory, words in cases for mode in ([], ["--json"])]
+            with ThreadPoolExecutor(max_workers=len(invocations)) as pool:
+                outcomes = list(pool.map(lambda item: (item[1], item[2], run(*item[2], *item[1], "--project", item[0])), invocations))
+            for words, mode, result in outcomes:
+                with self.subTest(words=words, mode=mode):
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    last = result.stdout.splitlines()[-1]
+                    self.assertEqual(last, f"status: {result.returncode}", result.stdout)
+                    if mode:
+                        self.assertEqual(json.loads(result.stdout.splitlines()[0])["status"], result.returncode)
 
     def test_success_exits_zero(self):
         with installed_package() as (consumer, _tree, _origin, _child):

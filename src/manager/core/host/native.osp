@@ -227,12 +227,15 @@ module Native {
     let timeoutMs = 120000
     /// Pauses before each retry of a GET that failed in transport: reads are idempotent, so a cold start or a reset
     /// connection costs a wait, never a failed lock or fetch.
-    let readRetries = [2000, 5000]
+    export let readRetries = [2000, 5000]
+
+    /// Pauses before each retry of a GET refused with 503: spans at least 15 s, extended to `Retry-After` when larger.
+    export let busyRetries = [1000, 2000, 4000, 8000]
 
     /// Pauses before each resend of a request refused with 429 (#213). Cloud Run answers 429 when every instance is
     /// at its request concurrency and the edge answers it past its rate limit: neither ran a handler, so resending a
     /// POST is safe. A `Retry-After` of at most `maxRetryAfterSeconds` replaces the pause.
-    let throttleRetries = [1000, 4000, 10000, 20000]
+    export let throttleRetries = [1000, 4000, 10000, 20000]
     let maxRetryAfterSeconds = 30
 
     /// A reply, and the pause its `Retry-After` asks for before a resend (`-1` when it names none we honour).
@@ -274,14 +277,19 @@ module Native {
         Error { message } => transportFailure(label, message)
     }
 
-    /// The pause before resending `answer`: its `Retry-After`, else the scheduled `wait`.
+    fn waitMs(ms) = if ms > 0 { let _slept = sleep(ms) } else {}
+
+    /// The pause before resending `answer` on 429: its `Retry-After`, else the scheduled `wait`.
     fn pauseFor(answer: Answer, wait) = if answer.wait >= 0 { answer.wait } else { wait }
+
+    /// The pause before resending a 503 GET: at least the scheduled `wait`, extended to `Retry-After` when larger.
+    export fn busyPause(retryAfterMs, wait) = if retryAfterMs > wait { retryAfterMs } else { wait }
 
     /// The answer to `request`, resent after each of `waits` while it is refused with 429.
     fn throttled(base, label, request, waits) = match requested(base, label, request) {
         Success { value } => if value.reply.status != 429 { Success { value: value } } else { match waits {
                 [wait, ...rest] => {
-                    sleep(pauseFor(value, wait))
+                    waitMs(pauseFor(value, wait))
                     throttled(base, label, request, rest)
                 }
                 _ => Success { value: value }
@@ -289,35 +297,42 @@ module Native {
         Error { message } => Error { message: message }
     }
 
-    /// Idempotent GET: retries transport failures and transient 503 replies (honouring `Retry-After`) up to `waits`.
-    fn fetchedAfter(base, path, waits) = match throttled(base, "GET ${base}${path}", fn(client) => httpGetResponse(client, path, ""), throttleRetries) {
-        Success { value } => if value.reply.status != 503 { Success { value: value.reply } } else { match waits {
+    /// Idempotent GET: retries transient 503 replies after `max(Retry-After, wait)` up to `busyWaits`.
+    fn busyFetched(base, path, busyWaits, throttleWaits) = match throttled(base, "GET ${base}${path}", fn(client) => httpGetResponse(client, path, ""), throttleWaits) {
+        Success { value } => if value.reply.status != 503 { Success { value: value.reply } } else { match busyWaits {
                 [wait, ...rest] => {
-                    sleep(pauseFor(value, wait))
-                    fetchedAfter(base, path, rest)
+                    waitMs(busyPause(value.wait, wait))
+                    busyFetched(base, path, rest, throttleWaits)
                 }
                 _ => Success { value: value.reply }
             } }
-        Error { message } => match waits {
+        Error { message } => Error { message: message }
+    }
+
+    /// Idempotent GET: retries transport failures up to `readWaits`, and transient 503/429 replies.
+    fn fetchedAfter(base, path, readWaits, busyWaits, throttleWaits) = match busyFetched(base, path, busyWaits, throttleWaits) {
+        Success { value } => Success { value: value }
+        Error { message } => match readWaits {
             [wait, ...rest] => {
-                sleep(wait)
-                fetchedAfter(base, path, rest)
+                waitMs(wait)
+                fetchedAfter(base, path, rest, busyWaits, throttleWaits)
             }
             _ => Error { message: message }
         }
     }
-
-    fn fetched(base, path) = fetchedAfter(base, path, readRetries)
 
     fn posted(base, path, body, headers) = match throttled(base, "POST ${base}${path}", fn(client) => httpPostResponse(client, path, body, headers), throttleRetries) {
         Success { value } => Success { value: value.reply }
         Error { message } => Error { message: message }
     }
 
-    /// Web answered by the runtime HTTP client.
-    export fn web() = handler Host::Web {
-        get base path => fetched(base, path)
+    /// Web answered by the runtime HTTP client with explicit retry pause schedules.
+    export fn webWith(readWaits, busyWaits, throttleWaits) = handler Host::Web {
+        get base path => fetchedAfter(base, path, readWaits, busyWaits, throttleWaits)
     }
+
+    /// Web answered by the runtime HTTP client.
+    export fn web() = webWith(readRetries, busyRetries, throttleRetries)
 
     let callbackPolls = 480
     let pollMs = 250

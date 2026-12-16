@@ -7,14 +7,18 @@ const { checkHostedRelease } = require('./registry-hosted-release.cjs');
 const { checkHostedSpinners } = require('./registry-hosted-spinners.cjs');
 const { checkHostedWorkflows } = require('./registry-hosted-workflows.cjs');
 const checkHostedAccount = async (browser, livePort) => {
-  await withHostedPage(browser, fixture => checkPackagedAccount(fixture, livePort));
-  if (!livePort) await checkHostedPasskey(browser);
-  if (!livePort) {
-    await checkHostedCatalog(browser);
-    await checkHostedRelease(browser);
-    await checkHostedSpinners(browser);
-    await checkHostedWorkflows(browser);
+  if (livePort) {
+    await withHostedPage(browser, fixture => checkPackagedAccount(fixture, livePort));
+    return;
   }
+  await Promise.all([
+    withHostedPage(browser, fixture => checkPackagedAccount(fixture, livePort)),
+    checkHostedPasskey(browser),
+    checkHostedCatalog(browser),
+    checkHostedRelease(browser),
+    checkHostedSpinners(browser),
+    checkHostedWorkflows(browser),
+  ]);
 };
 async function checkPackagedAccount({page, website, api, failures}, livePort) {
   await page.route('https://www.ospreylang.dev/**', route => route.abort('blockedbyclient'));
