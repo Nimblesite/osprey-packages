@@ -37,7 +37,7 @@ function read(portNumber, path, headers = {}, timeout = 2000) {
       response.once('end', () => resolve({ status: response.statusCode, cacheControl: response.headers['cache-control'], body: Buffer.concat(chunks).toString('utf8') }));
     });
     http.on('error', reject);
-    http.on('timeout', () => http.destroy(Error('Registry image request timed out')));
+    http.on('timeout', () => http.destroy(Error(`${path} gave no answer within ${timeout} ms`)));
     http.end();
   });
 }
@@ -95,9 +95,12 @@ try {
   assert.deepEqual([signedOut.status, signedOut.cacheControl, signedOut.body], [200, 'no-store', '{"authenticated":false}']);
   // ... while every other session route still answers 401.
   assert.equal(await get(ingress, '/v1/account', trusted), 401);
-  // A dead database answers 503 after its two 5 s attempts, and the lane beside it answers at once [PACKAGE-HOSTED-LANES].
-  const waiting = read(ingress, '/v1/packages', trusted, 12000);
-  assert.equal((await read(ingress, '/v1/auth/session', trusted, 1000)).status, 200);
+  // A dead database answers 503 after its two 5 s attempts, and another lane answers meanwhile [PACKAGE-HOSTED-LANES].
+  // The order is the proof, never a stopwatch: a 12 s limit here failed whenever the machine was busy. 60 s only ends a hang.
+  let answered = false;
+  const waiting = read(ingress, '/v1/packages', trusted, 60000).finally(() => { answered = true; });
+  assert.equal((await read(ingress, '/v1/auth/session', trusted)).status, 200);
+  assert.equal(answered, false, 'the session probe must answer while the catalog read still waits');
   assert.equal((await waiting).status, 503);
   assert.equal(docker(['exec', container, 'sh', '-ec', 'find /tmp/.osprey/scratch -type f -print']), '');
   // [PACKAGE-HOSTED-DB-POOL]: the instance pooler runs, private to the API user.
