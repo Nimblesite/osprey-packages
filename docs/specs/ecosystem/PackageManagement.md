@@ -556,8 +556,10 @@ canonical JSON:
   network download, and stopping with `fetch.deadline @scope/name eE.rR` when
   its overall deadline expires (default 1800 s; invalid `--timeout` is
   `install.usage`). Every individual HTTP request is bounded across retries by
-  an overall budget (`180 s`), clamping socket timeouts to the remaining budget
-  and refusing with `http.deadline: <METHOD> <URL>` on expiry (#227).
+  an overall budget (`180 s`), cut short by `fetch`'s own deadline when that comes
+  first (a download in flight never outlives `--timeout`, #244), clamping socket
+  timeouts to the remaining budget and refusing with `http.deadline: <METHOD> <URL>`
+  on expiry (#227).
   `verify --offline` reports `verify.no-lock` (no decodable lock),
   `verify.manifest-digest`, `verify.dependencies`, `verify.missing` and
   `verify.digest`; `build` runs that check first and then compiles the root

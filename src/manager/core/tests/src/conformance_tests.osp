@@ -102,12 +102,12 @@ module ConformanceTests {
         ])
     }
 
-    fn get(base) = Native::web()(fn() => perform Host::Web.get(base, "/v1/health"))
+    fn get(base) = Native::web()(fn() => perform Host::Web.get(base, "/v1/health", 0))
 
-    fn getAt(base, path) = Native::web()(fn() => perform Host::Web.get(base, path))
+    fn getAt(base, path) = Native::web()(fn() => perform Host::Web.get(base, path, 0))
 
-    fn fastGet(base, path) = Native::webWith([0, 0], [0, 0, 0, 0], [0, 0, 0, 0])(fn() => perform Host::Web.get(base, path))
-    fn budgetedGet(base, path, busyWaits, budgetMs) = Native::webWithBudget([], busyWaits, [], budgetMs)(fn() => perform Host::Web.get(base, path))
+    fn fastGet(base, path) = Native::webWith([0, 0], [0, 0, 0, 0], [0, 0, 0, 0])(fn() => perform Host::Web.get(base, path, 0))
+    fn budgetedGet(base, path, busyWaits, budgetMs) = Native::webWithBudget([], busyWaits, [], budgetMs)(fn() => perform Host::Web.get(base, path, 0))
 
     fn post(base, path) = Native::auth()(fn() => perform Host::Auth.post(base, path, "{}", "Content-Type: application/json\r\n"))
 
@@ -179,6 +179,10 @@ module ConformanceTests {
         let retryHit = budgetedGet(base, "/always-503", [1000], 120)
         let retryElapsed = nowUnixMillis() - retryStart
         let zeroHit = budgetedGet(base, "/v1/health", [], 0)
+        let cappedStart = nowUnixMillis()
+        let cappedHit = Native::web()(fn() => perform Host::Web.get(base, "/slow", cappedStart + 150))
+        let cappedElapsed = nowUnixMillis() - cappedStart
+        let spentHit = Native::web()(fn() => perform Host::Web.get(base, "/v1/health", cappedStart - 1))
         checkAll("429 is resent on GET/POST, 503 on GET only (#213), and bounded budgets stop at http.deadline (#227)", [
                 replied(get(base), 200, "GET"),
                 replied(post(base, "/v1/ci/intents/x/authorize"), 200, "POST"),
@@ -191,6 +195,9 @@ module ConformanceTests {
                 failsWith(retryHit, "http.deadline: GET ${base}/always-503"),
                 retryElapsed < 800,
                 failsWith(zeroHit, "http.deadline: GET ${base}/v1/health"),
+                failsWith(cappedHit, "http.deadline: GET ${base}/slow") || failsWith(cappedHit, "http.transport: GET ${base}/slow: "),
+                cappedElapsed < 1500,
+                failsWith(spentHit, "http.deadline: GET ${base}/v1/health"),
                 kind("${root}/_busy-post-1") == "file",
                 kind("${root}/_busy-post-2") != "file",
                 foldList(listConcat(listConcat(marksOf(root, "/v1/health"), marksOf(root, "/v1/ci/intents/x/authorize")), busyMarks(root, "/busy")), true, fn(ok, mark) => ok && kind(mark) == "file")

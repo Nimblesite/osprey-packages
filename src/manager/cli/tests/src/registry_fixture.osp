@@ -35,7 +35,7 @@ module RegistryFixture {
     export type WebRoute = { base: string, path: string, status: int, body: string }
     /// What one run observed: the report, every write, fetch, removal, ensured
     /// directory, command run and streamed console progress line, each in order.
-    export type Attempt = { report: Reports::Report, written: List<Fixture::ReadRoute>, fetched: List<string>, removed: List<string>, ensured: List<string>, ran: List<string>, printed: List<string> }
+    export type Attempt = { report: Reports::Report, written: List<Fixture::ReadRoute>, fetched: List<string>, removed: List<string>, ensured: List<string>, ran: List<string>, printed: List<string>, deadlines: List<int> }
 
     // ---- handlers ----
 
@@ -116,6 +116,7 @@ module RegistryFixture {
         mut ran: List<string> = []
         mut ensured: List<string> = []
         mut printed: List<string> = []
+        mut deadlines: List<int> = []
         mut remainingTimes = times
         let files = handler Host::Files {
             read path => if listContains(removed, path) { Error { message: "fixture: removed ${path}" } } else { readOf(written, reads, path) }
@@ -141,8 +142,9 @@ module RegistryFixture {
             }
         }
         let web = handler Host::Web {
-            get b path => {
+            get b path deadline => {
                 fetched = listAppend(fetched, path)
+                deadlines = listAppend(deadlines, deadline)
                 replyFor(webs, b, path)
             }
         }
@@ -168,7 +170,7 @@ module RegistryFixture {
             line text => { printed = listAppend(printed, text) }
         }
         let report = console(fn() => process(fn() => files(fn() => tree(fn() => web(fn() => noAuth()(fn() => Dispatch::run(args)))))))
-        Attempt { report: report, written: written, fetched: fetched, removed: removed, ensured: ensured, ran: ran, printed: printed }
+        Attempt { report: report, written: written, fetched: fetched, removed: removed, ensured: ensured, ran: ran, printed: printed, deadlines: deadlines }
     }
 
     fn runFault(reads, walks, webs, args, partialPath) = runFaultTimed(reads, walks, webs, args, partialPath, [])
@@ -202,7 +204,7 @@ module RegistryFixture {
             ensure dir => Error { message: "fixture: ${label} never ensures ${dir}" }
         }
         let web = handler Host::Web {
-            get base path => Error { message: "fixture: ${label} never fetches ${base}${path}" }
+            get base path _deadline => Error { message: "fixture: ${label} never fetches ${base}${path}" }
         }
         let process = handler Host::Process {
             run command => Host::Run { status: 0, stdout: "", stderr: "fixture: ${label} never runs ${command}" }
@@ -230,6 +232,9 @@ module RegistryFixture {
 
     /// The progress lines streamed to `Host::Console` during the run, in order (#227).
     export fn printedOf(a: Attempt) = a.printed
+
+    /// The overall deadline (UTC ms, 0 = none) each `Host::Web.get` carried, in order (#244).
+    export fn deadlinesOf(a: Attempt) = a.deadlines
 
     /// The last text written to `path` during the run, "" when none.
     export fn writtenTo(a: Attempt, path) = match latest(a.written, path) {
