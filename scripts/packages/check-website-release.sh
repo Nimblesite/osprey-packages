@@ -20,10 +20,11 @@ else
   }
   verify '' "$site/index.html"
   verify 'docs/for-ai/' "$site/docs/for-ai/index.html"
+  verify 'docs/issue-graph/' "$site/docs/issue-graph/index.html"
   verify 'llms.txt' "$site/llms.txt"
   verify 'release/' "$site/release/index.html"
   verify 'signin/' "$site/signin/index.html"
-  for asset in "$site"/*.mjs "$site"/*.css "$site"/*.wasm; do
+  for asset in "$site"/*.mjs "$site"/*.css "$site"/*.js "$site"/*.wasm; do
     verify "${asset##*/}" "$asset"
   done
 fi

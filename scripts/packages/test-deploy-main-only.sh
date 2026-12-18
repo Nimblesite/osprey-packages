@@ -76,8 +76,8 @@ smoke 200
 if smoke 200 "308 https://packages.example.test/"; then echo "wrong website redirect passed" >&2; exit 1; fi
 if smoke 503; then echo "unavailable catalog passed production smoke" >&2; exit 1; fi
 
-mkdir -p "$work/archive/docs/for-ai" "$work/archive/release" "$work/archive/signin"
-for path in index.html docs/for-ai/index.html llms.txt release/index.html signin/index.html module.mjs style.css site.wasm; do echo "$path" > "$work/archive/$path"; done
+mkdir -p "$work/archive/docs/for-ai" "$work/archive/docs/issue-graph" "$work/archive/release" "$work/archive/signin"
+for path in index.html docs/for-ai/index.html docs/issue-graph/index.html issue-graph.0123456789ab.js llms.txt release/index.html signin/index.html module.mjs style.css site.wasm; do echo "$path" > "$work/archive/$path"; done
 cp -R "$work/archive" "$work/served"
 verify_site() {
   PATH="$work/bin:$PATH" SERVED_SITE="$work/served" WEBSITE_REDIRECT='308 https://packages.example.test/release/?from=registry' \
@@ -86,6 +86,12 @@ verify_site() {
 verify_site
 echo stale > "$work/served/site.wasm"
 if verify_site; then echo "stale deployed WASM passed" >&2; exit 1; fi
+cp "$work/archive/site.wasm" "$work/served/site.wasm"
+echo stale > "$work/served/docs/issue-graph/index.html"
+if verify_site; then echo "stale issue graph passed" >&2; exit 1; fi
+cp "$work/archive/docs/issue-graph/index.html" "$work/served/docs/issue-graph/index.html"
+echo stale > "$work/served/issue-graph.0123456789ab.js"
+if verify_site; then echo "stale issue graph script passed" >&2; exit 1; fi
 
 # Record production operations without contacting providers, including a migration failure.
 rollout() (
