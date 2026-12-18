@@ -68,9 +68,17 @@ class MiniNode {
         this.childNodes.push(...item.childNodes);
         item.childNodes = [];
       } else {
+        item.parentNode = this;
         this.childNodes.push(item);
       }
     }
+  }
+  insertAdjacentElement(where, item) {
+    assert.equal(where, 'afterend');
+    const siblings = this.parentNode.childNodes;
+    siblings.splice(siblings.indexOf(this) + 1, 0, item);
+    item.parentNode = this.parentNode;
+    return item;
   }
   replaceChildren(...items) { this.childNodes = []; this.append(...items); }
   addEventListener(type, fn) {
@@ -338,6 +346,26 @@ const mounted = mountTypeDiagram(miniDoc, overviewArticle, {
 assert.ok(mounted, 'overview diagram with relations mounts (#240)');
 assert.equal(overviewArticle.children.at(-1), mounted, 'overview diagram mounts after content/tables, never above them (#240)');
 assert.ok(mounted.querySelector('figcaption').textContent.includes('2 of 158'), 'overview caption shows partial count (#240)');
+
+// 9b. A type page drops the field lists its diagram already shows; lists carrying prose stay.
+const shapeArticle = typeArticle('shapes-shape', 'shapes::Shape', [
+  el('h3', { id: 'rect' }, ['Rect']),
+  el('ul', {}, [el('li', {}, [el('code', {}, ['x: float'])]), el('li', {}, [el('code', {}, ['color: int'])])]),
+  el('h3', { id: 'disc' }, ['Disc']),
+  el('ul', {}, [el('li', {}, [el('code', {}, ['radius: float']), ' measured in pixels'])]),
+  el('h3', { id: 'examples' }, ['Examples']),
+  el('p', {}, ['Shapes drawn by the canvas.']),
+]);
+const shapeType = parseTypeFromArticle(shapeArticle, 'api/shapes-shape.html');
+const shapeDiagram = mountTypeDiagram(miniDoc, shapeArticle, { types: [shapeType], focusName: 'Shape', resolveHref: () => null, heading: 'Shape · typeDiagram' }, false);
+assert.ok(shapeDiagram, 'type page diagram mounts');
+const [, , , mountedDiagram, rectHead, rectList, discHead, discList, examplesHead, prose] = shapeArticle.children;
+assert.equal(rectHead.textContent, 'Rect');
+assert.ok(rectHead.hasAttribute('hidden') && rectList.hasAttribute('hidden'), 'a variant whose fields are only name: type is hidden under its diagram');
+assert.ok(!discHead.hasAttribute('hidden') && !discList.hasAttribute('hidden'), 'a field list with prose stays visible');
+assert.ok(!examplesHead.hasAttribute('hidden') && !prose.hasAttribute('hidden'), 'other headings and prose stay visible');
+assert.equal(mountedDiagram, shapeDiagram, 'the diagram sits right after the signature');
+assert.ok(!shapeDiagram.hasAttribute('hidden'), 'the diagram itself shows');
 
 // 10. #241: sidebar parsing, ranked search, kind/module filters, module grouping, sort & lazy windowed draw for 5,720+ functions
 const parsedSym = parseSymbolEntry({ slug: 'api/drop-shadow', title: 'ferroobjects::dropShadowEffect', group: 'Function', summary: 'Drop shadow', body: '' }, '/packages/@osprey/ferroui/docs');
