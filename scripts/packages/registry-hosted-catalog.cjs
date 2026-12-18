@@ -390,44 +390,48 @@ async function checkPackageDocsLink(page, website, api, current) {
   assert.equal(await page.locator('.prose-footer').count(), 1, 'integrated docs keep Osprey Packages footer');
   assert.equal(await page.locator('.prose-doc-trail a', { hasText: '@demo/one' }).getAttribute('href'), '/packages/@demo/one/');
   assert.equal(await page.evaluate(() => window.__docsXss), undefined, 'integrated docs never execute untrusted script');
-  // The sidebar comes from the shared assets/nav.html when the page's own #tree is empty, its links resolved in-site.
+  // The sidebar groups by module and shows short names with full qualified titles (#241).
   const sidebar = page.locator('.prose-doc-menu');
-  assert.deepEqual(await sidebar.locator('a[data-slug]').evaluateAll(links => links.map(a => [a.textContent.trim(), a.getAttribute('href')])), [
-    ['demo::DemoPacket', '/packages/@demo/one/docs/api/demo-packet.html'],
-    ['demo::DemoMessage', '/packages/@demo/one/docs/api/demo-message.html'],
+  assert.deepEqual(await sidebar.locator('a[data-slug]').evaluateAll(links => links.map(a => [a.querySelector('.prose-doc-sym-name').textContent.trim(), a.getAttribute('title'), a.getAttribute('href')])), [
+    ['DemoMessage', 'demo::DemoMessage', '/packages/@demo/one/docs/api/demo-message.html'],
+    ['DemoPacket', 'demo::DemoPacket', '/packages/@demo/one/docs/api/demo-packet.html'],
   ]);
-  assert.equal(await sidebar.locator('[aria-current=page]').count(), 0, 'the overview marks no type current');
+  assert.deepEqual(await sidebar.locator('[aria-current=page]').allTextContents(), ['Overview'], 'the overview marks Overview current');
   // Click types inside interactive typeDiagram SVGs -> navigate seamlessly to each Type page.
-  for (const [targetPath, heading] of [
-    ['/packages/@demo/one/docs/api/demo-packet.html', 'demo::DemoPacket'],
-    ['/packages/@demo/one/docs/api/demo-message.html', 'demo::DemoMessage'],
+  for (const [targetPath, heading, short] of [
+    ['/packages/@demo/one/docs/api/demo-packet.html', 'demo::DemoPacket', 'DemoPacket'],
+    ['/packages/@demo/one/docs/api/demo-message.html', 'demo::DemoMessage', 'DemoMessage'],
   ]) {
     await page.locator(`svg.prose-td-svg a[href="${targetPath}"]`).first().click();
     await page.locator('.prose-doc-article h1', { hasText: heading }).waitFor();
     assert.equal(new URL(page.url()).pathname, targetPath);
     assert.equal(await page.locator('a[href^="javascript:"]').count(), 0, 'javascript: links stripped from docs');
-    assert.equal((await sidebar.locator('[aria-current=page]').textContent()).trim(), heading, `${heading} is the sidebar's current page`);
+    assert.equal(await sidebar.locator('[aria-current=page]').getAttribute('title'), heading, `${heading} is the sidebar's current page`);
+    assert.equal((await sidebar.locator('[aria-current=page] .prose-doc-sym-name').textContent()).trim(), short, 'sidebar shows short name under module');
   }
   // Verify sidebar search finds symbols cleanly.
   await page.locator('#prose-doc-q').fill('DemoPacket');
-  await page.locator('.prose-doc-results a', { hasText: 'demo::DemoPacket' }).waitFor();
-  // Osprey v0.43 groups hold only a `Browse all` link: the viewer fills them from the search index, unsafe slugs left out.
+  await page.locator('.prose-doc-results a[title="demo::DemoPacket"]').waitFor();
+  // Osprey v0.43 collapsed groups: viewer builds sidebar from search index, unsafe slugs left out.
   const collapsed = (group, label, count) => `<details class="nav-group" open data-group="${group}"><summary>${label}<span class="nav-count">${count}</span></summary><ul class="nav"><li><a href="../index.html#group-${group.toLowerCase()}">Browse all ${count}</a></li></ul></details>`;
   const collapsedTree = `<div id="tree"><a class="overview-link" href="../index.html">Overview</a>${collapsed('Type', 'Types', 2)}${collapsed('Function', 'Functions', 1)}</div>`;
   for (const rel of ['api/index.html', 'api/demo-packet.html']) mockDocs[rel] = mockDocs[rel].replace('<div id="tree"></div>', '').replace('<body>', `<body>${collapsedTree}`);
   mockDocs['assets/search-index.js'] = mockDocs['assets/search-index.js'].replace('}];', '},{"slug":"../../secret","title":"escape","group":"Type","summary":"","body":""}];');
   delete mockDocs['assets/nav.html'];
-  for (const [rel, current] of [['api/demo-packet.html', ['demo::DemoPacket']], ['api/index.html', ['Overview']]]) {
+  for (const [rel, currentTitle] of [['api/demo-packet.html', 'demo::DemoPacket'], ['api/index.html', null]]) {
     await openDocs(rel);
-    assert.deepEqual(await sidebar.locator('.nav-group').evaluateAll(groups => groups.map(g => [...g.querySelectorAll('a')].map(a => [a.textContent.trim(), a.getAttribute('href')]))), [
-      [['demo::DemoPacket', '/packages/@demo/one/docs/api/demo-packet.html'], ['demo::DemoMessage', '/packages/@demo/one/docs/api/demo-message.html']],
-      [['Browse all 1', '/packages/@demo/one/docs/api/index.html#group-function']],
-    ], `${rel}: collapsed groups are filled`);
-    assert.deepEqual(await sidebar.locator('[aria-current=page]').allTextContents(), current, `${rel}: current page`);
+    assert.deepEqual(await sidebar.locator('.nav-group a[data-slug]').evaluateAll(links => links.map(a => [a.getAttribute('title'), a.getAttribute('href')])), [
+      ['demo::DemoMessage', '/packages/@demo/one/docs/api/demo-message.html'],
+      ['demo::DemoPacket', '/packages/@demo/one/docs/api/demo-packet.html'],
+    ], `${rel}: search index fills sidebar and drops unsafe slugs`);
+    assert.equal(await sidebar.locator('[aria-current=page]').getAttribute('title'), currentTitle, `${rel}: current page`);
   }
   // #240: 158 types + long variant name: diagram sits below table, shows "12 of 158", text stays inside box, fits desktop & phone, keyboard/variant links work, and unrelated types omit diagram.
+  const genDocs = (n, pfx, titlePfx, group, body = '') => Array.from({ length: n }, (_, i) => ({
+    slug: `api/${pfx}-${i}`, title: `${titlePfx}${i}`, group, summary: group, body,
+  }));
   const longName = 'AutoCompleteFilterModeStartsWithCaseSensitive';
-  const extraTypes = Array.from({ length: 156 }, (_, i) => ({ slug: `api/type-${i}`, title: `demo::ExtraType${i}`, group: 'Type', summary: 'Extra', body: '' }));
+  const extraTypes = genDocs(156, 'type', 'demo::ExtraType', 'Type');
   mockDocs['api/demo-packet.html'] = mockDocs['api/demo-packet.html'].replace('<h3 id="single">', `<h3 id="long-variant">${longName}</h3><h3 id="single">`);
   mockDocs['assets/search-index.js'] = `window.OSPREY_SEARCH=${JSON.stringify([
     { slug: 'api/demo-packet', title: 'demo::DemoPacket', group: 'Type', summary: 'Wire packet', body: 'single' },
@@ -459,6 +463,56 @@ async function checkPackageDocsLink(page, website, api, current) {
   mockDocs['api/demo-packet.html'] = mockDocs['api/demo-packet.html'].replace('msg: DemoMessage', 'code: int').replace('List&lt;DemoPacket&gt;', 'int');
   await openDocs();
   assert.equal(await page.locator('.prose-td').count(), 0, 'overview diagram omitted when types have no relations (#240)');
+  // #241: 5,720 functions + 893 externs + 158 types: lazy windowed render, module groups with short single-line names, filters, sort, ranked search + Show all, keyboard & phone fit.
+  mockDocs['api/drop-shadow-effect.html'] = '<!doctype html><html><body><div class="article"><p class="crumb"><span class="kind">Function</span></p><h1 id="drop-shadow-effect">ferroobjects::dropShadowEffect</h1></div></body></html>';
+  mockDocs['assets/search-index.js'] = `window.OSPREY_SEARCH=${JSON.stringify([
+    ...genDocs(100, 'body', 'ferroobjects::alpha', 'Function', 'uses dropShadow helper'),
+    ...genDocs(5590, 'fn', 'ferroobjects::fn_', 'Function'),
+    ...genDocs(28, 'ds', 'ferrodraw::dropShadowOpt', 'Function'),
+    { slug: 'api/drop-shadow-effect', title: 'ferroobjects::dropShadowEffect', group: 'Function', summary: 'Drop shadow', body: '' },
+    { slug: 'api/drop-shadow', title: 'ferroobjects::dropShadow', group: 'Function', summary: 'Exact drop shadow', body: '' },
+    ...genDocs(893, 'ext', 'ferroobjects::ext_', 'Extern'),
+    ...genDocs(158, 'type', 'ferrotypes::Type', 'Type'),
+  ])};`;
+  await openDocs();
+  assert.equal(await sidebar.locator('a[data-slug]').count(), 0, 'large package draws 0 hidden links on load (#241)');
+  assert.deepEqual(await sidebar.locator('.nav-group').evaluateAll(gs => gs.map(g => [g.getAttribute('data-module'), g.querySelector('.nav-count').textContent])), [
+    ['ferrodraw', '28'], ['ferroobjects', '6585'], ['ferrotypes', '158'],
+  ]);
+  const ferroDetails = sidebar.locator('details[data-module="ferroobjects"]');
+  await ferroDetails.locator('summary').click();
+  await ferroDetails.locator('a[data-slug]').first().waitFor();
+  const drawnCount = await ferroDetails.locator('a[data-slug]').count();
+  assert.ok(drawnCount > 0 && drawnCount <= 50, `opening 6585-symbol module draws bounded window (${drawnCount}) (#241)`);
+  await ferroDetails.locator('.prose-doc-letter', { hasText: /^D$/ }).click();
+  const dropLink = ferroDetails.locator('a[title="ferroobjects::dropShadowEffect"]');
+  await dropLink.waitFor();
+  assert.equal((await dropLink.locator('.prose-doc-sym-name').textContent()).trim(), 'dropShadowEffect', 'module group shows short name without prefix (#241)');
+  assert.ok((await dropLink.locator('.prose-doc-sym-name').boundingBox()).height <= 28, 'short symbol name stays on one line without mid-word break (#241)');
+  await dropLink.click();
+  await page.locator('.prose-doc-article h1', { hasText: 'ferroobjects::dropShadowEffect' }).waitFor();
+  assert.equal(await sidebar.locator('[aria-current=page]').getAttribute('title'), 'ferroobjects::dropShadowEffect');
+  await sidebar.locator('#prose-doc-kind').selectOption('Extern');
+  assert.equal((await sidebar.locator('details[data-module="ferroobjects"] .nav-count').textContent()).trim(), '893', 'kind filter narrows to Extern (#241)');
+  await sidebar.locator('#prose-doc-kind').selectOption('');
+  await sidebar.locator('#prose-doc-sort').selectOption('name');
+  const flatCount = await sidebar.locator('a[data-slug]').count();
+  assert.ok(flatCount > 0 && flatCount <= 50, `sort by name draws bounded window (${flatCount}) (#241)`);
+  await page.locator('.prose-doc-article h1').click();
+  await page.keyboard.press('/');
+  assert.equal(await page.evaluate(() => document.activeElement?.id), 'prose-doc-q', '/ focuses symbol filter (#241)');
+  await page.locator('#prose-doc-q').fill('dropShadow');
+  const resultsHead = await sidebar.locator('.prose-doc-results-head').textContent();
+  assert.ok(resultsHead.includes('Showing 20 of 130 matches'), `search shows exact total (${resultsHead}) (#241)`);
+  assert.equal(await sidebar.locator('.prose-doc-results a[data-slug]').first().getAttribute('title'), 'ferroobjects::dropShadow', 'exact short-name match ranks #1 ahead of 100 earlier body matches (#241)');
+  await sidebar.locator('.prose-doc-show-all').click();
+  assert.equal(await sidebar.locator('.prose-doc-results a[data-slug]').count(), 130, 'Show all reveals all 130 matches (#241)');
+  await page.locator('#prose-doc-q').focus();
+  await page.keyboard.press('Escape');
+  assert.equal(await page.locator('#prose-doc-q').inputValue(), '', 'Escape clears filter (#241)');
+  await page.setViewportSize({ width: 390, height: 844 });
+  assert.equal(await fitsViewport(page), true, 'large docs sidebar fits 390px phone without horizontal scroll (#241)');
+  await page.setViewportSize({ width: 1280, height: 720 });
   // #238: /publishers/ shows one card per publisher organization with handle, display name and package count,
   // and its profile page lists every package of that organization.
   const secondDigest = 'sha256:' + 'd'.repeat(64);
