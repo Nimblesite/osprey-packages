@@ -4,9 +4,11 @@ import assert from 'node:assert/strict';
 import {
   extractTypeRefs,
   formatTypeDiagramDsl,
+  mountTypeDiagram,
   parseTypeFromArticle,
   renderTypeDiagram,
   shortTypeName,
+  stubTypeNode,
 } from '../../src/manager/web/assets/type-diagram.mjs';
 import {
   highlightCodeElement,
@@ -122,14 +124,15 @@ assert.deepEqual(extractTypeRefs('Result<osc::OscPacket, ParseError>'), [
 ]);
 assert.deepEqual(extractTypeRefs('Map<string, List<Node>>'), [{ name: 'Node', qualified: 'Node', card: '*' }]);
 
-// 2. parseTypeFromArticle — union (OscPacket with self-recursion) and struct (OscMessage)
-const oscPacketArticle = el('article', {}, [
+const typeArticle = (id, name, body, lang = 'language-osprey-ml') => el('article', {}, [
   el('p', { class: 'crumb' }, [el('span', { class: 'kind' }, ['Type'])]),
-  el('h1', { id: 'osc-oscpacket' }, ['osc::OscPacket']),
-  el('details', { class: 'signature-panel', open: '' }, [
-    el('summary', {}, ['Signature']),
-    el('pre', {}, [el('code', { class: 'language-osprey-ml' }, ['type osc::OscPacket'])]),
-  ]),
+  el('h1', { id }, [name]),
+  el('details', { class: 'signature-panel', open: '' }, [el('summary', {}, ['Signature']), el('pre', {}, [el('code', { class: lang }, [`type ${name}`])])]),
+  ...body,
+]);
+
+// 2. parseTypeFromArticle — union (OscPacket with self-recursion) and struct (OscMessage)
+const oscPacketArticle = typeArticle('osc-oscpacket', 'osc::OscPacket', [
   el('h3', { id: 'oscsingle' }, ['OscSingle']),
   el('ul', {}, [el('li', {}, [el('code', {}, ['message: OscMessage'])])]),
   el('h3', { id: 'oscbundle' }, ['OscBundle']),
@@ -140,12 +143,7 @@ const oscPacketArticle = el('article', {}, [
   ]),
 ]);
 
-const oscMessageArticle = el('article', {}, [
-  el('p', { class: 'crumb' }, [el('span', { class: 'kind' }, ['Type'])]),
-  el('h1', { id: 'osc-oscmessage' }, ['osc::OscMessage']),
-  el('details', { class: 'signature-panel', open: '' }, [
-    el('pre', {}, [el('code', {}, ['type osc::OscMessage'])]),
-  ]),
+const oscMessageArticle = typeArticle('osc-oscmessage', 'osc::OscMessage', [
   el('h3', { id: 'oscmessage' }, ['OscMessage']),
   el('ul', {}, [
     el('li', {}, [el('code', {}, ['address: string'])]),
@@ -278,5 +276,57 @@ assert.ok(tokenKinds.some(([c, t]) => c === 'token keyword' && t === 'try'));
 assert.ok(tokenKinds.some(([c, t]) => c === 'token keyword' && t === 'use'));
 assert.ok(tokenKinds.some(([c, t]) => c === 'token keyword' && t === 'finally'));
 assert.ok(tokenKinds.some(([c, t]) => c === 'token operator' && t === '<-'));
+
+// 9. #240: long names never overflow box, every element clickable & keyboard-focusable, unrelated overview omitted, partial counts shown, placed after tables
+const longVariant = 'AutoCompleteFilterModeStartsWithCaseSensitive';
+const longUnionArticle = typeArticle('filter-mode', 'ui::AutoCompleteFilterMode', [
+  el('h3', { id: 'starts-with-case-sensitive' }, [longVariant]),
+  el('h3', { id: 'contains' }, ['AutoCompleteFilterModeContains']),
+], '');
+const parsedLong = parseTypeFromArticle(longUnionArticle, 'api/filter-mode.html');
+const longClicked = [];
+const longFig = renderTypeDiagram(miniDoc, {
+  types: [parsedLong],
+  focusName: 'AutoCompleteFilterMode',
+  resolveHref: () => '/packages/@osprey/ferroui/docs/api/filter-mode.html',
+  onNavigate: href => longClicked.push(href),
+  heading: 'AutoCompleteFilterMode · typeDiagram',
+  totalTypes: 158,
+});
+assert.ok(longFig, 'focused type renders even without edges');
+assert.ok(longFig.querySelector('figcaption').textContent.includes('1 of 158'), 'partial count names shown of total (#240)');
+const longBox = longFig.querySelector('rect.prose-td-box');
+assert.ok(Number(longBox.getAttribute('width')) >= longVariant.length * 8.2 + 24, `card width ${longBox.getAttribute('width')} fits ${longVariant} (#240)`);
+const longLinks = longFig.querySelector('svg').findAll(n => n.tagName === 'a');
+assert.ok(longLinks.every(a => a.getAttribute('tabindex') === '0'), 'every SVG diagram link is keyboard-focusable (#240)');
+const variantLink = longLinks.find(a => a.getAttribute('href') === '/packages/@osprey/ferroui/docs/api/filter-mode.html#starts-with-case-sensitive');
+assert.ok(variantLink, 'variant row links to its anchor (#240)');
+variantLink.click();
+const cardBodyLink = longLinks.find(a => a.className.includes('prose-td-card-link'));
+assert.ok(cardBodyLink, 'whole card body is clickable (#240)');
+cardBodyLink.click();
+assert.deepEqual(longClicked, [
+  '/packages/@osprey/ferroui/docs/api/filter-mode.html#starts-with-case-sensitive',
+  '/packages/@osprey/ferroui/docs/api/filter-mode.html',
+]);
+const fieldAnchorLink = links.find(a => a.getAttribute('href') === `${hrefs.OscPacket}#oscbundle`);
+assert.ok(fieldAnchorLink, 'union variant/field row links to its anchor on the type page (#240)');
+assert.equal(renderTypeDiagram(miniDoc, {
+  types: [parsedLong, stubTypeNode('ui::Unrelated', 'Unrelated')],
+  resolveHref: () => '/packages/@osprey/ferroui/docs/api/x.html',
+  heading: 'Types',
+  requireRelations: true,
+}), null, 'overview diagram omitted when types have no relations (#240)');
+const overviewArticle = el('article', {}, [el('h1', {}, ['API Reference']), el('table', {}, []), el('p', {}, ['Summary'])]);
+const mounted = mountTypeDiagram(miniDoc, overviewArticle, {
+  types: [parsedPacket, parsedMessage],
+  resolveHref: ref => hrefs[ref.shortName] ?? null,
+  heading: 'Types in @osprey/osc',
+  totalTypes: 158,
+  requireRelations: true,
+}, true);
+assert.ok(mounted, 'overview diagram with relations mounts (#240)');
+assert.equal(overviewArticle.children.at(-1), mounted, 'overview diagram mounts after content/tables, never above them (#240)');
+assert.ok(mounted.querySelector('figcaption').textContent.includes('2 of 158'), 'overview caption shows partial count (#240)');
 
 console.log('docs sanitizer, router, highlighter and clickable typeDiagram SVG checks passed');

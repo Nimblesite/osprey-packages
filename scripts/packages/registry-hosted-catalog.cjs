@@ -381,8 +381,11 @@ async function checkPackageDocsLink(page, website, api, current) {
     contentType: 'application/json',
     body: JSON.stringify(JSON.parse(current.reply.body).packages[0]),
   }));
-  await page.goto(website + '/packages/@demo/one/docs/');
-  await page.locator('.prose-doc-article h1').waitFor();
+  const openDocs = async (rel = '') => {
+    await page.goto(`${website}/packages/@demo/one/docs/${rel}`);
+    await page.locator('.prose-doc-article h1').waitFor();
+  };
+  await openDocs();
   assert.equal(await page.locator('.prose-bar').count(), 1, 'integrated docs keep Osprey Packages header');
   assert.equal(await page.locator('.prose-footer').count(), 1, 'integrated docs keep Osprey Packages footer');
   assert.equal(await page.locator('.prose-doc-trail a', { hasText: '@demo/one' }).getAttribute('href'), '/packages/@demo/one/');
@@ -415,14 +418,47 @@ async function checkPackageDocsLink(page, website, api, current) {
   mockDocs['assets/search-index.js'] = mockDocs['assets/search-index.js'].replace('}];', '},{"slug":"../../secret","title":"escape","group":"Type","summary":"","body":""}];');
   delete mockDocs['assets/nav.html'];
   for (const [rel, current] of [['api/demo-packet.html', ['demo::DemoPacket']], ['api/index.html', ['Overview']]]) {
-    await page.goto(`${website}/packages/@demo/one/docs/${rel}`);
-    await page.locator('.prose-doc-article h1').waitFor();
+    await openDocs(rel);
     assert.deepEqual(await sidebar.locator('.nav-group').evaluateAll(groups => groups.map(g => [...g.querySelectorAll('a')].map(a => [a.textContent.trim(), a.getAttribute('href')]))), [
       [['demo::DemoPacket', '/packages/@demo/one/docs/api/demo-packet.html'], ['demo::DemoMessage', '/packages/@demo/one/docs/api/demo-message.html']],
       [['Browse all 1', '/packages/@demo/one/docs/api/index.html#group-function']],
     ], `${rel}: collapsed groups are filled`);
     assert.deepEqual(await sidebar.locator('[aria-current=page]').allTextContents(), current, `${rel}: current page`);
   }
+  // #240: 158 types + long variant name: diagram sits below table, shows "12 of 158", text stays inside box, fits desktop & phone, keyboard/variant links work, and unrelated types omit diagram.
+  const longName = 'AutoCompleteFilterModeStartsWithCaseSensitive';
+  const extraTypes = Array.from({ length: 156 }, (_, i) => ({ slug: `api/type-${i}`, title: `demo::ExtraType${i}`, group: 'Type', summary: 'Extra', body: '' }));
+  mockDocs['api/demo-packet.html'] = mockDocs['api/demo-packet.html'].replace('<h3 id="single">', `<h3 id="long-variant">${longName}</h3><h3 id="single">`);
+  mockDocs['assets/search-index.js'] = `window.OSPREY_SEARCH=${JSON.stringify([
+    { slug: 'api/demo-packet', title: 'demo::DemoPacket', group: 'Type', summary: 'Wire packet', body: 'single' },
+    { slug: 'api/demo-message', title: 'demo::DemoMessage', group: 'Type', summary: 'Payload', body: 'topic' },
+    ...extraTypes,
+  ])};`;
+  await page.goto(`${website}/packages/@demo/one/docs/`);
+  await page.locator('.prose-td-svg').waitFor();
+  assert.ok((await page.locator('.prose-td-caption').textContent()).includes('12 of 158'), 'caption names shown of total (#240)');
+  const layoutOk = await page.evaluate(name => {
+    const tbl = document.querySelector('.prose-doc-article table').getBoundingClientRect();
+    const td = document.querySelector('.prose-td').getBoundingClientRect();
+    const text = [...document.querySelectorAll('.prose-td-variant')].find(n => n.textContent === name);
+    const box = text?.closest('.prose-td-node')?.querySelector('.prose-td-box');
+    return { below: tbl.bottom <= td.top + 1, fits: Boolean(text && box && text.getBoundingClientRect().right <= box.getBoundingClientRect().right + 1) };
+  }, longName);
+  assert.deepEqual(layoutOk, { below: true, fits: true }, 'diagram below table and long label inside box (#240)');
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    assert.equal(await fitsViewport(page), true, `diagram fits ${width}px without clipping (#240)`);
+  }
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.locator('svg.prose-td-svg a[href$="/api/demo-packet.html#long-variant"]').click();
+  await page.locator('.prose-doc-article h1', { hasText: 'demo::DemoPacket' }).waitFor();
+  assert.equal(new URL(page.url()).hash, '#long-variant', 'variant row clicks to its anchor (#240)');
+  await page.locator('svg.prose-td-svg a[href$="/api/demo-message.html"]').first().focus();
+  await page.keyboard.press('Enter');
+  await page.locator('.prose-doc-article h1', { hasText: 'demo::DemoMessage' }).waitFor();
+  mockDocs['api/demo-packet.html'] = mockDocs['api/demo-packet.html'].replace('msg: DemoMessage', 'code: int').replace('List&lt;DemoPacket&gt;', 'int');
+  await openDocs();
+  assert.equal(await page.locator('.prose-td').count(), 0, 'overview diagram omitted when types have no relations (#240)');
   // #238: /publishers/ shows one card per publisher organization with handle, display name and package count,
   // and its profile page lists every package of that organization.
   const secondDigest = 'sha256:' + 'd'.repeat(64);

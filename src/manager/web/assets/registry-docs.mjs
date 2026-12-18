@@ -497,14 +497,14 @@ export function createDocsSession({
     const pageTypeEntries = collectTableTypes(article)
       .map(item => typeIndex.index.get(item.shortName) ?? typeIndex.list.find(e => e.href === item.href))
       .filter(Boolean);
-    const candidates = pageTypeEntries.length > 0
-      ? pageTypeEntries
-      : (relPath === 'api/index.html' ? typeIndex.list : []);
+    const candidates = relPath === 'api/index.html' && typeIndex.list.length > 0
+      ? typeIndex.list
+      : pageTypeEntries;
     if (candidates.length === 0) return;
 
-    // Fetch up to 8 type pages to show real fields & connecting edges in the overview typeDiagram!
+    // #240: hydrate up to 12 types, report total when truncated, and omit when there are no relations to draw.
     const slice = candidates.slice(0, 12);
-    const hydrated = await Promise.all(slice.slice(0, 8).map(fetchTypeDecl));
+    const hydrated = await Promise.all(slice.map(fetchTypeDecl));
     const nodes = slice.map((entry, idx) => hydrated[idx] ?? stubTypeNode(entry.fullName, entry.shortName, entry.relPath, entry.summary || 'Click to inspect type'));
 
     mountTypeDiagram(doc, article, {
@@ -513,6 +513,8 @@ export function createDocsSession({
       onNavigate: navigate,
       heading: `Types in ${pkgKey} · typeDiagram`,
       includeSource: hydrated.some(Boolean),
+      totalTypes: candidates.length,
+      requireRelations: true,
     }, true);
   }
 
@@ -680,6 +682,8 @@ export async function loadPackageDocsPreview({
       resolveHref,
       heading: `${pkgKey} types · typeDiagram`,
       includeSource: hydrated.some(Boolean),
+      totalTypes: types.length,
+      requireRelations: true,
     });
   }
 
