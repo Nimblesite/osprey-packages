@@ -15,13 +15,15 @@ const grantId = '66666666-6666-4666-8666-666666666666';
 const twin = '55555555-5555-4555-8555-555555555555';
 const stranger = '77777777-7777-4777-8777-777777777777';
 const grants = `/v1/packages/${pkg}/workflow-publishers`;
+const quarantineClear = `/v1/packages/${pkg}/quarantine-clear`;
 const badGrant = 'Check the workflow path (.github/workflows/<file>.yml), ref (refs/heads/<branch> or refs/tags/<prefix>*) and days (1 to 365).';
 const notAdmin = 'Only the package administrator can grant a workflow, only for the bound repository, and only with their enrolled passkey.';
+const clearDenied = 'Only the package administrator can clear an active quarantine, and only with their enrolled passkey.';
 const failed = 'The passkey step was cancelled or failed. Try again.';
 const b64u = bytes => Buffer.from(bytes).toString('base64url');
 
-function account(publishesFrom = null) {
-  const bound = {id:pkg, key:'@osprey/json', organizationId:org, epoch:1, nextOrdinal:1, bound:true, publishesFrom, repositoryId:'4242', branch:'main', subdirectory:'src/osprey/packages/json'};
+function account(publishesFrom = null, quarantineUntil = null) {
+  const bound = {id:pkg, key:'@osprey/json', organizationId:org, epoch:1, nextOrdinal:1, bound:true, publishesFrom, quarantineUntil, repositoryId:'4242', branch:'main', subdirectory:'src/osprey/packages/json'};
   const twinPackage = {...bound, id:twin, key:'@osprey/graphics', subdirectory:'src/osprey/packages/graphics'};
   const strangerPackage = {...bound, id:stranger, key:'@osprey/synth', publishesFrom:null, repositoryId:'9999', subdirectory:'src/synth'};
   return {organizations:[{id:org, handle:'osprey', name:'Osprey'}], packages:[bound, twinPackage, strangerPackage,
@@ -39,15 +41,18 @@ async function routeApi(page, api, website, state) {
     if (request.method() === 'OPTIONS') return route.fulfill({status:204, headers});
     if (request.method() === 'POST') { assert.equal(request.headers()['x-csrf-token'], csrfToken, path); state.posts.push({path, body:request.postData()}); }
     if (path === '/v1/auth/session') return json({authenticated:true, csrfToken, githubLogin:'ada'});
-    if (path === '/v1/account') return json(account(state.publishesFrom));
+    if (path === '/v1/account') return json(account(state.publishesFrom, state.quarantineUntil));
     if (path === '/v1/packages' || path === '/v1/invitations') return json(path === '/v1/packages' ? {packages:[]} : {invitations:[]});
     if (path.endsWith('/repository-candidates')) return json({repositories:[{id:'4242', fullName:'Nimblesite/osprey', defaultBranch:'main', private:false}]});
     if (path.endsWith('/branches')) return json({defaultBranch:'main', branches:['main']});
     if (path.endsWith('/manifest-preview')) return json({commit:'0'.repeat(40), name:'@osprey/json', license:'MIT', summary:'JSON', keywords:['json']});
+    if (path.endsWith('/source-resolutions')) return json({commit:'0'.repeat(40), message:'Ready', author:'Ada', date:'2026-12-04'});
     if (path === grants && request.method() === 'GET') return json({workflows:state.rows});
     if (path === grants + '/challenges') return challenge(state, json, JSON.parse(request.postData()));
     if (path === grants) return granted(state, json, JSON.parse(request.postData()));
     if (path === `${grants}/${grantId}/revoke`) { state.rows[0] = {...state.rows[0], active:false, revokedAt:'2026-12-04T10:00:00Z'}; return json({id:grantId}); }
+    if (path === quarantineClear + '/challenges') return quarantineChallenge(state, json, JSON.parse(request.postData()));
+    if (path === quarantineClear) return cleared(state, json, JSON.parse(request.postData()));
     return json({code:'not-found'}, 404);
   });
 }
@@ -68,6 +73,45 @@ function granted(state, json, body) {
   assert.equal(body.credential.id, state.credentialId);
   state.rows.unshift({id:grantId, ...body.grant, createdAt:'2026-12-04T09:00:00Z', expiresAt:'2027-12-04T09:00:00Z', revokedAt:'', active:true});
   return json({id:grantId, repositoryFullName:body.grant.repositoryFullName, workflowPath:body.grant.workflowPath, refPattern:body.grant.refPattern, environment:body.grant.environment}, 201);
+}
+
+function quarantineChallenge(state, json, body) {
+  state.challenge = b64u(randomBytes(32));
+  const allow = state.answers.shift() ?? 'known';
+  if (allow === 403) return json({code:'ci.grant-denied', status:403}, 403);
+  return json({publicKey:{challenge:state.challenge, rpId:state.rpId, allowCredentials:[{type:'public-key', id:state.credentialId}], userVerification:'required', timeout:3000}, quarantineClear:{reason:body.reason}});
+}
+
+function cleared(state, json, body) {
+  const client = JSON.parse(Buffer.from(body.credential.response.clientDataJSON, 'base64url').toString('utf8'));
+  assert.deepEqual([client.type, client.challenge], ['webauthn.get', state.challenge]);
+  assert.equal(body.credential.id, state.credentialId);
+  assert.equal(body.reason, 'verified migration');
+  state.quarantineUntil = null;
+  return json({id:grantId}, 200);
+}
+
+// #124: quarantined package settings offer a passkey-signed early clear; 403 explains quarantine clear, and a signed clear lands on release.
+async function quarantineClearJourney(page, website, state) {
+  state.quarantineUntil = '2026-12-20T09:00:00Z';
+  await open(page, website, '/packages/@osprey/json/settings/', '@osprey/json settings');
+  await page.getByText('The source repository changed, so releases are paused until 2026-12-20T09:00:00Z UTC. Request this release after then.', {exact:true}).waitFor();
+  await page.locator('details summary', {hasText:'End quarantine early (passkey required)'}).click();
+  const clearForm = page.locator('form[data-console-action="quarantine-clear"]');
+  const sentBefore = state.posts.length;
+  await fill(page, 'Reason', '   ');
+  await clearForm.getByRole('button', {name:'Clear quarantine with passkey', exact:true}).click();
+  await clearForm.locator('[data-console-error]').getByText('Give a short reason for clearing the quarantine (1 to 500 characters).', {exact:true}).waitFor();
+  assert.equal(state.posts.length, sentBefore, 'blank quarantine clear reason must not POST');
+  state.answers.push(403);
+  await fill(page, 'Reason', 'verified migration');
+  await clearForm.getByRole('button', {name:'Clear quarantine with passkey', exact:true}).click();
+  await clearForm.locator('[data-console-error]').getByText(clearDenied, {exact:true}).waitFor();
+  await clearForm.getByRole('button', {name:'Clear quarantine with passkey', exact:true}).click();
+  await page.waitForURL(website + '/packages/@osprey/json/release/');
+  await page.locator('.console-flash[role=status]').getByText('Quarantine cleared and recorded in the audit log.', {exact:true}).waitFor();
+  assert.deepEqual(state.posts.slice(-2).map(p => p.path), [quarantineClear + '/challenges', quarantineClear]);
+  assert.equal(state.quarantineUntil, null);
 }
 
 async function grantWith(page, fields, words) {
@@ -207,6 +251,7 @@ const checkHostedWorkflows = browser => withHostedPage(browser, async ({page, we
   await page.getByRole('heading', {name:'Release from GitHub Actions', exact:true}).waitFor();
   assert.equal(await page.locator('input[name="everyPackage"]').count(), 0, 'no other package shares its repository');
   await usualWorkflow(page, website, state);
+  await quarantineClearJourney(page, website, state);
   assert.deepEqual(failures, []);
   await page.close();
 });

@@ -1,5 +1,6 @@
 namespace registry_web;
 import registry::Digests
+import registry::Json
 import registry::JsonRead
 
 /// After signing, the release page follows that release through fetch, scan, review and publication, and an
@@ -52,11 +53,16 @@ module ConsoleReview {
     fn approveForm(id, digest, version) = ConsolePages::form("approve",
         fields(id, digest) + ConsolePages::errorSlot, "Approve ${version}")
 
+    fn ungranted(doc) = match Json::get(doc, "workflowGranted") {
+        Success { value } => match value { Json::Bool { flag } => !flag _ => false }
+        Error { message: _ } => false
+    }
+
     fn progress(doc, path, version) = match JsonRead::textOf(doc, "status") {
         "pending-scan" => words("Fetched and frozen. The security scan is running.") + following(path)
         "awaiting-admin" => words("Scan passed. Waiting for a release reviewer to approve it.") +
         (if ConsoleData::bool(doc, "canApprove") { approveForm(releaseOf(path), JsonRead::textOf(doc, "digest"), version) } else { following(path) })
-        "approved" => approved(path)
+        "approved" => approved(path) + ConsoleWorkflows::grantPrompt(ConsoleData::packageKey(path), !ungranted(doc))
         "unchanged" => words("Nothing changed: this version's source is byte-identical to a version already published, so it can't publish. Change the package, then request a release.")
         "resubmit-source" => words("This version was collected before GitHub source verification was recorded. Request a new release and sign it again.")
         "rejected" => words("The security scan rejected this release.") + findings(doc)

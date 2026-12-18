@@ -69,6 +69,7 @@ function controlReply(state, call) {
   if (path === `${scope}/source-resolutions?ref=tag:v2.0.0`) return [200, {...sourceResolution(), commit:tagged, message:'Tagged v2'}];
   if (path === `${scope}/manifest-preview`) return [200, {commit, name:'@acme/web', license:'MIT', summary:'Network <tools>', keywords:['http', 'web'],
     problem:'osprey.toml names @acme/web, not @acme/net, so a release would be refused.'}];
+  if (path === `/v1/packages/${pkg}/workflow-publishers` && method === 'GET') return [200, {workflows:[]}];
   return null;
 }
 
@@ -296,6 +297,7 @@ async function releaseLatest(page, state, website) {
   lastCall(state, 'GET', `${scope}/source-resolutions?ref=branch:main`);
   assert.equal(await page.getByLabel('Release branch', {exact:true}).count(), 0, 'the release page has no branch picker');
   assert.match(await page.getByRole('link', {name:'Change the release branch in settings'}).getAttribute('href'), /\/settings\/$/);
+  assert.equal(await page.getByRole('link', {name:'Grant a workflow in settings', exact:true}).getAttribute('href'), packagePath + '/settings/#workflow-grant');
   for (const gone of ['Resolve', 'Release latest from main']) assert.equal(await page.getByRole('button', {name:gone, exact:true}).count(), 0, gone);
   assert.equal(await page.getByLabel('Source value', {exact:true}).isVisible(), false, 'the source field lives only in the modal');
   assert.equal(await page.getByRole('button', {name:'Request release', exact:true}).isDisabled(), false);
@@ -349,6 +351,8 @@ async function manifestPreview(page, state, website) {
   const preview = await previewShows(page, 'osprey.toml names @acme/web, not @acme/net, so a release would be refused.',
     [`Read from commit ${commit}.`, '@acme/web', 'MIT', 'Network <tools>', 'http, web'], 1);
   lastCall(state, 'GET', `${scope}/manifest-preview`);
+  await page.getByText('No workflow can release this package yet.', {exact:true}).waitFor();
+  lastCall(state, 'GET', `/v1/packages/${pkg}/workflow-publishers`);
   assert.equal(await preview.locator('tools').count(), 0);
   // The editor keeps what is saved: the linked repository, its branch and subdirectory stay chosen.
   await page.getByLabel('Release branch', {exact:true}).waitFor();
@@ -454,21 +458,27 @@ async function linkEvery(page, state, website) {
   assert.deepEqual(binds.map(call => call.path), [flashPkg, fsPkg, refusedPkg].map(id => `/v1/packages/${id}/repository`), 'one bind per unlinked package, never the linked one');
   assert.deepEqual(binds.map(call => JSON.parse(call.body).subdirectory), ['src/osprey/packages/flash_attn', 'src/osprey/packages/fs', 'src/osprey/packages/web']);
   assert.ok(binds.every(call => call.csrf === csrfToken && JSON.parse(call.body).branch === 'main' && JSON.parse(call.body).repositoryId === '4242'));
+  state.packages[0].workflowGranted = true;
   await open(page, website, '/packages/mine/', 'Your packages');
   await page.getByRole('link', {name:'Connect 1 package to its GitHub source', exact:true}).waitFor();
   assert.equal(await page.locator('nav[aria-label="@acme/fs actions"]').getByRole('link', {name:'Release'}).count(), 1, 'a linked package can release');
   assert.equal(await page.locator('nav[aria-label="@acme/web actions"]').getByRole('link', {name:'Release'}).count(), 0, 'the refused one stays unlinked');
   await compactRows(page);
+  state.packages[0].workflowGranted = false;
   state.packages.splice(1);
 }
 
-// #68: one compact row per package with its key, next version and source in words; a dozen fit a laptop screen.
+// #68, #218: one compact row per package with its key, next version, source, and ungranted workflow notice; a dozen fit a laptop screen.
 async function compactRows(page) {
   await page.setViewportSize({width:1440, height:900});
   const rows = page.locator('.console-row');
   assert.deepEqual(await rows.evaluateAll(items => items.map(item => [...item.querySelectorAll('h2, span')].map(node => node.textContent))), [
-    ['@acme/net', 'Next e1.r1', 'Branch main · packages/net'], ['@acme/flash-attn', 'Next e1.r1', 'Branch main · src/osprey/packages/flash_attn'],
-    ['@acme/fs', 'Next e1.r1', 'Branch main · src/osprey/packages/fs'], ['@acme/web', 'Next e1.r1', 'No source repository yet']]);
+    ['@acme/net', 'Next e1.r1', 'Branch main · packages/net'],
+    ['@acme/flash-attn', 'Next e1.r1', 'Branch main · src/osprey/packages/flash_attn', 'GitHub Actions: not granted'],
+    ['@acme/fs', 'Next e1.r1', 'Branch main · src/osprey/packages/fs', 'GitHub Actions: not granted'],
+    ['@acme/web', 'Next e1.r1', 'No source repository yet']]);
+  assert.deepEqual(await rows.locator('a[href$="/settings/#workflow-grant"]').evaluateAll(links => links.map(a => a.getAttribute('href'))), [
+    '/packages/@acme/flash-attn/settings/#workflow-grant', '/packages/@acme/fs/settings/#workflow-grant']);
   assert.equal(await page.locator('[data-console-workspace] .console-card').count(), 0, 'no package is a card');
   const heights = await rows.evaluateAll(items => items.map(item => item.getBoundingClientRect().height));
   assert.ok(heights.every(height => height <= 64), `row heights ${heights}`);
