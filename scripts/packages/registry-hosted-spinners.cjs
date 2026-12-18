@@ -65,6 +65,51 @@ async function spinnerCleared(page, region, note = `${region} spinner clears`) {
   assert.equal(await page.locator(`${region} progress.prose-spinner`).count(), 0, note);
 }
 
+const assertHeadingVisible = async (page, name, why) =>
+  assert.equal(await page.getByRole('heading', { level: 1, name, exact: true }).isVisible(), true, why);
+const assertButtonText = (scope, button, label, pending, text) =>
+  assertButtonFlow(scope.getByRole('button', { name: button }), label, pending, () => scope.getByText(text, { exact: true }).waitFor());
+
+// #239: /v1/packages starts in parallel with site.wasm (not after WASM loads), heading and search stay visible
+// while loading, cold-cache load meets its budget, and a cached catalog paints while a fresh one loads.
+async function checkCatalogFastStart(page, website, api, headers) {
+  const pkgBody = name => JSON.stringify({ packages: [{ key: `@acme/${name}`, summary: `${name} tools`, keywords: [], warnings: [],
+    releases: [{ digest: 'sha256:' + 'a'.repeat(64), epoch: 1, ordinal: 1, publisherId: orgId, publisherName: 'Acme', licenseExpression: 'MIT', notices: [] }] }] });
+  const waitPkg = name => page.getByRole('link', { name: `@acme/${name}`, exact: true }).waitFor();
+  let wasmGate = gate();
+  let catalogGate = gate();
+  let catalogReply = pkgBody('fast');
+  let catalogArrived = gate();
+  await page.unroute(api + '/v1/packages');
+  await page.route('**/*.wasm', async route => { await wasmGate.wait; await route.fallback(); });
+  await page.route(api + '/v1/packages', async route => {
+    catalogArrived.release();
+    await catalogGate.wait;
+    await route.fulfill({ headers, contentType: 'application/json', body: catalogReply });
+  });
+  const started = Date.now();
+  const nav = page.goto(website + '/', { waitUntil: 'domcontentloaded' });
+  await Promise.race([catalogArrived.wait, page.waitForTimeout(3000).then(() => { throw Error('catalog fetch waited for site.wasm (#239)'); })]);
+  await assertHeadingVisible(page, 'Osprey Packages', 'heading stays visible while loading');
+  assert.equal(await page.locator('#q').isVisible(), true, 'search box stays visible while loading');
+  wasmGate.release();
+  catalogGate.release();
+  await nav;
+  await waitPkg('fast');
+  const coldMs = Date.now() - started;
+  assert.ok(coldMs < 3000, `cold-cache catalog load ${coldMs}ms exceeds 3000ms budget (#239)`);
+  // Repeat visit while network is slow: cached catalog renders immediately, then swaps to fresh reply.
+  await page.unroute('**/*.wasm');
+  catalogGate = gate();
+  catalogReply = pkgBody('fresh');
+  const reload = page.goto(website + '/', { waitUntil: 'domcontentloaded' });
+  await waitPkg('fast');
+  catalogGate.release();
+  await reload;
+  await waitPkg('fresh');
+  await page.unroute(api + '/v1/packages');
+}
+
 async function checkSpinners({ page, website, api, failures }) {
   await page.addInitScript(() => {
     const stats = { compiles: 0, bytesInstantiates: 0, moduleInstantiates: 0 };
@@ -116,7 +161,7 @@ async function checkSpinners({ page, website, api, failures }) {
     assert.equal(await page.locator('#catalog-status').getAttribute('aria-busy'), 'true');
     // #70: an index page's hero is in the static HTML, so it shows before the catalog answers without a duplicate cover.
     if (hero) {
-      assert.equal(await page.getByRole('heading', { level: 1, name: hero, exact: true }).isVisible(), true, `${path}: hero on first paint`);
+      await assertHeadingVisible(page, hero, `${path}: hero on first paint`);
       assert.equal(await page.locator('.prose-cover').count(), 1, `${path}: single hero cover while loading (#70)`);
     }
     await steadyFrame(page, `catalog ${path} while loading`);
@@ -143,8 +188,8 @@ async function checkSpinners({ page, website, api, failures }) {
   assert.equal(await panel.getByRole('button', { name: 'Sign in with a passkey' }).isVisible(), true);
   sessionGate.release();
   await page.waitForFunction(() => !document.querySelector('[data-session-url] progress.prose-spinner'));
-  await assertButtonFlow(panel.getByRole('button', { name: 'Sign in with a passkey' }), 'passkey sign-in', passkeyGate,
-    () => panel.getByText('Passkey sign-in did not complete. Sign in with GitHub instead.', { exact: true }).waitFor());
+  await assertButtonText(panel, 'Sign in with a passkey', 'passkey sign-in', passkeyGate,
+    'Passkey sign-in did not complete. Sign in with GitHub instead.');
 
   // 3. GitHub OAuth link spinner on /register/
   await page.route(api + '/v1/auth/github/start', () => {});
@@ -177,7 +222,7 @@ async function checkSpinners({ page, website, api, failures }) {
   const logoutGate = await routeGated(api + '/v1/auth/logout', () => ({ status: 503, json: { code: 'registry.not-ready', status: 503 } }));
   const assertAccountHero = async (path, heading) => {
     await assertVisibleSpinner(page.locator('#console-root'), `${path} account load (#42)`);
-    assert.equal(await page.getByRole('heading', { level: 1, name: heading, exact: true }).isVisible(), true, `${path}: hero visible while account loads (#70)`);
+    await assertHeadingVisible(page, heading, `${path}: hero visible while account loads (#70)`);
   };
   const packagesNav = page.goto(website + '/packages/mine/', { waitUntil: 'domcontentloaded' });
   await assertAccountHero('/packages/mine/', 'Your packages');
@@ -208,16 +253,14 @@ async function checkSpinners({ page, website, api, failures }) {
   await assertButtonFlow(page.locator('.prose-desktop-nav [data-nav-sign-out]'), 'nav sign-out', logoutGate,
     () => page.waitForFunction(() => !document.querySelector('.prose-desktop-nav [data-nav-sign-out] progress.prose-spinner')));
 
-  for (const path of ['/docs/', '/docs/publishing/', '/publishers/new/']) {
-    await page.goto(website + path);
-    await steadyFrame(page, path);
-  }
-  // On a phone the frame holds too: the header keeps its height and the footer stays below the fold.
+  // On desktop and on a phone the frame holds: the header keeps its height and the footer stays below the fold.
   const desktop = page.viewportSize();
-  await page.setViewportSize({ width: 390, height: 844 });
-  for (const path of ['/docs/', '/docs/publishing/', '/publishers/new/']) {
-    await page.goto(website + path);
-    await steadyFrame(page, `${path} on a phone`);
+  for (const [size, suffix] of [[desktop, ''], [{ width: 390, height: 844 }, ' on a phone']]) {
+    await page.setViewportSize(size);
+    for (const path of ['/docs/', '/docs/publishing/', '/publishers/new/']) {
+      await page.goto(website + path);
+      await steadyFrame(page, `${path}${suffix}`);
+    }
   }
   await page.setViewportSize(desktop);
   // 5. Console form submit spinner (/publishers/new/)
@@ -225,8 +268,7 @@ async function checkSpinners({ page, website, api, failures }) {
   await page.goto(website + '/publishers/new/');
   await page.getByLabel('Handle').fill('acme');
   await page.getByLabel('Display name').fill('Acme');
-  await assertButtonFlow(page.getByRole('button', { name: 'Create publisher' }), 'create publisher', createOrgGate,
-    () => page.getByText('That handle is taken. Choose another.', { exact: true }).waitFor());
+  await assertButtonText(page, 'Create publisher', 'create publisher', createOrgGate, 'That handle is taken. Choose another.');
 
   // 6. Repository candidates & branch select loaders (/packages/@acme/lib/settings/)
   const scoped = `${api}/v1/organizations/${orgId}/packages/${pkgId}`;
@@ -249,6 +291,7 @@ async function checkSpinners({ page, website, api, failures }) {
   await modestConsole(page, 'package settings');
   await assertCompiledOnce(page, 7, '404 console /packages/@acme/lib/settings/');
 
+  await checkCatalogFastStart(page, website, api, headers);
   assert.deepEqual(failures, []);
   await page.close();
 }
