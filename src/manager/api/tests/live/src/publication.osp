@@ -13,57 +13,13 @@ import registry_host::Native
 
 /// A registered publisher's version reaches the public catalog [PACKAGE-HOSTED-PUBLISH-FLOW]: through
 /// the restricted logins alone, the publisher creates an organization and package, binds its GitHub
-/// repository and names a commit; the collector reads exactly that commit from the forge and freezes
+/// repository and names a PublicationFixtures::commit; the collector reads exactly that PublicationFixtures::commit from the forge and freezes
 /// it, the real scanner accepts it, a release reviewer approves exactly that digest,
-/// the scanner publishes it from the frozen manifest and the catalog writer lists it. Nothing is
+/// the scanner publishes it from the frozen PublicationFixtures::manifest and the catalog writer lists it. Nothing is
 /// published before approval, a stranger cannot approve, a replay publishes nothing new, and the
 /// scanner cannot write a release the reviewer did not approve. Leaves no rows behind.
 module Publication {
     let accountListing = "registry.account_listing()"
-    let attribution = "Atlas attribution.\n"
-    export let commit = "0123456789abcdef0123456789abcdef01234567"
-    export let commit2 = "1111111111111111111111111111111111111111"
-    export let manifest = "[project]\nname = \"net\"\nsource_roots = [\"src\"]\n[package]\nname = \"@atlas/net\"\nlicense = \"MIT\"\nsummary = \"HTTP tools\"\nkeywords = [\"http\", \"web\"]\n"
-    fn bundleFiles(toml, notice, source) = [
-        Release::File { relPath: "osprey.toml", content: toml },
-        Release::File { relPath: "NOTICE.md", content: notice },
-        Release::File { relPath: "src/main.osp", content: source }
-    ]
-    fn packageManifest(key, name, summary, keyword) =
-    "[project]\nname = \"${name}\"\nsource_roots = [\"src\"]\n[package]\nname = \"${key}\"\nlicense = \"MIT\"\nsummary = \"${summary}\"\nkeywords = [\"${keyword}\"]\n"
-    export fn packageFiles(key, name, summary, keyword, notice, source) = bundleFiles(packageManifest(key, name, summary, keyword), notice, source)
-    fn filesFor(source) = bundleFiles(manifest, attribution, source)
-    fn files() = filesFor("// scan fixture\nfn main() = 1\n")
-    fn files2() = filesFor("// scan fixture v2\nfn main() = 2\n")
-    fn frozen() = ReleaseFiles::assemble("@atlas/net/1.1", files())
-    fn frozen2() = ReleaseFiles::assemble("@atlas/net/1.2", files2())
-    fn withFrozen(failure, run) = match frozen() {
-        Error { message: _ } => failure()
-        Success { value } => run(value)
-    }
-    /// A second package of the same publisher, kept in another repository's subdirectory, as `@osprey/native` is.
-    let nativeRepository = "5151"
-    let nativeDirectory = "src/osprey/packages/native"
-    let nativeKey = "@atlas/native"
-    fn nativeFiles() = packageFiles(nativeKey, "native", "Native hosts", "ui", attribution, "// scan fixture native\nnamespace hosts;\n\n/// Native host handles.\n"
-        + "module Hosts {\n    /// One window.\n    export type Window = { id: int }\n    /// The window `id` names.\n    export fn open(id: int) -> Window = Window { id: id }\n}\n")
-    /// A package importing `@atlas/native`'s `Hosts`, so its API docs build against a published dependency (#161).
-    let appRepository = "4245"
-    let appKey = "@atlas/app"
-    fn appFiles() = bundleFiles(packageManifest(appKey, "app", "Route planner", "routes") + "[dependencies]\n\"${nativeKey}\" = { epoch = 1, min_release = 1 }\n",
-        attribution, "// scan fixture app\nnamespace app;\nimport hosts::Hosts\n\n/// The route planner.\nmodule Planner {\n    /// The planner's main window.\n"
-        + "    export fn opened(id: int) -> Hosts::Window = Hosts::open(id)\n}\n")
-    /// A package whose e1.r1 and e1.r2 come from one unchanged commit (#132).
-    let twinRepository = "4244"
-    let twinKey = "@atlas/twin"
-    fn twinFiles() = packageFiles(twinKey, "twin", "Twin tools", "twin", attribution, "// scan fixture twin\nfn main() = 4\n")
-    /// The bound subdirectory as GitHub holds it: the shipped files plus repository-only files outside
-    /// `source_roots` (host bindings, build kit, tool caches) that the package never ships, so never freezes.
-    fn nativeTree() = listConcat(nativeFiles(), mapList([
-                ["host/slices.ospml", "extern native_slice (key : string) -> string\n"], ["host/README.md", "extern\n"],
-                ["build-kit.sh", "#!/bin/sh\ncp -R src osprey.toml LICENSE NOTICE.md \"$1\"\n"],
-                ["src/.osprey/cache.osp", "extern fn cached() -> string\n"], ["tests/main_test.osp", "extern fn probe() -> int\n"]
-            ], fn(pair) => Release::File { relPath: listGet(pair, 0) ?: "", content: listGet(pair, 1) ?: "" }))
     /// The scanner as production runs it: its collector wake runs the real collector job against the fixture GitHub (#193).
     /// The scanner wakes the real collector, which rechecks GitHub as the repository's admin (`admin`).
     fn workerAs(admin, job, digest, bytes, work) = ScanWorkerTests::waking(job, digest, bytes, fn() => wokenAs(digest, bytes, admin))(work)
@@ -77,21 +33,21 @@ module Publication {
     let evidenceInstallation = "8800"
     fn sourceRead(files) = Forge::SourceRead { files: files, ownerId: evidenceOwner, installationId: evidenceInstallation }
 
-    /// GitHub as the fixture: repository 4242's `main` reaches `commit` (`e1.r1`) and `commit2` (`e1.r2`),
-    /// even after `main` moves to a newer commit after signing.
+    /// GitHub as the fixture: repository 4242's `main` reaches `PublicationFixtures::commit` (`e1.r1`) and `PublicationFixtures::commit2` (`e1.r2`),
+    /// even after `main` moves to a newer PublicationFixtures::commit after signing.
     export fn forge(expectedAdmin) = handler Forge::Repository {
-        admin repository github => Success { value: listContains(["4242", "4243", nativeRepository, twinRepository, appRepository], repository) && github == expectedAdmin }
+        admin repository github => Success { value: listContains(["4242", "4243", PublicationFixtures::nativeRepository, PublicationFixtures::twinRepository, PublicationFixtures::appRepository], repository) && github == expectedAdmin }
         files repository account branch sha dir => if account != expectedAdmin { Error { message: Forge::repositoryAuthority } }
         else { andThen(fixtureFiles(repository, branch, sha, dir), fn(files) => Success { value: sourceRead(files) }) }
         recheck repository account branch sha owner installation => Success { value: account == expectedAdmin
-            && listContains(["4242", nativeRepository, twinRepository, appRepository], repository) && branch == "main" && listContains([commit, commit2], sha)
+            && listContains(["4242", PublicationFixtures::nativeRepository, PublicationFixtures::twinRepository, PublicationFixtures::appRepository], repository) && branch == "main" && listContains([PublicationFixtures::commit, PublicationFixtures::commit2], sha)
             && owner == evidenceOwner && installation == evidenceInstallation }
     }
 
-    fn fixtureFiles(repository, branch, sha, dir) = if repository == nativeRepository && branch == "main" && dir == nativeDirectory && sha == commit { Success { value: nativeTree() } }
-    else if repository == "4242" && branch == "main" && dir == "" && listContains([commit, commit2], sha) { Success { value: if sha == commit { files() } else { files2() } } }
-    else if listContains([twinRepository, appRepository], repository) && branch == "main" && dir == "" && sha == commit {
-        Success { value: if repository == twinRepository { twinFiles() } else { appFiles() } }
+    fn fixtureFiles(repository, branch, sha, dir) = if repository == PublicationFixtures::nativeRepository && branch == "main" && dir == PublicationFixtures::nativeDirectory && sha == PublicationFixtures::commit { Success { value: PublicationFixtures::nativeTree() } }
+    else if repository == "4242" && branch == "main" && dir == "" && listContains([PublicationFixtures::commit, PublicationFixtures::commit2], sha) { Success { value: if sha == PublicationFixtures::commit { PublicationFixtures::files() } else { PublicationFixtures::files2() } } }
+    else if listContains([PublicationFixtures::twinRepository, PublicationFixtures::appRepository], repository) && branch == "main" && dir == "" && sha == PublicationFixtures::commit {
+        Success { value: if repository == PublicationFixtures::twinRepository { PublicationFixtures::twinFiles() } else { PublicationFixtures::appFiles() } }
     }
     else { Error { message: "fixture.forge-unreachable" } }
     let scanDispatchFailed = "fixture.scan-dispatch"
@@ -269,7 +225,7 @@ module Publication {
         && Ownership::answers("SELECT count(*) FROM registry.repository_binding_events WHERE package_id='${rebindPkg}'", "2")
         && Ownership::answers("SELECT count(*) FROM registry.release_intents WHERE id='${staleIntent}' AND invalidated_at IS NOT NULL", "1")
         && Ownership::answers("SELECT count(*) FROM registry.package_repositories WHERE package_id='${rebindPkg}' AND quarantine_until > now() + interval '23 hours'", "1")
-        && registry::Bytes::canonicalUuid(Ownership::asSession(ada, "registry.request_release('${rebindPkg}','${commit}',1,2)"))
+        && registry::Bytes::canonicalUuid(Ownership::asSession(ada, "registry.request_release('${rebindPkg}','${PublicationFixtures::commit}',1,2)"))
         && Ownership::textAt(after, "packages/0/quarantineUntil") == ""
         && Ownership::textAt(after, "packages/1/quarantineUntil") == ""
     }
@@ -298,12 +254,12 @@ module Publication {
         refusedRelease(ada, eve, rejected, signedJob(ada, rejected, "@atlas/${name}"), source, expected)
     }
 
-    /// A release of a commit whose package source is byte-identical to published e1.r1 can never publish (the digest
+    /// A release of a PublicationFixtures::commit whose package source is byte-identical to published e1.r1 can never publish (the digest
     /// is unique), so it retires as `release.unchanged` before quarantine instead of jamming the approved queue (#132).
     fn unchangedRefused(ada, eve, pkg) = {
-        let job = Ownership::asSession(ada, "registry.request_release('${pkg}','${commit}',1,2)")
+        let job = Ownership::asSession(ada, "registry.request_release('${pkg}','${PublicationFixtures::commit}',1,2)")
         let signed = Passkeys::signAgain(ada, job, "@atlas/net")
-        let refused = signed && refusedRelease(ada, eve, pkg, job, files(), "release.unchanged")
+        let refused = signed && refusedRelease(ada, eve, pkg, job, PublicationFixtures::files(), "release.unchanged")
         eachStep("an unchanged source retires as release.unchanged and nothing else is frozen (#132)", [signed, refused,
                 Ownership::answers("SELECT count(*) FROM registry.review_submissions WHERE id='${job}'", "0"),
                 Ownership::answers("SELECT count(*) FROM registry.releases WHERE package_id='${pkg}'", "1")])
@@ -335,13 +291,13 @@ module Publication {
     }
 
     fn rejectedBeforeValid(ada, eve, org) = {
-        let unsafeSource = mapList(filesFor("extern fn hostSlice(value: string) -> string"), fn(file) =>
+        let unsafeSource = mapList(PublicationFixtures::filesFor("extern fn hostSlice(value: string) -> string"), fn(file) =>
             if file.relPath == "osprey.toml" { file { content: replace(file.content, "@atlas/net", "@atlas/blocked") ?: file.content } } else { file })
         let unsafe = refusedSource(ada, eve, org, "blocked", unsafeSource, "source.unclassified-builtin")
         let missing = refusedSource(ada, eve, org, "missing", [], "release.manifest-missing")
         let invalidManifest = "release.manifest-invalid"
         let invalid = refusedSource(ada, eve, org, "invalid", [Release::File { relPath: "osprey.toml", content: "[project" }], invalidManifest)
-        let wrongKey = refusedSource(ada, eve, org, "mismatch", files(), invalidManifest)
+        let wrongKey = refusedSource(ada, eve, org, "mismatch", PublicationFixtures::files(), invalidManifest)
         let projectOnly = [Release::File { relPath: "osprey.toml", content: "[project]\nname = \"local\"\nsource_roots = [\"src\"]\n" }]
         let notPackaged = refusedSource(ada, eve, org, "local", projectOnly, invalidManifest)
         unsafe && missing && invalid && wrongKey && notPackaged && staleAssetRefused(ada, eve, org, invalidManifest) && gatedAssetRefused(ada, eve, org)
@@ -350,37 +306,37 @@ module Publication {
     /// A declared asset its kind's format gate refuses is as immutable as a bad manifest: the intent retires (#168).
     fn gatedAssetRefused(ada, eve, org) = {
         let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>"
-        let declared = (replace(manifest, "@atlas/net", "@atlas/gated-asset") ?: "") +
+        let declared = (replace(PublicationFixtures::manifest, "@atlas/net", "@atlas/gated-asset") ?: "") +
         "\n[[assets]]\npath = \"docs/mark.svg\"\nkind = \"svg\"\nrole = \"documentation\"\nbyte_length = ${byteLength(svg)}\ndigest = \"sha256:${registry::Sha256::hex(registry::Bytes::ofString(svg))}\"\n"
-        let source = listAppend(bundleFiles(declared, attribution, "fn main() = 0\n"), Release::File { relPath: "docs/mark.svg", content: svg })
+        let source = listAppend(PublicationFixtures::bundleFiles(declared, PublicationFixtures::attribution, "fn main() = 0\n"), Release::File { relPath: "docs/mark.svg", content: svg })
         refusedSource(ada, eve, org, "gated-asset", source, "release.source-invalid")
     }
 
     fn staleAssetRefused(ada, eve, org, expected) = {
-        let declared = (replace(manifest, "@atlas/net", "@atlas/stale-asset") ?: "") +
+        let declared = (replace(PublicationFixtures::manifest, "@atlas/net", "@atlas/stale-asset") ?: "") +
         "\n[[assets]]\npath = \"docs/summary.txt\"\nkind = \"text\"\nrole = \"documentation\"\nbyte_length = 1\ndigest = \"sha256:0000000000000000000000000000000000000000000000000000000000000000\"\n"
-        let source = listAppend(bundleFiles(declared, attribution, "fn main() = 0\n"),
+        let source = listAppend(PublicationFixtures::bundleFiles(declared, PublicationFixtures::attribution, "fn main() = 0\n"),
             Release::File { relPath: "docs/summary.txt", content: "hi" })
         refusedSource(ada, eve, org, "stale-asset", source, expected)
     }
 
     /// `@atlas/native`, bound to repository 5151's `main` at `src/osprey/packages/native`, goes from bind to an `osprey-pkg` download.
-    fn nativeRelease(ada, rex, org) = FixtureJobs::frozenAs("@atlas/native/1.1", nativeFiles(), fn(digest, bytes) =>
-        withBoundJob(ada, org, "native", nativeRepository, nativeDirectory, nativeKey, fn(_pkg, bound, job) => {
+    fn nativeRelease(ada, rex, org) = FixtureJobs::frozenAs("@atlas/native/1.1", PublicationFixtures::nativeFiles(), fn(digest, bytes) =>
+        withBoundJob(ada, org, "native", PublicationFixtures::nativeRepository, PublicationFixtures::nativeDirectory, PublicationFixtures::nativeKey, fn(_pkg, bound, job) => {
                 let signed = registry::Bytes::canonicalUuid(job)
                 let steps = listConcat([bound, signed, (collectAs(digest, bytes, "7201") ?: "error") == job],
                     listConcat(approvedCollection(rex, job, digest, bytes), [
                             staleSource(job, digest, bytes), queuedRelease() == "", quietWhilePublishing(digest, bytes),
                             Ownership::answers("SELECT count(*) FROM registry.releases WHERE id='${job}'", "0"), stageExpired(job), wakeFails(digest, bytes),
                             publishing(job, digest, bytes) == job, Consume::detailed(digest), CatalogWriter::refreshed(),
-                            Consume::fromPublished(fn() => Success { value: CatalogWriter::readerBody() }, nativeKey, "e1.r1", digest, unknownDigest())
+                            Consume::fromPublished(fn() => Success { value: CatalogWriter::readerBody() }, PublicationFixtures::nativeKey, "e1.r1", digest, unknownDigest())
                 ]))
                 eachStep("a package in a second repository's subdirectory reaches each publication step", steps)
     }))
     /// `@atlas/app` publishes through a scanner whose docs are real: the pinned released compiler builds them against the
     /// published `@atlas/native`, and the real API serves the app's pages beside the dependency's [PACKAGE-HOSTED-API-DOCS] (#161).
-    fn documentedApp(ada, rex, org) = FixtureJobs::frozenAs("${appKey}/1.1", appFiles(), fn(digest, bytes) =>
-        withBoundJob(ada, org, "app", appRepository, "", appKey, fn(_pkg, bound, job) => {
+    fn documentedApp(ada, rex, org) = FixtureJobs::frozenAs("${PublicationFixtures::appKey}/1.1", PublicationFixtures::appFiles(), fn(digest, bytes) =>
+        withBoundJob(ada, org, "app", PublicationFixtures::appRepository, "", PublicationFixtures::appKey, fn(_pkg, bound, job) => {
                 let page = fn(name) => Consume::apiGet(fn() => Success { value: CatalogWriter::readerBody() }, "/v1/releases/${digest}/docs/api/${name}")
                 let indexLinks = fn() => {
                     let index = page("index.html")
@@ -397,7 +353,7 @@ module Publication {
                                 startsWith(page("missing.html"), "404|")
                 ])))
     }))
-    fn twinFrozen(ordinal) = ReleaseFiles::assemble("${twinKey}/1.${ordinal}", twinFiles())
+    fn twinFrozen(ordinal) = ReleaseFiles::assemble("${PublicationFixtures::twinKey}/1.${ordinal}", PublicationFixtures::twinFiles())
 
     /// Two versions of one unchanged source, both frozen and approved before either publishes: an object-store outage
     /// fails the first publish run and leaves it queued, the retry publishes it although Cloud Storage refuses its first
@@ -409,11 +365,11 @@ module Publication {
                 Error { message: _ } => bytes
             }
             let receiptStatus = fn(id) => Ownership::textAt(Ownership::asSession(ada, "registry.publication_receipt('${id}')"), "status")
-            withBoundJob(ada, org, "twin", twinRepository, "", twinKey, fn(pkg, bound, job) => {
+            withBoundJob(ada, org, "twin", PublicationFixtures::twinRepository, "", PublicationFixtures::twinKey, fn(pkg, bound, job) => {
                     let frozenFirst = collect(digest, bytes) == job
-                    let twin = Ownership::asSession(ada, "registry.request_release('${pkg}','${commit}',1,2)")
+                    let twin = Ownership::asSession(ada, "registry.request_release('${pkg}','${PublicationFixtures::commit}',1,2)")
                     let steps = listConcat(
-                        [bound, frozenFirst, Passkeys::signAgain(ada, twin, twinKey), collect(digest, later) == twin],
+                        [bound, frozenFirst, Passkeys::signAgain(ada, twin, PublicationFixtures::twinKey), collect(digest, later) == twin],
                         listConcat(approvedCollection(rex, job, digest, bytes),
                             listConcat(approvedCollection(rex, twin, digest, later), [
                                     storeOutage(job, digest, bytes), queuedFirst(job),
@@ -427,10 +383,10 @@ module Publication {
     })
     /// A refused tree's log line names the bound subdirectory, the file count and the files the scan cannot classify.
     fn refusalNamed() = {
-        let tree = listConcat(nativeFiles(), [Release::File { relPath: "host/slices.ospml", content: "extern native_slice (key : string) -> string\n" },
+        let tree = listConcat(PublicationFixtures::nativeFiles(), [Release::File { relPath: "host/slices.ospml", content: "extern native_slice (key : string) -> string\n" },
                 Release::File { relPath: "README.md", content: "extern\n" }])
         CollectJob::refusalLine("source.unclassified-builtin", "", tree) == "collect: source.unclassified-builtin subdirectory '' files 5 host/slices.ospml"
-        && CollectJob::refusalLine("source.lfs-pointer", nativeDirectory, nativeFiles()) == "collect: source.lfs-pointer subdirectory 'src/osprey/packages/native' files 3"
+        && CollectJob::refusalLine("source.lfs-pointer", PublicationFixtures::nativeDirectory, PublicationFixtures::nativeFiles()) == "collect: source.lfs-pointer subdirectory 'src/osprey/packages/native' files 3"
     }
     fn publisherPerson() = Ownership::person("1", "6a1f0e8e-1c1d-4f3a-9b5e-1e2d3c4b5a71", "7201")
     fn reviewerPerson() = Ownership::person("2", "6a1f0e8e-1c1d-4f3a-9b5e-1e2d3c4b5a72", "7202")
@@ -438,8 +394,8 @@ module Publication {
     fn appointed(github) = Ownership::owner("INSERT INTO registry.release_reviewers VALUES (${Ownership::principalOf(github)})").status == 0
     /// `who` creates package `name` in `org`.
     fn packageOf(who, org, name) = Ownership::asSession(who, "registry.create_package('${org}', '${name}')")
-    /// `who` asks for `pkg`'s next release of `commit`.
-    fn requestRelease(who, pkg) = Ownership::asSession(who, "registry.request_release('${pkg}','${commit}',1,1)")
+    /// `who` asks for `pkg`'s next release of `PublicationFixtures::commit`.
+    fn requestRelease(who, pkg) = Ownership::asSession(who, "registry.request_release('${pkg}','${PublicationFixtures::commit}',1,1)")
     /// `who` binds `pkg` to `repository`'s `branch` at its root.
     fn bind(who, pkg, repository, branch) = bindDirectory(who, pkg, toString(repository), branch, "")
     fn bindDirectory(who, pkg, repository, branch, dir) = {
@@ -495,7 +451,7 @@ module Publication {
         // Wren (GitHub 422) reviews in the browser [PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE-STATUS].
         let reviewer = appointed("422")
         let first = carryOne(review, "e1.r1", digest, bytes)
-        // Even if the release branch moves after signing, the collector fetches only the exact signed commit (`commit`).
+        // Even if the release branch moves after signing, the collector fetches only the exact signed PublicationFixtures::commit (`PublicationFixtures::commit`).
         let second = carryOne(review, "e1.r2", digest2, bytes2)
         let warned = eachStep("a withdrawn older release leaves its package listed, with a warning for its page (#144)",
             Withdrawal::warned("@atlas/net", "e1.r1", digest, digest2))
@@ -505,7 +461,7 @@ module Publication {
 
     /// The intents a browser requested on `/packages/@atlas/net/release/` (`e1.r1` and one-tap `e1.r2`),
     /// carried by the real collector, scanner, reviewer and publisher to an `osprey-pkg` consumer.
-    export fn fromBrowser(review) = withFrozen(fn() => false, fn(first) => match frozen2() {
+    export fn fromBrowser(review) = PublicationFixtures::withFrozen(fn() => false, fn(first) => match PublicationFixtures::frozen2() {
             Error { message: _ } => false
             Success { value: second } => carried(review, Release::digestOf(first), Bundle::encode(first) ?: "", Release::digestOf(second), Bundle::encode(second) ?: "")
     })
@@ -523,6 +479,6 @@ module Publication {
         && Ownership::asSession(ada, "registry.bind_repository('${queuedPkg}',4242,'main','')") == queuedPkg
     }
 
-    export fn check() = withFrozen(fn() => checkAll("the publication fixture assembles", [false]),
+    export fn check() = PublicationFixtures::withFrozen(fn() => checkAll("the publication fixture assembles", [false]),
         fn(value) => chain(Release::digestOf(value), Bundle::encode(value) ?: ""))
 }
