@@ -294,32 +294,24 @@ module PublishTests {
     /// A run the registry refuses with the body naming `code`.
     fn ciCode(status, code) = ciRefused(status, ciBody(status, code))
 
-    /// The two lines a refusal naming `code` prints: the code itself, then what to do about it.
-    fn explainedLines(code) = {
+    /// What a refusal naming `code` prints, as `status|line|line…`.
+    fn explained(code) = {
         let run = ciCode(403, code)
-        [toString(run.report.status), listGet(run.report.lines, 0) ?: "", listGet(run.report.lines, 1) ?: ""]
+        "${run.report.status}|${join(run.report.lines, "|")}"
     }
 
     /// Each workflow-grant state says what to do (#218): missing, quarantined until when, and which field mismatched;
     /// other refusals stay a bare code.
     fn ciRefusals() = {
-        let ungranted = ciRefused(403, "{\"code\":\"ci.grant\",\"status\":403}")
-        let held = explainedLines("ci.grant-quarantined 2026-12-19T09:00:00Z")
-        let mismatched = explainedLines("ci.grant-mismatch workflow granted .github/workflows/release.yml presented .github/workflows/other.yml")
+        let settings = " under Release from GitHub Actions in the package's settings"
+        let held = "ci.grant-quarantined 2026-12-19T09:00:00Z"
+        let drift = "workflow granted .github/workflows/release.yml presented .github/workflows/other.yml"
         checkAll("publish --ci explains each workflow grant refusal and keeps other codes bare", [
-                ungranted.report.status == 1, (listGet(ungranted.report.lines, 0) ?: "") == "ci.grant",
-                contains(listGet(ungranted.report.lines, 1) ?: "", "No workflow grant exists for this package from this repository"),
-                contains(listGet(ungranted.report.lines, 1) ?: "", "Grant this workflow under Release from GitHub Actions in the package's settings"),
-                length(ungranted.posted) == 1,
-                (listGet(held, 0) ?: "") == "1", (listGet(held, 1) ?: "") == "ci.grant-quarantined 2026-12-19T09:00:00Z",
-                contains(listGet(held, 2) ?: "", "rebinding quarantine ends at 2026-12-19T09:00:00Z"),
-                contains(listGet(held, 2) ?: "", "end it early with a passkey"),
-                !contains(listGet(held, 2) ?: "", "No workflow grant exists"),
-                (listGet(mismatched, 0) ?: "") == "1",
-                contains(listGet(mismatched, 2) ?: "", "This run does not match its workflow grant: workflow granted .github/workflows/release.yml presented .github/workflows/other.yml."),
-                !contains(listGet(mismatched, 2) ?: "", "No workflow grant exists"),
-                (listGet(explainedLines("ci.grant-denied"), 2) ?: "") == "",
-                (listGet(explainedLines("ci.grantee"), 2) ?: "") == "",
+                length(ciCode(403, "ci.grant").posted) == 1,
+                startsWith(explained("ci.grant"), "1|ci.grant|No workflow grant exists for this package from this repository. Grant this workflow${settings};"),
+                explained(held) == "1|${held}|The package's source was rebound, so its workflow grants wait until the rebinding quarantine ends at 2026-12-19T09:00:00Z. A package admin can end it early with a passkey${settings}.",
+                explained("ci.grant-mismatch " + drift) == "1|ci.grant-mismatch ${drift}|This run does not match its workflow grant: ${drift}. Run the granted workflow, or grant this one${settings}.",
+                explained("ci.grant-denied") == "1|ci.grant-denied", explained("ci.grantee") == "1|ci.grantee",
                 refusedWith(ciCode(401, "ci.oidc-invalid"), "ci.oidc-invalid"),
                 refusedWith(ciCode(409, outsideBranch()), outsideBranch()),
                 refusedWith(ciRefused(503, "not json"), "publish.reply 503")
