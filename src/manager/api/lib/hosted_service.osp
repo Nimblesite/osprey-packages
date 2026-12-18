@@ -7,7 +7,6 @@ import registry::Json
 import registry::Canonical
 import registry::PublicCatalog
 import registry::JsonRead
-import registry::Maybe
 import registry::Sha256
 
 /// Process liveness and public ingress use separate listeners [PACKAGE-HOSTED-TOPOLOGY].
@@ -24,50 +23,6 @@ module HostedService {
     let enrollmentPrefix = "/v1/auth/passkey/enrollment/"
     let publicCache = "public, max-age=60, s-maxage=60, stale-while-revalidate=60"
     let immutableCache = "public, max-age=31536000, immutable"
-
-    export fn config(source) = andThen(JsonRead::parsed(source, "hosted.config-invalid"), policyOf)
-
-    export fn contentHost(source, policy: HostedRequest::Policy) = {
-        let doc = Json::parse(source) ?: Json::Null
-        let host = AuthText::field(doc, "contentHost")
-        if host == "" { Success { value: "" } }
-        else if host != policy.allowedHost && "https://" + host != policy.allowedOrigin && OAuth::validOrigin("https://" + host) {
-            Success { value: host }
-        } else { Error { message: "hosted.content-host-invalid" } }
-    }
-
-    fn validSecret(value) = AuthText::graphicWithin(value, 32, 256)
-
-    fn invalidConfig() = Error { message: "hosted.config-invalid" }
-
-    fn parseOverlap(value, active) = match value {
-        Json::Obj { members } => {
-            let secret = AuthText::field(value, "secret")
-            let expiry = JsonRead::numberOf(value, "expiresAtUnixSeconds")
-            if length(members) != 2 || !validSecret(secret) || secret == active || expiry <= HostedRequest::maxOverlapSeconds { invalidConfig() }
-            else { Success { value: Maybe::some(HostedRequest::EdgeSecretOverlap { secret: secret, expiresAtUnixSeconds: expiry }) } }
-        }
-        _ => invalidConfig()
-    }
-
-    fn edgeOverlap(document, active) = match Json::get(document, "edgeSecretOverlap") {
-        Success { value } => parseOverlap(value, active)
-        Error { message: _ } => Success { value: Maybe::none() }
-    }
-
-    fn policyOf(document) = {
-        let api = AuthText::field(document, "apiHost")
-        let origin = AuthText::field(document, "websiteOrigin")
-        let secret = AuthText::field(document, "edgeSecret")
-        if !OAuth::validOrigin("https://${api}") || !OAuth::validOrigin(origin) || origin == "https://${api}"
-        || !validSecret(secret) {
-            invalidConfig()
-        } else {
-            andThen(edgeOverlap(document, secret), fn(overlap) => Success { value: HostedRequest::Policy {
-                        allowedHost: api, allowedOrigin: origin, edgeSecret: secret, edgeSecretOverlap: overlap,
-                        cookieName: HostedLogin::sessionCookieName, csrfToken: "", maxBody: 1048576 } })
-        }
-    }
 
     fn replyWith(status, mime, body, extra) = HttpResponse { status: status, contentType: mime,
         headers: "Content-Type: ${mime}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n" + extra,
