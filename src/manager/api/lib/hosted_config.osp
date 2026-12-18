@@ -1,0 +1,52 @@
+namespace registry_api;
+import registry::Json
+import registry::JsonRead
+import registry::Maybe
+
+/// The hosted API's runtime settings [PACKAGE-HOSTED-TOPOLOGY]: the API host, website origin, edge secret and its
+/// rotation overlap, and the optional cookieless content host. Anything malformed refuses to start the service.
+module HostedConfig {
+    export fn config(source) = andThen(JsonRead::parsed(source, "hosted.config-invalid"), policyOf)
+
+    export fn contentHost(source, policy: HostedRequest::Policy) = {
+        let doc = Json::parse(source) ?: Json::Null
+        let host = AuthText::field(doc, "contentHost")
+        if host == "" { Success { value: "" } }
+        else if host != policy.allowedHost && "https://" + host != policy.allowedOrigin && OAuth::validOrigin("https://" + host) {
+            Success { value: host }
+        } else { Error { message: "hosted.content-host-invalid" } }
+    }
+
+    fn validSecret(value) = AuthText::graphicWithin(value, 32, 256)
+
+    fn invalidConfig() = Error { message: "hosted.config-invalid" }
+
+    fn parseOverlap(value, active) = match value {
+        Json::Obj { members } => {
+            let secret = AuthText::field(value, "secret")
+            let expiry = JsonRead::numberOf(value, "expiresAtUnixSeconds")
+            if length(members) != 2 || !validSecret(secret) || secret == active || expiry <= HostedRequest::maxOverlapSeconds { invalidConfig() }
+            else { Success { value: Maybe::some(HostedRequest::EdgeSecretOverlap { secret: secret, expiresAtUnixSeconds: expiry }) } }
+        }
+        _ => invalidConfig()
+    }
+
+    fn edgeOverlap(document, active) = match Json::get(document, "edgeSecretOverlap") {
+        Success { value } => parseOverlap(value, active)
+        Error { message: _ } => Success { value: Maybe::none() }
+    }
+
+    fn policyOf(document) = {
+        let api = AuthText::field(document, "apiHost")
+        let origin = AuthText::field(document, "websiteOrigin")
+        let secret = AuthText::field(document, "edgeSecret")
+        if !OAuth::validOrigin("https://${api}") || !OAuth::validOrigin(origin) || origin == "https://${api}"
+        || !validSecret(secret) {
+            invalidConfig()
+        } else {
+            andThen(edgeOverlap(document, secret), fn(overlap) => Success { value: HostedRequest::Policy {
+                        allowedHost: api, allowedOrigin: origin, edgeSecret: secret, edgeSecretOverlap: overlap,
+                        cookieName: HostedLogin::sessionCookieName, csrfToken: "", maxBody: 1048576 } })
+        }
+    }
+}

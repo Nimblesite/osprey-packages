@@ -37,6 +37,8 @@ export function shortTypeName(qualified) {
   return idx >= 0 ? clean.slice(idx + 2) : clean;
 }
 
+const slugAnchor = name => String(name ?? '').trim().toLowerCase().replace(/[^a-z0-9]+/gu, '-').replace(/^-|-$/gu, '');
+
 /**
  * Extract referenced user-defined type names and cardinalities from an Osprey type expression.
  * Examples:
@@ -147,13 +149,15 @@ export function parseTypeFromArticle(articleRoot, slug = '') {
   for (const child of articleRoot.children) {
     const tag = child.tagName;
     if (tag === 'H3') {
-      currentVariant = { name: child.textContent.trim(), fields: [] };
+      const name = child.textContent.trim();
+      currentVariant = { name, anchor: child.getAttribute('id') || slugAnchor(name), fields: [] };
       variants.push(currentVariant);
     } else if (tag === 'UL') {
       for (const li of child.querySelectorAll(':scope > li')) {
         const code = li.querySelector('code');
         const parsed = parseFieldItem((code ?? li).textContent.trim());
         if (!parsed) continue;
+        parsed.anchor = li.getAttribute('id') || currentVariant?.anchor || slugAnchor(parsed.name);
         if (currentVariant) currentVariant.fields.push(parsed);
         else fields.push(parsed);
       }
@@ -253,19 +257,20 @@ function rowsOf(typeDecl) {
   const rows = [];
   if (typeDecl.kind === 'union') {
     for (const v of typeDecl.variants) {
-      rows.push({ kind: 'variant', label: v.name, rawType: '', refs: [] });
+      const vAnchor = v.anchor || slugAnchor(v.name);
+      rows.push({ kind: 'variant', label: v.name, anchor: vAnchor, rawType: '', refs: [] });
       for (const f of v.fields) {
-        rows.push({ kind: 'field', label: f.name, rawType: f.rawType, refs: f.refs, indent: true });
+        rows.push({ kind: 'field', label: f.name, anchor: f.anchor || vAnchor, rawType: f.rawType, refs: f.refs, indent: true });
       }
     }
   } else if (typeDecl.kind === 'alias' && typeDecl.aliasTarget) {
-    rows.push({ kind: 'field', label: '=', rawType: typeDecl.aliasTarget.rawType, refs: typeDecl.aliasTarget.refs });
+    rows.push({ kind: 'field', label: '=', anchor: '', rawType: typeDecl.aliasTarget.rawType, refs: typeDecl.aliasTarget.refs });
   } else if (typeDecl.fields.length > 0) {
     for (const f of typeDecl.fields) {
-      rows.push({ kind: 'field', label: f.name, rawType: f.rawType, refs: f.refs });
+      rows.push({ kind: 'field', label: f.name, anchor: f.anchor || slugAnchor(f.name), rawType: f.rawType, refs: f.refs });
     }
   } else if (typeDecl.summary) {
-    rows.push({ kind: 'summary', label: typeDecl.summary.slice(0, 38) + (typeDecl.summary.length > 38 ? '…' : ''), rawType: '', refs: [] });
+    rows.push({ kind: 'summary', label: typeDecl.summary.slice(0, 38) + (typeDecl.summary.length > 38 ? '…' : ''), anchor: '', rawType: '', refs: [] });
   }
   return rows;
 }
@@ -274,10 +279,11 @@ function cardDimensions(typeDecl) {
   const rows = rowsOf(typeDecl);
   const titleChars = typeDecl.shortName.length + typeDecl.kind.length + 5;
   const maxRowChars = rows.reduce((max, r) => {
-    const len = r.label.length + (r.rawType ? r.rawType.length + 3 : 0) + (r.indent ? 2 : 0);
+    const len = r.label.length + (r.rawType ? r.rawType.length + 4 : 0) + (r.indent ? 2 : 0);
     return Math.max(max, len);
   }, 16);
-  const width = Math.min(340, Math.max(196, Math.max(titleChars, maxRowChars) * 8.2 + 34));
+  // #240: size card to fit its longest label without a narrow cap so long variant/field names never overflow.
+  const width = Math.max(196, Math.ceil(Math.max(titleChars, maxRowChars) * 8.4 + 38));
   const headHeight = 36;
   const rowHeight = 22;
   const padBottom = rows.length ? 10 : 8;
@@ -307,9 +313,9 @@ function assignColumns(nodes, focusKey) {
       if (!depth.has(n.shortName)) depth.set(n.shortName, 1);
     }
   } else {
-    // Type map layout: pack into up to 3 balanced columns.
-    const cols = nodes.length <= 2 ? nodes.length : nodes.length <= 6 ? 2 : 3;
-    nodes.forEach((n, idx) => depth.set(n.shortName, idx % Math.max(1, cols)));
+    // #240: keep overview maps to at most 2 columns so wide cards stay readable without clipping.
+    const cols = nodes.length <= 1 ? 1 : 2;
+    nodes.forEach((n, idx) => depth.set(n.shortName, idx % cols));
   }
   const columns = new Map();
   for (const n of nodes) {
@@ -379,6 +385,11 @@ export function bindNavigate(anchor, href, onNavigate) {
     event.preventDefault();
     onNavigate(href);
   });
+  anchor.addEventListener('keydown', event => {
+    if (event.key !== 'Enter') return;
+    event.preventDefault();
+    onNavigate(href);
+  });
 }
 
 export function collectTableTypes(article) {
@@ -397,13 +408,12 @@ export function collectTableTypes(article) {
   return found;
 }
 
-export function mountTypeDiagram(doc, article, opts, beforeTable = false) {
+export function mountTypeDiagram(doc, article, opts, afterContent = false) {
   const diagram = renderTypeDiagram(doc, opts);
   if (!diagram) return null;
-  if (beforeTable) {
-    const firstTable = article.querySelector('table');
-    if (firstTable) firstTable.insertAdjacentElement('beforebegin', diagram);
-    else article.append(diagram);
+  if (afterContent) {
+    // #240: place overview/module diagrams after descriptions and tables so reference content comes first.
+    article.append(diagram);
   } else {
     const anchor = article.querySelector('.signature-panel') ?? article.querySelector('h1');
     anchor?.insertAdjacentElement('afterend', diagram);
@@ -436,6 +446,22 @@ function buildEdgePath(doc, edge) {
   return g;
 }
 
+function svgLink(doc, href, cls, label, onNavigate) {
+  if (!href) return svgEl(doc, 'g', {});
+  const a = svgEl(doc, 'a', { href, class: cls, tabindex: '0', 'aria-label': label });
+  bindNavigate(a, href, onNavigate);
+  return a;
+}
+
+function rowHitLink(doc, { x, width, rowTop, rowHeight, ry, textX, href, label, textCls, text, onNavigate }) {
+  const link = svgLink(doc, href, 'prose-td-row-link', label, onNavigate);
+  link.append(
+    svgEl(doc, 'rect', { x: x + 4, y: rowTop + 1, width: width - 8, height: rowHeight - 2, rx: 4, class: 'prose-td-row-hit' }),
+    svgEl(doc, 'text', { x: textX, y: ry, class: textCls }, text),
+  );
+  return link;
+}
+
 function buildNodeCard(doc, item, isFocus, resolveHref, onNavigate) {
   const { node, x, y, width, height, headHeight, rowHeight, rows } = item;
   const href = resolveHref ? resolveHref(node) : null;
@@ -444,86 +470,62 @@ function buildNodeCard(doc, item, isFocus, resolveHref, onNavigate) {
     'data-type-name': node.shortName,
   });
 
-  // Card body rectangle
-  g.append(svgEl(doc, 'rect', {
-    x, y, width, height, rx: 10, class: 'prose-td-box',
-  }));
+  g.append(svgEl(doc, 'rect', { x, y, width, height, rx: 10, class: 'prose-td-box' }));
 
-  // Header band (clickable to navigate to this type)
-  const headContainer = href
-    ? svgEl(doc, 'a', { href, class: 'prose-td-link', 'aria-label': `Open type ${node.fullName}` })
-    : svgEl(doc, 'g', {});
-  if (href) bindNavigate(headContainer, href, onNavigate);
-
+  // Header band (first <a> in card, unobstructed, clickable to navigate to this type)
+  const headContainer = svgLink(doc, href, 'prose-td-link', `Open type ${node.fullName}`, onNavigate);
   headContainer.append(svgEl(doc, 'path', {
     d: `M ${x} ${y + headHeight} L ${x} ${y + 10} Q ${x} ${y} ${x + 10} ${y} L ${x + width - 10} ${y} Q ${x + width} ${y} ${x + width} ${y + 10} L ${x + width} ${y + headHeight} Z`,
     class: 'prose-td-head',
   }));
-  headContainer.append(svgEl(doc, 'text', {
-    x: x + 12, y: y + 23, class: 'prose-td-name',
-  }, node.shortName));
-  headContainer.append(svgEl(doc, 'text', {
-    x: x + width - 12, y: y + 22, 'text-anchor': 'end', class: 'prose-td-kind',
-  }, node.kind));
+  headContainer.append(svgEl(doc, 'text', { x: x + 12, y: y + 23, class: 'prose-td-name' }, node.shortName));
+  headContainer.append(svgEl(doc, 'text', { x: x + width - 12, y: y + 22, 'text-anchor': 'end', class: 'prose-td-kind' }, node.kind));
   g.append(headContainer);
+
+  // #240: card body hit target below header so clicking any padding or empty body opens the type.
+  if (href && height > headHeight) {
+    const cardBody = svgLink(doc, href, 'prose-td-link prose-td-card-link', `Open type ${node.fullName}`, onNavigate);
+    cardBody.append(svgEl(doc, 'rect', { x, y: y + headHeight, width, height: height - headHeight, rx: 6, class: 'prose-td-hit-rect' }));
+    g.append(cardBody);
+  }
 
   // Divider below header
   if (rows.length > 0) {
-    g.append(svgEl(doc, 'line', {
-      x1: x, y1: y + headHeight, x2: x + width, y2: y + headHeight, class: 'prose-td-sep',
-    }));
+    g.append(svgEl(doc, 'line', { x1: x, y1: y + headHeight, x2: x + width, y2: y + headHeight, class: 'prose-td-sep' }));
   }
 
-  // Rows (variants / fields)
+  // Rows (every variant and field row links to its own anchor; field types link to referenced types)
   rows.forEach((row, idx) => {
-    const ry = y + headHeight + idx * rowHeight + 16;
-    if (row.kind === 'variant') {
-      if (idx > 0) {
-        g.append(svgEl(doc, 'line', {
-          x1: x + 8, y1: y + headHeight + idx * rowHeight, x2: x + width - 8, y2: y + headHeight + idx * rowHeight,
-          class: 'prose-td-row-sep',
-        }));
-      }
-      g.append(svgEl(doc, 'text', {
-        x: x + 12, y: ry, class: 'prose-td-variant',
-      }, row.label));
-    } else if (row.kind === 'summary') {
-      g.append(svgEl(doc, 'text', {
-        x: x + 12, y: ry, class: 'prose-td-summary',
-      }, row.label));
-    } else {
-      const lx = x + (row.indent ? 22 : 12);
-      g.append(svgEl(doc, 'text', { x: lx, y: ry, class: 'prose-td-field' }, row.label));
+    const rowTop = y + headHeight + idx * rowHeight;
+    const ry = rowTop + 16;
+    const rowHref = href ? (row.anchor ? `${href}#${row.anchor}` : href) : null;
+    if (row.kind === 'variant' && idx > 0) {
+      g.append(svgEl(doc, 'line', { x1: x + 8, y1: rowTop, x2: x + width - 8, y2: rowTop, class: 'prose-td-row-sep' }));
+    }
+    const isVariant = row.kind === 'variant';
+    const isSummary = row.kind === 'summary';
+    g.append(rowHitLink(doc, {
+      x, width, rowTop, rowHeight, ry,
+      textX: x + (row.indent ? 22 : 12),
+      href: isSummary ? href : rowHref,
+      label: isSummary ? `Open type ${node.fullName}` : `Open ${isVariant ? 'variant' : 'field'} ${row.label} of ${node.shortName}`,
+      textCls: isVariant ? 'prose-td-variant' : isSummary ? 'prose-td-summary' : 'prose-td-field',
+      text: row.label,
+      onNavigate,
+    }));
+    if (!isVariant && !isSummary) {
       const primaryRef = row.refs[0];
       const refHref = primaryRef && resolveHref ? resolveHref({ shortName: primaryRef.name, fullName: primaryRef.qualified }) : null;
       const typeNode = svgEl(doc, 'text', {
         x: x + width - 12, y: ry, 'text-anchor': 'end',
         class: refHref ? 'prose-td-type prose-td-ref' : 'prose-td-type',
       }, row.rawType);
-      if (refHref) {
-        const refLink = svgEl(doc, 'a', {
-          href: refHref, class: 'prose-td-ref-link', 'aria-label': `Open type ${primaryRef.name}`,
-        });
-        bindNavigate(refLink, refHref, onNavigate);
-        refLink.append(typeNode);
-        g.append(refLink);
-      } else {
-        g.append(typeNode);
-      }
+      const typeLink = svgLink(doc, refHref || rowHref, refHref ? 'prose-td-ref-link' : 'prose-td-row-link',
+        refHref ? `Open type ${primaryRef.name}` : `Open field ${row.label} of ${node.shortName}`, onNavigate);
+      typeLink.append(typeNode);
+      g.append(typeLink);
     }
   });
-
-  // If the entire card is a summary/overview card (no rows or overview map), make the whole body clickable too.
-  if (href && rows.length <= 1 && rows[0]?.kind === 'summary') {
-    const overlay = svgEl(doc, 'a', {
-      href, class: 'prose-td-link prose-td-hit', 'aria-label': `Open type ${node.fullName}`,
-    });
-    bindNavigate(overlay, href, onNavigate);
-    overlay.append(svgEl(doc, 'rect', {
-      x, y: y + headHeight, width, height: height - headHeight, rx: 6, class: 'prose-td-hit-rect',
-    }));
-    g.append(overlay);
-  }
 
   return g;
 }
@@ -539,14 +541,19 @@ export function renderTypeDiagram(doc, {
   onNavigate = null,
   heading = 'Type diagram',
   includeSource = true,
+  totalTypes = 0,
+  requireRelations = false,
 }) {
   if (!types || types.length === 0) return null;
   const { placed, edges, width, height } = layoutGraph(types, focusName);
+  // #240: omit overview diagrams when the shown types have no relations to draw.
+  if (requireRelations && edges.length === 0) return null;
+  const titleText = totalTypes > types.length ? `${heading} (${types.length} of ${totalTypes})` : heading;
 
   const figure = htmlEl(doc, 'figure', { className: 'prose-td' }, [
     htmlEl(doc, 'figcaption', { className: 'prose-td-caption' }, [
-      htmlEl(doc, 'strong', { textContent: heading }),
-      htmlEl(doc, 'span', { textContent: 'Click any type to open its reference' }),
+      htmlEl(doc, 'strong', { textContent: titleText }),
+      htmlEl(doc, 'span', { textContent: 'Click any card, variant or field type to open its reference' }),
     ]),
   ]);
   const stage = htmlEl(doc, 'div', { className: 'prose-td-stage' });
@@ -647,10 +654,12 @@ export function enhanceStaticDocPage(doc = document) {
   });
   if (listedTypes.length > 0) {
     mountTypeDiagram(doc, article, {
-      types: listedTypes.slice(0, 18),
+      types: listedTypes.slice(0, 12),
       resolveHref,
       heading: 'Types (typeDiagram)',
       includeSource: false,
+      totalTypes: listedTypes.length,
+      requireRelations: true,
     }, true);
   }
 }

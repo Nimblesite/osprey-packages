@@ -4,15 +4,21 @@ import assert from 'node:assert/strict';
 import {
   extractTypeRefs,
   formatTypeDiagramDsl,
+  mountTypeDiagram,
   parseTypeFromArticle,
   renderTypeDiagram,
   shortTypeName,
+  stubTypeNode,
 } from '../../src/manager/web/assets/type-diagram.mjs';
 import {
+  buildDocsSidebar,
+  groupSymbolsByModule,
   highlightCodeElement,
   isSafeRelPath,
   parseDocsRoute,
   parseSearchIndex,
+  parseSymbolEntry,
+  rankSymbolMatches,
   resolveRelativeDocPath,
   sanitizeNode,
 } from '../../src/manager/web/assets/registry-docs.mjs';
@@ -42,6 +48,17 @@ class MiniNode {
   setAttribute(k, v) { this.attrs.set(k, String(v)); }
   getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null; }
   hasAttribute(k) { return this.attrs.has(k); }
+  removeAttribute(k) { this.attrs.delete(k); }
+  get open() { return this.hasAttribute('open'); }
+  set open(v) { if (v) this.setAttribute('open', ''); else this.removeAttribute('open'); }
+  get value() { return this._value ?? this.attrs.get('value') ?? ''; }
+  set value(v) { this._value = String(v); }
+  dispatch(type, extra = {}) {
+    let prevented = false;
+    const ev = { type, button: 0, preventDefault() { prevented = true; }, ...extra };
+    for (const fn of this.listeners.get(type) ?? []) fn(ev);
+    return prevented;
+  }
   append(...items) {
     for (const item of items) {
       if (item === null || item === undefined) continue;
@@ -60,12 +77,7 @@ class MiniNode {
     if (!this.listeners.has(type)) this.listeners.set(type, []);
     this.listeners.get(type).push(fn);
   }
-  click() {
-    let prevented = false;
-    const ev = { button: 0, preventDefault() { prevented = true; } };
-    for (const fn of this.listeners.get('click') ?? []) fn(ev);
-    return prevented;
-  }
+  click() { return this.dispatch('click'); }
   findAll(pred, out = []) {
     for (const c of this.childNodes) {
       if (c.nodeType === 1) {
@@ -122,14 +134,15 @@ assert.deepEqual(extractTypeRefs('Result<osc::OscPacket, ParseError>'), [
 ]);
 assert.deepEqual(extractTypeRefs('Map<string, List<Node>>'), [{ name: 'Node', qualified: 'Node', card: '*' }]);
 
-// 2. parseTypeFromArticle — union (OscPacket with self-recursion) and struct (OscMessage)
-const oscPacketArticle = el('article', {}, [
+const typeArticle = (id, name, body, lang = 'language-osprey-ml') => el('article', {}, [
   el('p', { class: 'crumb' }, [el('span', { class: 'kind' }, ['Type'])]),
-  el('h1', { id: 'osc-oscpacket' }, ['osc::OscPacket']),
-  el('details', { class: 'signature-panel', open: '' }, [
-    el('summary', {}, ['Signature']),
-    el('pre', {}, [el('code', { class: 'language-osprey-ml' }, ['type osc::OscPacket'])]),
-  ]),
+  el('h1', { id }, [name]),
+  el('details', { class: 'signature-panel', open: '' }, [el('summary', {}, ['Signature']), el('pre', {}, [el('code', { class: lang }, [`type ${name}`])])]),
+  ...body,
+]);
+
+// 2. parseTypeFromArticle — union (OscPacket with self-recursion) and struct (OscMessage)
+const oscPacketArticle = typeArticle('osc-oscpacket', 'osc::OscPacket', [
   el('h3', { id: 'oscsingle' }, ['OscSingle']),
   el('ul', {}, [el('li', {}, [el('code', {}, ['message: OscMessage'])])]),
   el('h3', { id: 'oscbundle' }, ['OscBundle']),
@@ -140,12 +153,7 @@ const oscPacketArticle = el('article', {}, [
   ]),
 ]);
 
-const oscMessageArticle = el('article', {}, [
-  el('p', { class: 'crumb' }, [el('span', { class: 'kind' }, ['Type'])]),
-  el('h1', { id: 'osc-oscmessage' }, ['osc::OscMessage']),
-  el('details', { class: 'signature-panel', open: '' }, [
-    el('pre', {}, [el('code', {}, ['type osc::OscMessage'])]),
-  ]),
+const oscMessageArticle = typeArticle('osc-oscmessage', 'osc::OscMessage', [
   el('h3', { id: 'oscmessage' }, ['OscMessage']),
   el('ul', {}, [
     el('li', {}, [el('code', {}, ['address: string'])]),
@@ -278,5 +286,129 @@ assert.ok(tokenKinds.some(([c, t]) => c === 'token keyword' && t === 'try'));
 assert.ok(tokenKinds.some(([c, t]) => c === 'token keyword' && t === 'use'));
 assert.ok(tokenKinds.some(([c, t]) => c === 'token keyword' && t === 'finally'));
 assert.ok(tokenKinds.some(([c, t]) => c === 'token operator' && t === '<-'));
+
+// 9. #240: long names never overflow box, every element clickable & keyboard-focusable, unrelated overview omitted, partial counts shown, placed after tables
+const longVariant = 'AutoCompleteFilterModeStartsWithCaseSensitive';
+const longUnionArticle = typeArticle('filter-mode', 'ui::AutoCompleteFilterMode', [
+  el('h3', { id: 'starts-with-case-sensitive' }, [longVariant]),
+  el('h3', { id: 'contains' }, ['AutoCompleteFilterModeContains']),
+], '');
+const parsedLong = parseTypeFromArticle(longUnionArticle, 'api/filter-mode.html');
+const longClicked = [];
+const longFig = renderTypeDiagram(miniDoc, {
+  types: [parsedLong],
+  focusName: 'AutoCompleteFilterMode',
+  resolveHref: () => '/packages/@osprey/ferroui/docs/api/filter-mode.html',
+  onNavigate: href => longClicked.push(href),
+  heading: 'AutoCompleteFilterMode · typeDiagram',
+  totalTypes: 158,
+});
+assert.ok(longFig, 'focused type renders even without edges');
+assert.ok(longFig.querySelector('figcaption').textContent.includes('1 of 158'), 'partial count names shown of total (#240)');
+const longBox = longFig.querySelector('rect.prose-td-box');
+assert.ok(Number(longBox.getAttribute('width')) >= longVariant.length * 8.2 + 24, `card width ${longBox.getAttribute('width')} fits ${longVariant} (#240)`);
+const longLinks = longFig.querySelector('svg').findAll(n => n.tagName === 'a');
+assert.ok(longLinks.every(a => a.getAttribute('tabindex') === '0'), 'every SVG diagram link is keyboard-focusable (#240)');
+const variantLink = longLinks.find(a => a.getAttribute('href') === '/packages/@osprey/ferroui/docs/api/filter-mode.html#starts-with-case-sensitive');
+assert.ok(variantLink, 'variant row links to its anchor (#240)');
+variantLink.click();
+const cardBodyLink = longLinks.find(a => a.className.includes('prose-td-card-link'));
+assert.ok(cardBodyLink, 'whole card body is clickable (#240)');
+cardBodyLink.click();
+assert.deepEqual(longClicked, [
+  '/packages/@osprey/ferroui/docs/api/filter-mode.html#starts-with-case-sensitive',
+  '/packages/@osprey/ferroui/docs/api/filter-mode.html',
+]);
+const fieldAnchorLink = links.find(a => a.getAttribute('href') === `${hrefs.OscPacket}#oscbundle`);
+assert.ok(fieldAnchorLink, 'union variant/field row links to its anchor on the type page (#240)');
+assert.equal(renderTypeDiagram(miniDoc, {
+  types: [parsedLong, stubTypeNode('ui::Unrelated', 'Unrelated')],
+  resolveHref: () => '/packages/@osprey/ferroui/docs/api/x.html',
+  heading: 'Types',
+  requireRelations: true,
+}), null, 'overview diagram omitted when types have no relations (#240)');
+const overviewArticle = el('article', {}, [el('h1', {}, ['API Reference']), el('table', {}, []), el('p', {}, ['Summary'])]);
+const mounted = mountTypeDiagram(miniDoc, overviewArticle, {
+  types: [parsedPacket, parsedMessage],
+  resolveHref: ref => hrefs[ref.shortName] ?? null,
+  heading: 'Types in @osprey/osc',
+  totalTypes: 158,
+  requireRelations: true,
+}, true);
+assert.ok(mounted, 'overview diagram with relations mounts (#240)');
+assert.equal(overviewArticle.children.at(-1), mounted, 'overview diagram mounts after content/tables, never above them (#240)');
+assert.ok(mounted.querySelector('figcaption').textContent.includes('2 of 158'), 'overview caption shows partial count (#240)');
+
+// 10. #241: sidebar parsing, ranked search, kind/module filters, module grouping, sort & lazy windowed draw for 5,720+ functions
+const parsedSym = parseSymbolEntry({ slug: 'api/drop-shadow', title: 'ferroobjects::dropShadowEffect', group: 'Function', summary: 'Drop shadow', body: '' }, '/packages/@osprey/ferroui/docs');
+assert.equal(parsedSym.moduleName, 'ferroobjects');
+assert.equal(parsedSym.shortName, 'dropShadowEffect');
+assert.equal(parsedSym.kind, 'Function');
+assert.equal(parseSymbolEntry({ slug: '../../secret', title: 'evil::x', group: 'Function' }, '/packages/@osprey/ferroui/docs'), null, 'rejects unsafe slug (#241)');
+assert.equal(parseSymbolEntry({ slug: 'api/index', title: 'API Reference', group: 'Overview' }, '/packages/@osprey/ferroui/docs'), null, 'skips overview entry (#241)');
+
+const genSyms = (n, slugPfx, titlePfx, group, body = '') => Array.from({ length: n }, (_, i) => ({
+  slug: `api/${slugPfx}-${i}`, title: `${titlePfx}${String(i).padStart(4, '0')}`, group, summary: group, body,
+}));
+const largeRaw = [
+  ...genSyms(500, 'body', 'ferroobjects::alpha', 'Function', 'mentions box layout'),
+  ...genSyms(5218, 'fn', 'ferroobjects::fn_', 'Function'),
+  { slug: 'api/box-shadow', title: 'ferroobjects::boxShadow', group: 'Function', summary: 'Shadow', body: '' },
+  { slug: 'api/drop-shadow', title: 'ferroobjects::dropShadowEffect', group: 'Function', summary: 'Drop shadow', body: '' },
+  { slug: 'api/box', title: 'ui::box', group: 'Function', summary: 'Exact box', body: '' },
+  ...genSyms(893, 'ext', 'ferroobjects::ext_', 'Extern'),
+  ...genSyms(158, 'type', 'ferrotypes::Type', 'Type'),
+];
+const largeSymbols = largeRaw.map(e => parseSymbolEntry(e, '/packages/@osprey/ferroui/docs')).filter(Boolean);
+assert.equal(largeSymbols.length, 6772);
+const rankedBox = rankSymbolMatches(largeSymbols, 'box', {});
+assert.equal(rankedBox.length, 502, 'ranked search keeps total count without dropping after 12 (#241)');
+assert.equal(rankedBox[0].title, 'ui::box', 'exact short-name match ranks first over 500 earlier body matches (#241)');
+assert.equal(rankedBox[1].title, 'ferroobjects::boxShadow', 'prefix match ranks second before body matches (#241)');
+assert.equal(rankSymbolMatches(largeSymbols, 'ext_', { kind: 'Extern', moduleName: 'ferroobjects' }).length, 893);
+const groups = groupSymbolsByModule(largeSymbols);
+assert.deepEqual(groups.map(g => [g.name, g.items.length]), [['ferroobjects', 6613], ['ferrotypes', 158], ['ui', 1]]);
+
+const sideNav = [];
+const sidebarEl = buildDocsSidebar(miniDoc, {
+  symbols: largeSymbols,
+  basePath: '/packages/@osprey/ferroui/docs',
+  activeRelPath: 'api/index.html',
+  onNavigate: href => sideNav.push(href),
+  state: { query: '', kind: '', moduleName: '', sort: 'module' },
+});
+assert.equal(sidebarEl.findAll(n => n.hasAttribute('style')).length, 0, 'strict CSP: zero inline styles in sidebar (#241)');
+assert.equal(sidebarEl.findAll(n => n.tagName === 'A' && n.hasAttribute('data-slug')).length, 0, 'large package collapses groups so 0 hidden links are drawn initially (#241)');
+const ferroGroup = sidebarEl.findAll(n => n.tagName === 'DETAILS' && n.getAttribute('data-module') === 'ferroobjects')[0];
+assert.ok(ferroGroup, 'renders collapsible module group for ferroobjects (#241)');
+ferroGroup.open = true;
+ferroGroup.dispatch('toggle');
+const drawnOpen = ferroGroup.findAll(n => n.tagName === 'A' && n.hasAttribute('data-slug'));
+assert.ok(drawnOpen.length > 0 && drawnOpen.length <= 50, `opening 6613-item module draws only visible window (${drawnOpen.length}) (#241)`);
+assert.ok(drawnOpen.every(a => !a.textContent.includes('ferroobjects::')), 'module group shows short symbol names without module prefix (#241)');
+const letterD = ferroGroup.findAll(n => n.tagName === 'BUTTON' && n.textContent === 'D')[0];
+assert.ok(letterD, 'large open module shows A-Z letter jump (#241)');
+letterD.click();
+assert.ok(ferroGroup.findAll(n => n.tagName === 'A' && n.textContent.includes('dropShadowEffect')).length === 1, 'letter jump D brings dropShadowEffect into view (#241)');
+ferroGroup.open = false;
+ferroGroup.dispatch('toggle');
+assert.equal(ferroGroup.findAll(n => n.tagName === 'A' && n.hasAttribute('data-slug')).length, 0, 'collapsing module frees rendered DOM links (#241)');
+
+const sortSelect = sidebarEl.findAll(n => n.id === 'prose-doc-sort')[0];
+sortSelect.value = 'name';
+sortSelect.dispatch('change');
+const byNameLinks = sidebarEl.findAll(n => n.tagName === 'A' && n.hasAttribute('data-slug'));
+assert.ok(byNameLinks.length > 0 && byNameLinks.length <= 50, 'sort by name draws only visible window (#241)');
+
+const searchInput = sidebarEl.findAll(n => n.id === 'prose-doc-q')[0];
+searchInput.value = 'box';
+searchInput.dispatch('input');
+const resultsBox = sidebarEl.querySelector('.prose-doc-results');
+assert.ok(resultsBox.textContent.includes('502'), 'search announces total match count (#241)');
+assert.equal(resultsBox.findAll(n => n.tagName === 'A')[0].getAttribute('title'), 'ui::box', 'first search result is exact match (#241)');
+const showAllBtn = resultsBox.findAll(n => n.tagName === 'BUTTON' && n.textContent.includes('Show all'))[0];
+assert.ok(showAllBtn, 'search offers Show all when more matches exist (#241)');
+showAllBtn.click();
+assert.ok(resultsBox.findAll(n => n.tagName === 'A').length > 20, 'Show all expands beyond initial preview (#241)');
 
 console.log('docs sanitizer, router, highlighter and clickable typeDiagram SVG checks passed');

@@ -107,6 +107,7 @@ module ConformanceTests {
     fn getAt(base, path) = Native::web()(fn() => perform Host::Web.get(base, path))
 
     fn fastGet(base, path) = Native::webWith([0, 0], [0, 0, 0, 0], [0, 0, 0, 0])(fn() => perform Host::Web.get(base, path))
+    fn budgetedGet(base, path, busyWaits, budgetMs) = Native::webWithBudget([], busyWaits, [], budgetMs)(fn() => perform Host::Web.get(base, path))
 
     fn post(base, path) = Native::auth()(fn() => perform Host::Auth.post(base, path, "{}", "Content-Type: application/json\r\n"))
 
@@ -117,6 +118,7 @@ module ConformanceTests {
 
     /// A request nobody answers ends in `http.transport` naming the method and URL (#213); a GET only after its retries.
     fn nativeRetries() = checkAll("native requests to a closed port end in http.transport naming the request and pin retry schedules", [
+            Native::getBudgetMs == 180000,
             structuralEquals(Native::readRetries, [2000, 5000]),
             structuralEquals(Native::busyRetries, [1000, 2000, 4000, 8000]),
             structuralEquals(Native::throttleRetries, [1000, 4000, 10000, 20000]),
@@ -151,9 +153,13 @@ module ConformanceTests {
 
     let retryNow = "Retry-After: 0\r\n"
 
-    /// `/always` is refused with 429 forever, `/always-503` with 503 forever; `/busy*` refuses its first four
+    /// `/always` is refused with 429 forever, `/always-503` with 503 forever, `/slow` sleeps 400 ms; `/busy*` refuses its first four
     /// requests with 503 and any other path refuses its first three with 429, then answers with its method.
     fn throttling(root, method, path) = if path == "/always" { throttleReply(429, retryNow, "") }
+    else if path == "/slow" {
+        let _waited = sleep(400)
+        throttleReply(200, "", method)
+    }
     else if path == "/always-503" || (startsWith(path, "/busy") && marked(busyMarks(root, path))) {
         throttleReply(503, retryNow, "")
     } else if !startsWith(path, "/busy") && marked(marksOf(root, path)) {
@@ -165,17 +171,31 @@ module ConformanceTests {
         Error { message: _ } => false
     }
 
-    fn throttledChecks(root, base) = checkAll("429 is resent on GET/POST and 503 is resent on GET only (#213)", [
-            replied(get(base), 200, "GET"),
-            replied(post(base, "/v1/ci/intents/x/authorize"), 200, "POST"),
-            replied(getAt(base, "/always"), 429, ""),
-            replied(fastGet(base, "/busy"), 200, "GET"),
-            replied(fastGet(base, "/always-503"), 503, ""),
-            replied(post(base, "/busy-post"), 503, ""),
-            kind("${root}/_busy-post-1") == "file",
-            kind("${root}/_busy-post-2") != "file",
-            foldList(listConcat(listConcat(marksOf(root, "/v1/health"), marksOf(root, "/v1/ci/intents/x/authorize")), busyMarks(root, "/busy")), true, fn(ok, mark) => ok && kind(mark) == "file")
-    ])
+    fn throttledChecks(root, base) = {
+        let slowStart = nowUnixMillis()
+        let slowHit = budgetedGet(base, "/slow", [], 120)
+        let slowElapsed = nowUnixMillis() - slowStart
+        let retryStart = nowUnixMillis()
+        let retryHit = budgetedGet(base, "/always-503", [1000], 120)
+        let retryElapsed = nowUnixMillis() - retryStart
+        let zeroHit = budgetedGet(base, "/v1/health", [], 0)
+        checkAll("429 is resent on GET/POST, 503 on GET only (#213), and bounded budgets stop at http.deadline (#227)", [
+                replied(get(base), 200, "GET"),
+                replied(post(base, "/v1/ci/intents/x/authorize"), 200, "POST"),
+                replied(getAt(base, "/always"), 429, ""),
+                replied(fastGet(base, "/busy"), 200, "GET"),
+                replied(fastGet(base, "/always-503"), 503, ""),
+                replied(post(base, "/busy-post"), 503, ""),
+                failsWith(slowHit, "http.deadline: GET ${base}/slow") || failsWith(slowHit, "http.transport: GET ${base}/slow: "),
+                slowElapsed < 1500,
+                failsWith(retryHit, "http.deadline: GET ${base}/always-503"),
+                retryElapsed < 800,
+                failsWith(zeroHit, "http.deadline: GET ${base}/v1/health"),
+                kind("${root}/_busy-post-1") == "file",
+                kind("${root}/_busy-post-2") != "file",
+                foldList(listConcat(listConcat(marksOf(root, "/v1/health"), marksOf(root, "/v1/ci/intents/x/authorize")), busyMarks(root, "/busy")), true, fn(ok, mark) => ok && kind(mark) == "file")
+        ])
+    }
 
     fn throttledOn(root, port) = match httpCreateServer(port, "127.0.0.1") {
         Success { value } => match httpListen(value, fn(method, path, _headers, _body) => throttling(root, method, path)) {

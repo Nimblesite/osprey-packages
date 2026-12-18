@@ -144,8 +144,7 @@ module Publish {
     fn jsonHeaders(bearer) = (if bearer == "" { "" } else { "Authorization: Bearer ${bearer}\r\n" }) + "Content-Type: application/json\r\nAccept: application/json\r\n"
 
     /// The release version body, with any `extra` members.
-    fn versionBody(epoch, ordinal, extra) = Canonical::serialize(Json::obj(listConcat([
-                    Json::numMember("epoch", epoch), Json::numMember("ordinal", ordinal)], extra))) ?: ""
+    fn versionBody(epoch, ordinal, extra) = Canonical::objectText(listConcat([Json::numMember("epoch", epoch), Json::numMember("ordinal", ordinal)], extra))
 
     /// `accept` on the parsed body of a `status` reply; the API's problem code or the reply refusal otherwise.
     fn replied(reply: Host::Reply, status, accept) = if reply.status != status { Reports::failure(explained(problemCode(reply.body, reply.status))) }
@@ -166,10 +165,23 @@ module Publish {
         if run.status == 0 && token != "" { Success { value: token } } else { Error { message: loginCode } }
     }
 
+    let grantSettings = "under Release from GitHub Actions in the package's settings"
+
+    /// What `detail` after a workflow-grant refusal `kind` asks a person to do (#218), or "" for any other refusal.
+    fn grantAdvice(kind, detail) = if kind == "ci.grant" && detail == "" {
+        "No workflow grant exists for this package from this repository. Grant this workflow ${grantSettings}; changing the package's repository or branch ends earlier grants."
+    } else if kind == "ci.grant-quarantined" {
+        "The package's source was rebound, so its workflow grants wait until the rebinding quarantine ends at ${detail}. A package admin can end it early with a passkey ${grantSettings}."
+    } else if kind == "ci.grant-mismatch" {
+        "This run does not match its workflow grant: ${detail}. Run the granted workflow, or grant this one ${grantSettings}."
+    } else { "" }
+
     /// The refusal code, then what to do about it when a person must act; the code stays the first line for scripts.
-    fn explained(code) = if code == "ci.grant" {
-        [code, "No active workflow grant matches this repository, workflow file, ref and environment. Grant this workflow under Release from GitHub Actions in the package's settings; changing the package's repository or branch ends earlier grants."]
-    } else { [code] }
+    fn explained(code) = {
+        let kind = Bytes::before(code, " ")
+        let advice = grantAdvice(kind, trim(drop(code, byteLength(kind))))
+        if advice == "" { [code] } else { [code, advice] }
+    }
 
     fn problemCode(body, status) = match Json::parse(body) {
         Success { value } => {
@@ -245,7 +257,7 @@ module Publish {
 
     fn signPae(paeBase64) = shellJson(signScript(paeBase64), ciSignCode)
 
-    fn ciAuthorizeBody(grantId, bundleDoc) = Canonical::serialize(Json::obj([Json::member("bundle", bundleDoc), Json::strMember("grantId", grantId)])) ?: ""
+    fn ciAuthorizeBody(grantId, bundleDoc) = Canonical::objectText([Json::member("bundle", bundleDoc), Json::strMember("grantId", grantId)])
 
     fn ciAuthorize(origin, key, epoch, ordinal, intentId, grantId, paeBase64) =
     Reports::checked(signPae(paeBase64), fn(bundleDoc) =>

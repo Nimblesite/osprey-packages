@@ -1,5 +1,6 @@
 namespace registry_tests;
 import registry_cli::Fetch
+import registry_cli::Install
 import registry_cli::Lockfile
 import registry::Release
 
@@ -121,6 +122,39 @@ module InstallTests {
         ])
     }
 
+    fn timedRun(args, times) = RegistryFixture::runTimed([lockRead(both())], [], [sourceWeb(first()), sourceWeb(second())], args, times)
+
+    /// Live progress prints before each network fetch, default timeout is 1800 s, and an expired deadline stops with `fetch.deadline` (#227).
+    fn progressAndDeadline() = {
+        let missing = runInstall(listConcat([lockRead(both())], readsOf(first())), [walkOf(first())], [sourceWeb(second())])
+        let timed = timedRun(["fetch", "--timeout", "10"], [100000, 105000, 111000])
+        let largeDefault = timedRun(["fetch"], [100000, 500000, 900000])
+        let expiredDefault = timedRun(["fetch"], [100000, 200000, 1901000])
+        let json = timedRun(["--json", "fetch"], [100000, 100001, 100002])
+        let maxOk = timedRun(["fetch", "--timeout", "86400"], [100000, 100001, 100002])
+        let badUsage = foldList(["0", "-5", "soon", "86401", "9223372036854775"], true, fn(ok, v) => ok &&
+            RegistryFixture::reported(RegistryFixture::runWith([lockRead(both())], [], [], ["fetch", "--timeout", v]), 2, "install.usage"))
+        checkAll("fetch prints progress per download, allows 1800 s by default, caps --timeout at 86400 s, and stops at its overall deadline (#227)", [
+                Install::defaultTimeoutSeconds == 1800,
+                Install::maxTimeoutSeconds == 86400,
+                structuralEquals(RegistryFixture::printedOf(missing), ["fetching [2/2] ${Lockfile::compact(second().id)}"]),
+                RegistryFixture::statusOf(timed) == 1,
+                length(RegistryFixture::linesOf(timed)) == 2,
+                startsWith(RegistryFixture::lineOf(timed, 0), "+ @demo/one"),
+                RegistryFixture::lineOf(timed, 1) == "fetch.deadline ${Lockfile::compact(second().id)}",
+                structuralEquals(RegistryFixture::fetchedOf(timed), [RegistryFixture::sourcePath(first())]),
+                structuralEquals(RegistryFixture::printedOf(timed), ["fetching [1/2] ${Lockfile::compact(first().id)}"]),
+                RegistryFixture::accepted(largeDefault),
+                length(RegistryFixture::fetchedOf(largeDefault)) == 2,
+                RegistryFixture::statusOf(expiredDefault) == 1,
+                RegistryFixture::lineOf(expiredDefault, 1) == "fetch.deadline ${Lockfile::compact(second().id)}",
+                isEmpty(RegistryFixture::printedOf(json)), length(RegistryFixture::linesOf(json)) == 1,
+                startsWith(RegistryFixture::lineOf(json, 0), "{"), RegistryFixture::accepted(json),
+                RegistryFixture::accepted(maxOk),
+                badUsage
+        ])
+    }
+
     /// Every install test.
     export fn run() = {
         test("install: all present skips every tree", allPresent)
@@ -128,5 +162,6 @@ module InstallTests {
         test("install: a corrupt tree is re-fetched", corrupt)
         test("install: a fetch failure keeps the rest running", fetchFailure)
         test("install: missing or invalid lock", noLock)
+        test("install: progress output and overall deadline (#227)", progressAndDeadline)
     }
 }

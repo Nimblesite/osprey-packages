@@ -3,9 +3,12 @@ import registry::Bytes
 import registry::Checked
 import registry::Der
 import registry::Dsse
+import registry::Json
+import registry::JsonRead
 import registry::Sha256
 import registry_api::HostedHeaders
 import registry_api::HostedRepositories
+import registry_api::HostedService
 import registry_api::JwksMemo
 import registry_api::WorkflowBundle
 import registry_api::WorkflowClaims
@@ -201,19 +204,28 @@ module WorkflowTests {
 
     fn token(name) = fixtureFile("oidc-${name}.jwt")
 
-    /// One grant row as `match_workflow_grants` answers it.
-    fn grantRow(id, branch, environment) = "{\"id\":\"${id}\",\"packageId\":\"22222222-2222-4222-8222-222222222222\",\"principalId\":\"p\",\"repositoryId\":\"4242\",\"repositoryFullName\":\"acme/net\",\"workflowPath\":\".github/workflows/release.yml\",\"refPattern\":\"refs/heads/main\",\"environment\":\"${environment}\",\"branch\":\"${branch}\",\"subdirectory\":\"packages/net\",\"package\":\"@acme/net\"}"
+    /// One grant row as `match_workflow_grants` answers it, quarantined until `until` when that is not blank.
+    fn heldRow(id, branch, environment, until) = "{\"id\":\"${id}\",\"packageId\":\"22222222-2222-4222-8222-222222222222\",\"principalId\":\"p\",\"repositoryId\":\"4242\",\"repositoryFullName\":\"acme/net\",\"workflowPath\":\".github/workflows/release.yml\",\"refPattern\":\"refs/heads/main\",\"environment\":\"${environment}\",\"branch\":\"${branch}\",\"subdirectory\":\"packages/net\",\"package\":\"@acme/net\",\"quarantineUntil\":\"${until}\"}"
+
+    fn grantRow(id, branch, environment) = heldRow(id, branch, environment, "")
 
     /// Each `[value, "key key ..."]` group as one `[key, value]` pair per key.
     fn grouped(groups) = foldList(groups, [], fn(pairs, g) =>
         listConcat(pairs, mapList(split(listGet(g, 1) ?: "", " ") ?: [], fn(key) => [key, listGet(g, 0) ?: ""])))
 
-    /// The active grants for package `name`: one, two identical, none, unparsable, an unreachable branch, an environment, an outage.
+    /// The active grants for package `name`: one, two identical, none, unparsable, an unreachable branch, an environment, an outage,
+    /// quarantined, one quarantined beside a live one, a blank and a named environment, and two environments the token names neither of.
     fn grantsFor(name) = {
         let one = fn(id, branch, environment) => "[${grantRow(id, branch, environment)}]"
+        let held = heldRow(otherGrant, "main", "", "2026-12-19T09:00:00Z")
+        let otherId = replace(grantRow(otherGrant, "main", ""), "\"repositoryId\":\"4242\"", "\"repositoryId\":\"9999\"") ?: ""
+        let emptyId = replace(grantRow(grantId, "main", ""), "\"repositoryId\":\"4242\"", "\"repositoryId\":\"\"") ?: ""
         let answers = [["net", one(grantId, "main", "")], ["twin", "[${grantRow(grantId, "main", "")},${grantRow(otherGrant, "main", "")}]"],
             ["none", "[]"], ["broken", "not-json"], ["stale", one(grantId, "stale", "")], ["env", one(grantId, "main", "prod")],
-            ["mute", one(otherGrant, "main", "")]]
+            ["mute", one(otherGrant, "main", "")], ["held", "[${held}]"], ["half", "[${held},${grantRow(grantId, "main", "")}]"],
+            ["mixed", "[${grantRow(otherGrant, "main", "")},${grantRow(grantId, "main", "prod")}]"],
+            ["envs", "[${grantRow(grantId, "main", "prod")},${grantRow(otherGrant, "main", "staging")}]"],
+            ["other-id", "[${otherId}]"], ["empty-id", "[${emptyId}]"], ["id-mix", "[${otherId},${grantRow(grantId, "main", "")}]"]]
         Checked::mapError(Fixture::lookup(answers, name), fn(_r) => dbDown)
     }
 
@@ -276,7 +288,10 @@ module WorkflowTests {
     fn ciTokenPermutations() = {
         let cases = grouped([[WorkflowOidc::invalid, "audience issuer repoid numeric sha jti lifetime early notyet unbounded hs256 jku job-only other-job empty-job malformed-job no-run bad-run bad-attempt"],
                 [WorkflowRoutes::jtiReplayed, "replayed"], [WorkflowOidc::expired, "expired"], [WorkflowOidc::triggerRefused, "trigger"],
-                [WorkflowOidc::forkRefused, "fork pull"], [WorkflowOidc::grantRefused, "workflow dev stranger"], ["", "prod"], [WorkflowOidc::keyFailed, "kid"]])
+                [WorkflowOidc::forkRefused, "fork pull"], ["", "prod"], [WorkflowOidc::keyFailed, "kid"],
+                ["ci.grant-mismatch workflow granted .github/workflows/release.yml presented .github/workflows/other.yml", "workflow"],
+                ["ci.grant-mismatch ref granted refs/heads/main presented refs/heads/dev", "dev"],
+                ["ci.grant-mismatch repository granted acme/net presented evil/net", "stranger"]])
         let named = fn(answer) => join(mapList(cases, fn(c) => (listGet(c, 0) ?: "") + "=" + answer(c)), "|")
         let expected = named(fn(c) => refusedWith(listGet(c, 1) ?: ""))
         let actual = named(fn(c) => {
@@ -322,15 +337,26 @@ module WorkflowTests {
         ])
     }
 
-    /// The one grant must match, its branch must contain the commit, and the database must state the intent.
+    /// A live grant must match, its branch must contain the commit, and the database must state the intent [PACKAGE-HOSTED-PUBLISH-CI-IDENTITY].
+    /// Several matching grants never refuse: the one naming the token's environment wins, then the oldest. Each refusal names its own state.
     fn ciGrantPermutations() = {
-        let grantRefused = refusedWith(WorkflowOidc::grantRefused)
         let issued = "{\"grantId\":\"${grantId}\""
-        Fixture::table("CI: ambiguous, missing, unreachable or unstated grants never issue an intent", [
-                [createFor("twin", "good"), grantRefused], [createFor("none", "good"), grantRefused], [createFor("broken", "good"), grantRefused],
-                [createFor("stale", "good"), refusedWith(HostedRepositories::outsideBranch)], [createFor("env", "good"), grantRefused],
-                [take(createFor("env", "prod"), byteLength(issued)), issued],
-                [createFor("mute", "good"), refusedWith(WorkflowRoutes::intentRefused)], [createFor("down", "good"), refusedWith(dbDown)]
+        let started = fn(pkg, name) => take(createFor(pkg, name), byteLength(issued))
+        let mute = refusedWith(WorkflowRoutes::intentRefused)
+        let mismatched = fn(clauses) => refusedWith("ci.grant-mismatch " + clauses)
+        Fixture::table("CI: missing, quarantined, mismatched, unreachable or unstated grants never issue an intent; ambiguity never refuses", [
+                [started("twin", "good"), issued], [started("half", "good"), issued], [started("mixed", "prod"), issued],
+                [createFor("mixed", "good"), mute], [started("env", "prod"), issued],
+                [createFor("none", "good"), refusedWith("ci.grant")], [createFor("broken", "good"), refusedWith("ci.grant")],
+                [createFor("held", "good"), refusedWith("ci.grant-quarantined 2026-12-19T09:00:00Z")],
+                [createFor("held", "workflow"), mismatched("workflow granted .github/workflows/release.yml presented .github/workflows/other.yml")],
+                [createFor("env", "good"), mismatched("environment granted prod presented (none)")],
+                [createFor("envs", "good"), mismatched("environment granted prod presented (none); environment granted staging presented (none)")],
+                [createFor("other-id", "good"), mismatched("repositoryId granted 9999 presented 4242")],
+                [createFor("empty-id", "good"), mismatched("repositoryId granted (none) presented 4242")],
+                [started("id-mix", "good"), issued],
+                [createFor("stale", "good"), refusedWith(HostedRepositories::outsideBranch)],
+                [createFor("mute", "good"), mute], [createFor("down", "good"), refusedWith(dbDown)]
         ])
     }
 
@@ -369,6 +395,17 @@ module WorkflowTests {
         Fixture::table("CI: each refusal has its status", mapList(cases, fn(c) => [toString(WorkflowRoutes::errorStatus(listGet(c, 0) ?: "")), listGet(c, 1) ?: ""]))
     }
 
+    /// The problem body a refusal reaches the workflow as: its status, and its code byte for byte, even with quotes and backslashes.
+    fn ciProblemBodies() = {
+        let sent = fn(code) => match Json::parse(HostedService::problemBody(WorkflowRoutes::errorStatus(code), code)) {
+            Success { value } => "${JsonRead::numberOf(value, "status")} ${JsonRead::textOf(value, "code")}"
+            Error { message } => message
+        }
+        let codes = ["ci.grant", "ci.grant-quarantined 2026-12-19T09:00:00Z", "ci.grant-mismatch environment granted prod presented (none)",
+            "ci.grant-mismatch ref granted refs/heads/main presented refs/heads/a\"b\\c", "ci.grant-mismatch workflow granted x presented a\tb"]
+        Fixture::table("CI: each grant refusal is a 403 problem naming its exact code", mapList(codes, fn(code) => [sent(code), "403 " + code]))
+    }
+
     /// One workflow run's journey through the CI routes, then every way each step refuses.
     fn ciRoutes() = {
         ciIntentIssued()
@@ -377,6 +414,7 @@ module WorkflowTests {
         ciGrantPermutations()
         ciAuthorization()
         ciStatuses()
+        ciProblemBodies()
         jwksCachePermutations()
     }
 

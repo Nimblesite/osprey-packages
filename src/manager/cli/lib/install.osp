@@ -5,6 +5,7 @@ import registry::Maybe
 import registry::Names
 import registry::Release
 import registry::Surface
+import registry_host::Host
 
 /// `osprey-pkg fetch` with no target: install every release the folder lock
 /// names through the same verified download as `fetch <digest>`. A tree whose
@@ -16,10 +17,16 @@ module Install {
     let usageCode = "install.usage"
     let noLockCode = "install.no-lock"
     let surfaceCode = "capability.surface"
+    let deadlineCode = "fetch.deadline"
+    export let timeoutFlag = "--timeout"
+    export let defaultTimeoutSeconds = 1800
+    export let maxTimeoutSeconds = 86400
 
-    type Tally = { lines: List<string>, failed: bool }
+    type Plan = { base: string, project: string, timeoutSeconds: int }
+    type Context = { base: string, project: string, lock: Lockfile::Lock, deadlineMs: int, total: int }
+    type Tally = { lines: List<string>, failed: bool, done: int, timedOut: bool }
 
-    let usageText = ["usage: osprey-pkg fetch [--registry <base-url>] [--project <dir>]"]
+    let usageText = ["usage: osprey-pkg fetch [--registry <base-url>] [--project <dir>] [--timeout <seconds>]"]
 
     /// The files a walk of `dir` found, read in walk order; a non-regular
     /// entry or an unreadable file is its stable code.
@@ -56,8 +63,10 @@ module Install {
         Error { message: _ } => false
     }
 
-    fn line(tally: Tally, text) = Tally { lines: listAppend(tally.lines, text), failed: tally.failed }
-    fn failedLine(tally: Tally, text) = Tally { lines: listAppend(tally.lines, text), failed: true }
+    fn line(tally: Tally, text) = Tally { lines: listAppend(tally.lines, text), failed: tally.failed, done: tally.done, timedOut: tally.timedOut }
+    fn failedLine(tally: Tally, text) = Tally { lines: listAppend(tally.lines, text), failed: true, done: tally.done, timedOut: tally.timedOut }
+    fn step(tally: Tally) = Tally { lines: tally.lines, failed: tally.failed, done: tally.done + 1, timedOut: tally.timedOut }
+    fn expiredLine(tally: Tally, text) = Tally { lines: listAppend(tally.lines, text), failed: true, done: tally.done + 1, timedOut: true }
 
     /// A tree with the right bytes prints `mark`; one whose surface is not the
     /// pinned one is `capability.surface` ([PACKAGE-CAPABILITY-CONFINEMENT]).
@@ -67,26 +76,37 @@ module Install {
         failedLine(tally, "${surfaceCode} ${Names::display(Lockfile::keyOf(pkg))}")
     }
 
-    fn present(base, project, tally, pkg, fileList) = if digestMatches(pkg, fileList) { checkedSurface(tally, pkg, fileList, "=") } else { fetched(base, project, tally, pkg) }
+    fn present(ctx, tally, pkg, fileList) = if digestMatches(pkg, fileList) { checkedSurface(step(tally), pkg, fileList, "=") } else { fetched(ctx, tally, pkg) }
 
-    fn installOne(base, project, tally, pkg) = match Fetch::installedFiles(Fetch::installDirAt(project, pkg.release)) {
-        Success { value } => present(base, project, tally, pkg, value)
-        Error { message: _ } => fetched(base, project, tally, pkg)
+    fn installOne(ctx, tally, pkg) = match Fetch::installedFiles(Fetch::installDirAt(ctx.project, pkg.release)) {
+        Success { value } => present(ctx, tally, pkg, value)
+        Error { message: _ } => fetched(ctx, tally, pkg)
     }
 
     fn servedFiles(s: Release::Served) = s.files
 
-    fn fetched(base, project, tally, pkg) = match Fetch::fetched(project, base, pkg.release.digest) {
-        Success { value } => checkedSurface(tally, pkg, servedFiles(value), "+")
-        Error { message } => failedLine(tally, message)
+    /// Stream progress immediately before each network download so CI logs never sit silent (#227).
+    fn fetched(ctx: Context, tally, pkg) = {
+        let next = step(tally)
+        perform Host::Console.line("fetching [${next.done}/${ctx.total}] ${Lockfile::compact(pkg.release)}")
+        match Fetch::fetched(ctx.project, ctx.base, pkg.release.digest) {
+            Success { value } => checkedSurface(next, pkg, servedFiles(value), "+")
+            Error { message } => failedLine(next, message)
+        }
     }
 
     /// An overridden key lives in its checkout: nothing to install.
-    fn localLine(tally, pkg: Lockfile::Package, o: Lockfile::Override) = line(tally, "local ${Lockfile::compact(pkg.release)} (${o.path})")
+    fn localLine(tally, pkg: Lockfile::Package, o: Lockfile::Override) = line(step(tally), "local ${Lockfile::compact(pkg.release)} (${o.path})")
 
-    fn installPackage(base, project, lock, tally, pkg) = match Lockfile::overrideOf(lock, Lockfile::keyOf(pkg)) {
-        Success { value } => localLine(tally, pkg, value)
-        Error { message: _ } => installOne(base, project, tally, pkg)
+    fn pastDeadline(ctx: Context) = ctx.deadlineMs > 0 && perform Host::Process.utcMillis() >= ctx.deadlineMs
+
+    fn installPackage(ctx, tally, pkg) = if tally.timedOut { tally }
+    else if pastDeadline(ctx) { expiredLine(tally, "${deadlineCode} ${Lockfile::compact(pkg.release)}") }
+    else {
+        match Lockfile::overrideOf(ctx.lock, Lockfile::keyOf(pkg)) {
+            Success { value } => localLine(tally, pkg, value)
+            Error { message: _ } => installOne(ctx, tally, pkg)
+        }
     }
 
     /// With the uv plane pinned, `uv sync --frozen` creates the environment ([PACKAGE-PYTHON-UV]).
@@ -95,18 +115,39 @@ module Install {
             Error { message } => failedLine(tally, message)
     })
 
-    fn installLock(base, project, lock) = {
-        let installed = foldList(Lockfile::packagesOf(lock), Tally { lines: [], failed: false }, fn(t, p) => installPackage(base, project, lock, t, p))
-        let tally = if installed.failed { installed } else { synced(project, lock, installed) }
+    fn installLock(plan: Plan, lock) = {
+        let packages = Lockfile::packagesOf(lock)
+        let started = perform Host::Process.utcMillis()
+        let deadlineMs = if started > 0 { started + plan.timeoutSeconds * 1000 } else { 0 }
+        let ctx = Context { base: plan.base, project: plan.project, lock: lock, deadlineMs: deadlineMs, total: length(packages) }
+        let installed = foldList(packages, Tally { lines: [], failed: false, done: 0, timedOut: false }, fn(t, p) => installPackage(ctx, t, p))
+        let tally = if installed.failed { installed } else { synced(plan.project, lock, installed) }
         if tally.failed { Reports::failure(tally.lines) }
         else { Reports::success(tally.lines) }
     }
 
-    /// The whole command: parse `[--registry <base-url>] [--project <dir>]`,
+    fn parseTimeout(parsed) = {
+        let raw = Flags::given(parsed, timeoutFlag, "")
+        if raw == "" { Success { value: defaultTimeoutSeconds } }
+        else {
+            match parseInt(raw) {
+                Success { value } => if value > 0 && value <= maxTimeoutSeconds { Success { value: value } } else { Error { message: timeoutFlag } }
+                Error { message: _ } => Error { message: timeoutFlag }
+            }
+        }
+    }
+
+    fn planOf(parsed) = andThen(parseTimeout(parsed), fn(seconds) => {
+            let s = Transaction::releaseSettings(parsed)
+            Success { value: Plan { base: Transaction::baseOf(s), project: Transaction::projectOf(s), timeoutSeconds: seconds } }
+    })
+
+    /// The whole command: parse `[--registry <base-url>] [--project <dir>] [--timeout <seconds>]`,
     /// read the lock the overlay selects, and install each locked release in
     /// lock order ([PACKAGE-LOCAL-OVERRIDE]: overridden keys are skipped).
-    export fn run(args) = Flags::dispatchWith(args, Transaction::flags, [], usageCode, usageText, Transaction::releaseSettings, withArgs)
+    export fn run(args) = Flags::dispatch(args, listAppend(Transaction::flags, timeoutFlag), [], usageCode, usageText,
+        fn(parsed) => Flags::orUsage(planOf(parsed), usageCode, usageText, withPlan))
 
-    fn withArgs(s) = Reports::checkedWith(Overlay::activeLockAt(Transaction::projectOf(s)), noLockCode,
-        fn(value) => installLock(Transaction::baseOf(s), Transaction::projectOf(s), value))
+    fn withPlan(plan) = Reports::checkedWith(Overlay::activeLockAt(plan.project), noLockCode,
+        fn(value) => installLock(plan, value))
 }

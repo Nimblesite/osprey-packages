@@ -11,11 +11,50 @@ followUrl();
 addEventListener('pageshow', followUrl);
 const kind = detail ? 'detail' : 'results';
 const retry = document.querySelector('[data-retry]');
-const { setBusy, setStatusLoading, loadGuest, runGuest: guest } = await import(document.querySelector('script[type="module"][src^="/nav."]').src);
 
 const MAX_README_BYTES = 262144;
 const DOCS_ROUTE_RE = /^\/packages\/(@[a-z0-9-]{1,39}\/[a-z0-9-]{1,63})(?:\/versions\/(e\d+\.r\d+))?\/docs(?:\/.*)?$/u;
 const CONTENT_DOCS_RE = /\/v1\/releases\/(sha256:[0-9a-f]{64})\/docs\/(.+)$/u;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
+const CONSOLE_ROUTE_RE = /^\/(?:packages\/@[^/]+\/[^/]+\/(?:settings|release)|publishers\/(?:mine|new|[^/]+\/(?:settings|packages\/new))|packages\/mine|approvals)\/?$/u;
+const CATALOG_CACHE_KEY = 'registry-catalog-v1';
+const CATALOG_CACHE_MAX_BYTES = 2 * 1024 * 1024;
+const CATALOG_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const oneLine = text => text.replace(/[\r\n]/gu, ' ');
+const el = (tag, props = {}, ...kids) => { const n = Object.assign(document.createElement(tag), props); n.append(...kids); return n; };
+
+async function reply(endpoint) {
+  try {
+    const response = await fetch(endpoint, { credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(10000) });
+    return [String(response.status), oneLine(response.headers.get('Retry-After') ?? ''), await response.text()];
+  } catch {
+    return ['0', '', ''];
+  }
+}
+
+// #239: start the catalog fetch right away in parallel with nav.mjs and site.wasm, before WASM loads.
+function earlyCatalogEndpoint() {
+  const path = location.pathname;
+  if (DOCS_ROUTE_RE.test(path) || CONSOLE_ROUTE_RE.test(path)) return null;
+  if (detail && path.startsWith('/publishers/')) {
+    const id = path.slice('/publishers/'.length).split('/')[0];
+    if (!UUID_RE.test(id)) return null;
+    const url = new URL(binding.dataset.catalog);
+    url.pathname = `/v1/publishers/${id}/releases`;
+    return url;
+  }
+  return (!detail || path === '/publishers/' || path.startsWith('/tags/') || path.startsWith('/packages/')) ? new URL(binding.dataset.catalog) : null;
+}
+
+const prefetched = (() => {
+  const url = earlyCatalogEndpoint();
+  if (!url) return null;
+  const entry = { href: url.href, settled: false, promise: null };
+  entry.promise = reply(url).then(res => { entry.settled = true; return res; });
+  return entry;
+})();
+
+const { setBusy, setStatusLoading, loadGuest, runGuest: guest } = await import(document.querySelector('script[type="module"][src^="/nav."]').src);
 
 let cachedDocsMod = null;
 async function loadDocsModule() {
@@ -37,16 +76,6 @@ function offerRetry() {
   for (const link of document.querySelectorAll('[data-catalog-browse] a')) {
     link.setAttribute('aria-disabled', 'true');
     link.removeAttribute('href');
-  }
-}
-const oneLine = text => text.replace(/[\r\n]/gu, ' ');
-
-async function reply(endpoint) {
-  try {
-    const response = await fetch(endpoint, { credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(10000) });
-    return [String(response.status), oneLine(response.headers.get('Retry-After') ?? ''), await response.text()];
-  } catch {
-    return ['0', '', ''];
   }
 }
 
@@ -156,26 +185,15 @@ function renderReadme(section, markdown) {
     if (line.startsWith('```')) {
       const lang = line.slice(3).trim().toLowerCase().replace(/[^a-z0-9_-]/gu, '');
       const codeLines = [];
-      i++;
-      while (i < lines.length && !lines[i].startsWith('```')) { codeLines.push(lines[i]); i++; }
+      for (i++; i < lines.length && !lines[i].startsWith('```'); i++) codeLines.push(lines[i]);
       if (i < lines.length) i++;
-      const pre = document.createElement('pre');
-      const code = document.createElement('code');
-      if (lang) code.className = `language-${lang}`;
-      code.textContent = codeLines.join('\n');
-      pre.append(code);
-      nodes.push(pre);
+      nodes.push(el('pre', {}, el('code', { ...(lang ? { className: `language-${lang}` } : {}), textContent: codeLines.join('\n') })));
       continue;
     }
-    if (hrRule.test(line.trim())) {
-      nodes.push(document.createElement('hr'));
-      i++;
-      continue;
-    }
+    if (hrRule.test(line.trim())) { nodes.push(el('hr')); i++; continue; }
     const headingMatch = /^(#{1,6})\s+(.*)$/u.exec(line);
     if (headingMatch) {
-      const level = Math.min(headingMatch[1].length + 2, 6);
-      const h = document.createElement(`h${level}`);
+      const h = el(`h${Math.min(headingMatch[1].length + 2, 6)}`);
       appendInline(h, headingMatch[2].trim());
       nodes.push(h);
       i++;
@@ -184,54 +202,33 @@ function renderReadme(section, markdown) {
     if (line.includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
       const headers = splitTableRow(line);
       i += 2;
-      const wrap = Object.assign(document.createElement('div'), { className: 'prose-readme-table' });
-      const table = document.createElement('table');
-      const thead = document.createElement('thead');
-      const headRow = document.createElement('tr');
-      for (const hCell of headers) {
-        const th = document.createElement('th');
-        th.scope = 'col';
-        appendInline(th, hCell);
-        headRow.append(th);
-      }
-      thead.append(headRow);
-      const tbody = document.createElement('tbody');
+      const headRow = el('tr');
+      for (const hCell of headers) { const th = el('th', { scope: 'col' }); appendInline(th, hCell); headRow.append(th); }
+      const tbody = el('tbody');
       while (i < lines.length && lines[i].trim() && lines[i].includes('|')) {
-        const tr = document.createElement('tr');
+        const tr = el('tr');
         const cells = splitTableRow(lines[i]);
-        for (let c = 0; c < headers.length; c++) {
-          const td = document.createElement('td');
-          appendInline(td, cells[c] ?? '');
-          tr.append(td);
-        }
+        for (let c = 0; c < headers.length; c++) { const td = el('td'); appendInline(td, cells[c] ?? ''); tr.append(td); }
         tbody.append(tr);
         i++;
       }
-      table.append(thead, tbody);
-      wrap.append(table);
-      nodes.push(wrap);
+      nodes.push(el('div', { className: 'prose-readme-table' }, el('table', {}, el('thead', {}, headRow), tbody)));
       continue;
     }
     const ordered = orderedItem.test(line);
     const itemPattern = ordered ? orderedItem : unorderedItem;
     if (itemPattern.test(line)) {
-      const list = document.createElement(ordered ? 'ol' : 'ul');
+      const list = el(ordered ? 'ol' : 'ul');
       while (i < lines.length) {
         const item = itemPattern.exec(lines[i]);
         if (!item) break;
-        const li = document.createElement('li');
+        const li = el('li');
         const task = /^\[([ xX])\]\s+([\s\S]*)$/u.exec(item[1]);
         if (task) {
           li.className = 'prose-readme-task';
-          const box = document.createElement('input');
-          box.type = 'checkbox';
-          box.disabled = true;
-          box.checked = task[1].toLowerCase() === 'x';
-          li.append(box, document.createTextNode(' '));
+          li.append(el('input', { type: 'checkbox', disabled: true, checked: task[1].toLowerCase() === 'x' }), ' ');
           appendInline(li, task[2]);
-        } else {
-          appendInline(li, item[1]);
-        }
+        } else appendInline(li, item[1]);
         list.append(li);
         i++;
       }
@@ -239,13 +236,11 @@ function renderReadme(section, markdown) {
       continue;
     }
     if (/^>\s+/u.test(line)) {
-      const quote = document.createElement('blockquote');
       const parts = [];
       while (i < lines.length && /^>\s+/u.test(lines[i])) { parts.push(lines[i].replace(/^>\s+/u, '')); i++; }
-      const p = document.createElement('p');
+      const p = el('p');
       appendInline(p, parts.join(' '));
-      quote.append(p);
-      nodes.push(quote);
+      nodes.push(el('blockquote', {}, p));
       continue;
     }
     const para = [];
@@ -341,25 +336,10 @@ async function enhancePackageWithDocsPreview(hasReadme) {
     if (!primary) return;
 
     if (!hasReadme && preview.modules.length > 0) {
-      const overview = Object.assign(document.createElement('section'), { className: 'prose-overview' });
-      const h2 = Object.assign(document.createElement('h2'), { textContent: 'Overview' });
-      const cmd = document.createElement('pre');
-      const code = Object.assign(document.createElement('code'), { textContent: `echo "add ${pkgKey}" | osprey-pkg` });
-      cmd.append(code);
-      const list = Object.assign(document.createElement('ul'), { className: 'prose-overview-modules' });
-      for (const m of preview.modules.slice(0, 6)) {
-        const li = document.createElement('li');
-        const a = document.createElement('a');
-        const rel = m.slug.endsWith('.html') ? m.slug : `${m.slug}.html`;
-        a.href = `/packages/${pkgKey}/docs/${rel}`;
-        a.textContent = m.title;
-        const p = document.createElement('p');
-        p.textContent = m.summary;
-        li.append(a, p);
-        list.append(li);
-      }
-      overview.append(h2, cmd, list);
-      primary.prepend(overview);
+      const list = el('ul', { className: 'prose-overview-modules' }, ...preview.modules.slice(0, 6).map(m =>
+        el('li', {}, el('a', { href: `/packages/${pkgKey}/docs/${m.slug.endsWith('.html') ? m.slug : `${m.slug}.html`}`, textContent: m.title }), el('p', { textContent: m.summary }))));
+      primary.prepend(el('section', { className: 'prose-overview' }, el('h2', { textContent: 'Overview' }),
+        el('pre', {}, el('code', { textContent: `echo "add ${pkgKey}" | osprey-pkg` })), list));
     }
 
     if (preview.diagram) {
@@ -426,21 +406,10 @@ async function showHostedDocs() {
 
   if (release.docs?.state !== 'Generated' || !binding.dataset.content) {
     setStatusLoading(status, '', false);
-    const article = document.createElement('article');
-    article.className = 'prose-doc-article';
-    const h1 = document.createElement('h1');
-    h1.textContent = `${parsed.key} API documentation`;
-    const p = document.createElement('p');
-    p.textContent = release.docs?.state === 'Failed'
-      ? `API documentation could not be generated: ${release.docs.reason ?? ''}`
-      : 'API documentation is not available for this release yet.';
-    const back = document.createElement('p');
-    const a = document.createElement('a');
-    a.href = `/packages/${parsed.key}/`;
-    a.textContent = `← Back to ${parsed.key}`;
-    back.append(a);
-    article.append(h1, p, back);
-    results.replaceChildren(article);
+    const note = release.docs?.state === 'Failed'
+      ? `API documentation could not be generated: ${release.docs.reason ?? ''}` : 'API documentation is not available for this release yet.';
+    results.replaceChildren(el('article', { className: 'prose-doc-article' }, el('h1', { textContent: `${parsed.key} API documentation` }),
+      el('p', { textContent: note }), el('p', {}, el('a', { href: `/packages/${parsed.key}/`, textContent: `← Back to ${parsed.key}` }))));
     document.title = `${parsed.key} · API documentation · Osprey Packages`;
     return true;
   }
@@ -474,14 +443,42 @@ async function showHostedDocs() {
   return true;
 }
 
+function readCachedCatalog(pathname) {
+  if (pathname !== '/v1/packages') return '';
+  try {
+    const saved = JSON.parse(localStorage.getItem(CATALOG_CACHE_KEY) ?? 'null');
+    return saved && typeof saved.body === 'string' && saved.body && Date.now() - Number(saved.at ?? 0) < CATALOG_CACHE_TTL_MS ? saved.body : '';
+  } catch { return ''; }
+}
+
+function saveCachedCatalog(pathname, body) {
+  if (pathname !== '/v1/packages' || body.length > CATALOG_CACHE_MAX_BYTES) return;
+  try {
+    const parsed = JSON.parse(body);
+    if (Array.isArray(parsed?.packages) && parsed.packages.length > 0) localStorage.setItem(CATALOG_CACHE_KEY, JSON.stringify({ at: Date.now(), body }));
+    else if (Array.isArray(parsed?.packages)) localStorage.removeItem(CATALOG_CACHE_KEY);
+  } catch { /* ignore storage or parse errors */ }
+}
+
 async function runCatalog(wasm, runModule) {
-  const path = await guest(wasm, runModule, ['catalog-endpoint', location.pathname, kind]);
+  const path = (await guest(wasm, runModule, ['catalog-endpoint', location.pathname, kind])).trim();
   const endpoint = new URL(binding.dataset.catalog);
-  endpoint.pathname = path.trim();
-  const [code, retryAfter, body] = await reply(endpoint);
-  const out = await guest(wasm, runModule, ['catalog-reply', location.pathname, oneLine(field?.value ?? ''),
-    binding.dataset.content, kind, code, retryAfter, oneLine(body)]);
-  writeCatalog(out);
+  endpoint.pathname = path;
+  const pending = prefetched?.href === endpoint.href ? prefetched.promise : reply(endpoint);
+  const render = (code, retryAfter, body) => guest(wasm, runModule, ['catalog-reply', location.pathname,
+    oneLine(field?.value ?? ''), binding.dataset.content, kind, code, retryAfter, oneLine(body)]);
+  let cachedBody = '';
+  if (!prefetched?.settled) {
+    cachedBody = readCachedCatalog(endpoint.pathname);
+    if (cachedBody) {
+      const cachedOut = await render('200', '', cachedBody);
+      if (/^html[\t\n]/u.test(cachedOut)) writeCatalog(cachedOut);
+    }
+  }
+  const [code, retryAfter, body] = await pending;
+  if (code === '200') saveCachedCatalog(endpoint.pathname, body);
+  if (code === '200' && cachedBody && body === cachedBody) return;
+  writeCatalog(await render(code, retryAfter, body));
 }
 
 try {

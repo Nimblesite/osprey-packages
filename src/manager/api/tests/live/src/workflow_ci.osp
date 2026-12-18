@@ -119,10 +119,17 @@ module WorkflowCi {
 
     let usualGrant = ".github/workflows/release.yml refs/heads/main prod"
 
+    fn openGrant(ada, pkg) = Ownership::textAt(createGrant(ada, pkg, "4242", ""), "id")
+
+    fn siblingPackage(ada, pkg, name) = {
+        let org = Ownership::asSession(ada, "(SELECT organization_id FROM registry.packages WHERE id='${pkg}')")
+        Ownership::asSession(ada, "registry.create_package('${org}', '${name}')")
+    }
+
     /// The listing offers a repository's packages the workflow their organization's grants name there. A grant naming no
     /// environment is never offered, nor is one to an unbound package or to another organization's on the same repository.
     fn verifyUsual(ada, dns, between) = {
-        let open = Bytes::canonicalUuid(Ownership::textAt(createGrant(ada, dns, "4242", ""), "id"))
+        let open = Bytes::canonicalUuid(openGrant(ada, dns))
         let before = publishesFrom(ada, "@acme/dns") == "  "
         let made = between()
         open && before && made && publishesFrom(ada, "@acme/dns") == usualGrant && publishesFrom(ada, "@acme/net") == usualGrant
@@ -132,9 +139,8 @@ module WorkflowCi {
     /// [PACKAGE-HOSTED-PUBLISH-CI-GRANT]: a package bound to the same repository joins one signed grant; an unbound
     /// package in the list refuses the whole grant and leaves every package as it was.
     fn verifyGroupGrants(ada, pkg) = {
-        let org = Ownership::asSession(ada, "(SELECT organization_id FROM registry.packages WHERE id='${pkg}')")
-        let dns = Ownership::asSession(ada, "registry.create_package('${org}', 'dns')")
-        let loose = Ownership::asSession(ada, "registry.create_package('${org}', 'loose')")
+        let dns = siblingPackage(ada, pkg, "dns")
+        let loose = siblingPackage(ada, pkg, "loose")
         let bound = bindAt(ada, dns, "packages/dns")
         let refused = groupGrant(ada, pkg, [dns, loose]) == "!" + WorkflowRoutes::grantDenied
         let untouched = contains(grantsOf(ada, dns), "\"workflows\":[]")
@@ -148,16 +154,19 @@ module WorkflowCi {
         if res.status == 0 { res.stdout } else { "" }
     }
 
+    /// The refusal naming the grant's `field`, its `granted` value and the token's `presented` one (#218).
+    fn mismatch(field, granted, presented) = "!ci.grant-mismatch ${field} granted ${granted} presented ${presented}"
+
     fn verifyIdentityRefusals(cell, count) = {
         let post = fn(name) => autoIntent(cell, count, true, name)
-        let cases = [
-            ["audience", "!" + WorkflowOidc::invalid], ["issuer", "!" + WorkflowOidc::invalid],
-            ["hs256", "!" + WorkflowOidc::invalid], ["expired", "!" + WorkflowOidc::expired],
-            ["stranger", "!" + WorkflowOidc::grantRefused], ["workflow", "!" + WorkflowOidc::grantRefused],
-            ["dev", "!" + WorkflowOidc::grantRefused], ["good", "!" + WorkflowOidc::grantRefused],
-            ["trigger", "!" + WorkflowOidc::triggerRefused], ["fork", "!" + WorkflowOidc::forkRefused],
-            ["pull", "!" + WorkflowOidc::forkRefused]
-        ]
+        let refused = fn(code, names) => mapList(names, fn(name) => [name, "!" + code])
+        let tokens = listConcat(refused(WorkflowOidc::invalid, ["audience", "issuer", "hs256"]), refused(WorkflowOidc::forkRefused, ["fork", "pull"]))
+        let cases = listConcat(tokens, [
+                ["expired", "!" + WorkflowOidc::expired], ["trigger", "!" + WorkflowOidc::triggerRefused],
+                ["stranger", mismatch("repository", "acme/net", "evil/net")],
+                ["workflow", mismatch("workflow", ".github/workflows/release.yml", ".github/workflows/other.yml")],
+                ["dev", mismatch("ref", "refs/heads/main", "refs/heads/dev")], ["good", mismatch("environment", "prod", "(none)")]
+        ])
         isEmpty(filterList(cases, fn(c) => post(listGet(c, 0) ?: "") != (listGet(c, 1) ?: "")))
     }
 
@@ -174,7 +183,7 @@ module WorkflowCi {
         wrongRun && wrongEnv && ok && handedOff
     }
 
-    fn sampleFiles(key) = Publication::packageFiles(key, "net", "CI tools", "ci", "Acme attribution.\n", "// scan fixture ci\nfn main() = 1\n")
+    fn sampleFiles(key) = PublicationFixtures::packageFiles(key, "net", "CI tools", "ci", "Acme attribution.\n", "// scan fixture ci\nfn main() = 1\n")
 
     fn collectCi(key, digest, bytes) = {
         let onMain = fn(r, a, b, s) => r == "4242" && a == "7401" && b == "main" && s == commit
@@ -305,6 +314,7 @@ module WorkflowCi {
     }
 
     fn cleanup() = join([
+            "SET session_replication_role = replica; DELETE FROM registry.quarantine_clear_events; SET session_replication_role = origin;",
             "DELETE FROM registry.public_catalog; DELETE FROM registry.release_docs; DELETE FROM registry.release_checks; DELETE FROM registry.releases; DELETE FROM registry.release_approvals; DELETE FROM registry.release_reviewers;",
             "DELETE FROM registry.review_scans; DELETE FROM registry.scan_claims; DELETE FROM registry.review_submissions; DELETE FROM registry.publication_source_authorities;",
             "DELETE FROM registry.intent_cosignatures; DELETE FROM registry.publication_roster; DELETE FROM registry.webauthn_challenges;",
@@ -328,7 +338,7 @@ module WorkflowCi {
     fn refusedGrant(who, pkg, repo) = startsWith(createGrant(who, pkg, repo, "prod"), "!")
 
     /// [PACKAGE-HOSTED-PUBLISH-CI-GRANT]: renewing a grant revokes the identical grant it renews, so the
-    /// workflow still matches exactly one grant and releases instead of being refused as ambiguous.
+    /// listing keeps one live copy; a workflow that several grants match releases anyway (#218).
     fn verifyRenewal(cell, count, ada, pkg, grantProd) = {
         let renewed = prodGrant(ada, pkg)
         let listed = grantsOf(ada, pkg)
@@ -341,13 +351,62 @@ module WorkflowCi {
 
     fn verifyRevokeAndBump(cell, count, ada, pkg, grantProd) = {
         let renewed = verifyRenewal(cell, count, ada, pkg, grantProd)
-        let grantOpen = Ownership::textAt(createGrant(ada, pkg, "4242", ""), "id")
+        let grantOpen = openGrant(ada, pkg)
         let created2 = autoIntent(cell, count, true, "listed")
         let version2 = Bytes::canonicalUuid(Ownership::textAt(created2, "intent")) && ordinalOf(created2) == 3
         renewed != "" && revokeGrant(ada, pkg, renewed) && Bytes::canonicalUuid(grantOpen)
         && autoIntent(cell, count, false, "same-job") == "!" + HostedRepositories::outsideBranch
         && version2 && revokeGrant(ada, pkg, grantOpen)
         && autoIntent(cell, count, true, "revoked") == "!" + WorkflowOidc::grantRefused
+    }
+
+    fn clearChallenge(who, pkg, reason) = admin(who, "POST",
+        WorkflowRoutes::packagesPrefix + pkg + WorkflowRoutes::quarantineClearChallengesSuffix, "{\"reason\":\"${reason}\"}")
+
+    fn submitClear(who, pkg, reason, cred) = admin(who, "POST",
+        WorkflowRoutes::packagesPrefix + pkg + WorkflowRoutes::quarantineClearSuffix, "{\"reason\":\"${reason}\",\"credential\":${cred}}")
+
+    fn signClear(ada, qpkg, reason) = {
+        let challenge = Ownership::textAt(clearChallenge(ada, qpkg, reason), "publicKey/challenge")
+        if challenge == "" { "" } else { Passkeys::assertChallenge(challenge) }
+    }
+
+    /// Signed passkey clear of `qpkg`: refuses blank, stranger, tampered reason, replay and duplicate challenges (#124).
+    fn clearQuarantineByPasskey(ada, eve, qpkg) = {
+        let reason = "verified rebind"
+        let denied = "!" + WorkflowRoutes::grantDenied
+        let blankRefused = clearChallenge(ada, qpkg, "   ") == "!" + WorkflowRoutes::badRequest
+        let strangerRefused = clearChallenge(eve, qpkg, reason) == denied
+        let tamperedCred = signClear(ada, qpkg, reason)
+        let tampered = tamperedCred != "" && submitClear(ada, qpkg, "other reason", tamperedCred) == denied
+        let validCred = signClear(ada, qpkg, reason)
+        let clearedId = if validCred == "" { "" } else { Ownership::textAt(submitClear(ada, qpkg, reason, validCred), "id") }
+        let audited = Bytes::canonicalUuid(clearedId)
+        && Ownership::answers("SELECT count(*) FROM registry.package_repositories WHERE package_id='${qpkg}' AND quarantine_until IS NULL", "1")
+        && Ownership::answers("SELECT count(*) FROM registry.quarantine_clear_events WHERE id='${clearedId}' AND package_id='${qpkg}' AND reason='${reason}'", "1")
+        Publication::eachStep("passkey-signed quarantine clear on real PostgreSQL (#124)", [
+                blankRefused, strangerRefused, tampered, validCred != "", audited,
+                submitClear(ada, qpkg, reason, validCred) == denied, clearChallenge(ada, qpkg, reason) == denied
+        ])
+    }
+
+    /// [PACKAGE-HOSTED-PUBLISH-CI] (#124, #218): a rebind quarantine under `osprey-extra-security` blocks CI with
+    /// `ci.grant-quarantined <time>`, clears on a real P-256 passkey signature with an audit row, then lets CI reserve e1.r1.
+    fn verifyQuarantineClear(cell, count, ada, eve, pkg) = {
+        let qpkg = siblingPackage(ada, pkg, "quarantined")
+        let rebound = bindAt(ada, qpkg, "packages/q1") && bindAt(ada, qpkg, "packages/q2")
+        let granted = Bytes::canonicalUuid(openGrant(ada, qpkg))
+        let on = extraSecurity(true)
+        let qIntents = "/v1/ci/packages/@acme/quarantined/intents"
+        let blocked = startsWith(ciPost(cell, count, true, "replayed", qIntents, autoBody), "!" + WorkflowOidc::grantQuarantined + " ")
+        && Ownership::asSession(ada, "registry.request_release('${qpkg}','${commit}',1,1)") == ""
+        let cleared = clearQuarantineByPasskey(ada, eve, qpkg)
+        let unblocked = Ownership::textAt(workflowCall("match_workflow_grants", ["bigint", "", ""], ["4242", "acme", "quarantined"]) ?: "", "0/quarantineUntil") == ""
+        && Bytes::canonicalUuid(Ownership::asSession(ada, "registry.request_release('${qpkg}','${commit}',1,1)"))
+        let off = extraSecurity(false)
+        Publication::eachStep("quarantine blocks CI until passkey-signed clear (#124, #218)", [
+                rebound, granted, on, blocked, cleared, unblocked, off
+        ])
     }
 
     fn runScenario(cell, count, ada, eve) = {
@@ -367,6 +426,7 @@ module WorkflowCi {
         let delivered = verifyPipeline(intentId)
         let followUp = verifyRevokeAndBump(cell, count, ada, pkg, grantProd)
         let ospreyCosign = verifyOspreyCosign(cell, count, ada)
+        let quarantineCleared = verifyQuarantineClear(cell, count, ada, eve, pkg)
         let grouped = verifyGroupGrants(ada, pkg)
         let cachedJwks = match MemoCell::take(count) {
             Success { value } => MemoCell::put(count, value, value == 1)
@@ -374,7 +434,7 @@ module WorkflowCi {
         }
         checkAll("GitHub Actions workflow release E2E on real PostgreSQL [PACKAGE-HOSTED-PUBLISH-CI-IDENTITY]", [
                 pkg != "", enrolled, Bytes::canonicalUuid(grantProd), adminOk, refusals,
-                Bytes::canonicalUuid(intentId), version1, replayed, authorized, delivered, followUp, ospreyCosign, grouped, cachedJwks
+                Bytes::canonicalUuid(intentId), version1, replayed, authorized, delivered, followUp, ospreyCosign, quarantineCleared, grouped, cachedJwks
         ])
     }
 

@@ -1,0 +1,73 @@
+namespace registry_web;
+
+/// Grouping by publisher, filtering and sorting on `/packages/mine/` (#217).
+module ConsolePackagesTests {
+    let acmeOrg = "22222222-2222-4222-8222-222222222222"
+    let ospreyOrg = "55555555-5555-4555-8555-555555555555"
+    let p1 = "33333333-3333-4333-8333-333333333331"
+    let p2 = "33333333-3333-4333-8333-333333333332"
+    let p3 = "33333333-3333-4333-8333-333333333333"
+    let p4 = "33333333-3333-4333-8333-333333333334"
+    let p5 = "33333333-3333-4333-8333-333333333335"
+    let synth = "@osprey/synth"
+    let flash = "@osprey/flash-attn"
+    let alpha = "@osprey/alpha"
+    let net = "@acme/net"
+    let cli = "@acme/cli"
+    let acmeGroup = "id=\"group-acme\""
+    let ospreyGroup = "id=\"group-osprey\""
+
+    fn rowHead(key) = "<h3>${key}</h3>"
+    fn showing(n) = "Showing ${toString(n)} of 5 packages"
+    fn pkg(id, key, org, epoch, next, bound, granted, dir) =
+    "{\"id\":\"${id}\",\"key\":\"${key}\",\"organizationId\":\"${org}\",\"epoch\":${epoch},\"nextOrdinal\":${next},\"bound\":${bound},\"workflowGranted\":${granted},\"repositoryId\":\"4242\",\"branch\":\"main\",\"subdirectory\":\"${dir}\"}"
+
+    fn multiAccount() = "{\"organizations\":[{\"id\":\"${ospreyOrg}\",\"handle\":\"osprey\",\"name\":\"Osprey\"},{\"id\":\"${acmeOrg}\",\"handle\":\"acme\",\"name\":\"Acme Labs\"}],\"packages\":[" +
+    join([
+            pkg(p1, synth, ospreyOrg, 1, 2, "true", "true", "packages/synth"),
+            pkg(p2, flash, ospreyOrg, 2, 3, "true", "false", "packages/flash_attn"),
+            pkg(p3, alpha, ospreyOrg, 1, 12, "false", "false", ""),
+            pkg(p4, net, acmeOrg, 1, 4, "true", "true", "packages/net"),
+            pkg(p5, cli, acmeOrg, 1, 1, "false", "false", "")
+        ], ",") + "]}"
+
+    fn mine(query) = ConsoleTests::accountWith(multiAccount(), ConsoleTests::packagesMinePath + query)
+
+    fn orderOk(html, keys) = {
+        let pair = fn(i, j) => ConsoleTests::before(html, rowHead(listGet(keys, i) ?: ""), rowHead(listGet(keys, j) ?: ""))
+        pair(0, 1) && (length(keys) < 3 || pair(1, 2))
+    }
+
+    fn groupingAndSort() = {
+        let plain = mine("")
+        let byStatus = mine("?sort=status")
+        let byVersion = mine("?sort=version")
+        let empty = ConsoleTests::accountWith("{\"organizations\":[{\"id\":\"${acmeOrg}\",\"handle\":\"acme\",\"name\":\"Acme\"}],\"packages\":[]}", ConsoleTests::packagesMinePath)
+        checkAll("packages/mine: groups by publisher and sorts by name, status or next version (#217)", [
+                ConsoleTests::hasAll(plain, ["class=\"console-filter\"", "class=\"console-group\"", "${acmeGroup}>@acme</h2>", "Acme Labs · 2 packages", "${ospreyGroup}>@osprey</h2>", "Osprey · 3 packages", rowHead(cli), rowHead(flash)]),
+                ConsoleTests::before(plain, acmeGroup, ospreyGroup),
+                orderOk(plain, [cli, net]), orderOk(plain, [alpha, flash, synth]),
+                orderOk(byStatus, [alpha, flash, synth]), orderOk(byStatus, [cli, net]),
+                orderOk(byVersion, [flash, alpha, synth]), orderOk(byVersion, [net, cli]),
+                ConsoleTests::hasAndLacks(empty, ["No packages yet."], ["class=\"console-filter\"", "class=\"console-group\""])
+        ])
+    }
+
+    fn filterMatches(query, present, absent) = ConsoleTests::hasAndLacks(mine(query), present, absent)
+
+    fn filtering() = checkAll("packages/mine: filters by search terms, publisher and binding/grant status (#217)", [
+            filterMatches("?q=osprey+flash", [showing(1), rowHead(flash), "value=\"osprey flash\"", "Reset"], [synth, net, acmeGroup]),
+            filterMatches("?org=acme", [showing(2), acmeGroup, rowHead(cli), rowHead(net)], [ospreyGroup, synth]),
+            filterMatches("?status=unbound", [showing(2), rowHead(cli), rowHead(alpha)], [net, synth, flash]),
+            filterMatches("?status=bound", [showing(3), rowHead(net), rowHead(flash), rowHead(synth)], [cli, alpha]),
+            filterMatches("?status=ungranted", [showing(1), rowHead(flash)], [net, cli, synth, alpha]),
+            filterMatches("?status=granted", [showing(2), rowHead(net), rowHead(synth)], [cli, alpha, flash]),
+            filterMatches("?org=osprey&status=ungranted&q=attn", [showing(1), rowHead(flash)], [synth, net]),
+            filterMatches("?q=nonexistent", ["No packages match these filters.", "Show all packages"], ["class=\"console-row\""])
+    ])
+
+    export fn run() = {
+        test("console: packages grouping and sorting (#217)", groupingAndSort)
+        test("console: packages filtering (#217)", filtering)
+    }
+}

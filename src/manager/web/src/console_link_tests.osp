@@ -1,0 +1,64 @@
+namespace registry_web;
+
+/// [PACKAGE-HOSTED-ROUTES-CONSOLE-PACKAGES] Connect every unlinked package to its GitHub source from Your packages.
+module ConsoleLinkTests {
+    let linkEach = "link-each"
+    let linkEveryPath = "/packages/mine/?link=all"
+    let flashKey = "@acme/flash-attn"
+    let plainPattern = "packages/{name}"
+    let ghostRefused = "invalid\nYou do not administer @ghost/nope."
+    let flashId = "77777777-7777-4777-8777-777777777777"
+    let fsId = "88888888-8888-4888-8888-888888888888"
+    /// The ConsoleTests::account with two more packages that have no repository yet: `@acme/flash-attn` and `@acme/fs`.
+    fn unlinkedAccount() = replace(ConsoleTests::account, "\"subdirectory\":\"\"}]}", "\"subdirectory\":\"\"},{\"id\":\"${flashId}\",\"key\":\"@acme/flash-attn\",\"organizationId\":\"${ConsoleTests::org}\",\"epoch\":1,\"nextOrdinal\":1,\"bound\":false},{\"id\":\"${fsId}\",\"key\":\"@acme/fs\",\"organizationId\":\"${ConsoleTests::org}\",\"epoch\":1,\"nextOrdinal\":1,\"bound\":false}]}") ?: ""
+    fn each(fields) = Console::request(linkEach, ConsoleTests::packagesMinePath, unlinkedAccount(), fields)
+    fn linked(id, folder) = "POST\n/v1/packages/${id}/repository\n{\"branch\":\"main\",\"repositoryId\":\"4242\",\"subdirectory\":\"${folder}\"}"
+
+    /// [PACKAGE-HOSTED-ROUTES-CONSOLE-PACKAGES] Connect packages to their GitHub source: one repository, one branch and a folder
+    /// pattern, sent as one ordinary ownership-checked bind per package named in the first field.
+    fn linkEvery() = {
+        let page = ConsoleTests::accountWith(unlinkedAccount(), linkEveryPath)
+        let listing = ConsoleTests::accountWith(unlinkedAccount(), ConsoleTests::packagesMinePath)
+        let allLinked = ConsoleTests::okAccount(linkEveryPath)
+        let linkedListing = ConsoleTests::okAccount(ConsoleTests::packagesMinePath)
+        let scoped = "GET\n/v1/organizations/${ConsoleTests::org}/packages/${flashId}/repository-candidates"
+        let noRepository = "invalid\nChoose a repository from the list."
+        let badBranch = "invalid\nEnter a valid Git branch name."
+        let fs = fn(pat, folder) => { pkg: "@acme/fs", pat: pat, id: fsId, folder: folder }
+        let boundOk = [
+            { pkg: flashKey, pat: "src/osprey/packages/{name_}", id: flashId, folder: "src/osprey/packages/flash_attn" },
+            { pkg: flashKey, pat: plainPattern, id: flashId, folder: "packages/flash-attn" },
+            fs("src/{name}/{name_}", "src/fs/fs"), fs("", ""), fs("lib", "lib")
+        ]
+        checkAll("console: link every unlinked package", [
+                ConsoleTests::hasAndLacks(listing, ["href=\"/packages/mine/?link=all\">Connect 2 packages to their GitHub source</a>"], ["link-each", "data-console-load=\"candidates\""]),
+                ConsoleTests::hasAndLacks(allLinked, ["Every package is connected to its source repository."], ["link-each"]),
+                ConsoleTests::hasAll(page, ["Connect packages to their GitHub source</h1>", "href=\"/packages/mine/\"", "data-console-action=\"link-each\"", "data-console-each=\"@acme/flash-attn @acme/fs\"",
+                        "name=\"package\" value=\"@acme/flash-attn\"", "data-console-load=\"candidates\"", "id=\"branch-fields\"",
+                        "name=\"pattern\"", "{name}", "{name_}", "Connect 2 packages to this repository", "id=\"link-results\""]),
+                !contains(linkedListing, "link=all"),
+                isEmpty(filterList(boundOk, fn(c) => each([c.pkg, "4242", "main", c.pat]) != linked(c.id, c.folder))),
+                isEmpty(filterList([
+                            { fields: ["@acme/net", "4242", "main", "x"], words: "invalid\n@acme/net already has a source repository. Change it in its settings." },
+                            { fields: ["@ghost/nope", "4242", "main", "x"], words: ghostRefused },
+                            { fields: ["", "4242", "main", "x"], words: "invalid\nYou do not administer ." },
+                            { fields: ["@acme/fs", "x", "main", "x"], words: noRepository }, { fields: ["@acme/fs", "", "main", "x"], words: noRepository },
+                            { fields: ["@acme/fs", "4242", "HEAD", "x"], words: badBranch }, { fields: ["@acme/fs", "4242", "", "x"], words: badBranch },
+                            { fields: ["@acme/fs", "4242", "main", join(mapList(toList(range(0, 256)), fn(_i) => "a"), "")], words: "invalid\nUse a subdirectory of at most 255 characters." }
+                        ], fn(c) => each(c.fields) != c.words)),
+                Console::request("candidates", ConsoleTests::packagesMinePath, unlinkedAccount(), [flashKey, plainPattern]) == scoped + "\n",
+                Console::request("branches", ConsoleTests::packagesMinePath, unlinkedAccount(), [flashKey, "4242", plainPattern]) == scoped + "/4242/branches\n",
+                Console::request("candidates", ConsoleTests::packagesMinePath, unlinkedAccount(), ["@ghost/nope"]) == ghostRefused,
+                isEmpty(filterList([
+                            { code: 200, words: "ok\nConnected.\n\n" }, { code: 201, words: "ok\nConnected.\n\n" },
+                            { code: 409, words: ConsoleTests::linkChanged },
+                            { code: 400, words: "error\nCheck the repository, release branch and subdirectory." },
+                            { code: 403, words: ConsoleTests::packageAdmin },
+                            { code: 401, words: ConsoleTests::sessionEnded }, { code: 503, words: ConsoleTests::unavailable },
+                            { code: 404, words: ConsoleTests::notFound }
+                        ], fn(c) => !ConsoleTests::replyEq(linkEach, c.code, "{}", ConsoleTests::packagesMinePath, c.words)))
+        ])
+    }
+
+    export fn run() = test("console: link every unlinked package", linkEvery)
+}

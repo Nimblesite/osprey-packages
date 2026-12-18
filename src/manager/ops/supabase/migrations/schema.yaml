@@ -1615,6 +1615,21 @@ tables:
       - { columns: [cleared_by], referencedSchema: registry, referencedTable: principals, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
       - { columns: [credential_id], referencedSchema: registry, referencedTable: publisher_credentials, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
       - { columns: [challenge_id], referencedSchema: registry, referencedTable: webauthn_challenges, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
+    triggers:
+      # #124: no role, the owner included, can forge an audit row without a fresh consumed quarantine-clear challenge,
+      # reuse another ceremony's passkey assertion (#130), or alter/delete recorded quarantine clear events.
+      - name: require_quarantine_challenge
+        events: [Insert]
+        raiseWhen: "new.cleared_at <> statement_timestamp() or not registry.quarantine_clear_challenge_valid(new.package_id, new.binding_check_id, new.previous_quarantine_until, new.reason, new.cleared_by, new.credential_id, new.challenge_id)"
+        errorMessage: quarantine clear requires a fresh consumed quarantine-clear passkey challenge over the exact payload
+      - name: refuse_copied_clear_assertion
+        events: [Insert]
+        raiseWhen: "registry.quarantine_clear_assertion_reused(new.id, new.signature, new.client_data_json)"
+        errorMessage: a quarantine clear passkey assertion must be its own
+      - name: preserve_clear_events
+        events: [Update, Delete]
+        raiseWhen: "true"
+        errorMessage: quarantine clear audit records are immutable
     rowLevelSecurity:
       enabled: true
       forced: true
@@ -1894,7 +1909,7 @@ functions:
       ORDER BY w.epoch DESC, w.ordinal DESC) FROM registry.releases w JOIN registry.release_checks c ON c.release_id = w.id AND c.verdict = 'refused'
       WHERE w.package_id = p.id AND w.state = 'eligible'), '[]'::jsonb),
       'releases', (SELECT jsonb_agg(jsonb_build_object('digest', r.digest, 'epoch', r.epoch, 'ordinal', r.ordinal,
-      'publisherId', r.publisher_principal_id::text, 'publisherName', r.publisher_name,
+      'publisherId', r.organization_id::text, 'publisherName', r.publisher_name,
       'licenseExpression', r.license_expression, 'notices', r.notices::jsonb) || COALESCE((SELECT jsonb_build_object('docs',
       jsonb_build_object('state', initcap(d.state), 'reason', d.reason)) FROM registry.release_docs d WHERE d.release_id = r.id), '{}'::jsonb)
       ORDER BY r.epoch DESC, r.ordinal DESC)
@@ -2042,6 +2057,18 @@ functions:
         RETURN found;
       END
 
+  # #218: for a package's own administrator on /approvals/ or a release receipt, whether an active workflow grant
+  # exists for the bound repository; other viewers cannot grant a workflow there, so never flag it as missing.
+  - schema: registry
+    name: review_workflow_granted
+    arguments: [{name: pkg, type: uuid}, {name: admin_membership, type: uuid}]
+    returns: boolean
+    executeRoles: [registry_session_runtime]
+    body: >-
+      SELECT NOT EXISTS (SELECT FROM registry.memberships m WHERE m.id=admin_membership AND m.state='active' AND m.principal_id=registry.review_session_principal())
+      OR EXISTS (SELECT FROM registry.workflow_publishers w JOIN registry.package_repositories r ON r.package_id=w.package_id AND r.repository_id=w.repository_id
+      WHERE w.package_id=pkg AND w.revoked_at IS NULL AND w.expires_at>statement_timestamp())
+
   - schema: registry
     name: publication_receipt
     arguments: [{ name: job_id, type: uuid }]
@@ -2054,8 +2081,10 @@ functions:
       WHEN s.verdict <> 'accepted' THEN 'rejected' WHEN source.intent_id IS NULL THEN 'resubmit-source'
       WHEN a.submission_id IS NOT NULL THEN 'approved' WHEN s.verdict='accepted' THEN 'awaiting-admin' ELSE 'pending-scan' END,
       'canApprove',COALESCE(s.verdict='accepted' AND a.submission_id IS NULL AND source.intent_id IS NOT NULL AND EXISTS (SELECT FROM registry.release_reviewers),false),
+      'workflowGranted',registry.review_workflow_granted(j.package_id,p.admin_membership_id),
       'messages',CASE WHEN s.verdict IS NOT NULL AND s.verdict<>'accepted' THEN s.verdict::jsonb ELSE '[]'::jsonb END)::text
-      FROM registry.review_submissions j LEFT JOIN registry.review_scans s ON s.submission_id=j.id
+      FROM registry.review_submissions j LEFT JOIN registry.packages p ON p.id=j.package_id
+      LEFT JOIN registry.review_scans s ON s.submission_id=j.id
       LEFT JOIN registry.release_approvals a ON a.submission_id=j.id
       LEFT JOIN registry.publication_source_authorities source ON source.intent_id=j.id WHERE j.id=job_id
       UNION ALL
@@ -3075,7 +3104,7 @@ functions:
       'readyReviews',COALESCE((SELECT json_agg(json_build_object('id',j.id,'key','@'||o.handle||'/'||p.name,
       'epoch',j.epoch,'ordinal',j.ordinal,'digest',j.digest,'scannedAt',to_char(s.decided_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"'),
       'signedBy',CASE WHEN i.id IS NULL THEN '' WHEN i.workflow_grant_id IS NULL THEN 'passkey' ELSE 'workflow' END,
-      'run',COALESCE(i.workflow_invocation,'')) ORDER BY o.handle,p.name,j.epoch,j.ordinal)
+      'run',COALESCE(i.workflow_invocation,''),'workflowGranted',registry.review_workflow_granted(j.package_id,p.admin_membership_id)) ORDER BY o.handle,p.name,j.epoch,j.ordinal)
       FROM registry.review_submissions j JOIN registry.review_scans s ON s.submission_id=j.id
       JOIN registry.packages p ON p.id=j.package_id JOIN registry.organizations o ON o.id=p.organization_id
       LEFT JOIN registry.release_intents i ON i.id=j.id
@@ -3087,7 +3116,7 @@ functions:
       FROM registry.organizations o WHERE o.state='active'),'[]'::json),
       'packages',COALESCE((SELECT json_agg(json_build_object('id',p.id,'key','@'||o.handle||'/'||p.name,'organizationId',o.id,
       'epoch',v.epoch,'nextOrdinal',COALESCE((SELECT max(i.ordinal) FROM registry.release_intents i WHERE i.package_id=p.id AND i.epoch=v.epoch),0)+1,
-      'bound',r.package_id IS NOT NULL AND (r.bound_by<>registry.review_session_principal() OR EXISTS (SELECT FROM registry.repository_binding_accounts b WHERE b.package_id=r.package_id)),'repositoryId',r.repository_id::text,'publishesFrom',usual.workflow,'branch',r.branch,'subdirectory',r.subdirectory,'quarantineUntil',CASE WHEN registry.osprey_extra_security() AND r.quarantine_until>statement_timestamp() THEN to_char(r.quarantine_until AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"') ELSE NULL END,
+      'bound',r.package_id IS NOT NULL AND (r.bound_by<>registry.review_session_principal() OR EXISTS (SELECT FROM registry.repository_binding_accounts b WHERE b.package_id=r.package_id)),'repositoryId',r.repository_id::text,'publishesFrom',usual.workflow,'workflowGranted',registry.review_workflow_granted(p.id,p.admin_membership_id),'branch',r.branch,'subdirectory',r.subdirectory,'quarantineUntil',CASE WHEN registry.osprey_extra_security() AND r.quarantine_until>statement_timestamp() THEN to_char(r.quarantine_until AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"') ELSE NULL END,
       'inFlight',(SELECT json_build_object('id',i.id,'version','e'||i.epoch||'.r'||i.ordinal) FROM registry.release_intents i
       WHERE i.package_id=p.id AND i.authorized_at IS NOT NULL AND i.invalidated_at IS NULL
       AND NOT EXISTS (SELECT FROM registry.collection_rejections rejected WHERE rejected.intent_id=i.id)
@@ -3336,11 +3365,12 @@ functions:
         PERFORM set_config('registry.workflow_repo',repo::text,true);
         SELECT COALESCE(json_agg(json_build_object('id',wp.id,'packageId',p.id,'principalId',wp.principal_id,'repositoryId',wp.repository_id::text,
         'repositoryFullName',wp.repository_full_name,'workflowPath',wp.workflow_path,'refPattern',wp.ref_pattern,'environment',COALESCE(wp.environment,''),
-        'branch',r.branch,'subdirectory',r.subdirectory,'package','@'||o.handle||'/'||p.name) ORDER BY wp.created_at,wp.id),'[]'::json)::text INTO result
+        'branch',r.branch,'subdirectory',r.subdirectory,'package','@'||o.handle||'/'||p.name,
+        'quarantineUntil',CASE WHEN registry.osprey_extra_security() AND r.quarantine_until>statement_timestamp()
+        THEN to_char(r.quarantine_until AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"') ELSE '' END) ORDER BY wp.created_at,wp.id),'[]'::json)::text INTO result
         FROM registry.workflow_publishers wp JOIN registry.packages p ON p.id=wp.package_id JOIN registry.organizations o ON o.id=p.organization_id
         JOIN registry.package_repositories r ON r.package_id=p.id AND r.repository_id=wp.repository_id
-        WHERE wp.repository_id=repo AND o.handle=org_handle AND p.name=pkg_name AND wp.revoked_at IS NULL AND wp.expires_at>statement_timestamp()
-        AND (NOT registry.osprey_extra_security() OR r.quarantine_until IS NULL OR r.quarantine_until<=statement_timestamp());
+        WHERE wp.repository_id=repo AND o.handle=org_handle AND p.name=pkg_name AND wp.revoked_at IS NULL AND wp.expires_at>statement_timestamp();
         RETURN result;
       END
 
@@ -3433,6 +3463,33 @@ functions:
     body: >-
       SELECT EXISTS (SELECT 1 FROM registry.quarantine_clear_events e WHERE e.package_id=pkg
       AND e.binding_check_id IS NOT DISTINCT FROM chk AND e.previous_quarantine_until=prev_until AND e.cleared_at=statement_timestamp())
+
+  # [PACKAGE-HOSTED-PUBLISH-FLOW] Whether a quarantine clear audit row matches the package's active admin, an active credential and a fresh,
+  # unexpired consumed challenge over the exact payload: the session policy's checks, enforced for every role (#124).
+  - schema: registry
+    name: quarantine_clear_challenge_valid
+    arguments: [{name: pkg, type: uuid}, {name: chk, type: uuid}, {name: prev_until, type: timestamp with time zone}, {name: clear_reason, type: text}, {name: clearer, type: uuid}, {name: cred, type: uuid}, {name: chal, type: uuid}]
+    returns: boolean
+    executeRoles: [registry_session_runtime]
+    body: >-
+      SELECT EXISTS (SELECT 1 FROM registry.publisher_credentials c JOIN registry.webauthn_challenges w ON w.id=chal
+      WHERE c.id=cred AND c.principal_id=clearer AND c.revoked_at IS NULL
+      AND w.principal_id=clearer AND w.purpose='quarantine-clear' AND w.consumed_at=statement_timestamp() AND w.expires_at>statement_timestamp() AND w.payload IS NOT NULL
+      AND EXISTS (SELECT 1 FROM registry.packages p JOIN registry.memberships m ON m.id=p.admin_membership_id
+        WHERE p.id=pkg AND p.state='active' AND m.state='active' AND m.principal_id=clearer)
+      AND w.payload::jsonb - 'nonce' IS NOT DISTINCT FROM jsonb_build_object('action','clear-quarantine',
+        'bindingCheckId',COALESCE(chk::text,''),'packageId',pkg::text,
+        'quarantineUntil',to_char(prev_until AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"'),'reason',btrim(clear_reason)))
+
+  # #124, #130: a quarantine clear assertion must not reuse a signature or client data from another clear or workflow grant.
+  - schema: registry
+    name: quarantine_clear_assertion_reused
+    arguments: [{name: event_id, type: uuid}, {name: sig, type: text}, {name: client, type: text}]
+    returns: boolean
+    executeRoles: [registry_session_runtime]
+    body: >-
+      SELECT EXISTS (SELECT 1 FROM registry.quarantine_clear_events e WHERE e.id<>event_id AND (e.signature=sig OR e.client_data_json=client))
+      OR EXISTS (SELECT 1 FROM registry.workflow_publishers w WHERE w.signature=sig OR w.client_data_json=client)
 
   # #130: a grant other than the one signed together with this row (same moment, signer and credential) already
   # carries this passkey signature or client data.

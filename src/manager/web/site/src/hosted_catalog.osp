@@ -34,7 +34,9 @@ module HostedCatalog {
         let text = toLowerCase(PublicCatalog::text(item, "key") + " " + PublicCatalog::text(item, "summary"))
         foldList(terms, true, fn(ok, term) => ok && contains(text, term))
     }
-    fn count(found) = if length(found) == 1 { "1 package" } else { "${length(found)} packages" }
+    fn packageCount(n) = if n == 1 { "1 package" } else { "${n} packages" }
+    fn count(found) = packageCount(length(found))
+    fn scopeHandle(item) = Bytes::before(keyOf(item), "/")
 
     /// The results of a trimmed `query`: a heading that echoes it, the count, then the cards or a way back.
     fn results(found, query) = {
@@ -52,9 +54,11 @@ module HostedCatalog {
     let firstPublisher = "<p>No packages published yet.</p><p>Have one to share? Read the <a href=\"/docs/publishing/\">publishing guide</a> and <a href=\"/packages/mine/\">release your first package</a>.</p>"
 
     fn browse(items, query) = if isEmpty(items) { firstPublisher } else { search(items, query) }
+    let publisherIdField = "publisherId"
+    let publisherNameField = "publisherName"
     fn publisherLink(release) = {
-        let id = PublicCatalog::text(release, "publisherId")
-        let name = escaped(release, "publisherName")
+        let id = PublicCatalog::text(release, publisherIdField)
+        let name = escaped(release, publisherNameField)
         "<a href=\"/publishers/${id}/\">${name}</a>"
     }
     fn download(content, digest, label) = if content == "" { "" } else {
@@ -145,17 +149,19 @@ module HostedCatalog {
     fn publisher(items, path) = {
         let first = listGet(items, 0) ?: Json::Null
         let release = listGet(PublicCatalog::items(first, "releases"), 0) ?: Json::Null
-        let id = PublicCatalog::text(release, "publisherId")
+        let id = PublicCatalog::text(release, publisherIdField)
         if id == "" || path != "/publishers/${id}/" { "" }
-        else { publisherProfile(items, PublicCatalog::text(release, "publisherName")) }
+        else { publisherProfile(items, PublicCatalog::text(release, publisherNameField)) }
     }
 
     fn publisherCredits(item) = card(item) + "<ul class=\"prose-credits\">" + join(mapList(PublicCatalog::items(item, "releases"), fn(release) => credit(keyOf(item), release)), "") + "</ul>"
 
     fn publisherProfile(items, name) = {
         let display = Shell::escape(name)
+        let first = listGet(items, 0) ?: Json::Null
+        let orgHandle = Shell::escape(scopeHandle(first))
         let packages = join(mapList(items, publisherCredits), "")
-        "<header class=\"prose-publisher\"><a href=\"/\">← Packages</a><h1>${display}</h1></header><section><h2>Published releases</h2>${packages}</section>"
+        "<header class=\"prose-publisher\"><a href=\"/\">← Packages</a><h1>${display}</h1><p>${orgHandle} · ${packageCount(length(items))}</p></header><section><h2>Published releases</h2>${packages}</section>"
     }
 
     /// The hero every browse page opens with; the static index pages carry it before any data arrives (#70).
@@ -192,16 +198,39 @@ module HostedCatalog {
         else { directory(key, "<div id=\"results\">" + join(mapList(found, card), "") + "</div>") }
     }
 
-    fn publishers(items) = mapValues(foldList(items, Map(), fn(seen, item) => foldList(PublicCatalog::items(item, "releases"), seen, fn(index, release) => {
-                    let id = PublicCatalog::text(release, "publisherId")
-                    if (mapGet(index, id) ?: "") != "" { index } else { mapSet(index, id, publisherLink(release)) }
-    })))
+    fn packagePublishers(item) = foldList(newestFirst(PublicCatalog::items(item, "releases")), Map(), fn(seen, release) => {
+            let id = PublicCatalog::text(release, publisherIdField)
+            if (mapGet(seen, id) ?: "") != "" { seen } else { mapSet(seen, id, PublicCatalog::text(release, publisherNameField)) }
+    })
 
-    /// Everyone who has published a release; while nobody has, the page says so and how to be first (#75).
+    fn publisherCounts(unique) = foldList(unique, Map(), fn(counts, item) =>
+        foldList(mapKeys(packagePublishers(item)), counts, fn(acc, id) =>
+            mapSet(acc, id, checkedAdd(mapGet(acc, id) ?: 0, 1) ?: 1)))
+
+    fn publisherCard(id, orgHandle, name, total) =
+    "<li><a href=\"/publishers/${id}/\">${Shell::escape(name)}</a><code>${Shell::escape(orgHandle)}</code><p>${packageCount(total)}</p></li>"
+
+    /// One card per publisher organization with its handle, display name and distinct package count (#75, #238).
+    fn publishers(items) = {
+        let unique = distinctPackages(items)
+        let counts = publisherCounts(unique)
+        let cards = foldList(unique, Map(), fn(seen, item) => {
+                let orgHandle = scopeHandle(item)
+                let found = packagePublishers(item)
+                foldList(mapKeys(found), seen, fn(index, id) => {
+                        let orderKey = "${orgHandle}\n${id}"
+                        if (mapGet(index, orderKey) ?: "") != "" { index }
+                        else { mapSet(index, orderKey, publisherCard(id, orgHandle, mapGet(found, id) ?: "", mapGet(counts, id) ?: 0)) }
+                })
+        })
+        mapList(listSort(mapKeys(cards)), fn(k) => mapGet(cards, k) ?: "")
+    }
+
+    /// Everyone who has published a release; while nobody has, the page says so and how to be first (#75, #238).
     fn publisherDirectory(items) = {
-        let links = publishers(items)
-        indexSection(if isEmpty(links) { "<p>No publisher has released a package yet.</p><p>Have one to share? Read the <a href=\"/docs/publishing/\">publishing guide</a>.</p>" }
-            else { "<ul class=\"prose-credits\">" + join(mapList(links, fn(link) => "<li>" + link + "</li>"), "") + "</ul>" })
+        let cards = publishers(items)
+        indexSection(if isEmpty(cards) { "<p>No publisher has released a package yet.</p><p>Have one to share? Read the <a href=\"/docs/publishing/\">publishing guide</a>.</p>" }
+            else { "<ul class=\"prose-credits\">" + join(cards, "") + "</ul>" })
     }
 
     fn browseDirectory(items, path) = if startsWith(path, "/tags/") { tagBrowse(items, path) }

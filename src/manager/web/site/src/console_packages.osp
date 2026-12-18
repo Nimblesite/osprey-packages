@@ -1,0 +1,137 @@
+namespace registry_web;
+import registry::Bytes
+import registry::JsonRead
+
+/// Grouping by publisher, filtering and sorting for `/packages/mine/` [PACKAGE-HOSTED-ROUTES-CONSOLE-PACKAGES] (#68, #217).
+module ConsolePackages {
+    let packagesPath = "/packages/mine/"
+    let boundKey = "bound"
+    let workflowGrantedKey = "workflowGranted"
+    let sortStatus = "status"
+    let sortVersion = "version"
+
+    fn esc(text) = Html::escape(text)
+    fn keyOf(pkg) = JsonRead::textOf(pkg, "key")
+    fn scopeHandle(pkg) = Bytes::before(drop(keyOf(pkg), 1), "/")
+    fn countLabel(n) = if n == 1 { "1 package" } else { "${toString(n)} packages" }
+    fn folderOf(folder) = if folder == "" { "repository root" } else { esc(folder) }
+
+    fn sourceOf(pkg) = if ConsoleData::bool(pkg, boundKey) {
+        "Branch ${esc(JsonRead::textOf(pkg, "branch"))} · ${folderOf(JsonRead::textOf(pkg, "subdirectory"))}"
+    } else { "No source repository yet" }
+
+    /// One compact row per package: key, next version, source, grant notice and inline actions (#68, #218).
+    fn row(pkg) = {
+        let key = keyOf(pkg)
+        let safeKey = esc(key)
+        let bound = ConsoleData::bool(pkg, boundKey)
+        let release = if bound { "<a href=\"/packages/${safeKey}/release/\">Release</a>" } else { "" }
+        let grant = ConsoleWorkflows::grantNotice(key, !bound || ConsoleData::bool(pkg, workflowGrantedKey))
+        "<li class=\"console-row\"><h3>${safeKey}</h3><span>Next ${ConsoleData::versionOf(pkg, "nextOrdinal")}</span><span>${sourceOf(pkg)}</span>${grant}<nav aria-label=\"${safeKey} actions\"><a href=\"/packages/${safeKey}/settings/\">Settings</a>${release}</nav></li>"
+    }
+
+    fn orgName(account, orgHandle) = JsonRead::textOf(ConsoleData::organization(account, orgHandle), "name")
+
+    fn distinctHandles(items) = listSort(mapKeys(foldList(items, Map(), fn(seen, pkg) => mapSet(seen, scopeHandle(pkg), 1))))
+
+    fn matchesStatus(pkg, status) = {
+        let bound = ConsoleData::bool(pkg, boundKey)
+        let granted = ConsoleData::bool(pkg, workflowGrantedKey)
+        match status {
+            "bound" => bound
+            "unbound" => !bound
+            "ungranted" => bound && !granted
+            "granted" => bound && granted
+            _ => true
+        }
+    }
+
+    fn matchesQuery(pkg, orgLabel, terms) = {
+        let haystack = toLowerCase(join([keyOf(pkg), orgLabel, JsonRead::textOf(pkg, "branch"), JsonRead::textOf(pkg, "subdirectory")], " "))
+        foldList(terms, true, fn(ok, term) => ok && (term == "" || contains(haystack, term)))
+    }
+
+    fn matches(account, pkg, orgFilter, statusFilter, terms) = {
+        let orgHandle = scopeHandle(pkg)
+        (orgFilter == "" || orgHandle == orgFilter)
+        && matchesStatus(pkg, statusFilter)
+        && matchesQuery(pkg, orgName(account, orgHandle), terms)
+    }
+
+    fn statusRank(pkg) = if !ConsoleData::bool(pkg, boundKey) { 0 }
+    else if !ConsoleData::bool(pkg, workflowGrantedKey) { 1 }
+    else { 2 }
+
+    fn comesBefore(sortBy, a, b) = if sortBy == sortStatus {
+        let ra = statusRank(a)
+        let rb = statusRank(b)
+        ra < rb || (ra == rb && keyOf(a) < keyOf(b))
+    } else if sortBy == sortVersion {
+        let ea = JsonRead::numberOf(a, "epoch")
+        let eb = JsonRead::numberOf(b, "epoch")
+        let oa = JsonRead::numberOf(a, "nextOrdinal")
+        let ob = JsonRead::numberOf(b, "nextOrdinal")
+        ea > eb || (ea == eb && (oa > ob || (oa == ob && keyOf(a) < keyOf(b))))
+    } else { keyOf(a) < keyOf(b) }
+
+    fn insertOrdered(sortBy, ordered, pkg) = {
+        let before = filterList(ordered, fn(other) => comesBefore(sortBy, other, pkg))
+        let after = filterList(ordered, fn(other) => !comesBefore(sortBy, other, pkg))
+        listConcat(before, listPrepend(after, pkg))
+    }
+
+    fn ordered(sortBy, items) = foldList(items, [], fn(acc, pkg) => insertOrdered(sortBy, acc, pkg))
+
+    fn choice(value, label, current) = "<option value=\"${esc(value)}\"${if value == current { " selected" } else { "" }}>${esc(label)}</option>"
+
+    fn filterForm(handles, q, orgFilter, statusFilter, sortBy, active) = {
+        let orgChoices = choice("", "All publishers", orgFilter) + join(mapList(handles, fn(h) => choice(h, "@${h}", orgFilter)), "")
+        let statusChoices = join([
+                choice("", "All statuses", statusFilter), choice("bound", "Connected", statusFilter),
+                choice("unbound", "Needs source repository", statusFilter),
+                choice("ungranted", "Needs CI grant", statusFilter),
+                choice("granted", "CI granted", statusFilter)
+            ], "")
+        let sortChoices = join([
+                choice("name", "Name (A–Z)", if sortBy == "" { "name" } else { sortBy }),
+                choice(sortStatus, "Status", sortBy), choice(sortVersion, "Next version", sortBy)
+            ], "")
+        let reset = if active { "<a href=\"${packagesPath}\">Reset</a>" } else { "" }
+        "<form method=\"get\" action=\"${packagesPath}\" class=\"console-filter\">" +
+        ConsolePages::field("pkg-filter-q", "Filter", "q", q, "Package name, publisher or path.", "type=\"search\" maxlength=\"120\" autocomplete=\"off\"") +
+        ConsolePages::select("pkg-filter-org", "Publisher", "org", "Limit to one publisher.", orgChoices, "") +
+        ConsolePages::select("pkg-filter-status", "Status", "status", "Binding or CI grant state.", statusChoices, "") +
+        ConsolePages::select("pkg-filter-sort", "Sort", "sort", "Order within each publisher.", sortChoices, "") +
+        "<div class=\"console-filter-actions\"><button class=\"console-button\">Apply</button>${reset}</div></form>"
+    }
+
+    fn groupSection(account, orgHandle, sortBy, items) = {
+        let name = orgName(account, orgHandle)
+        let summary = if name == "" { countLabel(length(items)) } else { "${esc(name)} · ${countLabel(length(items))}" }
+        let headingId = "group-${Html::id(orgHandle)}"
+        "<section class=\"console-group\" aria-labelledby=\"${headingId}\"><header class=\"console-group-head\"><h2 id=\"${headingId}\">@${esc(orgHandle)}</h2><span>${summary}</span><a href=\"/publishers/${esc(orgHandle)}/packages/new/\">New package</a></header>" +
+        "<ul class=\"console-rows\">${join(mapList(ordered(sortBy, items), row), "")}</ul></section>"
+    }
+
+    fn groups(account, sortBy, items) = join(mapList(distinctHandles(items), fn(h) =>
+            groupSection(account, h, sortBy, filterList(items, fn(pkg) => scopeHandle(pkg) == h))), "")
+
+    fn renderFiltered(account, items, shown, sortBy, active) = {
+        let summary = if active && !isEmpty(shown) { "<p role=\"status\">Showing ${toString(length(shown))} of ${countLabel(length(items))}</p>" } else { "" }
+        let body = if isEmpty(shown) { "<p role=\"status\">No packages match these filters. <a href=\"${packagesPath}\">Show all packages</a>.</p>" }
+        else { groups(account, sortBy, shown) }
+        summary + body
+    }
+
+    /// Filter controls and publisher-grouped compact package rows for `/packages/mine/` (#217).
+    export fn body(path, account, items) = if isEmpty(items) { "<p>No packages yet.</p>" } else {
+        let q = trim(ConsoleData::query(path, "q"))
+        let orgFilter = trim(ConsoleData::query(path, "org"))
+        let statusFilter = trim(ConsoleData::query(path, "status"))
+        let sortBy = trim(ConsoleData::query(path, "sort"))
+        let active = q != "" || orgFilter != "" || statusFilter != "" || (sortBy != "" && sortBy != "name")
+        let terms = if q == "" { [] } else { split(toLowerCase(q), " ") ?: [] }
+        let shown = filterList(items, fn(pkg) => matches(account, pkg, orgFilter, statusFilter, terms))
+        filterForm(distinctHandles(items), q, orgFilter, statusFilter, sortBy, active) + renderFiltered(account, items, shown, sortBy, active)
+    }
+}
