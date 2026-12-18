@@ -122,17 +122,21 @@ module InstallTests {
         ])
     }
 
+    fn timedRun(args, times) = RegistryFixture::runTimed([lockRead(both())], [], [sourceWeb(first()), sourceWeb(second())], args, times)
+
     /// Live progress prints before each network fetch, default timeout is 1800 s, and an expired deadline stops with `fetch.deadline` (#227).
     fn progressAndDeadline() = {
         let missing = runInstall(listConcat([lockRead(both())], readsOf(first())), [walkOf(first())], [sourceWeb(second())])
-        let timed = RegistryFixture::runTimed([lockRead(both())], [], [sourceWeb(first()), sourceWeb(second())], ["fetch", "--timeout", "10"], [100000, 105000, 111000])
-        let largeDefault = RegistryFixture::runTimed([lockRead(both())], [], [sourceWeb(first()), sourceWeb(second())], ["fetch"], [100000, 500000, 900000])
-        let expiredDefault = RegistryFixture::runTimed([lockRead(both())], [], [sourceWeb(first()), sourceWeb(second())], ["fetch"], [100000, 200000, 1901000])
-        let json = RegistryFixture::runTimed([lockRead(both())], [], [sourceWeb(first()), sourceWeb(second())], ["--json", "fetch"], [100000, 100001, 100002])
-        let badZero = RegistryFixture::runWith([lockRead(both())], [], [], ["fetch", "--timeout", "0"])
-        let badWord = RegistryFixture::runWith([lockRead(both())], [], [], ["fetch", "--timeout", "soon"])
-        checkAll("fetch prints progress per download, allows 1800 s by default, and stops at its overall deadline (#227)", [
+        let timed = timedRun(["fetch", "--timeout", "10"], [100000, 105000, 111000])
+        let largeDefault = timedRun(["fetch"], [100000, 500000, 900000])
+        let expiredDefault = timedRun(["fetch"], [100000, 200000, 1901000])
+        let json = timedRun(["--json", "fetch"], [100000, 100001, 100002])
+        let maxOk = timedRun(["fetch", "--timeout", "86400"], [100000, 100001, 100002])
+        let badUsage = foldList(["0", "-5", "soon", "86401", "9223372036854775"], true, fn(ok, v) => ok &&
+            RegistryFixture::reported(RegistryFixture::runWith([lockRead(both())], [], [], ["fetch", "--timeout", v]), 2, "install.usage"))
+        checkAll("fetch prints progress per download, allows 1800 s by default, caps --timeout at 86400 s, and stops at its overall deadline (#227)", [
                 Install::defaultTimeoutSeconds == 1800,
+                Install::maxTimeoutSeconds == 86400,
                 structuralEquals(RegistryFixture::printedOf(missing), ["fetching [2/2] ${Lockfile::compact(second().id)}"]),
                 RegistryFixture::statusOf(timed) == 1,
                 length(RegistryFixture::linesOf(timed)) == 2,
@@ -146,8 +150,8 @@ module InstallTests {
                 RegistryFixture::lineOf(expiredDefault, 1) == "fetch.deadline ${Lockfile::compact(second().id)}",
                 isEmpty(RegistryFixture::printedOf(json)), length(RegistryFixture::linesOf(json)) == 1,
                 startsWith(RegistryFixture::lineOf(json, 0), "{"), RegistryFixture::accepted(json),
-                RegistryFixture::reported(badZero, 2, "install.usage"),
-                RegistryFixture::reported(badWord, 2, "install.usage")
+                RegistryFixture::accepted(maxOk),
+                badUsage
         ])
     }
 
