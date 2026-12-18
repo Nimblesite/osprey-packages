@@ -549,9 +549,15 @@ canonical JSON:
 - Build and run commands MUST fail when `manifestDigest` differs from the
   current manifest's, or when an installed tree's `SourceDigest` differs from
   its `ReleaseId` digest. They never resolve or access the network.
-- `fetch` with no target installs every locked release under
+- `fetch` with no target (`fetch [--registry <url>] [--project <dir>] [--timeout <seconds>]`) installs every locked release under
   `.osprey/packages/@scope/name/<digest>/` through the same verified download
-  as `fetch <digest>`, skipping a tree whose `SourceDigest` already matches.
+  as `fetch <digest>`, skipping a tree whose `SourceDigest` already matches,
+  streaming a progress line (`fetching [i/n] @scope/name eE.rR`) before each
+  network download, and stopping with `fetch.deadline @scope/name eE.rR` when
+  its overall deadline expires (default 1800 s; invalid `--timeout` is
+  `install.usage`). Every individual HTTP request is bounded across retries by
+  an overall budget (`180 s`), clamping socket timeouts to the remaining budget
+  and refusing with `http.deadline: <METHOD> <URL>` on expiry (#227).
   `verify --offline` reports `verify.no-lock` (no decodable lock),
   `verify.manifest-digest`, `verify.dependencies`, `verify.missing` and
   `verify.digest`; `build` runs that check first and then compiles the root
