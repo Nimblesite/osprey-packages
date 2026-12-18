@@ -48,47 +48,40 @@ async function routeApi(page, api, website, state) {
     if (path.endsWith('/manifest-preview')) return json({commit:'0'.repeat(40), name:'@osprey/json', license:'MIT', summary:'JSON', keywords:['json']});
     if (path.endsWith('/source-resolutions')) return json({commit:'0'.repeat(40), message:'Ready', author:'Ada', date:'2026-12-04'});
     if (path === grants && request.method() === 'GET') return json({workflows:state.rows});
-    if (path === grants + '/challenges') return challenge(state, json, JSON.parse(request.postData()));
-    if (path === grants) return granted(state, json, JSON.parse(request.postData()));
     if (path === `${grants}/${grantId}/revoke`) { state.rows[0] = {...state.rows[0], active:false, revokedAt:'2026-12-04T10:00:00Z'}; return json({id:grantId}); }
-    if (path === quarantineClear + '/challenges') return quarantineChallenge(state, json, JSON.parse(request.postData()));
-    if (path === quarantineClear) return cleared(state, json, JSON.parse(request.postData()));
+    const payload = request.method() === 'POST' ? JSON.parse(request.postData()) : null;
+    if (path === grants + '/challenges') {
+      assert.equal(payload.repositoryFullName, undefined);
+      return issueChallenge(state, json, {grant:{...payload, repositoryFullName:'Nimblesite/osprey'}});
+    }
+    if (path === grants) {
+      verifyAssertion(state, payload.credential);
+      state.rows.unshift({id:grantId, ...payload.grant, createdAt:'2026-12-04T09:00:00Z', expiresAt:'2027-12-04T09:00:00Z', revokedAt:'', active:true});
+      return json({id:grantId, repositoryFullName:payload.grant.repositoryFullName, workflowPath:payload.grant.workflowPath, refPattern:payload.grant.refPattern, environment:payload.grant.environment}, 201);
+    }
+    if (path === quarantineClear + '/challenges') return issueChallenge(state, json, {quarantineClear:{reason:payload.reason}});
+    if (path === quarantineClear) {
+      verifyAssertion(state, payload.credential);
+      assert.equal(payload.reason, 'verified migration');
+      state.quarantineUntil = null;
+      return json({id:grantId}, 200);
+    }
     return json({code:'not-found'}, 404);
   });
 }
 
-function challenge(state, json, grant) {
+function issueChallenge(state, json, extra) {
   state.challenge = b64u(randomBytes(32));
   const allow = state.answers.shift() ?? 'known';
   if (allow === 403) return json({code:'ci.grant-denied', status:403}, 403);
   const allowCredentials = allow === 'none' ? [] : [{type:'public-key', id:allow === 'known' ? state.credentialId : b64u(randomBytes(16))}];
-  // The API names the bound repository as GitHub spells it; the request never carries a name.
-  assert.equal(grant.repositoryFullName, undefined);
-  return json({publicKey:{challenge:state.challenge, rpId:state.rpId, allowCredentials, userVerification:'required', timeout:3000}, grant:{...grant, repositoryFullName:'Nimblesite/osprey'}});
+  return json({publicKey:{challenge:state.challenge, rpId:state.rpId, allowCredentials, userVerification:'required', timeout:3000}, ...extra});
 }
 
-function granted(state, json, body) {
-  const client = JSON.parse(Buffer.from(body.credential.response.clientDataJSON, 'base64url').toString('utf8'));
+function verifyAssertion(state, credential) {
+  const client = JSON.parse(Buffer.from(credential.response.clientDataJSON, 'base64url').toString('utf8'));
   assert.deepEqual([client.type, client.challenge], ['webauthn.get', state.challenge]);
-  assert.equal(body.credential.id, state.credentialId);
-  state.rows.unshift({id:grantId, ...body.grant, createdAt:'2026-12-04T09:00:00Z', expiresAt:'2027-12-04T09:00:00Z', revokedAt:'', active:true});
-  return json({id:grantId, repositoryFullName:body.grant.repositoryFullName, workflowPath:body.grant.workflowPath, refPattern:body.grant.refPattern, environment:body.grant.environment}, 201);
-}
-
-function quarantineChallenge(state, json, body) {
-  state.challenge = b64u(randomBytes(32));
-  const allow = state.answers.shift() ?? 'known';
-  if (allow === 403) return json({code:'ci.grant-denied', status:403}, 403);
-  return json({publicKey:{challenge:state.challenge, rpId:state.rpId, allowCredentials:[{type:'public-key', id:state.credentialId}], userVerification:'required', timeout:3000}, quarantineClear:{reason:body.reason}});
-}
-
-function cleared(state, json, body) {
-  const client = JSON.parse(Buffer.from(body.credential.response.clientDataJSON, 'base64url').toString('utf8'));
-  assert.deepEqual([client.type, client.challenge], ['webauthn.get', state.challenge]);
-  assert.equal(body.credential.id, state.credentialId);
-  assert.equal(body.reason, 'verified migration');
-  state.quarantineUntil = null;
-  return json({id:grantId}, 200);
+  assert.equal(credential.id, state.credentialId);
 }
 
 // #124: quarantined package settings offer a passkey-signed early clear; 403 explains quarantine clear, and a signed clear lands on release.
