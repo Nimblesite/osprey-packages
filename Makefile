@@ -300,10 +300,11 @@ _registry-browser-verify:
 _registry-infra-check: export TF_DATA_DIR = $(CURDIR)/target/registry-infra/data
 _registry-infra-check:
 	ruby scripts/packages/check-action-pins.rb
-	shellcheck -S warning src/manager/ops/deploy.sh src/manager/ops/deploy-supabase.sh scripts/packages/check-website-release.sh scripts/packages/check-registry-logins.sh scripts/packages/test-deploy-main-only.sh scripts/packages/run-with-budget.sh
+	shellcheck -S warning src/manager/ops/deploy.sh src/manager/ops/deploy-supabase.sh scripts/packages/check-website-release.sh scripts/packages/check-registry-logins.sh scripts/packages/test-deploy-main-only.sh scripts/packages/run-with-budget.sh scripts/packages/issue-graph.sh
 	scripts/packages/test-deploy-main-only.sh
 	node scripts/packages/test-edge-worker.mjs
 	node scripts/packages/test-docs-and-diagrams.mjs
+	node scripts/packages/test-issue-graph-page.mjs
 	terraform -chdir=$(REGISTRY_TERRAFORM) fmt -recursive -check
 	terraform -chdir=$(REGISTRY_TERRAFORM) init -backend=false -lockfile=readonly -input=false
 	terraform -chdir=$(REGISTRY_TERRAFORM) validate
@@ -383,9 +384,11 @@ _registry-website _registry-website-fixture _registry-website-release: $(TOOLCHA
 	  trap 'rm -rf "$$out"' EXIT; \
 	  render() { printf '%s\n' "$$1" | wasmtime target/registry-site-build/site.wasm; }; \
 	  mkdir "$$out/docs"; render docs > "$$out/docs/index.html"; \
-	  for page in packages publishing package-manager for-ai; do \
+	  for page in packages publishing package-manager for-ai issue-graph; do \
 	    mkdir "$$out/docs/$$page"; render "docs-$$page" > "$$out/docs/$$page/index.html"; \
 	  done; \
+	  if [ -f target/issue-graph/graph.svg ]; then node scripts/packages/issue-graph-page.mjs "$$out/docs/issue-graph/index.html" target/issue-graph "$$out"; \
+	  elif [ "$@" = _registry-website-release ]; then echo "Run make _issue-graph first: the production site needs the issue graph." >&2; exit 1; fi; \
 	  render llms-txt > "$$out/llms.txt"; \
 	  mkdir "$$out/release"; origin="$${REGISTRY_API_ORIGIN:-}"; content="$${REGISTRY_CONTENT_ORIGIN:-}"; \
 	  if [ "$@" = _registry-website-release ] && { [ -z "$$origin" ] || [ -z "$$content" ]; }; then echo "Set REGISTRY_API_ORIGIN and REGISTRY_CONTENT_ORIGIN." >&2; exit 1; fi; \
@@ -411,6 +414,14 @@ _registry-website _registry-website-fixture _registry-website-release: $(TOOLCHA
 	  find "$$out" -name '*.orig' -delete; \
 	  if grep -rL --include='*.html' 'http-equiv="Content-Security-Policy"' "$$out" | grep .; then echo "These pages carry no Content-Security-Policy." >&2; exit 1; fi; \
 	  rsync -a --delete "$$out/" $(if $(filter _registry-website-fixture,$@),target/registry-site-build/hosted-fixture,target/registry-site)/
+
+.PHONY: _issue-graph
+# _issue-graph: Draw the open-issue graph for /docs/issue-graph/ into target/issue-graph with Osprey's
+#               unpublished @osprey/issue-graph at a pinned, hash-checked commit (needs gh signed in or
+#               GH_TOKEN). Expected result: "Wrote .../graph.svg: N open issues, M relationships." [PACKAGE-ISSUE-GRAPH]
+_issue-graph: $(TOOLCHAIN) target/osprey-pkg
+	rm -rf target/issue-graph
+	scripts/packages/issue-graph.sh $(abspath target/issue-graph)
 
 .PHONY: _registry-website-release
 # _registry-website-release: The production website in target/registry-site, built against the
