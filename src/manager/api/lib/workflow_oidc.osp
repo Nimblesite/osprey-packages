@@ -7,7 +7,7 @@ import registry::Sha256
 
 /// GitHub Actions OIDC JWT verification and workflow-grant matching
 /// [PACKAGE-HOSTED-PUBLISH-CI-IDENTITY]: pinned issuer, RS256 over fetched JWKS,
-/// audience, nbf/exp (<=10 min), single-use jti digest, non-PR/non-fork, and exact unique grant match.
+/// audience, nbf/exp (<=10 min), single-use jti digest, non-PR/non-fork, and the most specific live grant match.
 module WorkflowOidc {
     export let issuer = "https://token.actions.githubusercontent.com"
     export let jwksPath = "/.well-known/jwks"
@@ -17,6 +17,8 @@ module WorkflowOidc {
     export let triggerRefused = "ci.trigger"
     export let forkRefused = "ci.fork"
     export let grantRefused = "ci.grant"
+    export let grantQuarantined = "ci.grant-quarantined"
+    export let grantMismatch = "ci.grant-mismatch"
 
     let clockSkew = 30
     let maxLifetime = 600
@@ -35,7 +37,7 @@ module WorkflowOidc {
         grantId: string, packageId: string, principalId: string,
         repositoryId: string, repositoryFullName: string, workflowPath: string,
         refPattern: string, environment: string, branch: string,
-        subdirectory: string, package: string
+        subdirectory: string, package: string, quarantineUntil: string
     }
 
     fn section(text) = Checked::mapError(Jwt::section(text), fn(_r) => invalid)
@@ -130,22 +132,50 @@ module WorkflowOidc {
         environment: JsonRead::textOf(doc, "environment"),
         branch: JsonRead::textOf(doc, "branch"),
         subdirectory: JsonRead::textOf(doc, "subdirectory"),
-        package: JsonRead::textOf(doc, "package")
+        package: JsonRead::textOf(doc, "package"),
+        quarantineUntil: JsonRead::textOf(doc, "quarantineUntil")
     }
 
     export fn parseGrants(raw) = andThen(JsonRead::parsed(raw, grantRefused), fn(doc) =>
         Success { value: mapList(JsonRead::items(doc), rowOf) })
 
-    fn matches(claims: Claims, g: GrantRow) = g.repositoryId == claims.repositoryId
-    && g.repositoryFullName == claims.repository
-    && WorkflowClaims::refAllowed(g.refPattern, claims.ref)
-    && claims.workflowRef == "${g.repositoryFullName}/${g.workflowPath}@${claims.ref}"
-    && (g.environment == "" || g.environment == claims.environment)
+    /// The workflow file a token names: its `workflow_ref` without the repository and `@ref`.
+    fn presentedWorkflow(claims: Claims) = if startsWith(claims.workflowRef, claims.repository + "/") {
+        Bytes::before(drop(claims.workflowRef, byteLength(claims.repository) + 1), "@")
+    } else { claims.workflowRef }
 
-    /// Exactly one active grant must match the verified OIDC claims.
+    fn shown(value) = if value == "" { "(none)" } else { value }
+
+    fn differs(field, granted, presented) = "${field} granted ${shown(granted)} presented ${shown(presented)}"
+
+    /// The first field of `g` the token does not match, or "" when it matches them all.
+    fn mismatchOf(claims: Claims, g: GrantRow) = if g.repositoryFullName != claims.repository { differs("repository", g.repositoryFullName, claims.repository) }
+    else if !WorkflowClaims::refAllowed(g.refPattern, claims.ref) { differs("ref", g.refPattern, claims.ref) }
+    else if claims.workflowRef != "${g.repositoryFullName}/${g.workflowPath}@${claims.ref}" { differs("workflow", g.workflowPath, presentedWorkflow(claims)) }
+    else if g.environment != "" && g.environment != claims.environment { differs("environment", g.environment, claims.environment) }
+    else { "" }
+
+    fn first(rows: List<GrantRow>) = match listGet(rows, 0) {
+        Success { value } => Success { value: value }
+        Error { message: _ } => Error { message: grantRefused }
+    }
+
+    /// The live grant to use: one naming the token's environment over a blank one, then the oldest.
+    fn chosen(claims: Claims, live: List<GrantRow>) = {
+        let named = filterList(live, fn(g) => g.environment != "" && g.environment == claims.environment)
+        first(if length(named) > 0 { named } else { live })
+    }
+
+    fn latestHold(rows: List<GrantRow>) = foldList(rows, "", fn(until, g) => if g.quarantineUntil > until { g.quarantineUntil } else { until })
+
+    /// The grant a verified token publishes under [PACKAGE-HOSTED-PUBLISH-CI-IDENTITY]. Several matches never refuse;
+    /// otherwise the refusal names its state: no grant, every match quarantined (until when), or each grant's mismatched field.
     export fn matchGrant(claims: Claims, grants: List<GrantRow>) = {
-        let matched = filterList(grants, fn(g) => matches(claims, g))
-        if length(matched) != 1 { Error { message: grantRefused } }
-        else { match listGet(matched, 0) { Success { value } => Success { value: value } Error { message: _ } => Error { message: grantRefused } } }
+        let matched = filterList(grants, fn(g) => mismatchOf(claims, g) == "")
+        let live = filterList(matched, fn(g) => g.quarantineUntil == "")
+        if length(grants) == 0 { Error { message: grantRefused } }
+        else if length(live) > 0 { chosen(claims, live) }
+        else if length(matched) > 0 { Error { message: "${grantQuarantined} ${latestHold(matched)}" } }
+        else { Error { message: grantMismatch + " " + join(mapList(grants, fn(g) => mismatchOf(claims, g)), "; ") } }
     }
 }

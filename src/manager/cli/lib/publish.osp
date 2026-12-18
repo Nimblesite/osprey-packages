@@ -166,10 +166,23 @@ module Publish {
         if run.status == 0 && token != "" { Success { value: token } } else { Error { message: loginCode } }
     }
 
+    let grantSettings = "under Release from GitHub Actions in the package's settings"
+
+    /// What `detail` after a workflow-grant refusal `kind` asks a person to do (#218), or "" for any other refusal.
+    fn grantAdvice(kind, detail) = if kind == "ci.grant" && detail == "" {
+        "No workflow grant exists for this package from this repository. Grant this workflow ${grantSettings}; changing the package's repository or branch ends earlier grants."
+    } else if kind == "ci.grant-quarantined" {
+        "The package's source was rebound, so its workflow grants wait until the rebinding quarantine ends at ${detail}. A package admin can end it early with a passkey ${grantSettings}."
+    } else if kind == "ci.grant-mismatch" {
+        "This run does not match its workflow grant: ${detail}. Run the granted workflow, or grant this one ${grantSettings}."
+    } else { "" }
+
     /// The refusal code, then what to do about it when a person must act; the code stays the first line for scripts.
-    fn explained(code) = if code == "ci.grant" {
-        [code, "No active workflow grant matches this repository, workflow file, ref and environment. Grant this workflow under Release from GitHub Actions in the package's settings; changing the package's repository or branch ends earlier grants."]
-    } else { [code] }
+    fn explained(code) = {
+        let kind = Bytes::before(code, " ")
+        let advice = grantAdvice(kind, trim(drop(code, byteLength(kind))))
+        if advice == "" { [code] } else { [code, advice] }
+    }
 
     fn problemCode(body, status) = match Json::parse(body) {
         Success { value } => {

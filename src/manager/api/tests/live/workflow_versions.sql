@@ -93,5 +93,30 @@ BEGIN
     OR registry.request_release(pkg,repeat('b',40),4,9) IS DISTINCT FROM breaking
   THEN RAISE EXCEPTION 'the portal resumed an intent from another publisher or epoch'; END IF;
 END $$;
+-- #218: grant matching reports a quarantine instead of hiding the grant, only while the flag enforces it,
+-- and the release-intent row policy still refuses a quarantined grant [PACKAGE-HOSTED-PUBLISH-CI-IDENTITY].
+RESET SESSION AUTHORIZATION;
+DO $$
+DECLARE held timestamptz := date_trunc('second',now())+interval '2 days'; grants jsonb; flag text;
+BEGIN
+  UPDATE registry.package_repositories SET quarantine_until=held WHERE repository_id=44 AND subdirectory='library';
+  FOREACH flag IN ARRAY ARRAY['false','true'] LOOP
+    EXECUTE format('CREATE OR REPLACE FUNCTION registry.osprey_extra_security() RETURNS boolean LANGUAGE sql STABLE AS %L','SELECT '||flag);
+    grants := registry.match_workflow_grants(44,'versions','library')::jsonb;
+    IF jsonb_array_length(grants)<>2 OR EXISTS (SELECT FROM jsonb_array_elements(grants) g WHERE g->>'quarantineUntil' IS DISTINCT FROM
+      CASE flag WHEN 'true' THEN to_char(held AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"') ELSE '' END)
+    THEN RAISE EXCEPTION 'grant matching misreported the quarantine with the flag %: %',flag,grants; END IF;
+  END LOOP;
+END $$;
+SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
+SET LOCAL registry.session_digest = '';
+SET LOCAL registry.session_subject = '';
+DO $$
+BEGIN
+  PERFORM registry.request_workflow_release(md5('versions-grant-1')::uuid,repeat('d',40),0,0,
+    'https://github.com/example/library/actions/runs/7654/attempts/3');
+  RAISE EXCEPTION 'a quarantined grant reserved a release';
+EXCEPTION WHEN insufficient_privilege OR check_violation THEN NULL;
+END $$;
 ROLLBACK TO workflow_versions;
 RELEASE SAVEPOINT workflow_versions;
