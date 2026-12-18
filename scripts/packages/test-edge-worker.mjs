@@ -277,9 +277,26 @@ for (const [path, method, expected, lookupPath] of [
   assert.equal(shell.headers.get('X-Edge-Secret'), null);
   assert.equal(response.headers.get('Cache-Control'), 'no-store');
 }
-await worker.fetch(req(env.WEBSITE_ORIGIN + '/packages/@demo/one/settings/'), env, ctx);
-assert.equal(websiteRequests.length, 1);
-assert.equal(websiteRequests[0].url.pathname, '/packages/@demo/one/settings/');
+// #218: a package's console pages exist before its first release, so the public catalog cannot decide their
+// status. They answer the shell with 200, unindexed and uncached, and never ask the API.
+for (const [path, method] of [
+  ['/packages/@demo/one/settings/', 'GET'], ['/packages/@demo/absent/release/', 'GET'],
+  ['/packages/@demo/busy/settings', 'HEAD'], ['/packages/@demo/one/release/', 'HEAD'],
+]) {
+  const response = await worker.fetch(Object.assign(new Request(env.WEBSITE_ORIGIN + path, { method }), { cf: { tlsVersion: 'TLSv1.3' } }), env, ctx);
+  assert.equal(response.status, 200, path);
+  assert.equal(response.headers.get('X-Robots-Tag'), 'noindex', path);
+  assert.equal(response.headers.get('Cache-Control'), 'no-store', path);
+  assert.equal(websiteRequests.length, 1, path);
+  assert.equal(websiteRequests.splice(0)[0].url.pathname, '/404.html', path);
+}
+for (const path of ['/packages/@demo/one/settings/extra/', '/packages/@Demo/one/release/', '/packages/@demo/one/releases/']) {
+  await worker.fetch(req(env.WEBSITE_ORIGIN + path), env, ctx);
+  assert.equal(websiteRequests.splice(0)[0].url.pathname, new URL(env.WEBSITE_ORIGIN + path).pathname, path);
+}
+const posted = await worker.fetch(Object.assign(new Request(env.WEBSITE_ORIGIN + '/packages/@demo/one/settings/', { method: 'POST' }), { cf: { tlsVersion: 'TLSv1.3' } }), env, ctx);
+assert.equal(websiteRequests.splice(0)[0].url.pathname, '/packages/@demo/one/settings/');
+assert.notEqual(posted.headers.get('X-Robots-Tag'), 'noindex');
 
 for (const failure of [
   () => { throw new Error('Pages unreachable'); },

@@ -65,9 +65,29 @@ function allowed(request, env) {
   return env.LIMITER.limit({ key: request.headers.get("CF-Connecting-IP") ?? "unknown" });
 }
 
+// #218: a package's settings and release pages exist before its first release, so the public catalog cannot
+// decide their status. They answer the Pages shell with 200, unindexed, and never ask the API.
+const CONSOLE_PAGE = /^\/packages\/@[a-z0-9-]{1,39}\/[a-z0-9-]{1,63}\/(?:settings|release)\/?$/;
+
+async function websiteShell(request, env, status, extra) {
+  const shell = await fetch(new URL("/404.html", env.WEBSITE_ORIGIN), { method: request.method, redirect: "manual" }).catch(() => null);
+  const mediaType = shell?.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase();
+  if (shell?.status !== 200 || mediaType !== "text/html") {
+    await shell?.body?.cancel().catch(() => {});
+    return new Response(null, { status: 503, headers: { "Cache-Control": "no-store" } });
+  }
+  const headers = new Headers(shell.headers);
+  headers.set("Cache-Control", "no-store");
+  extra(headers);
+  return new Response(request.method === "HEAD" ? null : shell.body, { status, headers });
+}
+
 // [PACKAGE-HOSTED-ROUTES-CATALOG] Keep the Pages shell and take the navigation status
 // from the public package lookup. The lookup carries only the Worker-issued origin headers.
 async function websitePackage(request, url, env) {
+  if (CONSOLE_PAGE.test(url.pathname) && ["GET", "HEAD"].includes(request.method)) {
+    return websiteShell(request, env, 200, (h) => h.set("X-Robots-Tag", "noindex"));
+  }
   const match = /^\/packages\/(@[a-z0-9-]{1,39}\/[a-z0-9-]{1,63})(?:\/(?:versions(?:\/e\d+\.r\d+\/docs(?:\/[A-Za-z0-9._/-]{0,200})?)?|docs(?:\/[A-Za-z0-9._/-]{0,200})?))?\/?$/.exec(url.pathname);
   if (!match || url.pathname.includes("..") || !["GET", "HEAD"].includes(request.method)) return fetch(request);
 
@@ -80,15 +100,7 @@ async function websitePackage(request, url, env) {
   await lookup?.body?.cancel().catch(() => {});
 
   const status = lookup?.status === 200 ? 200 : lookup?.status === 404 ? 404 : 503;
-  const shell = await fetch(new URL("/404.html", env.WEBSITE_ORIGIN), { method: request.method, redirect: "manual" }).catch(() => null);
-  const mediaType = shell?.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase();
-  if (shell?.status !== 200 || mediaType !== "text/html") {
-    await shell?.body?.cancel().catch(() => {});
-    return new Response(null, { status: 503, headers: { "Cache-Control": "no-store" } });
-  }
-  const headers = new Headers(shell.headers);
-  headers.set("Cache-Control", "no-store");
-  return new Response(request.method === "HEAD" ? null : shell.body, { status, headers });
+  return websiteShell(request, env, status, () => {});
 }
 
 // [PACKAGE-HOSTED-EDGE] (#206) Every edge answer pins HTTPS for two years, so a network attacker cannot strip TLS
