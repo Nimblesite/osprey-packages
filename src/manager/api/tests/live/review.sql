@@ -434,6 +434,9 @@ DO $$ BEGIN
     THEN RAISE EXCEPTION 'incorrect legacy binding confirmation'; END IF;
   IF registry.account_listing()::jsonb->'packages'->0->>'bound' IS DISTINCT FROM 'true' THEN
     RAISE EXCEPTION 'exact binding confirmation missing from account listing'; END IF;
+  -- #218: a bound package no workflow may release from says so in the console.
+  IF registry.account_listing()::jsonb->'packages'->0->>'workflowGranted' IS DISTINCT FROM 'false' THEN
+    RAISE EXCEPTION 'an ungranted package must list workflowGranted false'; END IF;
 END $$;
 SET LOCAL SESSION AUTHORIZATION registry_publication_collector;
 DO $$ BEGIN
@@ -496,7 +499,8 @@ DO $$
 DECLARE queue jsonb := registry.account_listing()::jsonb->'readyReviews';
 BEGIN
   IF jsonb_array_length(queue) IS DISTINCT FROM 1
-    OR (queue->0) - 'digest' - 'scannedAt' - 'signedBy' - 'run' IS DISTINCT FROM jsonb_build_object('id',md5('1')::uuid,'key','@team/one','epoch',1,'ordinal',1)
+    OR (queue->0) - 'digest' - 'scannedAt' - 'signedBy' - 'run' - 'workflowGranted' IS DISTINCT FROM jsonb_build_object('id',md5('1')::uuid,'key','@team/one','epoch',1,'ordinal',1)
+    OR queue->0->>'workflowGranted' IS DISTINCT FROM 'false' 
     THEN RAISE EXCEPTION 'review queue must contain only the accepted pending package: %',queue; END IF;
   -- The approvals dashboard shows what is approved, when it was scanned and how it was signed [PLAN-REVIEW-NOTIFY].
   IF queue->0->>'digest' IS DISTINCT FROM (SELECT digest FROM registry.review_submissions WHERE id=md5('1')::uuid)

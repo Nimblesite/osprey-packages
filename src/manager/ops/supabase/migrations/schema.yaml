@@ -3075,7 +3075,8 @@ functions:
       'readyReviews',COALESCE((SELECT json_agg(json_build_object('id',j.id,'key','@'||o.handle||'/'||p.name,
       'epoch',j.epoch,'ordinal',j.ordinal,'digest',j.digest,'scannedAt',to_char(s.decided_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"'),
       'signedBy',CASE WHEN i.id IS NULL THEN '' WHEN i.workflow_grant_id IS NULL THEN 'passkey' ELSE 'workflow' END,
-      'run',COALESCE(i.workflow_invocation,'')) ORDER BY o.handle,p.name,j.epoch,j.ordinal)
+      'run',COALESCE(i.workflow_invocation,''),'workflowGranted',EXISTS (SELECT FROM registry.workflow_publishers w WHERE w.package_id=j.package_id
+      AND w.revoked_at IS NULL AND w.expires_at>statement_timestamp())) ORDER BY o.handle,p.name,j.epoch,j.ordinal)
       FROM registry.review_submissions j JOIN registry.review_scans s ON s.submission_id=j.id
       JOIN registry.packages p ON p.id=j.package_id JOIN registry.organizations o ON o.id=p.organization_id
       LEFT JOIN registry.release_intents i ON i.id=j.id
@@ -3087,7 +3088,8 @@ functions:
       FROM registry.organizations o WHERE o.state='active'),'[]'::json),
       'packages',COALESCE((SELECT json_agg(json_build_object('id',p.id,'key','@'||o.handle||'/'||p.name,'organizationId',o.id,
       'epoch',v.epoch,'nextOrdinal',COALESCE((SELECT max(i.ordinal) FROM registry.release_intents i WHERE i.package_id=p.id AND i.epoch=v.epoch),0)+1,
-      'bound',r.package_id IS NOT NULL AND (r.bound_by<>registry.review_session_principal() OR EXISTS (SELECT FROM registry.repository_binding_accounts b WHERE b.package_id=r.package_id)),'repositoryId',r.repository_id::text,'publishesFrom',usual.workflow,'branch',r.branch,'subdirectory',r.subdirectory,'quarantineUntil',CASE WHEN registry.osprey_extra_security() AND r.quarantine_until>statement_timestamp() THEN to_char(r.quarantine_until AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"') ELSE NULL END,
+      'bound',r.package_id IS NOT NULL AND (r.bound_by<>registry.review_session_principal() OR EXISTS (SELECT FROM registry.repository_binding_accounts b WHERE b.package_id=r.package_id)),'repositoryId',r.repository_id::text,'publishesFrom',usual.workflow,'workflowGranted',EXISTS (SELECT FROM registry.workflow_publishers w WHERE w.package_id=p.id
+      AND w.revoked_at IS NULL AND w.expires_at>statement_timestamp()),'branch',r.branch,'subdirectory',r.subdirectory,'quarantineUntil',CASE WHEN registry.osprey_extra_security() AND r.quarantine_until>statement_timestamp() THEN to_char(r.quarantine_until AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"') ELSE NULL END,
       'inFlight',(SELECT json_build_object('id',i.id,'version','e'||i.epoch||'.r'||i.ordinal) FROM registry.release_intents i
       WHERE i.package_id=p.id AND i.authorized_at IS NOT NULL AND i.invalidated_at IS NULL
       AND NOT EXISTS (SELECT FROM registry.collection_rejections rejected WHERE rejected.intent_id=i.id)

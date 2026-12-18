@@ -92,6 +92,9 @@ BEGIN
     OR (SELECT epoch||'.'||ordinal FROM registry.release_intents WHERE id=breaking) IS DISTINCT FROM '4.1'
     OR registry.request_release(pkg,repeat('b',40),4,9) IS DISTINCT FROM breaking
   THEN RAISE EXCEPTION 'the portal resumed an intent from another publisher or epoch'; END IF;
+  -- #218: two active grants (the third is revoked) mark the package as releasable from GitHub Actions.
+  IF (SELECT e->>'workflowGranted' FROM jsonb_array_elements(registry.account_listing()::jsonb->'packages') e WHERE e->>'key'='@versions/library')
+    IS DISTINCT FROM 'true' THEN RAISE EXCEPTION 'a granted package must list workflowGranted true'; END IF;
 END $$;
 -- #218: grant matching reports a quarantine instead of hiding the grant, only while the flag enforces it,
 -- and the release-intent row policy still refuses a quarantined grant [PACKAGE-HOSTED-PUBLISH-CI-IDENTITY].

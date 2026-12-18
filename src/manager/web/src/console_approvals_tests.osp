@@ -70,7 +70,34 @@ module ConsoleApprovalsTests {
         ])
     }
 
+    let notGranted = "GitHub Actions: not granted"
+
+    /// One package of the account listing, bound or not, with or without an active workflow grant.
+    fn packageDoc(id, key, bound, granted) = "{\"id\":\"${id}\",\"key\":\"${key}\",\"organizationId\":\"${other}\",\"epoch\":1,\"nextOrdinal\":2," +
+    "\"bound\":${bound},\"workflowGranted\":${granted},\"repositoryId\":\"4242\",\"branch\":\"main\",\"subdirectory\":\"\"}"
+
+    /// #218: a bound package no workflow may release from says so beside it on Your packages and Approvals, and links the grant
+    /// form; binding a source says the grant is the next step; a granted or unbound package shows no notice.
+    fn grantNotices() = {
+        let packages = [packageDoc(intent, "@acme/net", "true", "false"), packageDoc(other, "@acme/ui", "true", "true"), packageDoc("99999999-9999-4999-8999-999999999999", "@acme/fs", "false", "false")]
+        let doc = "{\"organizations\":[],\"packages\":[${join(packages, ",")}],\"readyReviews\":[" +
+        (replace(item(intent, "@acme/net", 2, "passkey", ""), "}", ",\"workflowGranted\":false}") ?: "") + "," +
+        (replace(item(other, "@acme/ui", 3, "workflow", ""), "}", ",\"workflowGranted\":true}") ?: "") + "]}"
+        let mine = Console::reply("account", 200, doc, "/packages/mine/")
+        let approvals = Console::reply("account", 200, doc, path)
+        let grantLink = "<a href=\"/packages/@acme/net/settings/#workflow-grant\">${notGranted}</a>"
+        let linkedNet = Console::reply("repository-link", 200, "{}", "/packages/@acme/net/settings/")
+        checkAll("a bound package without a workflow grant says so and links the grant form", [
+                contains(mine, grantLink), length(split(mine, notGranted) ?: []) == 2,
+                contains(approvals, grantLink), length(split(approvals, notGranted) ?: []) == 2,
+                contains(linkedNet, "Source repository connected."),
+                contains(linkedNet, "To release from a GitHub Actions workflow, grant it under Release from GitHub Actions in the package's settings."),
+                contains(Console::reply("account", 200, doc, "/packages/@acme/net/settings/"), "<section id=\"workflow-grant\"><h2>Release from GitHub Actions</h2>")
+        ])
+    }
+
     export fn run() = {
+        test("console: workflow grant notices", grantNotices)
         test("console: approve all", approveAll)
         test("console: approvals dashboard", listing)
         test("console: approvals navigation", navigation)
