@@ -21,7 +21,7 @@ _toolchain: $(TOOLCHAIN)
 $(TOOLCHAIN): scripts/osprey-toolchain.sh _check_toolchain_cache
 	scripts/osprey-toolchain.sh
 
-REGISTRY_CLIENT_SOURCES = $(shell find src/manager -type f \( -name '*.osp' -o -name '*.ospml' -o -name 'osprey.toml' \))
+REGISTRY_CLIENT_SOURCES = $(shell find src/manager -type f -not -path '*/.osprey/*' \( -name '*.osp' -o -name '*.ospml' -o -name 'osprey.toml' \))
 target/osprey-pkg: $(TOOLCHAIN) $(REGISTRY_CLIENT_SOURCES)
 	$(OSPREY) build src/manager/cli --memory=$(CLI_MEMORY) --quiet --warnings-as-errors -o $@
 target/osprey-registry: $(TOOLCHAIN) $(REGISTRY_CLIENT_SOURCES)
@@ -91,7 +91,7 @@ LINT_PROJECT = out=$$(nice "$$0" "$$1" --check --warnings-as-errors --quiet 2>&1
 #        osprey-fmt clean, duplication stays under .deslop.toml's threshold (scripts/deslop.sh), and the API
 #        image context holds every file its Dockerfile copies.
 LINT_JOBS ?= $(shell getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)
-LINT_PROJECTS = $(sort $(dir $(shell find src/manager -name osprey.toml -not -path '*/fixtures/*' -not -path '*/sample-registry/*' -not -path '*/e2e/consumer*')))
+LINT_PROJECTS = $(sort $(dir $(shell find src/manager -name osprey.toml -not -path '*/fixtures/*' -not -path '*/.osprey/*' -not -path '*/sample-registry/*' -not -path '*/e2e/consumer*')))
 .PHONY: _lint
 _lint: $(TOOLCHAIN) _registry-editor-inputs
 	printf '%s\n' $(LINT_PROJECTS) | xargs -P $(LINT_JOBS) -n 1 sh -c '$(LINT_PROJECT)' $(OSPREY)

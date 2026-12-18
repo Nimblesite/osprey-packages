@@ -40,7 +40,7 @@ module ConformanceTests {
     ])
 
     fn listed() = {
-        let run = perform Host::Process.run("git ls-files -- ${roots}")
+        let run = perform Host::Process.run("git -C ${Fixtures::repoPath(".")} ls-files -- ${roots}")
         if run.status == 0 { filterList(lines(run.stdout), fn(line) => line != "" && !Paths::generatedCache(line)) } else { [] }
     }
 
@@ -54,7 +54,7 @@ module ConformanceTests {
         ])
     }
 
-    let ensureRoot = "target/native-ensure"
+    let ensureRoot = "../../../../target/native-ensure"
 
     fn ensure(dir) = Native::tree()(fn() => perform Host::Tree.ensure(dir))
 
@@ -85,7 +85,8 @@ module ConformanceTests {
     /// directories, and a path under a regular file is refused as `host.mkdir`.
     fn nativeEnsure() = {
         let nested = ensureRoot + "/a/b/c"
-        let absolute = (env("PWD") ?: ".") + "/" + ensureRoot + "/abs/x"
+        let here = trim(Native::process()(fn() => perform Host::Process.run("pwd")).stdout)
+        let absolute = here + "/" + ensureRoot + "/abs/x"
         let blocker = ensureRoot + "/file"
         let rooted = ensure(ensureRoot) ?: -1
         let wrote = writeFile(blocker, "x")
@@ -102,12 +103,12 @@ module ConformanceTests {
         ])
     }
 
-    fn get(base) = Native::web()(fn() => perform Host::Web.get(base, "/v1/health"))
+    fn get(base) = Native::web()(fn() => perform Host::Web.get(base, "/v1/health", 0))
 
-    fn getAt(base, path) = Native::web()(fn() => perform Host::Web.get(base, path))
+    fn getAt(base, path) = Native::web()(fn() => perform Host::Web.get(base, path, 0))
 
-    fn fastGet(base, path) = Native::webWith([0, 0], [0, 0, 0, 0], [0, 0, 0, 0])(fn() => perform Host::Web.get(base, path))
-    fn budgetedGet(base, path, busyWaits, budgetMs) = Native::webWithBudget([], busyWaits, [], budgetMs)(fn() => perform Host::Web.get(base, path))
+    fn fastGet(base, path) = Native::webWith([0, 0], [0, 0, 0, 0], [0, 0, 0, 0])(fn() => perform Host::Web.get(base, path, 0))
+    fn budgetedGet(base, path, busyWaits, budgetMs) = Native::webWithBudget([], busyWaits, [], budgetMs)(fn() => perform Host::Web.get(base, path, 0))
 
     fn post(base, path) = Native::auth()(fn() => perform Host::Auth.post(base, path, "{}", "Content-Type: application/json\r\n"))
 
@@ -129,7 +130,7 @@ module ConformanceTests {
             failsWith(post("http://127.0.0.1:9", "/v1/ci/packages/@osprey/x/intents"), "http.transport: POST http://127.0.0.1:9/v1/ci/packages/@osprey/x/intents: ")
     ])
 
-    let throttleRoot = "target/native-throttle"
+    let throttleRoot = "../../../../target/native-throttle"
 
     fn throttleReply(status, headers, body) = HttpResponse {
         status: status, headers: headers, contentType: "text/plain; charset=utf-8", streamFd: -1, isComplete: true, partialBody: body
@@ -179,6 +180,10 @@ module ConformanceTests {
         let retryHit = budgetedGet(base, "/always-503", [1000], 120)
         let retryElapsed = nowUnixMillis() - retryStart
         let zeroHit = budgetedGet(base, "/v1/health", [], 0)
+        let cappedStart = nowUnixMillis()
+        let cappedHit = Native::web()(fn() => perform Host::Web.get(base, "/slow", cappedStart + 150))
+        let cappedElapsed = nowUnixMillis() - cappedStart
+        let spentHit = Native::web()(fn() => perform Host::Web.get(base, "/v1/health", cappedStart - 1))
         checkAll("429 is resent on GET/POST, 503 on GET only (#213), and bounded budgets stop at http.deadline (#227)", [
                 replied(get(base), 200, "GET"),
                 replied(post(base, "/v1/ci/intents/x/authorize"), 200, "POST"),
@@ -191,6 +196,9 @@ module ConformanceTests {
                 failsWith(retryHit, "http.deadline: GET ${base}/always-503"),
                 retryElapsed < 800,
                 failsWith(zeroHit, "http.deadline: GET ${base}/v1/health"),
+                failsWith(cappedHit, "http.deadline: GET ${base}/slow") || failsWith(cappedHit, "http.transport: GET ${base}/slow: "),
+                cappedElapsed < 1500,
+                failsWith(spentHit, "http.deadline: GET ${base}/v1/health"),
                 kind("${root}/_busy-post-1") == "file",
                 kind("${root}/_busy-post-2") != "file",
                 foldList(listConcat(listConcat(marksOf(root, "/v1/health"), marksOf(root, "/v1/ci/intents/x/authorize")), busyMarks(root, "/busy")), true, fn(ok, mark) => ok && kind(mark) == "file")
@@ -216,7 +224,7 @@ module ConformanceTests {
         throttledOn(root, port)
     }
 
-    let largeRoot = "target/native-large"
+    let largeRoot = "../../../../target/native-large"
 
     /// 512 KiB of quotes, backslashes, tabs, two-byte UTF-8 and newlines, so every walker takes its escape branches.
     fn largeText() = repeat("row \"q\" \\ \t é.\n", 32768) ?: ""

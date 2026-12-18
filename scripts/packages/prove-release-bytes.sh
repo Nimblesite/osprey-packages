@@ -33,7 +33,14 @@ ownership=__osp_12x72656769737472795f617069_15x486f737465644f776e657273686970
   -S "$out/api.ll" -o "$out/release.ll"
 cd "$out/$model"
 export LEAN_PATH="$PWD"
-for unit in OwnershipLedger LlvmSubset/{Syntax,Memory,Force,Arithmetic,Float64,Runtime,StringRuntime,Exec,Ledger,Soundness,Tactic} LlvmSubset; do
+# Build order comes from the model's own imports, so modules a newer Osprey release adds are never missed.
+units=$(find . -name '*.lean' | sed 's|^\./||; s|\.lean$||' | while read -r unit; do
+  echo "$unit $unit"
+  sed -n 's/^import //p' "$unit.lean" | tr . / | while read -r dep; do
+    if [[ -f $dep.lean ]]; then echo "$dep $unit"; fi
+  done
+done | tsort)
+for unit in $units; do
   lean -DwarningAsError=true -o "$unit.olean" "$unit.lean"
 done
 # One Lean file per theorem: the kernel checks one theorem on one core, so each gets its own process.

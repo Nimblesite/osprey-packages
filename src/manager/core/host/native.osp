@@ -78,10 +78,17 @@ module Native {
         else { Host::Run { status: -1, stdout: "", stderr: "host.capture-cleanup" } }
     }
 
+    /// A finished run's status and output; a run whose result the runtime cannot read fails with the reason, never fake output.
+    fn collected(child) = match andThen(runStatus(child), fn(code) => andThen(runStdout(child), fn(out) =>
+            andThen(runStderr(child), fn(err) => Success { value: Host::Run { status: code, stdout: Bytes::owned(out), stderr: Bytes::owned(err) } }))) {
+        Success { value } => value
+        Error { message } => Host::Run { status: -1, stdout: "", stderr: "host.run-output: ${message}" }
+    }
+
     /// `program` started by the operating system with exactly `args`: no shell reads them, and its stdin is empty.
     export fn direct(program, args, folder) = match runArgv(program, args, folder) {
         Success { value } => {
-            let result = Host::Run { status: runStatus(value), stdout: Bytes::owned(runStdout(value)), stderr: Bytes::owned(runStderr(value)) }
+            let result = collected(value)
             let _freed = runFree(value) ?: 0
             result
         }
@@ -377,8 +384,11 @@ module Native {
 
     /// Web answered by the runtime HTTP client with explicit retry pause schedules and overall per-GET budget (#227).
     export fn webWithBudget(readWaits, busyWaits, throttleWaits, budgetMs) = handler Host::Web {
-        get base path => fetchedAfter(base, path, readWaits, busyWaits, throttleWaits, nowUnixMillis() + budgetMs)
+        get base path deadlineMs => fetchedAfter(base, path, readWaits, busyWaits, throttleWaits, earlier(nowUnixMillis() + budgetMs, deadlineMs))
     }
+
+    /// The per-GET budget's end, cut short by the caller's overall deadline when it comes first (#244).
+    fn earlier(budgetEnd, deadlineMs) = if deadlineMs > 0 && deadlineMs < budgetEnd { deadlineMs } else { budgetEnd }
 
     /// Web answered by the runtime HTTP client with explicit retry pause schedules.
     export fn webWith(readWaits, busyWaits, throttleWaits) = webWithBudget(readWaits, busyWaits, throttleWaits, getBudgetMs)
