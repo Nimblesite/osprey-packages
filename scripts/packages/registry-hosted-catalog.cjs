@@ -423,6 +423,30 @@ async function checkPackageDocsLink(page, website, api, current) {
     ], `${rel}: collapsed groups are filled`);
     assert.deepEqual(await sidebar.locator('[aria-current=page]').allTextContents(), current, `${rel}: current page`);
   }
+  // #238: /publishers/ shows one card per publisher organization with handle, display name and package count,
+  // and its profile page lists every package of that organization.
+  const secondDigest = 'sha256:' + 'd'.repeat(64);
+  const demoCatalog = JSON.parse(current.reply.body);
+  demoCatalog.packages.push({
+    key: '@demo/two',
+    summary: 'Second demo package',
+    keywords: [],
+    warnings: [],
+    releases: [{ digest: secondDigest, epoch: 1, ordinal: 1, licenseExpression: 'MIT', notices: [], publisherId: '11111111-1111-4111-8111-111111111111', publisherName: 'Demo' }],
+  });
+  current.reply = { status: 200, body: JSON.stringify(demoCatalog) };
+  await page.goto(website + '/publishers/');
+  const cards = page.locator('.prose-credits li');
+  await cards.first().waitFor();
+  assert.equal(await cards.count(), 1, 'one card per publisher organization (#238)');
+  assert.equal((await cards.first().locator('a').textContent()).trim(), 'Demo');
+  assert.equal((await cards.first().locator('code').textContent()).trim(), '@demo');
+  assert.equal((await cards.first().locator('p').textContent()).trim(), '2 packages');
+  await cards.first().locator('a').click();
+  await page.locator('.prose-publisher h1', { hasText: 'Demo' }).waitFor();
+  assert.equal(new URL(page.url()).pathname, '/publishers/11111111-1111-4111-8111-111111111111/');
+  assert.equal((await page.locator('.prose-publisher p').textContent()).trim(), '@demo · 2 packages');
+  assert.deepEqual(await page.locator('.prose-package h3 a').allTextContents(), ['@demo/one', '@demo/two']);
   await page.unroute(`${docsBase}/**`);
   await page.unroute(`${api}/v1/packages/@demo/one`);
   await page.unroute(readmeUrl);
