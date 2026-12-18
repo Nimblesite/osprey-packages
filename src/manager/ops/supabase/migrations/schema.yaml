@@ -3464,7 +3464,8 @@ functions:
       SELECT EXISTS (SELECT 1 FROM registry.quarantine_clear_events e WHERE e.package_id=pkg
       AND e.binding_check_id IS NOT DISTINCT FROM chk AND e.previous_quarantine_until=prev_until AND e.cleared_at=statement_timestamp())
 
-  # [PACKAGE-HOSTED-PUBLISH-FLOW] Whether a quarantine clear audit row matches an active credential and freshly consumed challenge over the exact payload (#124).
+  # [PACKAGE-HOSTED-PUBLISH-FLOW] Whether a quarantine clear audit row matches the package's active admin, an active credential and a fresh,
+  # unexpired consumed challenge over the exact payload: the session policy's checks, enforced for every role (#124).
   - schema: registry
     name: quarantine_clear_challenge_valid
     arguments: [{name: pkg, type: uuid}, {name: chk, type: uuid}, {name: prev_until, type: timestamp with time zone}, {name: clear_reason, type: text}, {name: clearer, type: uuid}, {name: cred, type: uuid}, {name: chal, type: uuid}]
@@ -3473,7 +3474,9 @@ functions:
     body: >-
       SELECT EXISTS (SELECT 1 FROM registry.publisher_credentials c JOIN registry.webauthn_challenges w ON w.id=chal
       WHERE c.id=cred AND c.principal_id=clearer AND c.revoked_at IS NULL
-      AND w.principal_id=clearer AND w.purpose='quarantine-clear' AND w.consumed_at=statement_timestamp() AND w.payload IS NOT NULL
+      AND w.principal_id=clearer AND w.purpose='quarantine-clear' AND w.consumed_at=statement_timestamp() AND w.expires_at>statement_timestamp() AND w.payload IS NOT NULL
+      AND EXISTS (SELECT 1 FROM registry.packages p JOIN registry.memberships m ON m.id=p.admin_membership_id
+        WHERE p.id=pkg AND p.state='active' AND m.state='active' AND m.principal_id=clearer)
       AND w.payload::jsonb - 'nonce' IS NOT DISTINCT FROM jsonb_build_object('action','clear-quarantine',
         'bindingCheckId',COALESCE(chk::text,''),'packageId',pkg::text,
         'quarantineUntil',to_char(prev_until AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"'),'reason',btrim(clear_reason)))

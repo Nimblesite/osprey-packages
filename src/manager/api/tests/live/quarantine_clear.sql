@@ -15,6 +15,8 @@ DECLARE
   immut_err text := 'quarantine clear audit records are immutable';
   forged_chal uuid := gen_random_uuid();
   forged_payload text;
+  stranger_chal uuid := gen_random_uuid();
+  stale_chal uuid := gen_random_uuid();
 BEGIN
   org := registry.found_organization(md5('alice')::uuid, 'qclear', 'QClear');
   pkg := registry.found_package(md5('alice')::uuid, org, 'widget');
@@ -104,6 +106,28 @@ BEGIN
     RAISE EXCEPTION 'copied client_data_json in quarantine_clear_events succeeded';
   EXCEPTION WHEN raise_exception THEN
     IF SQLERRM <> reuse_err THEN RAISE; END IF;
+  END;
+
+  -- 4b. Owner-role rows need what the session policy needs: a consumed challenge still unexpired at consumption,
+  -- cleared by the package's active admin (#124 owner-role parity).
+  INSERT INTO registry.principals VALUES (md5('mallory')::uuid, 'human', 'active', 1, now());
+  INSERT INTO registry.publisher_credentials VALUES (md5('mallory-key')::uuid, md5('mallory')::uuid, 'bWFsbG9yeS1rZXktZml4dHVyZQ', 'MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE' || repeat('M', 86), now(), NULL);
+  INSERT INTO registry.webauthn_challenges(id, principal_id, purpose, intent_id, challenge, expires_at, consumed_at, payload)
+    VALUES (stranger_chal, md5('mallory')::uuid, 'quarantine-clear', NULL, repeat('S', 43), statement_timestamp() + interval '5 minutes', statement_timestamp(), forged_payload),
+           (stale_chal, md5('alice')::uuid, 'quarantine-clear', NULL, repeat('T', 43), statement_timestamp() - interval '1 second', statement_timestamp(), forged_payload);
+  BEGIN
+    INSERT INTO registry.quarantine_clear_events(id, package_id, binding_check_id, cleared_by, credential_id, challenge_id, authenticator_data, client_data_json, signature, previous_quarantine_until, reason, cleared_at)
+      VALUES (gen_random_uuid(), pkg, NULL, md5('mallory')::uuid, md5('mallory-key')::uuid, stranger_chal, repeat('D', 50), repeat('D', 20), repeat('D', 8), q_until, 'forged', statement_timestamp());
+    RAISE EXCEPTION 'owner-role quarantine_clear_events row by a non-admin succeeded';
+  EXCEPTION WHEN raise_exception THEN
+    IF SQLERRM <> chal_err THEN RAISE; END IF;
+  END;
+  BEGIN
+    INSERT INTO registry.quarantine_clear_events(id, package_id, binding_check_id, cleared_by, credential_id, challenge_id, authenticator_data, client_data_json, signature, previous_quarantine_until, reason, cleared_at)
+      VALUES (gen_random_uuid(), pkg, NULL, md5('alice')::uuid, md5('alice-key')::uuid, stale_chal, repeat('E', 50), repeat('E', 20), repeat('E', 8), q_until, 'forged', statement_timestamp());
+    RAISE EXCEPTION 'owner-role quarantine_clear_events row with an expired challenge succeeded';
+  EXCEPTION WHEN raise_exception THEN
+    IF SQLERRM <> chal_err THEN RAISE; END IF;
   END;
 
   -- 5. Audit rows are append-only: UPDATE and DELETE MUST be refused even for the DB owner (#124).
