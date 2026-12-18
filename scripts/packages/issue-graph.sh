@@ -30,8 +30,8 @@ actual=$(find "${files[@]}" -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum
 [[ $actual == "$digest" ]] || { echo "issue-graph: Osprey files have SHA-256 $actual, expected $digest" >&2; exit 1; }
 
 cd "$tool"
-OSPREY="$here/target/osprey/osprey" "$here/target/osprey-pkg" lock >/dev/null
-OSPREY="$here/target/osprey/osprey" "$here/target/osprey-pkg" build >/dev/null
+OSPREY="$here/target/osprey/osprey" "$here/target/osprey-pkg" lock
+OSPREY="$here/target/osprey/osprey" "$here/target/osprey-pkg" build
 mkdir -p "$out"
 .osprey/build/issue_graph build --repo Nimblesite/osprey-packages --width 960 --out "$out" \
     --group-labels bug,enhancement,documentation --priority-labels critical --css "$work/$site/issue-graph/osprey.css"
