@@ -457,6 +457,10 @@ async function checkPackageDocsLink(page, website, api, current) {
   await page.locator('svg.prose-td-svg a[href$="/api/demo-packet.html#long-variant"]').click();
   await page.locator('.prose-doc-article h1', { hasText: 'demo::DemoPacket' }).waitFor();
   assert.equal(new URL(page.url()).hash, '#long-variant', 'variant row clicks to its anchor (#240)');
+  await page.locator('.prose-doc-article .prose-td-svg').waitFor();
+  assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll('.prose-doc-article h3, .prose-doc-article > ul')]
+    .map(n => `${n.tagName}${n.id ? '#' + n.id : ''}:${n.checkVisibility() ? 'shown' : 'hidden'}`)),
+  ['H3#long-variant:shown', 'H3#single:hidden', 'UL:hidden', 'H3#batch:hidden', 'UL:hidden'], 'a type page hides the field lists its diagram draws');
   await page.locator('svg.prose-td-svg a[href$="/api/demo-message.html"]').first().focus();
   await page.keyboard.press('Enter');
   await page.locator('.prose-doc-article h1', { hasText: 'demo::DemoMessage' }).waitFor();

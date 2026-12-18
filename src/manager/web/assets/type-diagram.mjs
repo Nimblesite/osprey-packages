@@ -408,9 +408,28 @@ export function collectTableTypes(article) {
   return found;
 }
 
+// A list whose every item is only `name: type` says nothing the diagram doesn't.
+function onlyFields(list) {
+  return [...list.children].every(li => {
+    const code = li.querySelector('code');
+    return code && li.textContent.trim() === code.textContent.trim() && parseFieldItem(code.textContent.trim());
+  });
+}
+
+// A type page hides each field list (and its variant heading) that its diagram already draws; prose stays.
+function hideDiagrammedLists(article) {
+  const kids = [...article.children];
+  kids.forEach((child, i) => {
+    if (child.tagName !== 'UL' || child.children.length === 0 || !onlyFields(child)) return;
+    child.setAttribute('hidden', '');
+    if (kids[i - 1]?.tagName === 'H3') kids[i - 1].setAttribute('hidden', '');
+  });
+}
+
 export function mountTypeDiagram(doc, article, opts, afterContent = false) {
   const diagram = renderTypeDiagram(doc, opts);
   if (!diagram) return null;
+  if (opts.focusName) hideDiagrammedLists(article);
   if (afterContent) {
     // #240: place overview/module diagrams after descriptions and tables so reference content comes first.
     article.append(diagram);
