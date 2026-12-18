@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install the compiler and runtime archives of a pinned public release [PACKAGE-RELEASED-OSPREY].
 # Registry packages are distributed separately. To bump, verify the new archives and pin both
-# each archive digest and its extracted tree digest.
+# each archive digest and its extracted tree digest, then move scripts/packages/issue-graph.sh to the same tag.
 # Usage: scripts/osprey-toolchain.sh [--verify-only] [dir] | --verify-host-paths < member-list
 set -euo pipefail
 verify_host_paths() {

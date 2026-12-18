@@ -7,8 +7,8 @@
 # Writes OUT/graph.svg, graph.json, panel.css and issue-graph.js. Needs gh signed in or GH_TOKEN.
 # Usage: scripts/packages/issue-graph.sh OUT
 set -euo pipefail
-commit=0c69d85cde4c26e52f7e86b03362fe357f74280c # v0.44.1
-digest=c01d128007d03074e41315664b8b2158ffc59c3a238b9889f3c02ecd6ea476b1
+commit=baf6508c9e78565925bcd82689df7b166281a4a1 # v0.43.0: the release scripts/osprey-toolchain.sh pins
+digest=fb08b7624847234c1b23d42b70b438c41ada86a7dd2dfe7d14b9953f29e859e0
 here=$(cd "$(dirname "$0")/../.." && pwd)
 out=${1:?output directory required}
 tool=src/osprey/packages/issue_graph
@@ -30,8 +30,8 @@ actual=$(find "${files[@]}" -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum
 [[ $actual == "$digest" ]] || { echo "issue-graph: Osprey files have SHA-256 $actual, expected $digest" >&2; exit 1; }
 
 cd "$tool"
-OSPREY="$here/target/osprey/osprey" "$here/target/osprey-pkg" lock
-OSPREY="$here/target/osprey/osprey" "$here/target/osprey-pkg" build
+"$here/target/osprey-pkg" lock
+"$here/target/osprey-pkg" build --compiler "$here/target/osprey/osprey"
 mkdir -p "$out"
 .osprey/build/issue_graph build --repo Nimblesite/osprey-packages --width 960 --out "$out" \
     --group-labels bug,enhancement,documentation --priority-labels critical --css "$work/$site/issue-graph/osprey.css"
