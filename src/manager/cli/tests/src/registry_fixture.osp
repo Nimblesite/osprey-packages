@@ -34,8 +34,8 @@ module RegistryFixture {
     /// One `Host::Web.get` the fixture answers: the exact base, path, status and body.
     export type WebRoute = { base: string, path: string, status: int, body: string }
     /// What one run observed: the report, every write, fetch, removal, ensured
-    /// directory and command run, each in order.
-    export type Attempt = { report: Reports::Report, written: List<Fixture::ReadRoute>, fetched: List<string>, removed: List<string>, ensured: List<string>, ran: List<string> }
+    /// directory, command run and streamed console progress line, each in order.
+    export type Attempt = { report: Reports::Report, written: List<Fixture::ReadRoute>, fetched: List<string>, removed: List<string>, ensured: List<string>, ran: List<string>, printed: List<string> }
 
     // ---- handlers ----
 
@@ -79,8 +79,17 @@ module RegistryFixture {
         system => "linux"
     }
 
-    /// Compose the four fixture handlers, and a refusing hosted boundary, around one command.
-    export fn runHosted(process, files, tree, web, action) = process(fn() => files(fn() => tree(fn() => web(fn() => noAuth()(action)))))
+    /// Silent console and zero wall clock for fixtures that only inspect the returned report.
+    fn quietConsole() = handler Host::Console {
+        line _text => {}
+    }
+
+    fn zeroClock() = handler Host::Process {
+        utcMillis => 0
+    }
+
+    /// Compose the four fixture handlers, a silent console, a zero clock, and a refusing hosted boundary, around one command.
+    export fn runHosted(process, files, tree, web, action) = quietConsole()(fn() => zeroClock()(fn() => process(fn() => files(fn() => tree(fn() => web(fn() => noAuth()(action)))))))
 
     /// Compose the four fixture handlers around `command args`.
     export fn over(process, files, tree, web, command, args) = runHosted(process, files, tree, web, fn() => command(args))
@@ -99,13 +108,15 @@ module RegistryFixture {
     /// Run `args` through `Dispatch::run` over `reads`, `walks` and `webs`,
     /// recording every write and every command run; a read of a path written
     /// earlier in the run answers the written text.
-    fn runFault(reads, walks, webs, args, partialPath) = {
+    fn runFaultTimed(reads, walks, webs, args, partialPath, times) = {
         mut partial = false
         mut written: List<Fixture::ReadRoute> = []
         mut fetched: List<string> = []
         mut removed: List<string> = []
         mut ran: List<string> = []
         mut ensured: List<string> = []
+        mut printed: List<string> = []
+        mut remainingTimes = times
         let files = handler Host::Files {
             read path => if listContains(removed, path) { Error { message: "fixture: removed ${path}" } } else { readOf(written, reads, path) }
             exists path => if listContains(removed, path) { Success { value: false } } else { Fixture::existsIn(listConcat(latestFirst(written), reads), path) }
@@ -145,10 +156,25 @@ module RegistryFixture {
                 ran = listAppend(ran, Host::shellWords(program, args))
                 built()
             }
+            utcMillis => match remainingTimes {
+                [head, ...rest] => {
+                    remainingTimes = rest
+                    head
+                }
+                _ => 0
+            }
         }
-        let report = dispatchOver(process, files, tree, web, args)
-        Attempt { report: report, written: written, fetched: fetched, removed: removed, ensured: ensured, ran: ran }
+        let console = handler Host::Console {
+            line text => { printed = listAppend(printed, text) }
+        }
+        let report = console(fn() => process(fn() => files(fn() => tree(fn() => web(fn() => noAuth()(fn() => Dispatch::run(args)))))))
+        Attempt { report: report, written: written, fetched: fetched, removed: removed, ensured: ensured, ran: ran, printed: printed }
     }
+
+    fn runFault(reads, walks, webs, args, partialPath) = runFaultTimed(reads, walks, webs, args, partialPath, [])
+
+    /// Run `args` with a sequence of wall-clock readings (`utcMillis`) for deadline tests (#227).
+    export fn runTimed(reads, walks, webs, args, times) = runFaultTimed(reads, walks, webs, args, "", times)
 
     /// Run `args` through `Dispatch::run` over `reads`, `walks` and `webs`,
     /// recording every write, removal and command run; a read of a path written
@@ -182,6 +208,7 @@ module RegistryFixture {
             run command => Host::Run { status: 0, stdout: "", stderr: "fixture: ${label} never runs ${command}" }
             exec program _args _folder => unexpectedProgram(program)
             find program => Error { message: "fixture: no ${program}" }
+            utcMillis => 0
         }
         dispatchOver(process, files, tree, web, args)
     }
@@ -200,6 +227,9 @@ module RegistryFixture {
 
     /// The commands the run executed, in order.
     export fn ranOf(a: Attempt) = a.ran
+
+    /// The progress lines streamed to `Host::Console` during the run, in order (#227).
+    export fn printedOf(a: Attempt) = a.printed
 
     /// The last text written to `path` during the run, "" when none.
     export fn writtenTo(a: Attempt, path) = match latest(a.written, path) {

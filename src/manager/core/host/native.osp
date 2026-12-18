@@ -249,6 +249,9 @@ module Native {
     /// One request may wait out a registry API cold start (Cloud Run scales to zero; its startup probe allows 60 s)
     /// and the minute the API takes to verify a 24 MB release before serving it (#146).
     let timeoutMs = 120000
+    /// Overall budget for one HTTP request including all transport, 503 and 429 retries (#227).
+    export let getBudgetMs = 180000
+    let deadlinePrefix = "http.deadline: "
     /// Pauses before each retry of a GET that failed in transport: reads are idempotent, so a cold start or a reset
     /// connection costs a wait, never a failed lock or fetch.
     export let readRetries = [2000, 5000]
@@ -285,6 +288,11 @@ module Native {
     /// `http.transport` naming the request (`GET https://…/v1/…`) and the runtime's reason, so a CI log shows which call failed (#213).
     fn transportFailure(label, message) = Error { message: "http.transport: ${label}: ${message}" }
 
+    /// `http.deadline` naming the request when its overall budget expires (#227).
+    fn deadlineFailure(label) = Error { message: "${deadlinePrefix}${label}" }
+
+    fn remainingBefore(deadlineMs) = deadlineMs - nowUnixMillis()
+
     /// The answer to one request already sent on `client`, which is then closed.
     fn closedAfter(client, label, sent) = {
         let answer = match sent {
@@ -295,13 +303,30 @@ module Native {
         answer
     }
 
-    /// One request against `base`, made by `request` on a fresh client.
-    fn requested(base, label, request) = match httpCreateClient(base, timeoutMs) {
-        Success { value } => closedAfter(value, label, request(value))
-        Error { message } => transportFailure(label, message)
+    /// One request against `base`, made by `request` on a fresh client whose timeout never outlasts `deadlineMs` (#227).
+    fn requestedWithin(base, label, request, deadlineMs) = {
+        let remaining = remainingBefore(deadlineMs)
+        if remaining <= 0 { deadlineFailure(label) }
+        else {
+            let limit = if remaining < timeoutMs { remaining } else { timeoutMs }
+            match httpCreateClient(base, limit) {
+                Success { value } => closedAfter(value, label, request(value))
+                Error { message } => transportFailure(label, message)
+            }
+        }
     }
 
     fn waitMs(ms) = if ms > 0 { let _slept = sleep(ms) } else {}
+
+    /// Pause `ms` only while `deadlineMs` still leaves time after the wait (#227).
+    fn waitWithin(ms, deadlineMs) = {
+        let remaining = remainingBefore(deadlineMs)
+        if remaining <= 0 || ms >= remaining { false }
+        else {
+            waitMs(ms)
+            true
+        }
+    }
 
     /// The pause before resending `answer` on 429: its `Retry-After`, else the scheduled `wait`.
     fn pauseFor(answer: Answer, wait) = if answer.wait >= 0 { answer.wait } else { wait }
@@ -309,51 +334,54 @@ module Native {
     /// The pause before resending a 503 GET: at least the scheduled `wait`, extended to `Retry-After` when larger.
     export fn busyPause(retryAfterMs, wait) = if retryAfterMs > wait { retryAfterMs } else { wait }
 
-    /// The answer to `request`, resent after each of `waits` while it is refused with 429.
-    fn throttled(base, label, request, waits) = match requested(base, label, request) {
+    /// The answer to `request`, resent after each of `waits` while refused with 429 within `deadlineMs`.
+    fn throttled(base, label, request, waits, deadlineMs) = match requestedWithin(base, label, request, deadlineMs) {
         Success { value } => if value.reply.status != 429 { Success { value: value } } else { match waits {
-                [wait, ...rest] => {
-                    waitMs(pauseFor(value, wait))
-                    throttled(base, label, request, rest)
-                }
+                [wait, ...rest] => if waitWithin(pauseFor(value, wait), deadlineMs) {
+                    throttled(base, label, request, rest, deadlineMs)
+                } else { deadlineFailure(label) }
                 _ => Success { value: value }
             } }
         Error { message } => Error { message: message }
     }
 
-    /// Idempotent GET: retries transient 503 replies after `max(Retry-After, wait)` up to `busyWaits`.
-    fn busyFetched(base, path, busyWaits, throttleWaits) = match throttled(base, "GET ${base}${path}", fn(client) => httpGetResponse(client, path, ""), throttleWaits) {
-        Success { value } => if value.reply.status != 503 { Success { value: value.reply } } else { match busyWaits {
-                [wait, ...rest] => {
-                    waitMs(busyPause(value.wait, wait))
-                    busyFetched(base, path, rest, throttleWaits)
-                }
-                _ => Success { value: value.reply }
-            } }
-        Error { message } => Error { message: message }
-    }
-
-    /// Idempotent GET: retries transport failures up to `readWaits`, and transient 503/429 replies.
-    fn fetchedAfter(base, path, readWaits, busyWaits, throttleWaits) = match busyFetched(base, path, busyWaits, throttleWaits) {
-        Success { value } => Success { value: value }
-        Error { message } => match readWaits {
-            [wait, ...rest] => {
-                waitMs(wait)
-                fetchedAfter(base, path, rest, busyWaits, throttleWaits)
-            }
-            _ => Error { message: message }
+    /// Idempotent GET: retries transient 503 replies after `max(Retry-After, wait)` up to `busyWaits` within `deadlineMs`.
+    fn busyFetched(base, path, busyWaits, throttleWaits, deadlineMs) = {
+        let label = "GET ${base}${path}"
+        match throttled(base, label, fn(client) => httpGetResponse(client, path, ""), throttleWaits, deadlineMs) {
+            Success { value } => if value.reply.status != 503 { Success { value: value.reply } } else { match busyWaits {
+                    [wait, ...rest] => if waitWithin(busyPause(value.wait, wait), deadlineMs) {
+                        busyFetched(base, path, rest, throttleWaits, deadlineMs)
+                    } else { deadlineFailure(label) }
+                    _ => Success { value: value.reply }
+                } }
+            Error { message } => Error { message: message }
         }
     }
 
-    fn posted(base, path, body, headers) = match throttled(base, "POST ${base}${path}", fn(client) => httpPostResponse(client, path, body, headers), throttleRetries) {
+    /// Idempotent GET: retries transport failures up to `readWaits`, and transient 503/429 replies, bounded by `deadlineMs` (#227).
+    fn fetchedAfter(base, path, readWaits, busyWaits, throttleWaits, deadlineMs) = match busyFetched(base, path, busyWaits, throttleWaits, deadlineMs) {
+        Success { value } => Success { value: value }
+        Error { message } => match readWaits {
+            [wait, ...rest] => if startsWith(message, deadlinePrefix) { Error { message: message } }
+            else if waitWithin(wait, deadlineMs) { fetchedAfter(base, path, rest, busyWaits, throttleWaits, deadlineMs) }
+            else { deadlineFailure("GET ${base}${path}") }
+            _ => if remainingBefore(deadlineMs) <= 0 { deadlineFailure("GET ${base}${path}") } else { Error { message: message } }
+        }
+    }
+
+    fn posted(base, path, body, headers) = match throttled(base, "POST ${base}${path}", fn(client) => httpPostResponse(client, path, body, headers), throttleRetries, nowUnixMillis() + getBudgetMs) {
         Success { value } => Success { value: value.reply }
         Error { message } => Error { message: message }
     }
 
-    /// Web answered by the runtime HTTP client with explicit retry pause schedules.
-    export fn webWith(readWaits, busyWaits, throttleWaits) = handler Host::Web {
-        get base path => fetchedAfter(base, path, readWaits, busyWaits, throttleWaits)
+    /// Web answered by the runtime HTTP client with explicit retry pause schedules and overall per-GET budget (#227).
+    export fn webWithBudget(readWaits, busyWaits, throttleWaits, budgetMs) = handler Host::Web {
+        get base path => fetchedAfter(base, path, readWaits, busyWaits, throttleWaits, nowUnixMillis() + budgetMs)
     }
+
+    /// Web answered by the runtime HTTP client with explicit retry pause schedules.
+    export fn webWith(readWaits, busyWaits, throttleWaits) = webWithBudget(readWaits, busyWaits, throttleWaits, getBudgetMs)
 
     /// Web answered by the runtime HTTP client.
     export fn web() = webWith(readRetries, busyRetries, throttleRetries)
