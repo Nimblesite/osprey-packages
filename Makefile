@@ -387,8 +387,10 @@ _registry-website _registry-website-fixture _registry-website-release: $(TOOLCHA
 	  for page in packages publishing package-manager for-ai issue-graph; do \
 	    mkdir "$$out/docs/$$page"; render "docs-$$page" > "$$out/docs/$$page/index.html"; \
 	  done; \
-	  if [ -f target/issue-graph/graph.svg ]; then node scripts/packages/issue-graph-page.mjs "$$out/docs/issue-graph/index.html" target/issue-graph "$$out"; \
-	  elif [ "$@" = _registry-website-release ]; then echo "Run make _issue-graph first: the production site needs the issue graph." >&2; exit 1; fi; \
+	  if [ "$@" = _registry-website-release ]; then \
+	    test -f target/issue-graph/graph.svg || { echo "Run make _issue-graph first: the production site needs the issue graph." >&2; exit 1; }; \
+	    node scripts/packages/issue-graph-page.mjs "$$out/docs/issue-graph/index.html" target/issue-graph "$$out"; \
+	  fi; \
 	  render llms-txt > "$$out/llms.txt"; \
 	  mkdir "$$out/release"; origin="$${REGISTRY_API_ORIGIN:-}"; content="$${REGISTRY_CONTENT_ORIGIN:-}"; \
 	  if [ "$@" = _registry-website-release ] && { [ -z "$$origin" ] || [ -z "$$content" ]; }; then echo "Set REGISTRY_API_ORIGIN and REGISTRY_CONTENT_ORIGIN." >&2; exit 1; fi; \

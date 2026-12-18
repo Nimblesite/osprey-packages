@@ -75,8 +75,12 @@ async function checkGuides(page, website) {
   await assertLinkHrefs(footer, [['Package guide', '/docs/packages/'], ['Package manager docs', '/docs/package-manager/'], ['Publishing guide', '/docs/publishing/'], ['For AI', '/docs/for-ai/']]);
   // The Docs sub-navigation belongs to Docs pages: it lists every guide and marks the open one.
   await page.goto(website + '/docs/publishing/');
-  assert.deepEqual(await page.locator('nav.prose-doc-menu a').allTextContents(), ['Docs', 'Package guide', 'Publishing guide', 'Package manager reference', 'For AI agents']);
+  assert.deepEqual(await page.locator('nav.prose-doc-menu a').allTextContents(), ['Docs', 'Package guide', 'Publishing guide', 'Package manager reference', 'For AI agents', 'Issue graph']);
   assert.deepEqual(await page.locator('nav.prose-doc-menu [aria-current=page]').allTextContents(), ['Publishing guide']);
+  // [PACKAGE-ISSUE-GRAPH] Only the production build draws the graph; every other build says how to draw one.
+  await mainTextAt(page, website + '/docs/issue-graph/', 'issue graph page', ['Every open issue in Osprey Packages', 'This build has no graph.', 'make _issue-graph', '@osprey/issue-graph']);
+  assert.deepEqual(await page.locator('nav.prose-doc-menu [aria-current=page]').allTextContents(), ['Issue graph']);
+  assert.equal(await page.locator('main svg, script#ig-data').count(), 0, 'no graph outside the production build');
   await mainTextAt(page, website + '/docs/for-ai/', 'For AI doc', ['For AI agents', 'osprey-pkg add @osprey/json', 'osprey-extra-security', '/approvals/', 'max-parallel: 1', 'ci.grant']);
   assert.equal(await page.locator('article img, article video').count(), 0, 'For AI doc has no images or videos');
   const llmsReply = await page.goto(website + '/llms.txt');
