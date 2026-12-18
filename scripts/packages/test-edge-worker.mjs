@@ -282,6 +282,8 @@ for (const [path, method, expected, lookupPath] of [
 for (const [path, method] of [
   ['/packages/@demo/one/settings/', 'GET'], ['/packages/@demo/absent/release/', 'GET'],
   ['/packages/@demo/busy/settings', 'HEAD'], ['/packages/@demo/one/release/', 'HEAD'],
+  ['/publishers/osprey/settings/', 'GET'], ['/publishers/osprey/packages/new/', 'GET'],
+  ['/publishers/osprey/settings', 'HEAD'], ['/publishers/osprey/packages/new', 'HEAD'],
 ]) {
   const response = await worker.fetch(Object.assign(new Request(env.WEBSITE_ORIGIN + path, { method }), { cf: { tlsVersion: 'TLSv1.3' } }), env, ctx);
   assert.equal(response.status, 200, path);
@@ -290,7 +292,7 @@ for (const [path, method] of [
   assert.equal(websiteRequests.length, 1, path);
   assert.equal(websiteRequests.splice(0)[0].url.pathname, '/404.html', path);
 }
-for (const path of ['/packages/@demo/one/settings/extra/', '/packages/@Demo/one/release/', '/packages/@demo/one/releases/']) {
+for (const path of ['/packages/@demo/one/settings/extra/', '/packages/@Demo/one/release/', '/packages/@demo/one/releases/', '/publishers/osprey/settings/extra/', '/publishers/Osprey/settings/', '/publishers/osprey/']) {
   await worker.fetch(req(env.WEBSITE_ORIGIN + path), env, ctx);
   assert.equal(websiteRequests.splice(0)[0].url.pathname, new URL(env.WEBSITE_ORIGIN + path).pathname, path);
 }

@@ -65,9 +65,9 @@ function allowed(request, env) {
   return env.LIMITER.limit({ key: request.headers.get("CF-Connecting-IP") ?? "unknown" });
 }
 
-// #218: a package's settings and release pages exist before its first release, so the public catalog cannot
-// decide their status. They answer the Pages shell with 200, unindexed, and never ask the API.
-const CONSOLE_PAGE = /^\/packages\/@[a-z0-9-]{1,39}\/[a-z0-9-]{1,63}\/(?:settings|release)\/?$/;
+// #218: dynamic console pages (package settings/release and publisher settings/new-package) exist before
+// any public release, so the catalog cannot decide their status. Answer the Pages shell with 200, unindexed, no API call.
+const CONSOLE_PAGE = /^(?:\/packages\/@[a-z0-9-]{1,39}\/[a-z0-9-]{1,63}\/(?:settings|release)|\/publishers\/[a-z0-9-]{1,39}\/(?:settings|packages\/new))\/?$/;
 
 async function websiteShell(request, env, status, extra) {
   const shell = await fetch(new URL("/404.html", env.WEBSITE_ORIGIN), { method: request.method, redirect: "manual" }).catch(() => null);
