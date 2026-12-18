@@ -468,14 +468,15 @@ async function linkEvery(page, state, website) {
   state.packages.splice(1);
 }
 
-// #68, #218: one compact row per package with its key, next version, source, and ungranted workflow notice; a dozen fit a laptop screen.
+// #68, #217, #218: publisher-grouped compact rows with filter/sort controls and ungranted workflow notices; a dozen fit a laptop screen.
 async function compactRows(page) {
   await page.setViewportSize({width:1440, height:900});
   const rows = page.locator('.console-row');
-  assert.deepEqual(await rows.evaluateAll(items => items.map(item => [...item.querySelectorAll('h2, span')].map(node => node.textContent))), [
-    ['@acme/net', 'Next e1.r1', 'Branch main · packages/net'],
+  assert.deepEqual(await page.locator('.console-group-head h2').allTextContents(), ['@acme']);
+  assert.deepEqual(await rows.evaluateAll(items => items.map(item => [...item.querySelectorAll('h3, span')].map(node => node.textContent))), [
     ['@acme/flash-attn', 'Next e1.r1', 'Branch main · src/osprey/packages/flash_attn', 'GitHub Actions: not granted'],
     ['@acme/fs', 'Next e1.r1', 'Branch main · src/osprey/packages/fs', 'GitHub Actions: not granted'],
+    ['@acme/net', 'Next e1.r1', 'Branch main · packages/net'],
     ['@acme/web', 'Next e1.r1', 'No source repository yet']]);
   assert.deepEqual(await rows.locator('a[href$="/settings/#workflow-grant"]').evaluateAll(links => links.map(a => a.getAttribute('href'))), [
     '/packages/@acme/flash-attn/settings/#workflow-grant', '/packages/@acme/fs/settings/#workflow-grant']);
@@ -484,6 +485,20 @@ async function compactRows(page) {
   assert.ok(heights.every(height => height <= 64), `row heights ${heights}`);
   assert.ok(12 * Math.max(...heights) < 900 - 200, 'a dozen rows fit one laptop screen');
   await checkControls(page);
+  // #217: filter by status, search, and sort via the GET filter bar, then reset back to all rows.
+  const applyFilter = async (statusText, expected) => {
+    await page.getByRole('button', {name:'Apply', exact:true}).click();
+    await page.locator('[role=status]', {hasText:statusText}).waitFor();
+    assert.deepEqual(await rows.locator('h3').allTextContents(), expected);
+  };
+  await page.getByLabel('Status', {exact:true}).selectOption('ungranted');
+  await applyFilter('Showing 2 of 4 packages', ['@acme/flash-attn', '@acme/fs']);
+  await page.getByLabel('Filter', {exact:true}).fill('flash');
+  await applyFilter('Showing 1 of 4 packages', ['@acme/flash-attn']);
+  await page.getByRole('link', {name:'Reset', exact:true}).click();
+  await page.locator('.console-row h3', {hasText:'@acme/web'}).waitFor();
+  await page.getByLabel('Sort', {exact:true}).selectOption('status');
+  await applyFilter('Showing 4 of 4 packages', ['@acme/web', '@acme/flash-attn', '@acme/fs', '@acme/net']);
 }
 
 async function publisherSwitcher(page, state, website) {

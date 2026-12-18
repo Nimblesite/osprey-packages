@@ -187,7 +187,8 @@ async function checkSpinners({ page, website, api, failures }) {
   assert.ok(loadingBox && loadingBox.height >= 200, `console loading holds vertical space (${loadingBox?.height}px >= 200) (#42)`);
   accountGate.release();
   await packagesNav;
-  await page.getByRole('heading', { name: '@acme/lib', level: 2 }).waitFor();
+  await page.getByRole('heading', { name: '@acme', level: 2 }).waitFor();
+  await page.getByRole('heading', { name: '@acme/lib', level: 3 }).waitFor();
   await spinnerCleared(page, '#console-root', '/packages/mine/ spinner clears (#42)');
   await modestConsole(page, '/packages/mine/');
   await steadyFrame(page, '/packages/mine/ loaded');
