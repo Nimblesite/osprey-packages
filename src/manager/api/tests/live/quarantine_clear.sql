@@ -10,11 +10,17 @@ DECLARE
   chal_ok text := repeat('R', 43);
   cleared_id uuid;
   expected_err text := 'quarantine cannot be cleared early without a passkey-signed quarantine_clear_events record';
+  chal_err text := 'quarantine clear requires a fresh consumed quarantine-clear passkey challenge over the exact payload';
+  reuse_err text := 'a quarantine clear passkey assertion must be its own';
+  immut_err text := 'quarantine clear audit records are immutable';
+  forged_chal uuid := gen_random_uuid();
+  forged_payload text;
 BEGIN
   org := registry.found_organization(md5('alice')::uuid, 'qclear', 'QClear');
   pkg := registry.found_package(md5('alice')::uuid, org, 'widget');
   q_until := statement_timestamp() + interval '24 hours';
   q_iso := to_char(q_until AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"');
+  forged_payload := json_build_object('action', 'clear-quarantine', 'bindingCheckId', '', 'packageId', pkg::text, 'quarantineUntil', q_iso, 'reason', 'forged', 'nonce', 'n0')::text;
   INSERT INTO registry.package_repositories(package_id, repository_id, branch, subdirectory, bound_by, bound_at, quarantine_until)
     VALUES (pkg, 777, 'main', '', md5('alice')::uuid, statement_timestamp(), q_until);
 
@@ -32,6 +38,17 @@ BEGIN
     RAISE EXCEPTION 'owner-role quarantine shortening succeeded without signed record';
   EXCEPTION WHEN raise_exception THEN
     IF SQLERRM <> expected_err THEN RAISE; END IF;
+  END;
+
+  -- 2b. Direct owner-role forged audit row (unconsumed challenge) MUST be refused by trigger (#124).
+  INSERT INTO registry.webauthn_challenges(id, principal_id, purpose, intent_id, challenge, expires_at, consumed_at, payload)
+    VALUES (forged_chal, md5('alice')::uuid, 'quarantine-clear', NULL, repeat('F', 43), statement_timestamp() + interval '5 minutes', NULL, forged_payload);
+  BEGIN
+    INSERT INTO registry.quarantine_clear_events(id, package_id, binding_check_id, cleared_by, credential_id, challenge_id, authenticator_data, client_data_json, signature, previous_quarantine_until, reason, cleared_at)
+      VALUES (gen_random_uuid(), pkg, NULL, md5('alice')::uuid, md5('alice-key')::uuid, forged_chal, repeat('B', 50), repeat('B', 20), repeat('B', 8), q_until, 'forged', statement_timestamp());
+    RAISE EXCEPTION 'owner-role forged quarantine_clear_events row succeeded with unconsumed challenge';
+  EXCEPTION WHEN raise_exception THEN
+    IF SQLERRM <> chal_err THEN RAISE; END IF;
   END;
 
   -- 3. Valid passkey-signed clear via registry_session_runtime.
@@ -71,6 +88,37 @@ BEGIN
   END IF;
 
   RESET SESSION AUTHORIZATION;
+
+  -- 4. Copied assertion reuse (same signature or client_data_json) MUST be refused, owner included (#124, #130).
+  UPDATE registry.webauthn_challenges SET consumed_at = statement_timestamp() WHERE id = forged_chal;
+  BEGIN
+    INSERT INTO registry.quarantine_clear_events(id, package_id, binding_check_id, cleared_by, credential_id, challenge_id, authenticator_data, client_data_json, signature, previous_quarantine_until, reason, cleared_at)
+      VALUES (gen_random_uuid(), pkg, NULL, md5('alice')::uuid, md5('alice-key')::uuid, forged_chal, repeat('C', 50), repeat('C', 20), repeat('A', 8), q_until, 'forged', statement_timestamp());
+    RAISE EXCEPTION 'copied signature in quarantine_clear_events succeeded';
+  EXCEPTION WHEN raise_exception THEN
+    IF SQLERRM <> reuse_err THEN RAISE; END IF;
+  END;
+  BEGIN
+    INSERT INTO registry.quarantine_clear_events(id, package_id, binding_check_id, cleared_by, credential_id, challenge_id, authenticator_data, client_data_json, signature, previous_quarantine_until, reason, cleared_at)
+      VALUES (gen_random_uuid(), pkg, NULL, md5('alice')::uuid, md5('alice-key')::uuid, forged_chal, repeat('C', 50), repeat('A', 20), repeat('C', 8), q_until, 'forged', statement_timestamp());
+    RAISE EXCEPTION 'copied client_data_json in quarantine_clear_events succeeded';
+  EXCEPTION WHEN raise_exception THEN
+    IF SQLERRM <> reuse_err THEN RAISE; END IF;
+  END;
+
+  -- 5. Audit rows are append-only: UPDATE and DELETE MUST be refused even for the DB owner (#124).
+  BEGIN
+    UPDATE registry.quarantine_clear_events SET reason = 'tampered' WHERE id = cleared_id;
+    RAISE EXCEPTION 'owner-role UPDATE on quarantine_clear_events succeeded';
+  EXCEPTION WHEN raise_exception THEN
+    IF SQLERRM <> immut_err THEN RAISE; END IF;
+  END;
+  BEGIN
+    DELETE FROM registry.quarantine_clear_events WHERE id = cleared_id;
+    RAISE EXCEPTION 'owner-role DELETE on quarantine_clear_events succeeded';
+  EXCEPTION WHEN raise_exception THEN
+    IF SQLERRM <> immut_err THEN RAISE; END IF;
+  END;
 END $$;
 ROLLBACK TO quarantine_clear_regression;
 RELEASE SAVEPOINT quarantine_clear_regression;

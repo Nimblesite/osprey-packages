@@ -507,7 +507,43 @@ BEGIN
     OR queue->0->>'scannedAt' !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
     OR queue->0->>'signedBy' NOT IN ('passkey','workflow','') OR queue->0->'run' IS NULL
     THEN RAISE EXCEPTION 'review queue lacks the digest, scan time or signing evidence: %',queue; END IF;
+  -- #218: package admin sees workflowGranted false on publication_receipt while no grant exists.
+  IF registry.publication_receipt(md5('1')::uuid)::jsonb->>'workflowGranted' IS DISTINCT FROM 'false'
+    THEN RAISE EXCEPTION 'admin publication_receipt must report workflowGranted false before grant'; END IF;
 END $$;
+-- #218: a reviewer who does not administer the package (non-admin member or external reviewer) cannot grant
+-- a workflow for it and must not see a false "not granted" notice on /approvals/ or publication_receipt.
+SAVEPOINT reviewer_workflow_granted;
+RESET SESSION AUTHORIZATION;
+INSERT INTO principals VALUES (md5('wren')::uuid,'human','active',1,now());
+INSERT INTO auth_bindings (id,principal_id,issuer,provider,provider_subject,auth_subject,state,verified_at)
+  VALUES (md5('wren-binding')::uuid,md5('wren')::uuid,'issuer','github','789',md5('wren-subject')::uuid,'active',now());
+INSERT INTO browser_sessions (id,cookie_digest,binding_id,principal_id,credential_epoch,token_envelope,started_at,last_used_at)
+  VALUES (md5('wren-session')::uuid,'sha256:'||repeat('7',64),md5('wren-binding')::uuid,md5('wren')::uuid,1,'sealed',now(),now());
+SELECT registry.appoint_release_reviewer(md5('wren')::uuid,'issuer','789');
+SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
+SET LOCAL registry.session_provider = '789';
+SELECT set_config('registry.session_subject',md5('wren-subject')::uuid::text,true),
+       set_config('registry.session_digest','sha256:'||repeat('7',64),true);
+DO $$
+BEGIN
+  IF registry.publication_receipt(md5('1')::uuid)::jsonb->>'workflowGranted' IS DISTINCT FROM 'true' THEN
+    RAISE EXCEPTION 'external reviewer must still get publication_receipt with workflowGranted true'; END IF;
+END $$;
+RESET SESSION AUTHORIZATION;
+INSERT INTO memberships VALUES (md5('wren-member')::uuid,md5('org')::uuid,md5('wren')::uuid,'member','human','active',1,now());
+SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
+DO $$
+DECLARE q jsonb := registry.account_listing()::jsonb->'readyReviews';
+BEGIN
+  IF jsonb_array_length(q) IS DISTINCT FROM 1 OR q->0->>'workflowGranted' IS DISTINCT FROM 'true' THEN
+    RAISE EXCEPTION 'non-admin reviewer must not get workflowGranted false on readyReviews: %', q; END IF;
+  IF registry.publication_receipt(md5('1')::uuid)::jsonb->>'workflowGranted' IS DISTINCT FROM 'true' THEN
+    RAISE EXCEPTION 'non-admin reviewer must not get workflowGranted false on publication_receipt'; END IF;
+END $$;
+ROLLBACK TO reviewer_workflow_granted;
+RELEASE SAVEPOINT reviewer_workflow_granted;
+SET LOCAL SESSION AUTHORIZATION registry_session_runtime;
 -- A version superseded by a newer published one leaves the approval queue: approving it would only
 -- publish an older release than the one already live (#154).
 SAVEPOINT superseded;
