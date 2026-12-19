@@ -1,71 +1,53 @@
 ---
 name: release
-description: Drives the current branch to a live osprey-packages release — CI prep, PR, CI babysitting with root-cause fixes, squash merge, adversarial release review — looping until the review finds no regressions, then tags and verifies the published release. Use when the user says "release", "ship a release", "get a release live", or "cut a release".
+description: Drives the current branch to a live osprey-packages release — one captain, PR, local CI racing remote CI, root-cause fixes, squash merge, adversarial release review — looping until the review finds no regressions, then tags and verifies the published release. Use when the user says "release", "ship a release", "get a release live", or "cut a release".
 ---
 
 # Release
 
 ```
-ci-prep → submit-pr → watch CI, fix root causes → squash merge on green
-   → release-review → regressions? → fix on a new branch → back to ci-prep
+/submit-pr (captain, FREEZE, push, PR, race CI to green) → squash merge
+   → release-review → regressions? → fix → back to /submit-pr
                     → clean?      → tag → verify-release
 ```
 
-🛑 **Don't stop until the release is live and verified.** Red CI, a failed review or a broken publish is the next fix, not a stopping point.
+🛑 **Don't stop until the release is live and verified.** Red CI, a failed review or a broken publish is the next fix.
 
-🛑 **ILLEGAL release:** one that ships a known regression, or one whose `/release-review` against the previous tag was skipped, partial, or run on any commit other than the one tagged.
+🛑 **ILLEGAL release:** one shipping a known regression, or whose `/release-review` against the previous tag was skipped, partial, or run on any commit but the one tagged.
 
-### 1. `/ci-prep`
+## 🛑 Hard rules (broken → fix it at once, keep going, list it in the report)
 
-Skip only if the diff is docs-only or `make ci` passed on this exact HEAD; say why in the PR body.
+1. **ONE captain:** whoever holds the TMC lock `captain:osprey-packages` (`/submit-pr` step 0). ❌ claiming captain by message, ❌ per-branch release locks.
+2. **ONLY the captain pushes and FREEZE** hold until the tag is out, not just until the PR is green.
+3. **[CI-PHASES] first** ([CI rule](../../rules/ci.md)): a broken phase or a run over 20 minutes is fixed before anything else.
+4. **TMC sync:** follow [TMC-SYNC](../../../AGENTS.md): read TMC every 5 minutes in a loop; joining mid-way → read the captain's plan, claim an `open:` job, start now; plan shows your step, report each step to the captain, move only on its `GO`.
 
-### 2. `/submit-pr`
+## 1. `/submit-pr`
 
-Update the body if the PR exists. ❌ closing keywords (`fixes #n`): issues close in step 7 only.
+Captaincy, freeze, push, PR and local CI racing remote CI to green. The captain keeps `captain:osprey-packages` through step 5.
 
-### 3. Watch CI, fix root causes
+## 2. Squash merge on green
 
-- **You are release captain.** On Too Many Cooks, `lock` `branch:<name>` and message every active agent: "Release in progress on <branch>. I hold the push lock. No pushes without my go." Each must acknowledge. If one pushes or stays silent, revert its push and tell the user.
-- **Enlist them:** one failing job or fix per agent, file-locked, reported on TMC. They commit locally and send you the SHA; you review, batch and push, once per CI run.
-- Watch with `gh pr checks <pr> --watch`. On failure: `gh run view <id> --log-failed`, then fix the **root cause** via `fix-bug`. ❌ reruns, skipped or weakened tests, raised thresholds, lint `allow`s, `continue-on-error`.
-- 🛑 **Never ignore a flake.** It's a bug: remove the nondeterminism before merging. ❌ "unrelated flake".
-- 🛑 **CI has three phases:** (1) checks (format, analysis, lint, build, cached) → (2) tests with coverage, in parallel on that build → (3) coverage checks. If a phase is mixed or missing, fix the workflow first.
-- When green, release the lock and tell agents pushes are open.
+`gh pr merge <pr> --squash --delete-branch`, then `git checkout main && git pull`. ❌ red, pending or skipped checks; ❌ admin overrides.
 
-### 4. Squash merge on green
+## 3. `/release-review`
 
-`gh pr merge <pr> --squash --delete-branch`, then `git checkout main && git pull`. ❌ merging red, pending or skipped checks; ❌ admin overrides.
+Hostile review of `main` HEAD against the last tag: every changed file read, every behaviour change attacked with a repro, every weakened test or gate a finding. Split the files across agents; the captain reviews the riskiest itself. Each confirmed regression blocks the tag.
 
-### 5. `/release-review`
+## 4. Loop or tag
 
-A full review of `main` HEAD against the last tag. Each confirmed regression is a release defect.
+- **Regressions:** branch off `main`, fix each with a pinning test, back to step 1.
+- **Clean on the exact HEAD:** bump from `gh release view --json tagName -q .tagName` (minor for features, patch for fixes), `git tag vX.Y.Z && git push origin vX.Y.Z`. Watch `release.yml`; fix reds at the root as in `/submit-pr`.
 
-### 6. Loop or tag
+## 5. Unlock
 
-- **Regressions:** branch off `main`, fix each by root cause with a pinning test, and go back to step 1.
-- **Clean on the exact HEAD:** bump from `gh release view --json tagName -q .tagName` (minor for features, patch for fixes only), then `git tag vX.Y.Z && git push origin vX.Y.Z`. Watch `release.yml` as in step 3.
+Release green → release `captain:osprey-packages`; broadcast "RELEASE[<branch>] vX.Y.Z live. Pushes open, branch off main."
 
-### 7. `verify-release`
-
-## Pi agents: use, never trust
-
-Offload bounded legwork. **You own every line.**
-
-- **Models:** `zai/glm-5.4` and `kimi-coding/k3.1-pro` only. Run `pi auth check --model <id>` first; on a 429, switch models.
-- **Leash:** one file-scoped task per pi, run under `timeout`, and read its log. ❌ commits, pushes, stash/reset/checkout, threshold or gate edits, suppressions, deleting or weakening tests.
-- **TMC:** it registers as `OspreyPackagesPi<N>` (repo, harness, number), locks before editing and posts its status. A silent pi, or one editing unlocked files: kill it, revert its work, relaunch narrower.
-- **Review the whole diff:**
-  - clippy/tsc/eslint clean;
-  - no dropped cases or assertions;
-  - no new `#[allow]`, `.skip`, `#[ignore]`, `eslint-disable` or swallowed errors;
-  - behaviour unchanged unless it's a fix;
-  - nothing outside its area.
-
-  Fix every defect yourself. ❌ committing unreviewed pi output.
-- After exit, remove its TMC registration and log the model, date and result in `~/Documents/Code/PiNotes`.
+## 6. `verify-release`
 
 ## Rules
 
-- One branch, one worktree. Commit and push every step; only the captain pushes.
-- Never kill a VS Code process.
-- Report: PR, merge commit, review verdict, tag, release URL, issues verified.
+- One branch, one worktree. Commit every step; only the captain pushes.
+- ❌ kill VS Code processes.
+- Pi: ALWAYS `zai/glm-5.4`. You launched it, you own its output: review every line and fix whatever it breaks.
+- Report: captain, PR, pushes (count, why), merge commit, review verdict, tag, release URL, issues verified.

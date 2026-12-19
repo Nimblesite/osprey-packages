@@ -53,4 +53,4 @@ Candidates also come from the [factory's quality goal](../factory/SKILL.md#-goal
 
 ## 5. Report and start
 
-One line: the item, the mode, why it won. Bugs go through `/fix-bug`; the rest straight to work. Mid-item, run only its own test or repro; when done, run the tests for the touched code once. ❌ `make ci`, `make test` or whole-repo suites: they run once, in `/release`. Done = tested and committed; tick the plan item or comment the SHA on the issue. ❌ closing issues: only `verify-release` closes them.
+One line: the item, the mode, why it won. Bugs go through `/fix-bug`; the rest straight to work. Mid-item, run only its own test or repro; when done, run the tests for the touched code once. ❌ `make ci`, `make test` or whole-repo suites mid-item: they run in `/submit-pr`, alongside CI. Done = tested and committed; tick the plan item or comment the SHA on the issue. ❌ closing issues: only `verify-release` closes them.
