@@ -43,7 +43,7 @@ function earlyCatalogEndpoint() {
     url.pathname = `/v1/publishers/${id}/releases`;
     return url;
   }
-  return (!detail || path === '/publishers/' || path.startsWith('/tags/') || path.startsWith('/packages/')) ? new URL(binding.dataset.catalog) : null;
+  return (!detail || path === '/publishers' || path === '/publishers/' || path === '/tags' || path.startsWith('/tags/') || path.startsWith('/packages/')) ? new URL(binding.dataset.catalog) : null;
 }
 
 const prefetched = (() => {
