@@ -29,6 +29,8 @@ module PresentationTests {
     fn fragments() = checkAll("web: shell fragments escape untrusted text", [
             Shell::keywordChips([]) == "None",
             Shell::keywordChips(["net", "json"]) == "<a class=\"prose-chip\" href=\"/tags/net/\">net</a><a class=\"prose-chip\" href=\"/tags/json/\">json</a>",
+            Shell::packageKeywordChips([], ["net"]) == "None",
+            Shell::packageKeywordChips(["audio", "net"], ["net"]) == "<span class=\"prose-chip\">audio</span><a class=\"prose-chip\" href=\"/tags/net/\">net</a>",
             Shell::escape("<a & b>") == "&lt;a &amp; b&gt;",
             Shell::metadataField("License", "MIT") == "<div><dt>License</dt><dd>MIT</dd></div>",
             Shell::licenseBadge("MIT <x>") == "<span class=\"prose-license\" aria-label=\"License\">MIT &lt;x&gt;</span>",
@@ -208,6 +210,27 @@ module PresentationTests {
         ])
     }
 
+    /// Package pages show all of a package's keywords (linking only popular tags >=5 packages) and search matches keywords.
+    fn packageTagsAndKeywordSearch() = {
+        let pkg = fn(name, kws) => "{\"key\":\"@atlas/${name}\",\"keywords\":[${kws}],\"releases\":[${release("Atlas")}],\"summary\":\"Summary for ${name}\",\"warnings\":[]}"
+        let single = "{\"packages\":[${pkg("audio", "\"audio\",\"codec\"")}]}"
+        let fivePopular = "{\"packages\":[${pkg("a", "\"audio\",\"net\"")},${pkg("b", "\"net\"")},${pkg("c", "\"net\"")},${pkg("d", "\"net\"")},${pkg("e", "\"net\"")}]}"
+        let singlePage = renderPkg("/packages/@atlas/audio/", single)
+        let popularPage = renderPkg("/packages/@atlas/a/", fivePopular)
+        let byKeyword = HostedCatalog::render("/", "codec", single, "")
+        let byKeyAndKeyword = HostedCatalog::render("/", "audio codec", single, "")
+        let miss = HostedCatalog::render("/", "unknown-kw", single, "")
+        checkAll("web: package pages show own keywords and home search matches keywords", [
+                ConsoleTests::hasAll(singlePage, ["<h2>Tags</h2><span class=\"prose-chip\">audio</span><span class=\"prose-chip\">codec</span>"]),
+                ConsoleTests::lacksAll(singlePage, ["<h2>Tags</h2>None", "href=\"/tags/audio/\""]),
+                contains(popularPage, "<h2>Tags</h2><span class=\"prose-chip\">audio</span><a class=\"prose-chip\" href=\"/tags/net/\">net</a>"),
+                !contains(popularPage, "href=\"/tags/audio/\""),
+                contains(byKeyword, "@atlas/audio") && contains(byKeyword, "1 package"),
+                contains(byKeyAndKeyword, "@atlas/audio"),
+                contains(miss, "No packages match")
+        ])
+    }
+
     /// The suite.
     export fn run() = {
         test("web: shell notices", noticesSection)
@@ -217,6 +240,7 @@ module PresentationTests {
                 docs()
                 versionsScaling()
                 apiDocsOutcomes()
+                packageTagsAndKeywordSearch()
         })
     }
 }
