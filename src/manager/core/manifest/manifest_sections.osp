@@ -98,16 +98,21 @@ module ManifestSections {
     export fn stringList(pairs, key, fallback, code) = withPair(pairs, key, Success { value: fallback }, fn(value) =>
         andThen(arrayOf(value, code), fn(items) => stringItems(items, Toml::pairSpan(value), code)))
 
-    fn allValidPaths(paths) = foldList(paths, true, fn(ok, path) => ok && Checked::succeeded(Paths::validate(path)))
+    fn allPathsBy(paths, checkPath) = foldList(paths, true, fn(ok, path) => ok && Checked::succeeded(checkPath(path)))
+
+    /// True when every path stays inside its package directory (no `.` or `..` segments).
+    export fn containedPaths(paths) = allPathsBy(paths, Paths::validate)
 
     // Roots follow path rules: exact duplicates and case-fold collisions
     // both fail ([PACKAGE-SOURCE-CANONICAL]); `check` adds a list's own rule.
     fn uniqueStrings(xs) = Checked::succeeded(Paths::canonicalSet(xs))
 
-    /// The string list `key` (or `fallback`) once every entry is a valid,
-    /// distinct path and `check` holds; any failure is `code` at the pair.
-    fn rootsWith(check, pairs, key, fallback, code, span) = andThen(stringList(pairs, key, fallback, code), fn(value) =>
-        if allValidPaths(value) && uniqueStrings(value) && check(value) { Success { value: value } } else { fail(code, spanOf(pairs, key, span)) })
+    /// The string list `key` (or `fallback`) once every entry satisfies `checkPath`,
+    /// is distinct, and `check` holds; any failure is `code` at the pair.
+    fn validatedRoots(checkPath, check, pairs, key, fallback, code, span) = andThen(stringList(pairs, key, fallback, code), fn(value) =>
+        if allPathsBy(value, checkPath) && uniqueStrings(value) && check(value) { Success { value: value } } else { fail(code, spanOf(pairs, key, span)) })
+
+    fn rootsWith(check, pairs, key, fallback, code, span) = validatedRoots(Paths::validate, check, pairs, key, fallback, code, span)
 
     fn roots(pairs, key, fallback, code, span) = rootsWith(fn(_value) => true, pairs, key, fallback, code, span)
 
@@ -132,9 +137,10 @@ module ManifestSections {
     }
 
     /// `[project]`'s body: each field read in document order, then assembled.
-    fn projectBody(pairs, span) = {
+    fn projectBodyWith(allowRelativeRoots, pairs, span) = {
         use name <- andThen(nonEmpty(pairs, "name", "manifest.project.name", span))
-        use sourceRoots <- andThen(roots(pairs, "source_roots", defaultRoots, "manifest.project.source-roots", span))
+        let rootCheck = if allowRelativeRoots { Paths::validateProjectRoot } else { Paths::validate }
+        use sourceRoots <- andThen(validatedRoots(rootCheck, fn(_value) => true, pairs, "source_roots", defaultRoots, "manifest.project.source-roots", span))
         use ns <- andThen(optionalString(pairs, "default_namespace", "manifest.project.default-ns"))
         use entry <- andThen(entryOf(pairs))
         use flavor <- andThen(flavorOf(pairs))
@@ -172,8 +178,13 @@ module ManifestSections {
     /// `[project]`: required, with validated roots, entry and flavor.
     fn section(root, key, missing, body) = withPair(pairsOf(root), key, missing, body)
 
-    export fn project(root) = section(root, "project", fail("manifest.project.missing", rootSpan()),
-        fn(value) => sectionBody(value, projectKeys, "manifest.project.unknown-key", projectBody))
+    fn projectWith(allowRelativeRoots, root) = section(root, "project", fail("manifest.project.missing", rootSpan()),
+        fn(value) => sectionBody(value, projectKeys, "manifest.project.unknown-key", fn(pairs, span) => projectBodyWith(allowRelativeRoots, pairs, span)))
+
+    export fn project(root) = projectWith(false, root)
+
+    /// `[project]` for a local consumer project root: accepts `.` and `../` in `source_roots` (#248).
+    export fn localProject(root) = projectWith(true, root)
 
     fn nonEmpty(pairs, key, code, span) = andThen(requiredString(pairs, key, code, span), fn(value) => if value == "" { fail(code, spanOf(pairs, key, span)) } else { Success { value: value } })
 

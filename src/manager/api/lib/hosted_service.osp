@@ -97,6 +97,7 @@ module HostedService {
         if path == "/v1/ready" { problem(404, notFound) }
         else if method == "OPTIONS" { preflight(headers, origin) }
         else if method == "POST" { postRequest(headers, path, body, cors, reviews, session, passkeys) }
+        else if method == "GET" && path == "/v1/health" { healthResponse(catalog(), cors) }
         else if method == "GET" && (path == "/v1/packages" || (startsWith(path, "/v1/packages/") && !WorkflowRoutes::ownsAdmin(path)) || startsWith(path, publisherPrefix) || startsWith(path, HostedSource::prefix)) { catalogResponse(headers, catalog(), path, origin, cors, source, contentHost) }
         else if method == "GET" && startsWith(path, HostedReview::receipts) { receiptRequest(headers, path, cors, reviews.receipt) }
         else if method == "GET" && path == HostedLogin::startPath { loginResponse(login(), cors) }
@@ -323,6 +324,13 @@ module HostedService {
             Error { message } => problemWith(404, if message == HostedSource::unknownRelease { message } else { HostedDocs::unavailable }, docsCors(origin))
             Success { value } => cachedReply(headers, value.contentType, value.body, immutableCache, HostedDocs::csp + docsCors(origin))
         } }
+
+    /// Public health status (`GET /v1/health`): 200 `{"status":"ok"}` when the verified catalog
+    /// is readable, or 503 `{"code":"registry.degraded","status":"degraded"}` during an outage (#251).
+    fn healthResponse(catalogResult, cors) = match andThen(catalogResult, PublicCatalog::decode) {
+        Success { value: _ } => replyWith(200, jsonType, "{\"status\":\"ok\"}", cors)
+        Error { message: _ } => replyWith(503, jsonType, "{\"code\":\"registry.degraded\",\"status\":\"degraded\"}", cors)
+    }
 
     fn catalogDocument(headers, doc, path, origin, cors, source, contentHost) = if path == "/v1/packages" { cachedJsonReply(headers, doc, cors) }
     else if HostedDocs::isDocsPath(path) { docsReply(headers, doc, path, origin, source, contentHost) }

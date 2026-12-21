@@ -149,6 +149,22 @@ assert.deepEqual(await probe.json(), { authenticated: false });
 assert.equal(originHits, before + 1);
 assert.equal(store.size, 2, 'a signed-out session probe must never enter cache');
 
+// 6b. Public /v1/health answers 200 ok or 503 degraded and never enters edge cache (#251).
+nextOriginResponse = () => new Response('{"status":"ok"}', {
+  status: 200, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+});
+const healthOk = await worker.fetch(req('https://packages-api.ospreylang.dev/v1/health'), env, ctx);
+assert.equal(healthOk.status, 200);
+assert.deepEqual(await healthOk.json(), { status: 'ok' });
+assert.equal(store.size, 2, '200 no-store /v1/health must never enter edge cache');
+nextOriginResponse = () => new Response('{"code":"registry.degraded","status":"degraded"}', {
+  status: 503, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+});
+const healthDown = await worker.fetch(req('https://packages-api.ospreylang.dev/v1/health'), env, ctx);
+assert.equal(healthDown.status, 503);
+assert.deepEqual(await healthDown.json(), { code: 'registry.degraded', status: 'degraded' });
+assert.equal(store.size, 2, '503 no-store /v1/health must never enter edge cache');
+
 // 7. Content-origin reads strip Cookie before the origin and serve cookied GETs from the edge cache (#104, #162);
 // Authorization still bypasses cache and reaches the origin so it can be refused.
 const docsUrl = `https://packages-content.ospreylang.dev/v1/releases/sha256:${'a'.repeat(64)}/docs/api/index.html`;

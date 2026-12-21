@@ -62,13 +62,16 @@ module Listener {
 
     fn work(jobs, respond) -> int = if step(jobs, respond) { work(jobs, respond) } else { 0 }
 
-    fn bound(address, port, callback) = andThen(httpCreateServer(port, address), fn(server) => match httpListen(server, callback) {
-            Success { value: _ } => Success { value: server }
-            Error { message } => {
-                let _closed = httpStopServer(server)
-                Error { message: message }
-            }
-    })
+    fn orCleanup(result, cleanup, onOk) = match result {
+        Success { value } => Success { value: onOk(value) }
+        Error { message } => {
+            let _cleaned = cleanup()
+            Error { message: message }
+        }
+    }
+
+    fn bound(address, port, callback) = andThen(httpCreateServer(port, address), fn(server) =>
+        orCleanup(httpListen(server, callback), fn() => httpStopServer(server), fn(_) => server))
 
     /// A listener whose `callback` provably terminates by itself.
     export fn start(address, port, callback) = bound(address, port, callback)
@@ -80,13 +83,7 @@ module Listener {
 
     /// A listener on each of `ports`, or none: a refused bind closes the ones already open.
     fn boundAll(address, ports, callback) = foldList(ports, Success { value: [] }, fn(opened, port) => andThen(opened, fn(servers) =>
-            match bound(address, port, callback) {
-                Success { value } => Success { value: listAppend(servers, value) }
-                Error { message } => {
-                    let _closed = closeAll(servers)
-                    Error { message: message }
-                }
-    }))
+            orCleanup(bound(address, port, callback), fn() => closeAll(servers), fn(server) => listAppend(servers, server))))
 
     /// A listener on each of `ports` whose requests `respond` answers on `workers` shared daemon fibers started with
     /// `daemon`. A listener runs one request at a time, so a server that must answer during a slow request opens

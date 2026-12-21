@@ -321,6 +321,18 @@ test('host archives exclude registry package files before unpacking or packaging
     'verify the complete client staging directory before creating ZIP or tar assets')
 })
 
+test('release workflow ships package-workspace.wasm alongside all 3 host archives (#112)', () => {
+  const release = readFileSync('.github/workflows/release.yml', 'utf8')
+  const workspace = release.match(/^  workspace:\n([\s\S]*?)(?=\n  [a-z][a-z0-9-]*:\n)/m)?.[0] ?? ''
+  const publish = release.match(/^  publish:\n([\s\S]*?)(?=\n  [a-z][a-z0-9-]*:\n)/m)?.[0] ?? ''
+  assert.ok(workspace.length > 0, 'workspace job present')
+  assert.doesNotMatch(workspace, /^\s*if:\s*false\b/m, 'workspace job is enabled')
+  assert.match(workspace, /make target\/package-workspace\.wasm/)
+  assert.match(workspace, /actions\/attest-build-provenance@/)
+  assert.match(publish, /needs:\s*\[client,\s*workspace\]/, 'publish waits for both client and workspace')
+  assert.match(publish, /test "\$\(wc -l < SHA256SUMS\)" -eq 4/, 'SHA256SUMS covers all 4 release assets')
+})
+
 test('the release action installs only the signed archive from the requested tag [PACKAGE-HOSTED-PUBLISH-CI]', () => {
   const action = readFileSync('.github/actions/release/action.yml', 'utf8')
   const install = action.match(/    - name: Download and verify osprey-pkg\n[\s\S]*?      run: \|\n([\s\S]*?)\n    - name: Request and sign release intent/)?.[1]

@@ -6,7 +6,9 @@ import registry_cli::Folds
 import registry_cli::Lockfile
 import registry_cli::Reports
 import registry_cli::Project
+import registry::Manifest
 import registry::ManifestJson
+import registry::ManifestModel
 
 /// `build [--run]` against fixture hosts: the offline verify must pass before
 /// the derived project is written and the compiler invoked; the derived
@@ -76,17 +78,20 @@ module BuildTests {
 
     fn twoManifest() = "[project]\nname = \"two\"\nsource_roots = [\"src\"]\ntypescript_sources = [\"src/app.ts\"]\ndart_sources = [\"src/link.dart\"]\n"
 
-    fn one() = Fixture::served("@demo/one/1.1", [
+    let oneRelease = "@demo/one/1.1"
+    let oneSource = "fn one() = 1\n"
+
+    fn one() = Fixture::served(oneRelease, [
             Fixture::file("osprey.toml", oneManifest()),
-            Fixture::file("lib/one.osp", "fn one() = 1\n"),
+            Fixture::file("lib/one.osp", oneSource),
             Fixture::file("src/model.py", "# osprey: flavor=python\ndef model():\n    return 1\n")
     ])
 
     fn two() = Fixture::served("@demo/two/1.1", [Fixture::file("osprey.toml", twoManifest()), Fixture::file("src/two.osp", "fn two() = 2\n")])
 
-    fn bad() = Fixture::served("@demo/one/1.1", [
+    fn bad() = Fixture::served(oneRelease, [
             Fixture::file("osprey.toml", "[project]\nname = \"\"\nsource_roots = [\"src\"]\n"),
-            Fixture::file("src/one.osp", "fn one() = 1\n")
+            Fixture::file("src/one.osp", oneSource)
     ])
 
     fn pkgOf(s) = Lockfile::Package { release: Fixture::idOf(s), dependencies: [], surface: [] }
@@ -211,6 +216,13 @@ module BuildTests {
         relativeBuildAt(".", [])
         relativeBuildAt(".", ["--run"])
         relativeBuildAt("some/project", ["--project", "some/project"])
+        let siblingText = "[project]\nname = \"character\"\nsource_roots = [\"../base\", \".\"]\n"
+        let siblingLock = RegistryFixture::lockText(ManifestJson::digest(Manifest::accepted(Manifest::parseProject(siblingText)) ?: ManifestModel::blank()) ?: "", [], [])
+        let sibling = runBuild([Fixture::readRoute("osprey.toml", siblingText), Fixture::readRoute("osprey.lock", siblingLock)], [], [])
+        checkAll("local project source_roots with '.' and '../' rebase cleanly in derived manifest (#248)", [
+                sibling.report.status == 0,
+                contains(sibling.derived.content, "source_roots = [\"../../../base\", \"../..\"]")
+        ])
     }
 
     fn relativePythonSources() = {
@@ -234,14 +246,21 @@ module BuildTests {
         ])
     }
 
+    fn rejectedBuild(attempt: Attempt, prefix) = attempt.report.status == 1
+    && startsWith(Fixture::line(attempt.report, 0), prefix)
+    && structuralEquals([attempt.derived.path, attempt.commands], ["", ""])
+
     /// A package whose installed manifest is rejected is `build.manifest`.
     fn buildManifestRejected() = {
-        let packages = [bad(), two()]
-        let a = buildAll(packages)
+        let a = buildAll([bad(), two()])
+        let escaping = Fixture::served(oneRelease, [
+                Fixture::file("osprey.toml", "[project]\nname = \"one\"\nsource_roots = [\"../escape\"]\n"),
+                Fixture::file("src/one.osp", oneSource)
+        ])
+        let b = buildAll([escaping, two()])
         checkAll("a rejected package manifest is build.manifest with no compiler run", [
-                a.report.status == 1,
-                startsWith(Fixture::line(a.report, 0), "build.manifest @demo/one manifest.project.name at "),
-                structuralEquals([a.derived.path, a.commands], ["", ""])
+                rejectedBuild(a, "build.manifest @demo/one manifest.project.name at "),
+                rejectedBuild(b, "build.manifest @demo/one manifest.project.source-roots")
         ])
     }
 
@@ -283,15 +302,15 @@ module BuildTests {
     }
 
     /// Every build test.
-    export fn run() = {
-        test("build: derived project bytes and compiler invocation", derived)
-        test("build: --run invokes the run form", runForm)
-        test("build: -- passes compiler flags through", passthrough)
-        test("build: bare run and test select lock offline", runAndTestCommands)
-        test("build: default and relative source paths", relativeBuilds)
-        test("build: Python sources remain manifest-relative", relativePythonSources)
-        test("build: a verify failure compiles nothing", verifyFailure)
-        test("build: a rejected package manifest is build.manifest", buildManifestRejected)
-        test("build: preserves compiler diagnostics on failure", compilerDiagnostics)
-    }
+    export fn run() = testCases([
+            { name: "build: derived project bytes and compiler invocation", work: derived },
+            { name: "build: --run invokes the run form", work: runForm },
+            { name: "build: -- passes compiler flags through", work: passthrough },
+            { name: "build: bare run and test select lock offline", work: runAndTestCommands },
+            { name: "build: default and relative source paths", work: relativeBuilds },
+            { name: "build: Python sources remain manifest-relative", work: relativePythonSources },
+            { name: "build: a verify failure compiles nothing", work: verifyFailure },
+            { name: "build: a rejected package manifest is build.manifest", work: buildManifestRejected },
+            { name: "build: preserves compiler diagnostics on failure", work: compilerDiagnostics }
+    ])
 }

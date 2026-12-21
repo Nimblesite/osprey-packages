@@ -63,17 +63,17 @@ From the production UX audits of 2026-11-29 (desktop 1440×900, tablet 768×1024
 
 Found by the owner while releasing @osprey/native. Each fix ships with a Chromium assertion in the hosted suites.
 
-- [ ] Approved releases publish without waiting for another release: approval wakes the collector, and every collector run wakes the scanner, so approved versions such as @osprey/native e1.r3 reach Browse packages [PACKAGE-HOSTED-PUBLISH-FLOW] (#73, #79).
+- [x] Approved releases publish without waiting for another release: approval wakes the collector, and every collector run wakes the scanner, so approved versions such as @osprey/native e1.r3 reach Browse packages [PACKAGE-HOSTED-PUBLISH-FLOW] (#73, #79). Done: `approve_release` wakes the collector/scanner and `OneShot::drain` drains the queue (`oneshot_tests.osp`, `ScanWorkerTests`).
 - [ ] Verify live on the next deploy that a terminal collection refusal appears on the release receipt and clears the in-flight entry. The receipt carries the version and refusal reason with no digest and no approval control [PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE-STATUS].
   - [x] Verify the refused receipt locally with a real PostgreSQL publisher session and an unrelated session. All 20 hosted database cases and 54 console cases passed, and fresh and upgraded schemas agreed on the policy inventory.
   - [x] Verify locally that a signed commit with a missing, malformed, project-only or mismatched package manifest leaves the collection queue with the reason shown on its receipt. A temporary GitHub failure keeps the same intent available for retry. The real collector and PostgreSQL suite also verify that subsequent valid releases proceed.
-- [ ] Signed-in `/` is a dashboard of the person's publishers and their packages, with release progress [PACKAGE-HOSTED-ROUTES-CONSOLE-HOME] (#78).
-- [ ] Pin the header to the top with one constant height on every page and session state [PACKAGE-HOSTED-ROUTES-CONSOLE-NAV] (#69).
-- [ ] Render every hero block from static HTML on first paint; show a labelled spinner wherever content waits on the API [PACKAGE-HOSTED-ROUTES-CONSOLE-FRAME] (#70).
+- [x] Signed-in `/` is a dashboard of the person's publishers and their packages, with release progress [PACKAGE-HOSTED-ROUTES-CONSOLE-HOME] (#78). Done: `Shell::yourWork()` renders the signed-in dashboard panel above Browse packages (`presentation_tests.osp`, `registry-hosted-catalog.cjs`).
+- [x] Pin the header to the top with one constant height on every page and session state [PACKAGE-HOSTED-ROUTES-CONSOLE-NAV] (#69). Done: fixed header + viewport-height `main` (`registry.css`, `registry-hosted-catalog.cjs`).
+- [x] Render every hero block from static HTML on first paint; show a labelled spinner wherever content waits on the API [PACKAGE-HOSTED-ROUTES-CONSOLE-FRAME] (#70). Done: `HostedCatalog::hero` renders static headings on first paint and `registry-form.mjs` keeps the heading visible while loading (`presentation_tests.osp`).
 - [x] Hide **Add a passkey for sign-in** once a sign-in passkey is enrolled; show the enrolled passkey instead [PACKAGE-HOSTED-AUTH] (#71).
 - [x] Docs section with a header entry and sub-navigation; move `/publishing/` and `/guide/` under it [PACKAGE-HOSTED-ROUTES-CONSOLE-DOCS] (#72).
 - [x] Footer **Package manager docs** opens the registry's own Docs page, not ospreylang.dev [PACKAGE-HOSTED-ROUTES-CONSOLE-DOCS] (#77).
-- [ ] Replace “link/unlinked” with “source repository” wording that says what connecting does and why [PACKAGE-HOSTED-ROUTES-CONSOLE-WORDS] (#74).
-- [ ] `/packages/mine/` as a compact one-row-per-package list [PACKAGE-HOSTED-ROUTES-CONSOLE-PACKAGES] (#68).
-- [ ] `/publishers/` lists every active publisher from the API, with an explicit empty state [PACKAGE-HOSTED-ROUTES-CONSOLE-PUBLISHERS] (#75).
+- [x] Replace “link/unlinked” with “source repository” wording that says what connecting does and why [PACKAGE-HOSTED-ROUTES-CONSOLE-WORDS] (#74). Done: console and bulk connect screens explain connecting a package to its GitHub source repository (`console_tests.osp`, `console_packages_tests.osp`).
+- [x] `/packages/mine/` as a compact one-row-per-package list [PACKAGE-HOSTED-ROUTES-CONSOLE-PACKAGES] (#68). Done: `ConsolePackages` renders compact publisher-grouped rows with filter/sort controls (`console_packages_tests.osp`, #217).
+- [x] `/publishers/` lists every active publisher from the API, with an explicit empty state [PACKAGE-HOSTED-ROUTES-CONSOLE-PUBLISHERS] (#75). Done: `HostedCatalog::directory` renders publisher cards with `@handle` and package count or the explicit empty state (`presentation_tests.osp`, #238).
 - [ ] The VS Code extension bundles the package-workspace editor from the latest osprey-packages release; no build shows the pre-#60 “No workspace graph” state (#67).

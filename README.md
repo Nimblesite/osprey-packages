@@ -63,7 +63,7 @@ Each [release](https://github.com/Nimblesite/osprey-packages/releases) publishes
 
 ## Build and test
 
-You need `make`, `curl` and a POSIX shell. `make` downloads the released Osprey toolchain pinned in [`scripts/osprey-toolchain.sh`](scripts/osprey-toolchain.sh) into `target/osprey` (the compiler, its runtime and the published `@osprey` packages) and checks its SHA-256.
+You need `make`, `curl` and a POSIX shell. `make` downloads the released Osprey host toolchain (compiler and runtime) pinned in [`scripts/osprey-toolchain.sh`](scripts/osprey-toolchain.sh) into `target/osprey` and checks its SHA-256; `@osprey/*` packages come from the registry via [`scripts/packages/osprey-release-pins.tsv`](scripts/packages/osprey-release-pins.tsv).
 
 ```sh
 make build            # osprey-pkg, the folder-registry server and the editor WASM

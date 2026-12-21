@@ -711,6 +711,8 @@ It defaults to `true` and only the editor reads it. The client refuses any other
 (`manifest.analysis.unknown-key`) and a value that is not a boolean
 (`manifest.analysis.diagnostics`).
 
+`[project].source_roots` accepts the compiler's relative POSIX roots (including `.` and `../` paths) for unpublished application projects. A published `[package]` manifest and any locked dependency tree keep every `source_roots` entry inside the package directory with no `.` or `..` segments (`manifest.project.source-roots`).
+
 `[project].python_sources` names the project's Osprey Python-flavor files
 (the Osprey Python-flavor spec: extension `.py`, first line `# osprey: flavor=python`) as
 root-confined relative paths; the list is part of the canonical manifest and
