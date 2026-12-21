@@ -2,8 +2,9 @@
 // Publishers, Packages, signed-in identity and Sign out once signed in; the home page's Your work panel follows it too.
 // Anonymous visitors make no API request: only a browser that signed in here asks for its session again.
 // The phone menu closes on Escape or a click outside it and hands focus back to its toggle.
-function addCopyControls() {
-  for (const pre of document.querySelectorAll('main pre')) {
+export function addCopyControls(root = document) {
+  for (const pre of root.querySelectorAll(root === document ? 'main pre' : 'pre')) {
+    if (pre.previousElementSibling?.classList.contains('prose-copy')) continue;
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'prose-copy';

@@ -230,6 +230,15 @@ assert.equal(edges.length, 2, 'renders both OscPacket->OscMessage edge and OscPa
 assert.deepEqual(parseDocsRoute('/packages/@osprey/osc/docs/'), {
   key: '@osprey/osc', version: '', relPath: 'api/index.html', basePath: '/packages/@osprey/osc/docs',
 });
+assert.deepEqual(parseDocsRoute('/packages/@osprey/osc/docs'), {
+  key: '@osprey/osc', version: '', relPath: 'api/index.html', basePath: '/packages/@osprey/osc/docs',
+});
+assert.deepEqual(parseDocsRoute('/packages/@osprey/osc/docs/api'), {
+  key: '@osprey/osc', version: '', relPath: 'api/index.html', basePath: '/packages/@osprey/osc/docs',
+});
+assert.deepEqual(parseDocsRoute('/packages/@osprey/osc/docs/api/'), {
+  key: '@osprey/osc', version: '', relPath: 'api/index.html', basePath: '/packages/@osprey/osc/docs',
+});
 assert.deepEqual(parseDocsRoute('/packages/@osprey/osc/docs/api/osc-oscpacket.html'), {
   key: '@osprey/osc', version: '', relPath: 'api/osc-oscpacket.html', basePath: '/packages/@osprey/osc/docs',
 });

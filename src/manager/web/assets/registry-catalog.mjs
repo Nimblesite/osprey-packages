@@ -54,7 +54,7 @@ const prefetched = (() => {
   return entry;
 })();
 
-const { setBusy, setStatusLoading, loadGuest, runGuest: guest } = await import(document.querySelector('script[type="module"][src^="/nav."]').src);
+const { addCopyControls, setBusy, setStatusLoading, loadGuest, runGuest: guest } = await import(document.querySelector('script[type="module"][src^="/nav."]').src);
 
 let cachedDocsMod = null;
 async function loadDocsModule() {
@@ -261,6 +261,7 @@ function renderReadme(section, markdown) {
   }
   section.replaceChildren(...nodes);
   section.hidden = false;
+  addCopyControls(section);
   void loadDocsModule().then(mod => {
     for (const codeEl of section.querySelectorAll('pre code')) mod.highlightCodeElement(document, codeEl);
   }).catch(() => {});
@@ -338,8 +339,10 @@ async function enhancePackageWithDocsPreview(hasReadme) {
     if (!hasReadme && preview.modules.length > 0) {
       const list = el('ul', { className: 'prose-overview-modules' }, ...preview.modules.slice(0, 6).map(m =>
         el('li', {}, el('a', { href: `/packages/${pkgKey}/docs/${m.slug.endsWith('.html') ? m.slug : `${m.slug}.html`}`, textContent: m.title }), el('p', { textContent: m.summary }))));
-      primary.prepend(el('section', { className: 'prose-overview' }, el('h2', { textContent: 'Overview' }),
-        el('pre', {}, el('code', { textContent: `osprey-pkg add ${pkgKey}` })), list));
+      const overview = el('section', { className: 'prose-overview' }, el('h2', { textContent: 'Overview' }),
+        el('pre', {}, el('code', { textContent: `osprey-pkg add ${pkgKey}` })), list);
+      primary.prepend(overview);
+      addCopyControls(overview);
     }
 
     if (preview.diagram) {

@@ -48,9 +48,9 @@ export function parseDocsRoute(pathname) {
   if (!m) return null;
   const key = m[1];
   const version = m[2] ?? '';
-  let rawRel = (m[3] ?? '').replace(/^\/+/u, '');
-  if (!rawRel || rawRel === 'index.html') rawRel = 'api/index.html';
-  else if (!rawRel.endsWith('.html')) rawRel = `${rawRel.replace(/\/+$/u, '')}.html`;
+  let rawRel = (m[3] ?? '').replace(/^\/+|\/+$/gu, '');
+  if (!rawRel || rawRel === 'index.html' || rawRel === 'api') rawRel = 'api/index.html';
+  else if (!rawRel.endsWith('.html')) rawRel = `${rawRel}.html`;
   if (!isSafeRelPath(rawRel)) return null;
   const basePath = version ? `/packages/${key}/versions/${version}/docs` : `/packages/${key}/docs`;
   return { key, version, relPath: rawRel, basePath };
