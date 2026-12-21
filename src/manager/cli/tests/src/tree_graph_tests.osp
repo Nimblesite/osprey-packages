@@ -164,11 +164,12 @@ module TreeGraphTests {
         ])
     }
 
+    fn siblingManifest() = "[project]\nname = \"character\"\nsource_roots = [\"../base\", \".\"]\n[dependencies]\n\"@demo/report\" = { epoch = 1 }\n"
+
     fn relativeSourceRoots() = {
         let dot = "[project]\nname = \"dot\"\nsource_roots = [\".\"]\n"
-        let sibling = "[project]\nname = \"character\"\nsource_roots = [\"../base\", \".\"]\n[dependencies]\n\"@demo/report\" = { epoch = 1 }\n"
         let aDot = runManifest(dot)
-        let aSibling = runManifest(sibling)
+        let aSibling = runManifest(siblingManifest())
         checkAll("tree graph: accepts compiler-valid local source_roots (#248)", [
                 namesProject(aDot, graphOf(aDot), "dot"),
                 namesProject(aSibling, graphOf(aSibling), "character"),
@@ -177,22 +178,30 @@ module TreeGraphTests {
     }
 
     fn sourceRootsDirect() = {
-        let sibling = "[project]\nname = \"character\"\nsource_roots = [\"../base\", \".\"]\n[dependencies]\n\"@demo/report\" = { epoch = 1 }\n"
-        let a = runGraph([Fixture::readRoute("osprey.toml", sibling)], [], ["tree", "--direct"])
+        let a = runGraph([Fixture::readRoute("osprey.toml", siblingManifest())], [], ["tree", "--direct"])
         checkAll("tree --direct: accepts compiler-valid local source_roots (#248)", [
                 oneLine(a, 0),
                 Fixture::line(a, 0) == reportKey
         ])
     }
 
+    fn hinted(text, code, word) = {
+        let a = runManifest(text)
+        a.status == 1 && Fixture::line(a, 0) == code && length(a.lines) == 2 && contains(Fixture::line(a, 1), word)
+    }
+
+    fn pkgManifest(roots, body) = "[project]\nname = \"pub\"\nsource_roots = [${roots}]\n[package]\n${body}"
+
     fn sourceRootsHint() = {
-        let badPublished = "[project]\nname = \"pub\"\nsource_roots = [\"../up\"]\n[package]\nname = \"@demo/pub\"\nlicense = \"MIT\"\nsummary = \"pub\"\nkeywords = [\"a\"]\n"
-        let aBad = runManifest(badPublished)
-        checkAll("tree graph: explains source_roots rejections in plain English (#248)", [
-                aBad.status == 1,
-                Fixture::line(aBad, 0) == "manifest.project.source-roots at 3:1",
-                length(aBad.lines) == 2,
-                contains(Fixture::line(aBad, 1), "source_roots")
+        let src = "\"src\""
+        let stdHeader = "name = \"@demo/pub\"\nlicense = \"MIT\"\nsummary = \"pub\"\n"
+        checkAll("tree graph: explains common manifest rejections in plain English (#248)", [
+                hinted(pkgManifest("\"../up\"", stdHeader + "keywords = [\"a\"]\n"), "manifest.project.source-roots at 3:1", "source_roots"),
+                hinted(pkgManifest(src, stdHeader + "keywords = [\"a\", \"a\"]\n"), "manifest.keywords.duplicate at 8:1", "unique"),
+                hinted(pkgManifest(src, stdHeader + "keywords = [\"bad_kw\"]\n"), "manifest.keyword.grammar at 8:1", "lowercase"),
+                hinted(pkgManifest(src, "name = \"@demo/pub\"\nversion = \"1.0.0\"\nlicense = \"MIT\"\nsummary = \"pub\"\nkeywords = [\"a\"]\n"), "manifest.package.unknown-key at 6:1", "version"),
+                hinted(pkgManifest(src, "name = \"@demo/bad_name\"\nlicense = \"MIT\"\nsummary = \"pub\"\nkeywords = [\"a\"]\n"), "name.name.chars at 5:1", "underscores"),
+                hinted(pkgManifest(src, "name = \"@demo/pub\"\nlicense = \"MIT AND\"\nsummary = \"pub\"\nkeywords = [\"a\"]\n"), "manifest.license at 6:1", "SPDX")
         ])
     }
 

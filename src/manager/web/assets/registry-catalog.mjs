@@ -43,7 +43,7 @@ function earlyCatalogEndpoint() {
     url.pathname = `/v1/publishers/${id}/releases`;
     return url;
   }
-  return (!detail || path === '/publishers/' || path.startsWith('/tags/') || path.startsWith('/packages/')) ? new URL(binding.dataset.catalog) : null;
+  return (!detail || path === '/publishers' || path === '/publishers/' || path === '/tags' || path.startsWith('/tags/') || path.startsWith('/packages/')) ? new URL(binding.dataset.catalog) : null;
 }
 
 const prefetched = (() => {
@@ -54,7 +54,7 @@ const prefetched = (() => {
   return entry;
 })();
 
-const { setBusy, setStatusLoading, loadGuest, runGuest: guest } = await import(document.querySelector('script[type="module"][src^="/nav."]').src);
+const { addCopyControls, setBusy, setStatusLoading, loadGuest, runGuest: guest } = await import(document.querySelector('script[type="module"][src^="/nav."]').src);
 
 let cachedDocsMod = null;
 async function loadDocsModule() {
@@ -261,6 +261,7 @@ function renderReadme(section, markdown) {
   }
   section.replaceChildren(...nodes);
   section.hidden = false;
+  addCopyControls(section);
   void loadDocsModule().then(mod => {
     for (const codeEl of section.querySelectorAll('pre code')) mod.highlightCodeElement(document, codeEl);
   }).catch(() => {});
@@ -317,7 +318,7 @@ function integrateDocsLinks() {
 async function enhancePackageWithDocsPreview(hasReadme) {
   const pkgKey = currentPackageKey();
   if (!pkgKey || !binding.dataset.content) return;
-  if (location.pathname !== `/packages/${pkgKey}/`) return;
+  if (location.pathname !== `/packages/${pkgKey}/` && location.pathname !== `/packages/${pkgKey}`) return;
   const docsLink = results.querySelector('.prose-release a.prose-docs-link');
   const digest = docsLink?.dataset.docsDigest;
   if (!digest) return;
@@ -338,8 +339,10 @@ async function enhancePackageWithDocsPreview(hasReadme) {
     if (!hasReadme && preview.modules.length > 0) {
       const list = el('ul', { className: 'prose-overview-modules' }, ...preview.modules.slice(0, 6).map(m =>
         el('li', {}, el('a', { href: `/packages/${pkgKey}/docs/${m.slug.endsWith('.html') ? m.slug : `${m.slug}.html`}`, textContent: m.title }), el('p', { textContent: m.summary }))));
-      primary.prepend(el('section', { className: 'prose-overview' }, el('h2', { textContent: 'Overview' }),
-        el('pre', {}, el('code', { textContent: `echo "add ${pkgKey}" | osprey-pkg` })), list));
+      const overview = el('section', { className: 'prose-overview' }, el('h2', { textContent: 'Overview' }),
+        el('pre', {}, el('code', { textContent: `osprey-pkg add ${pkgKey}` })), list);
+      primary.prepend(overview);
+      addCopyControls(overview);
     }
 
     if (preview.diagram) {

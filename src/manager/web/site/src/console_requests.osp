@@ -51,7 +51,7 @@ module ConsoleRequests {
     fn createPackage(account, path, fields) = orgForm(account, path, fields, 0, fn(name) => Names::nameCode(name) == "",
         "Use a lowercase package name of letters, digits and interior hyphens.", "/packages", "name")
 
-    fn rest(fields) = range(1, length(fields)) |> map(fn(i) => listGet(fields, i) ?: "") |> toList
+    fn rest(fields) = Bytes::tailStrings(fields)
 
     /// The package a repository read is scoped to: the one the page names, else the one the form's first field names
     /// (the packages page links many at once), with that field dropped from `fields`.
@@ -67,15 +67,19 @@ module ConsoleRequests {
     })
 
     /// The bind of `pkg` to `repository`, `branch` and `folder`, once each passes its grammar.
-    fn bind(pkg, repository, branch, folder) = if !ConsoleData::repositoryIdOk(repository) { ConsoleMessage::invalid(chooseRepository) }
-    else if !ConsoleData::gitRefOk(branch) { ConsoleMessage::invalid("Enter a valid Git branch name.") }
-    else if byteLength(folder) > 255 { ConsoleMessage::invalid("Use a subdirectory of at most 255 characters.") }
-    else { body("POST", "/v1/packages/${JsonRead::textOf(pkg, "id")}/repository",
-            [Json::strMember("repositoryId", repository), Json::strMember("branch", branch), Json::strMember(subdirectoryKey, folder)]) }
+    fn bind(pkg, repository, branch, rawFolder) = {
+        let folder = ConsoleData::normalizeSubdirectory(rawFolder)
+        if !ConsoleData::repositoryIdOk(repository) { ConsoleMessage::invalid(chooseRepository) }
+        else if !ConsoleData::gitRefOk(branch) { ConsoleMessage::invalid("Enter a valid Git branch name.") }
+        else if byteLength(folder) > 255 { ConsoleMessage::invalid("Use a subdirectory of at most 255 characters.") }
+        else if !ConsoleData::subdirectoryOk(folder) { ConsoleMessage::invalid("Subdirectory uses lowercase letters, digits, '.', '_', '-' and '/' segments (no '..'), or leave blank for the repository root.") }
+        else { body("POST", "/v1/packages/${JsonRead::textOf(pkg, "id")}/repository",
+                [Json::strMember("repositoryId", repository), Json::strMember("branch", branch), Json::strMember(subdirectoryKey, folder)]) }
+    }
 
     /// True when the form names exactly the package's current repository, branch and folder: a rebind that changes nothing.
     fn unchanged(pkg, fields) = ConsoleData::bool(pkg, "bound") && ConsoleData::field(fields, 0) == JsonRead::textOf(pkg, "repositoryId")
-    && ConsoleData::field(fields, 1) == JsonRead::textOf(pkg, "branch") && ConsoleData::field(fields, 2) == JsonRead::textOf(pkg, subdirectoryKey)
+    && ConsoleData::field(fields, 1) == JsonRead::textOf(pkg, "branch") && ConsoleData::normalizeSubdirectory(ConsoleData::field(fields, 2)) == JsonRead::textOf(pkg, subdirectoryKey)
 
     fn link(account, path, fields) = withPackage(account, path, fn(pkg) =>
         if unchanged(pkg, fields) { ConsoleMessage::invalid("Nothing changed: this is already the package's repository, branch and subdirectory. Choose a different repository to change it.") }
@@ -94,7 +98,8 @@ module ConsoleRequests {
         else { bind(pkg, ConsoleData::field(fields, 1), ConsoleData::field(fields, 2), folderOf(ConsoleData::field(fields, 3), JsonRead::textOf(pkg, "key"))) })
 
     fn sourceRef(kind, value) = if kind == "commit" {
-        if ConsoleData::commitOk(value) { "commit:${value}" } else { "" }
+        let lower = toLowerCase(value)
+        if ConsoleData::commitOk(lower) { "commit:${lower}" } else { "" }
     } else if kind == "tag" || kind == "branch" {
         if ConsoleData::gitRefOk(value) { "${kind}:${value}" } else { "" }
     } else { "" }
@@ -109,15 +114,17 @@ module ConsoleRequests {
         else { withPackage(account, path, fn(pkg) => empty("GET", ConsoleData::scopedPackage(pkg) + "/source-resolutions?ref=${reference}")) }
     }
 
-    fn releaseMembers(fields, version) = [
-        member("commit", fields, 0), Json::numMember("epoch", ConsoleData::epoch(version)),
+    fn releaseMembers(commit, version) = [
+        Json::strMember("commit", commit), Json::numMember("epoch", ConsoleData::epoch(version)),
         Json::numMember("ordinal", ConsoleData::ordinal(version))
     ]
 
-    fn release(account, path, fields) = ConsoleData::pair(fields, fn(commit, version) =>
-        if !ConsoleData::commitOk(commit) { ConsoleMessage::invalid("Choose the commit to release.") }
-        else if !ConsoleData::versionOk(version) { ConsoleMessage::invalid("Write the version as e<epoch>.r<release>, for example e1.r1.") }
-        else { withPackage(account, path, fn(pkg) => body("POST", "/v1/packages/${JsonRead::textOf(pkg, "id")}/releases", releaseMembers(fields, version))) })
+    fn release(account, path, fields) = ConsoleData::pair(fields, fn(commit, version) => {
+            let lower = toLowerCase(commit)
+            if !ConsoleData::commitOk(lower) { ConsoleMessage::invalid("Choose the commit to release.") }
+            else if !ConsoleData::versionOk(version) { ConsoleMessage::invalid("Write the version as e<epoch>.r<release>, for example e1.r1.") }
+            else { withPackage(account, path, fn(pkg) => body("POST", "/v1/packages/${JsonRead::textOf(pkg, "id")}/releases", releaseMembers(lower, version))) }
+    })
 
     fn invite(account, path, fields) = orgForm(account, path, fields, 0, ConsoleData::loginOk, "Enter a valid GitHub login.", "/invitations", "githubLogin")
 

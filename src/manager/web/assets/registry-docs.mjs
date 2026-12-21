@@ -25,8 +25,8 @@ const SAFE_TAGS = new Set([
 const SAFE_CLASSES = new Set([
   'crumb', 'kind', 'summary', 'signature-panel',
   'nav-group', 'nav-count', 'nav', 'overview-link', 'toc',
-  'language-osprey', 'language-osprey-ml', 'language-osprey-python', 'language-osprey-ts',
-  'language-python', 'language-typescript', 'language-typediagram',
+  'language-osprey', 'language-osprey-ml', 'language-osprey-python', 'language-osprey-ts', 'language-osprey-dart',
+  'language-python', 'language-typescript', 'language-dart', 'language-typediagram',
   'token', 'keyword', 'string', 'function', 'type', 'number', 'operator', 'interpolation', 'punctuation', 'comment',
 ]);
 
@@ -48,9 +48,9 @@ export function parseDocsRoute(pathname) {
   if (!m) return null;
   const key = m[1];
   const version = m[2] ?? '';
-  let rawRel = (m[3] ?? '').replace(/^\/+/u, '');
-  if (!rawRel || rawRel === 'index.html') rawRel = 'api/index.html';
-  else if (!rawRel.endsWith('.html')) rawRel = `${rawRel.replace(/\/+$/u, '')}.html`;
+  let rawRel = (m[3] ?? '').replace(/^\/+|\/+$/gu, '');
+  if (!rawRel || rawRel === 'index.html' || rawRel === 'api') rawRel = 'api/index.html';
+  else if (!rawRel.endsWith('.html')) rawRel = `${rawRel}.html`;
   if (!isSafeRelPath(rawRel)) return null;
   const basePath = version ? `/packages/${key}/versions/${version}/docs` : `/packages/${key}/docs`;
   return { key, version, relPath: rawRel, basePath };
@@ -269,7 +269,7 @@ export function groupSymbolsByModule(symbols) {
  */
 export function highlightCodeElement(doc, codeEl) {
   const cls = codeEl.className || '';
-  if (!/language-(?:osprey|python|typescript|typediagram)/u.test(cls)) return;
+  if (!/language-(?:osprey|python|typescript|dart|typediagram)/u.test(cls)) return;
   const text = codeEl.textContent ?? '';
   if (!text || text.length > 65536) return;
 

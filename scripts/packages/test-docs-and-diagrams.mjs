@@ -230,6 +230,15 @@ assert.equal(edges.length, 2, 'renders both OscPacket->OscMessage edge and OscPa
 assert.deepEqual(parseDocsRoute('/packages/@osprey/osc/docs/'), {
   key: '@osprey/osc', version: '', relPath: 'api/index.html', basePath: '/packages/@osprey/osc/docs',
 });
+assert.deepEqual(parseDocsRoute('/packages/@osprey/osc/docs'), {
+  key: '@osprey/osc', version: '', relPath: 'api/index.html', basePath: '/packages/@osprey/osc/docs',
+});
+assert.deepEqual(parseDocsRoute('/packages/@osprey/osc/docs/api'), {
+  key: '@osprey/osc', version: '', relPath: 'api/index.html', basePath: '/packages/@osprey/osc/docs',
+});
+assert.deepEqual(parseDocsRoute('/packages/@osprey/osc/docs/api/'), {
+  key: '@osprey/osc', version: '', relPath: 'api/index.html', basePath: '/packages/@osprey/osc/docs',
+});
 assert.deepEqual(parseDocsRoute('/packages/@osprey/osc/docs/api/osc-oscpacket.html'), {
   key: '@osprey/osc', version: '', relPath: 'api/osc-oscpacket.html', basePath: '/packages/@osprey/osc/docs',
 });
@@ -286,8 +295,11 @@ assert.equal(cleanLinks[1].getAttribute('href'), 'https://www.ospreylang.dev/');
 assert.equal(cleanLinks[1].getAttribute('rel'), 'noopener noreferrer');
 assert.ok(clean.textContent.includes('bad link'), 'downgraded link keeps readable text');
 
-// 8. Pure-DOM Osprey syntax highlighter (including v0.41 try / finally / use)
+// 8. Pure-DOM Osprey syntax highlighter (including v0.41 try / finally / use and Dart flavor)
 const codeEl = el('code', { class: 'language-osprey' }, ['fn f(x) = try { use y <- andThen(x); y + 1 } finally { 0 }']);
+const dartEl = el('code', { class: 'language-dart' }, ['class Foo { return 1; }']);
+highlightCodeElement(miniDoc, dartEl);
+assert.ok(dartEl.findAll(n => n.className === 'token keyword').length >= 2, 'highlights Dart-flavor keywords');
 highlightCodeElement(miniDoc, codeEl);
 const tokenKinds = codeEl.findAll(n => n.tagName === 'SPAN').map(s => [s.className, s.textContent]);
 assert.ok(tokenKinds.some(([c, t]) => c === 'token keyword' && t === 'try'));

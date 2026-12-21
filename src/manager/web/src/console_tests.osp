@@ -18,6 +18,7 @@ module ConsoleTests {
     let commit = "0123456789abcdef0123456789abcdef01234567"
     let publisherPath = "/publishers/acme/settings/"
     let packagePath = "/packages/@acme/net/settings/"
+    let settingsNoSlash = "/packages/@acme/net/settings"
     let ghostPackagePath = "/packages/@ghost/nope/settings/"
     let releasePath = "/packages/@acme/net/release/"
     export let account = "{\"organizations\":[{\"id\":\"${org}\",\"handle\":\"acme\",\"name\":\"Acme\"},{\"id\":\"${otherOrg}\",\"handle\":\"atlas\",\"name\":\"Atlas\"}],\"packages\":[{\"id\":\"${pkg}\",\"key\":\"@acme/net\",\"organizationId\":\"${org}\",\"epoch\":2,\"nextOrdinal\":7,\"bound\":true,\"repositoryId\":\"4242\",\"branch\":\"main\",\"subdirectory\":\"\"}]}"
@@ -70,9 +71,12 @@ module ConsoleTests {
             request("candidates", packagePath, []) == "GET\n/v1/organizations/${org}/packages/${pkg}/repository-candidates\n",
             request("branches", packagePath, ["4242"]) == "GET\n/v1/organizations/${org}/packages/${pkg}/repository-candidates/4242/branches\n",
             request(repositoryLink, packagePath, ["4242", "main", "src"]) == "POST\n/v1/packages/${pkg}/repository\n{\"branch\":\"main\",\"repositoryId\":\"4242\",\"subdirectory\":\"src\"}",
-            request("resolve", releasePath, ["commit", commit]) == "GET\n/v1/organizations/${org}/packages/${pkg}/source-resolutions?ref=commit:${commit}\n",
+            isEmpty(filterList([commit, toUpperCase(commit)], fn(sha) => request("resolve", releasePath, ["commit", sha]) != "GET\n/v1/organizations/${org}/packages/${pkg}/source-resolutions?ref=commit:${commit}\n")),
             isEmpty(filterList(["resolve", "latest"], fn(act) => request(act, releasePath, ["branch", "main"]) != "GET\n/v1/organizations/${org}/packages/${pkg}/source-resolutions?ref=branch:main\n")),
-            request("release", releasePath, [commit, "e2.r7"]) == "POST\n/v1/packages/${pkg}/releases\n{\"commit\":\"${commit}\",\"epoch\":2,\"ordinal\":7}",
+            isEmpty(filterList([commit, toUpperCase(commit)], fn(sha) => request("release", releasePath, [sha, "e2.r7"]) != "POST\n/v1/packages/${pkg}/releases\n{\"commit\":\"${commit}\",\"epoch\":2,\"ordinal\":7}")),
+            ConsoleData::recognized(settingsNoSlash) && ConsoleData::recognized("/packages/@acme/net/release") && ConsoleData::recognized("/publishers/acme/settings") && ConsoleData::recognized("/packages/mine") && ConsoleData::recognized("/approvals"),
+            ConsoleData::packageKey(settingsNoSlash) == "@acme/net",
+            ConsoleData::query("/packages/@acme/net/release?branch=main", "branch") == "main",
             request("invite", publisherPath, ["octocat"]) == "POST\n/v1/organizations/${org}/invitations\n{\"githubLogin\":\"octocat\"}",
             request("member-role", publisherPath, [member, "custodian"]) == "POST\n/v1/organizations/${org}/memberships/${member}/role\n{\"role\":\"custodian\"}",
             request("member-remove", publisherPath, [member]) == "POST\n/v1/organizations/${org}/memberships/${member}/revoke\n",
@@ -122,6 +126,8 @@ module ConsoleTests {
                     replyCases(409, [
                             rCase("resolve", codeBody("source.outside-branch"), releasePath + mainBranch, "error\nThat tag/commit is not on the release branch main."),
                             rCase(repositoryLink, codeBody("source.package-mismatch @acme/net @acme/web"), packagePath, "error\nThis package needs @acme/net. The selected folder declares @acme/web."),
+                            rCase(repositoryLink, codeBody("source.invalid-package-manifest"), packagePath, "error\nSelect a folder containing an osprey.toml with a valid [package] table."),
+                            rCase(repositoryLink, codeBody("source.invalid-package-manifest manifest.keywords.duplicate at 7:1"), packagePath, "error\nosprey.toml in that folder is invalid: manifest.keywords.duplicate at 7:1"),
                             rCase(repositoryLink, codeBody("ownership.refused"), packagePath, linkChanged),
                             pubCase("member-remove", codeBody("organization.last-custodian"), "error\nA publisher must keep at least one custodian. Hand over custodianship first."),
                             pubCase(permissionRenew, codeBody("publisher.conflict"), "error\nChoose an expiry date after today."),
@@ -349,12 +355,14 @@ module ConsoleTests {
         let none = okReply("passkeys", "{\"passkeys\":[]}", minePath)
         let one = okReply("passkeys", "{\"passkeys\":[{\"name\":\"MacBook <Touch ID>\",\"createdAt\":\"2026-12-01T09:00:00Z\"}]}", minePath)
         let two = okReply("passkeys", "{\"passkeys\":[{\"name\":\"MacBook <Touch ID>\",\"createdAt\":\"2026-12-01T09:00:00Z\"},{\"name\":\"\",\"createdAt\":\"2026-12-03T10:30:00Z\"}]}", minePath)
+        let undated = okReply("passkeys", "{\"passkeys\":[{\"name\":\"YubiKey\",\"createdAt\":\"\"}]}", minePath)
         checkAll("console: a signed-in person adds a passkey for sign-in from their publishers page", [
                 hasAndLacks(page, ["<h2>Sign-in passkey</h2>", "<div id=\"passkey-list\"><div data-console-load=\"passkeys\" data-console-target=\"passkey-list\">"], [addPasskey]),
                 request("passkeys", minePath, []) == "GET\n${enrolling}list\n",
                 hasAndLacks(none, ["ok\n\n\n<p>Sign in next time with a passkey", "data-console-action=\"passkey\"", ">" + addPasskey + "</button>"], ["<details>"]),
                 hasAndLacks(one, ["You sign in with this passkey:</p><ul><li>MacBook &lt;Touch ID&gt;, added 2026-12-01</li></ul>", "<details><summary>Add a passkey on another device</summary>", "Add this device"], [addPasskey, "<script"]),
                 contains(two, "You sign in with these passkeys:</p><ul><li>MacBook &lt;Touch ID&gt;, added 2026-12-01</li><li>Unnamed passkey, added 2026-12-03</li></ul>"),
+                hasAndLacks(undated, ["<li>YubiKey</li>"], [", added "]),
                 isEmpty(filterList([503, 500], fn(code) => !hasAll(Console::reply("passkeys", code, "", minePath), ["could not be read just now", addPasskey]))),
                 replyEq("passkeys", 401, "", minePath, sessionEnded),
                 request("passkey", minePath, []) == "POST\n${enrolling}options\n{}",
@@ -370,9 +378,10 @@ module ConsoleTests {
 
     /// Sign-in returns only to console pages on this site.
     fn returns() = {
-        let kept = [packagesMinePath, newPublisherPath + "?next=package", publisherPath, newPackagePath, releasePath, packagePath, statusPath, releasePath + "?intent=" + intent]
+        let kept = [packagesMinePath, newPublisherPath + "?next=package", publisherPath, newPackagePath, releasePath, packagePath, statusPath, releasePath + "?intent=" + intent,
+            settingsNoSlash, "/packages/@acme/net/release?release=" + intent]
         let dropped = ["//evil.example/", "https://evil.example/packages/mine/", "/\\evil.example/", newPublisherPath + "?next=//evil.example/",
-            "/packages/mine/?next=package&to=x", releasePath + "?intent=bad", releasePath + "?release=${intent}&next=x", "/signin/", "/packages/@acme/net/", "/publishers/Bad Handle/settings/", ""]
+            "/packages/mine/?next=package&to=x", releasePath + "?intent=bad", releasePath + "?release=${intent}&next=x", "/packages/@acme/net/release?intent=bad", "/signin/", "/packages/@acme/net/", "/publishers/Bad Handle/settings/", ""]
         checkAll("console: sign-in returns only to a console page", [
                 isEmpty(filterList(kept, fn(path) => Console::returnTo(path) != path)),
                 isEmpty(filterList(dropped, fn(path) => Console::returnTo(path) != "none"))

@@ -1,4 +1,5 @@
 namespace registry_cli;
+import registry::Manifest
 import registry_host::Host
 
 /// `osprey-pkg package init [--name <project>] [--project <dir>]`: write the
@@ -14,13 +15,13 @@ module Init {
     let usageText = ["usage: osprey-pkg package init [--name <project>] [--project <dir>]"]
 
     fn lastSegment(path) = {
-        let parts = split(path, "/") ?: [path]
+        let parts = filterList(split(path, "/") ?: [path], fn(p) => p != "")
         listGet(parts, length(parts) - 1) ?: ""
     }
 
     fn segmentName(project) = {
         let segment = lastSegment(project)
-        if segment == "" || segment == "." { defaultName } else { segment }
+        if segment == "" || segment == "." || segment == ".." { defaultName } else { segment }
     }
 
     fn nameOf(parsed) = Flags::given(parsed, nameFlag, segmentName(Flags::project(parsed)))
@@ -28,12 +29,20 @@ module Init {
     /// The smallest manifest `Manifest::parse` accepts.
     export fn skeleton(name) = "[project]\nname = \"${name}\"\nsource_roots = [\"src\"]\n"
 
-    fn written(project, name) = Reports::checked(perform Host::Files.write(Project::manifestPathAt(project), skeleton(name)),
+    fn written(project, text) = Reports::checked(perform Host::Files.write(Project::manifestPathAt(project), text),
         fn(_written) => Reports::success(["wrote ${Project::manifestPathAt(project)}"]))
 
-    fn at(project, name) = match perform Host::Files.read(Project::manifestPathAt(project)) {
+    fn createAt(project, text) = match perform Host::Files.read(Project::manifestPathAt(project)) {
         Success { value: _ } => Reports::failure(["${existsCode} ${Project::manifestPathAt(project)}"])
-        Error { message: _ } => written(project, name)
+        Error { message: _ } => written(project, text)
+    }
+
+    fn at(project, name) = {
+        let text = skeleton(name)
+        match Manifest::parse(text) {
+            Manifest::Accepted { manifest: _ } => createAt(project, text)
+            Manifest::Rejected { problem: _ } => Reports::usageFor(usageCode, usageText)
+        }
     }
 
     /// The whole command.

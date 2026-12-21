@@ -271,8 +271,8 @@ Queries are Unicode NFKC-normalized, full-case-folded, tokenized by the policy
 bundle, and assigned to one public finite intent-taxonomy leaf. Signed manifest
 discovery metadata contains a plain valid-UTF-8 summary with no NUL/control
 characters and at most 512 bytes, plus at most 12 unique keywords. A keyword
-must match `[a-z0-9][a-z0-9-]{0,31}`; duplicate or out-of-order keywords reject
-the manifest.
+must match `[a-z0-9][a-z0-9-]{0,31}`; duplicate keywords reject the manifest,
+and accepted keywords are canonicalized in ascending byte order.
 
 Candidate text contains only the canonical package key, keywords, summary, and
 compiler-emitted fully qualified public symbol names—never arbitrary package

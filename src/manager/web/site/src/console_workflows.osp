@@ -89,21 +89,30 @@ module ConsoleWorkflows {
 
     fn refused(ok) = if ok { Success { value: true } } else { Error { message: badGrant } }
 
+    fn workflowPathOf(fields) = {
+        let raw = ConsoleData::field(fields, 0)
+        if startsWith(raw, "/") { drop(raw, 1) } else { raw }
+    }
+
     /// Days 1 to 365, a workflow file under .github/workflows/ and a branch or tag ref.
     fn checked(fields) = andThen(parseInt(ConsoleData::field(fields, 3)), fn(n) =>
-        andThen(refused(n >= 1 && n <= 365 && startsWith(ConsoleData::field(fields, 0), ".github/workflows/")
+        andThen(refused(n >= 1 && n <= 365 && startsWith(workflowPathOf(fields), ".github/workflows/")
                 && (startsWith(ConsoleData::field(fields, 1), "refs/heads/") || startsWith(ConsoleData::field(fields, 1), "refs/tags/"))), fn(_ok) => Success { value: n }))
 
     /// Whether a box below the four fields is ticked: the form sends only ticked boxes, in page order.
     fn ticked(fields, value) = ConsoleData::field(fields, 4) == value || ConsoleData::field(fields, 5) == value
 
-    fn differs(usual) = "This repository's packages release from ${ConsoleData::field(usual, 0)} on ${ConsoleData::field(usual, 1)} in environment ${ConsoleData::field(usual, 2)}. " +
-    "Use those values, or tick the box to grant a different workflow."
+    fn differs(usual) = {
+        let env = ConsoleData::field(usual, 2)
+        let where = if env == "" { "with no environment" } else { "in environment ${env}" }
+        "This repository's packages release from ${ConsoleData::field(usual, 0)} on ${ConsoleData::field(usual, 1)} ${where}. " +
+        "Use those values, or tick the box to grant a different workflow."
+    }
 
     /// The grant challenge request. A grant the repository's own releases could never match is refused unless it is meant.
     fn granting(pkg, fields, account) = {
         let usual = usualOf(pkg)
-        let named = mapList([0, 1, 2], fn(i) => ConsoleData::field(fields, i))
+        let named = [workflowPathOf(fields), ConsoleData::field(fields, 1), ConsoleData::field(fields, 2)]
         if isEmpty(usual) || join(named, "\n") == join(usual, "\n") || ticked(fields, differentValue) { sent(grantOf(pkg, fields, account), pkg, "/challenges", badGrant) }
         else { ConsoleMessage::invalid(differs(usual)) }
     }
@@ -118,7 +127,7 @@ module ConsoleWorkflows {
                     Json::member("packageIds", Json::arr(listPrepend(others(account, pkg, fields), Json::str(JsonRead::textOf(pkg, "id"))))),
                     Json::strMember(refKey, ConsoleData::field(fields, 1)),
                     Json::strMember(repositoryIdKey, JsonRead::textOf(pkg, repositoryIdKey)),
-                    Json::strMember(pathKey, ConsoleData::field(fields, 0))
+                    Json::strMember(pathKey, workflowPathOf(fields))
     ])))
 
     let missingCredential = "Your passkey returned no credential. Try again."

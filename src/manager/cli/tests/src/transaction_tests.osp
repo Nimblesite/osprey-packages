@@ -47,17 +47,25 @@ module TransactionTests {
     // ---- the pure manifest edits ----
 
     fn edits() = {
+        let depsHeader = "\n[dependencies]\n"
         let key = RegistryFixture::oneKey()
         let line = ManifestEdit::edgeLine(key, 1, 2)
         let added = ManifestEdit::withEdge(plain(), line)
+        let commented = plain() + "# [dependencies]\n"
+        let inlineComment = plain() + "\n[dependencies] # runtime\n"
+        let withCaps = plain() + depsHeader + "\"@demo/one\" = { epoch = 1, min_release = 2, capabilities = [\"io/files\", \"io/native\"] }\n"
+        let withCapsExpected = plain() + depsHeader + "\"@demo/one\" = { epoch = 3, min_release = 1, capabilities = [\"io/files\", \"io/native\"] }\n"
         checkAll("manifest edits add under [dependencies], remove and retarget one line", [
                 line == "\"@demo/one\" = { epoch = 1, min_release = 2 }",
                 added == RegistryFixture::rootManifest(2),
                 ManifestEdit::hasEdge(added, key),
                 !ManifestEdit::hasEdge(plain(), key),
-                ManifestEdit::withoutEdge(added, key) == plain() + "\n[dependencies]\n",
+                ManifestEdit::withoutEdge(added, key) == plain() + depsHeader,
                 ManifestEdit::retargeted(added, key, 3, 1) == RegistryFixture::rootManifestAt(3),
-                ManifestEdit::withEdge(RegistryFixture::rootManifest(1), ManifestEdit::edgeLine(RegistryFixture::twoKey(), 1, 1)) == plain() + "\n[dependencies]\n\"@demo/two\" = { epoch = 1, min_release = 1 }\n\"@demo/one\" = { epoch = 1, min_release = 1 }\n"
+                ManifestEdit::retargeted(withCaps, key, 3, 1) == withCapsExpected,
+                ManifestEdit::withEdge(RegistryFixture::rootManifest(1), ManifestEdit::edgeLine(RegistryFixture::twoKey(), 1, 1)) == plain() + depsHeader + "\"@demo/two\" = { epoch = 1, min_release = 1 }\n\"@demo/one\" = { epoch = 1, min_release = 1 }\n",
+                ManifestEdit::withEdge(commented, line) == commented + depsHeader + line + "\n",
+                ManifestEdit::withEdge(inlineComment, line) == plain() + "\n[dependencies] # runtime\n" + line + "\n"
         ])
     }
 
@@ -65,13 +73,25 @@ module TransactionTests {
 
     fn init() = {
         let fresh = RegistryFixture::run([], [], ["package", "init", "--project", project])
+        let trailingSlash = RegistryFixture::run([], [], ["package", "init", "--project", "/abs/my-app/"])
+        let parentDir = RegistryFixture::run([], [], ["package", "init", "--project", ".."])
         let named = RegistryFixture::run([], [], ["package", "init", "--name", "demo", "--project", project])
+        let emptyName = RegistryFixture::run([], [], ["package", "init", "--name", "", "--project", project])
+        let badName = RegistryFixture::run([], [], ["package", "init", "--name", "bad\"name", "--project", project])
         let existing = RegistryFixture::run([Fixture::readRoute(manifestPath, plain())], [], ["package", "init", "--project", project])
         checkAll("package init writes the smallest manifest once", [
                 RegistryFixture::accepted(fresh),
                 manifestOf(fresh) == Init::skeleton("abs"),
                 RegistryFixture::lineOf(fresh, 0) == "wrote ${manifestPath}",
+                RegistryFixture::accepted(trailingSlash),
+                RegistryFixture::writtenTo(trailingSlash, "/abs/my-app/osprey.toml") == Init::skeleton("my-app"),
+                RegistryFixture::accepted(parentDir),
+                RegistryFixture::writtenTo(parentDir, "../osprey.toml") == Init::skeleton("app"),
                 manifestOf(named) == Init::skeleton("demo"),
+                RegistryFixture::reported(emptyName, 2, "init.usage"),
+                wroteNothing(emptyName),
+                RegistryFixture::reported(badName, 2, "init.usage"),
+                wroteNothing(badName),
                 RegistryFixture::reported(existing, 1, "init.exists ${manifestPath}"),
                 RegistryFixture::writesTo(existing, manifestPath) == 0
         ])

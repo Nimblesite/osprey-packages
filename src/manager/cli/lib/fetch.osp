@@ -1,4 +1,5 @@
 namespace registry_cli;
+import registry::Bytes
 import registry::Checked
 import registry_host::Host
 import registry::Bundle
@@ -64,10 +65,16 @@ module Fetch {
 
     fn wordAt(args, i) = listGet(args, i) ?: ""
 
+    fn attachedFlag(target, word) = match indexOf(word, "=") {
+        Error { message: _ } => Error { message: usageCode }
+        Success { value } => flagged(target, take(word, value), drop(word, value + 1))
+    }
+
     /// `<target> [--registry <base-url>]` or `<digest> --bundle <file>`: a
-    /// flag, when given, only after the target.
+    /// flag, when given, only after the target (with a space or `=`).
     fn commandLine(args) = match length(args) {
         1 => Success { value: FromRegistry { target: wordAt(args, 0), base: defaultRegistry } }
+        2 => attachedFlag(wordAt(args, 0), wordAt(args, 1))
         3 => flagged(wordAt(args, 0), wordAt(args, 1), wordAt(args, 2))
         _ => Error { message: usageCode }
     }
@@ -121,12 +128,15 @@ module Fetch {
         Error { message: "${statusPrefix}: ${reply.status}" }
     }
 
+    /// Strip one trailing `/` from a `--registry` base URL so `https://host/` never sends `//v1/...`.
+    export fn normalizeBase(base) = Bytes::stripSuffix(base, "/")
+
     /// One GET body, or the stable code of a non-200/404 status; `lock`
     /// reuses this for the listing endpoints.
     export fn getBody(base, path) = getBodyBy(base, path, 0)
 
     /// `getBody` that never outlives the overall `deadlineMs` (UTC ms, 0 = none) (#244).
-    fn getBodyBy(base, path, deadlineMs) = andThen(perform Host::Web.get(base, path, deadlineMs), fn(value) => bodyOf(value))
+    fn getBodyBy(base, path, deadlineMs) = andThen(perform Host::Web.get(normalizeBase(base), path, deadlineMs), fn(value) => bodyOf(value))
 
     // `Names::Key` shares no field, but the receiver is annotated to match
     // the other shared-field readers below.
