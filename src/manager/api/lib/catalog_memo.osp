@@ -82,10 +82,21 @@ module CatalogMemo {
         Error { message } => Error { message: message }
     }
 
-    /// The verified catalog body, read through the memo.
+    fn usable(entry: Entry, now) = entry.body != "" && now >= entry.fetchedAt && now < entry.expiresAt
+
+    fn degradeOrFail(held, now, result) = match result {
+        Success { value } => Success { value: value }
+        Error { message } => if usable(held, now) && message != invalid && message != "catalog.expired" {
+            Success { value: held }
+        } else { Error { message: message } }
+    }
+
+    /// The verified catalog body, read through the memo. During a transient database outage, an
+    /// unexpired verified snapshot stays served until its `expires_at`; corrupt or expired rows fail closed (#251).
     export fn read(cell, fetch, refresh, clock) = match clock() {
         Error { message: _ } => direct(fetch)
         Success { value: now } => andThen(MemoCell::take(cell), fn(held: Entry) =>
-            if fresh(held, now) { settle(cell, held, Success { value: held }) } else { settle(cell, empty(), reread(fetch, refresh, now)) })
+            if fresh(held, now) { settle(cell, held, Success { value: held }) }
+            else { settle(cell, empty(), degradeOrFail(held, now, reread(fetch, refresh, now))) })
     }
 }

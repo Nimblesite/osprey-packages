@@ -158,6 +158,7 @@ module ListenerTests {
                 startsWith(etag, "\"sha256:") && endsWith(etag, "\""),
                 startsWith(notModified, "304|" + publicCache + "|"),
                 startsWith(bearerCatalog, "200|no-store|application/json|"),
+                fetch(port, "/v1/health", edge) == "200|no-store|application/json||{\"status\":\"ok\"}",
                 problem(port, "/v1/ready", edge, 404, "api.not-found")
         ])
         Success { value: 0 }
@@ -269,6 +270,22 @@ module ListenerTests {
             refusesOverlap(oldSecret, "900")
     ])
 
+    fn healthDegraded() = constructed(HostedConfig::config(valid), "hosted config", fn(policy) => {
+            let ask = fn(catalogFn) => HostedService::publicRequest(policy, "", "GET", "/v1/health",
+                "Host: api.example.test\r\nX-Edge-Host: api.example.test\r\nX-Edge-Secret: test-only-secret-with-at-least-32-bytes", "",
+                catalogFn, HostedSource::direct(fn(_k) => Error { message: "absent" }), HostedLogin::unavailable, fn(_p, _h) => HostedLogin::unavailable(),
+                fn(_a, _b) => Error { message: "auth.session-required" }, HostedLogin::noPasskeys(), ReviewHttpTests::operations())
+            let ok = ask(fn() => Success { value: "{\"packages\":[]}" })
+            let down = ask(fn() => Error { message: "database.transaction-failed" })
+            let corrupt = ask(fn() => Success { value: "not-json" })
+            let degraded = "{\"code\":\"registry.degraded\",\"status\":\"degraded\"}"
+            checkAll("GET /v1/health reports ok when catalog is readable and 503 degraded on outage (#251)", [
+                    ok.status == 200 && ok.partialBody == "{\"status\":\"ok\"}" && contains(ok.headers, "Cache-Control: no-store"),
+                    down.status == 503 && down.partialBody == degraded && contains(down.headers, "Cache-Control: no-store"),
+                    corrupt.status == 503 && corrupt.partialBody == degraded
+            ])
+    })
+
     export fn run(daemon) = {
         // Rotation starts five listener pairs: it runs first because the v0.35 native runtime stops
         // opening listeners after many earlier HTTP cycles in one process (reported to OspreySupport1).
@@ -286,5 +303,6 @@ module ListenerTests {
         // One listener pair serves both sequences: the native runtime caps the listeners one process opens.
         test("hosted API live listeners", fn() => live(daemon, valid, probed, fn(port) => andThen(requests(port), fn(_done) => probeRequests(port))))
         test("hosted configuration edge overlap", invalidOverlap)
+        test("hosted health: ok and degraded public status (#251)", healthDegraded)
     }
 }
