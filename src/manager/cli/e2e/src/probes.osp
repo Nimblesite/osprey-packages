@@ -394,7 +394,26 @@ module Probes {
 
     fn concatAll(groups) = foldList(groups, [], fn(out, group) => listConcat(out, group))
 
-    fn projects(cwd, catalog) = concatAll([consumer(cwd, catalog), buildPaths(cwd), pythonBuildPaths(cwd), pythonConsumer(cwd), [doctorUv(), stop()]])
+    /// A local project with `"."` and `"../base"` in `source_roots` locks, verifies and builds ([PACKAGE-MANIFEST], #248).
+    fn relativeRoots(cwd) = {
+        let root = freshProject("${cwd}/${work()}/relative-roots")
+        let app = "${root}/app"
+        let _dirs = perform Host::Tree.ensure("${root}/base")
+        let _appDir = perform Host::Tree.ensure(app)
+        let _base = perform Host::Files.write("${root}/base/helper.osp", "fn baseAnswer() -> String = \"42\"\n")
+        let _manifest = perform Host::Files.write("${app}/osprey.toml", "[project]\nname = \"relapp\"\nentry = \"main.osp\"\nsource_roots = [\"../base\", \".\"]\n\n[dependencies]\n\"@demo/greeting\" = { epoch = 1, min_release = 1 }\n")
+        let _main = perform Host::Files.write("${app}/main.osp", "import demo_greeting::Greeting\nprint(Greeting::hello(\"Ada\") + \" \" + baseAnswer())\n")
+        let locked = against(app, ["lock"])
+        let verified = verifyOffline(app)
+        let built = buildProcess(cwd)(fn() => Dispatch::run(["build", "--compiler", compiler(cwd), "--run", "--project", app]))
+        [
+            observation("relative source_roots lock succeeds", "0", "${locked.status}"),
+            observation("relative source_roots verify succeeds", "verified 1 packages", firstLine(verified)),
+            observation("relative source_roots build runs with sibling and dot roots", "Hello, Ada! 42", firstLine(built))
+        ]
+    }
+
+    fn projects(cwd, catalog) = concatAll([consumer(cwd, catalog), relativeRoots(cwd), buildPaths(cwd), pythonBuildPaths(cwd), pythonConsumer(cwd), [doctorUv(), stop()]])
 
     fn running(cwd, catalog) = {
         let endpoints = mapList(paths(catalog), fn(p) => exchange(catalog, p))
