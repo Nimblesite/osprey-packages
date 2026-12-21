@@ -34,6 +34,11 @@ module Manifest {
     /// `code at line:column`.
     export fn describe(problem) = Toml::describe(problem)
 
+    /// Plain-English explanation and fix for a manifest problem code, or "" when the code stands alone (#248).
+    export fn hint(problem: Problem) = if problem.code == "manifest.project.source-roots" {
+        "source_roots must be a list of unique relative POSIX paths (published [package] manifests cannot use '.' or '..'); keep package sources inside the package directory and declare shared packages under [dependencies]."
+    } else { "" }
+
     /// The dependency edges and the root's grants, parsed from the same tables.
     type Edges = { edges: List<ManifestModel::Edge>, grants: List<ManifestModel::Grant> }
 
@@ -70,9 +75,17 @@ module Manifest {
     else if anyUnrooted(project.dartSources, project.sourceRoots) { "manifest.dart-source-unrooted" }
     else { "" }
 
-    fn projectLine(root) = ManifestSections::spanOf(ManifestSections::pairsOf(root), "project", ManifestSections::rootSpan()).line
+    fn projectSpan(root) = ManifestSections::spanOf(ManifestSections::pairsOf(root), "project", ManifestSections::rootSpan())
 
-    fn publishable(project, publication, root) = if Maybe::isPresent(publication) && unrootedCode(project) != "" {
+    fn projectPairs(root) = ManifestSections::foldResult(ManifestSections::find(ManifestSections::pairsOf(root), "project"), [], fn(p) => ManifestSections::pairsOf(Toml::valueOf(p)))
+
+    fn sourceRootsSpan(root) = ManifestSections::spanOf(projectPairs(root), "source_roots", projectSpan(root))
+
+    fn projectLine(root) = projectSpan(root).line
+
+    fn publishable(project: ManifestSections::Project, publication, root) = if Maybe::isPresent(publication) && !ManifestSections::containedPaths(project.sourceRoots) {
+        ManifestSections::fail("manifest.project.source-roots", sourceRootsSpan(root))
+    } else if Maybe::isPresent(publication) && unrootedCode(project) != "" {
         Error { message: "${unrootedCode(project)} at ${projectLine(root)}:1" }
     } else { withDependencies(project, publication, root) }
 
@@ -88,19 +101,25 @@ module Manifest {
 
     fn withPublication(project, root) = andThen(ManifestSections::publication(root), fn(value) => publishable(project, value, root))
 
-    fn checkedProject(root) = andThen(ManifestSections::unknownKeys(ManifestSections::pairsOf(root), topLevelKeys, "manifest.unknown-table"), fn(_) =>
-        andThen(ManifestSections::discipline(root), fn(_) => andThen(ManifestSections::lints(root), fn(_) => andThen(ManifestSections::analysis(root), fn(_) => ManifestSections::project(root)))))
+    fn checkedProject(root, readProject) = andThen(ManifestSections::unknownKeys(ManifestSections::pairsOf(root), topLevelKeys, "manifest.unknown-table"), fn(_) =>
+        andThen(ManifestSections::discipline(root), fn(_) => andThen(ManifestSections::lints(root), fn(_) => andThen(ManifestSections::analysis(root), fn(_) => readProject(root)))))
 
-    fn fromTable(root) = match andThen(checkedProject(root), fn(project) => withPublication(project, root)) {
+    fn fromTable(root, readProject) = match andThen(checkedProject(root, readProject), fn(project) => withPublication(project, root)) {
         Error { message } => rejected(message)
         Success { value } => Accepted { manifest: value }
     }
 
-    /// The verdict for one manifest text.
-    export fn parse(text) = match Toml::parse(text) {
+    fn parseWith(text, readProject) = match Toml::parse(text) {
         Error { message } => rejected(message)
-        Success { value } => fromTable(value)
+        Success { value } => fromTable(value, readProject)
     }
+
+    /// The strict verdict for one package/bundle manifest text (every `source_roots` stays inside the package directory).
+    export fn parse(text) = parseWith(text, ManifestSections::project)
+
+    /// The verdict for a local consumer project manifest text: accepts `.` and `../` in `source_roots`
+    /// unless `[package]` is declared (#248).
+    export fn parseProject(text) = parseWith(text, ManifestSections::localProject)
 
     /// The manifest of an accepted verdict, for callers that already checked.
     export fn accepted(verdict) = match verdict {
