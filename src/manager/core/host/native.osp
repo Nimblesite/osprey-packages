@@ -259,11 +259,12 @@ module Native {
     /// Overall budget for one HTTP request including all transport, 503 and 429 retries (#227).
     export let getBudgetMs = 180000
     let deadlinePrefix = "http.deadline: "
+    let busyStatusPrefix = "fetch.registry-status: "
     /// Pauses before each retry of a GET that failed in transport: reads are idempotent, so a cold start or a reset
     /// connection costs a wait, never a failed lock or fetch.
     export let readRetries = [2000, 5000]
 
-    /// Pauses before each retry of a GET refused with 503: spans at least 15 s, extended to `Retry-After` when larger.
+    /// Pauses before each retry of a GET refused with transient 5xx (500/502/503/504): spans at least 15 s, extended to `Retry-After` when larger (#250).
     export let busyRetries = [1000, 2000, 4000, 8000]
 
     /// Pauses before each resend of a request refused with 429 (#213). Cloud Run answers 429 when every instance is
@@ -280,7 +281,10 @@ module Native {
         if seconds >= 0 && seconds <= maxRetryAfterSeconds { seconds * 1000 } else { -1 }
     }
 
-    fn retryAfterOn(status, response) = if status == 429 || status == 503 { retryAfter(response) } else { -1 }
+    /// Transient 5xx replies on an idempotent GET that are retried with backoff (#250).
+    fn transientBusy(status) = status == 500 || status == 502 || status == 503 || status == 504
+
+    fn retryAfterOn(status, response) = if status == 429 || transientBusy(status) { retryAfter(response) } else { -1 }
 
     fn answerOf(response) = {
         let status = httpResponseStatus(response)
@@ -352,29 +356,35 @@ module Native {
         Error { message } => Error { message: message }
     }
 
-    /// Idempotent GET: retries transient 503 replies after `max(Retry-After, wait)` up to `busyWaits` within `deadlineMs`.
-    fn busyFetched(base, path, busyWaits, throttleWaits, deadlineMs) = {
+    /// Idempotent GET: retries transient 5xx replies (500/502/503/504) after `max(Retry-After, wait)` up to `busyWaits` within `deadlineMs` (#250).
+    fn busyFetched(base, path, busyWaits, throttleWaits, deadlineMs, attempts) = {
         let label = "GET ${base}${path}"
         match throttled(base, label, fn(client) => httpGetResponse(client, path, ""), throttleWaits, deadlineMs) {
-            Success { value } => if value.reply.status != 503 { Success { value: value.reply } } else { match busyWaits {
+            Success { value } => if !transientBusy(value.reply.status) { Success { value: value.reply } } else { match busyWaits {
                     [wait, ...rest] => if waitWithin(busyPause(value.wait, wait), deadlineMs) {
-                        busyFetched(base, path, rest, throttleWaits, deadlineMs)
+                        busyFetched(base, path, rest, throttleWaits, deadlineMs, attempts + 1)
                     } else { deadlineFailure(label) }
-                    _ => Success { value: value.reply }
+                    _ => if attempts > 1 {
+                        Error { message: "${busyStatusPrefix}${value.reply.status} (${label}, ${attempts} attempts)" }
+                    } else { Success { value: value.reply } }
                 } }
             Error { message } => Error { message: message }
         }
     }
 
-    /// Idempotent GET: retries transport failures up to `readWaits`, and transient 503/429 replies, bounded by `deadlineMs` (#227).
-    fn fetchedAfter(base, path, readWaits, busyWaits, throttleWaits, deadlineMs) = match busyFetched(base, path, busyWaits, throttleWaits, deadlineMs) {
+    fn stopRetrying(message) = startsWith(message, deadlinePrefix) || startsWith(message, busyStatusPrefix)
+
+    /// Idempotent GET: retries transport failures up to `readWaits`, and transient 5xx/429 replies, bounded by `deadlineMs` (#227, #250).
+    fn fetchedAfter(base, path, readWaits, busyWaits, throttleWaits, deadlineMs, attempts) = match busyFetched(base, path, busyWaits, throttleWaits, deadlineMs, 1) {
         Success { value } => Success { value: value }
-        Error { message } => match readWaits {
-            [wait, ...rest] => if startsWith(message, deadlinePrefix) { Error { message: message } }
-            else if waitWithin(wait, deadlineMs) { fetchedAfter(base, path, rest, busyWaits, throttleWaits, deadlineMs) }
-            else { deadlineFailure("GET ${base}${path}") }
-            _ => if remainingBefore(deadlineMs) <= 0 { deadlineFailure("GET ${base}${path}") } else { Error { message: message } }
-        }
+        Error { message } => if stopRetrying(message) { Error { message: message } } else { match readWaits {
+                [wait, ...rest] => if waitWithin(wait, deadlineMs) {
+                    fetchedAfter(base, path, rest, busyWaits, throttleWaits, deadlineMs, attempts + 1)
+                } else { deadlineFailure("GET ${base}${path}") }
+                _ => if remainingBefore(deadlineMs) <= 0 { deadlineFailure("GET ${base}${path}") }
+                else if attempts > 1 { Error { message: "${message} (${attempts} attempts)" } }
+                else { Error { message: message } }
+            } }
     }
 
     fn posted(base, path, body, headers) = match throttled(base, "POST ${base}${path}", fn(client) => httpPostResponse(client, path, body, headers), throttleRetries, nowUnixMillis() + getBudgetMs) {
@@ -384,7 +394,7 @@ module Native {
 
     /// Web answered by the runtime HTTP client with explicit retry pause schedules and overall per-GET budget (#227).
     export fn webWithBudget(readWaits, busyWaits, throttleWaits, budgetMs) = handler Host::Web {
-        get base path deadlineMs => fetchedAfter(base, path, readWaits, busyWaits, throttleWaits, earlier(nowUnixMillis() + budgetMs, deadlineMs))
+        get base path deadlineMs => fetchedAfter(base, path, readWaits, busyWaits, throttleWaits, earlier(nowUnixMillis() + budgetMs, deadlineMs), 1)
     }
 
     /// The per-GET budget's end, cut short by the caller's overall deadline when it comes first (#244).

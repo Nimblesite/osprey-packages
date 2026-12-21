@@ -117,7 +117,12 @@ module ConformanceTests {
         Error { message } => startsWith(message, prefix)
     }
 
-    /// A request nobody answers ends in `http.transport` naming the method and URL (#213); a GET only after its retries.
+    fn failsContaining(result, prefix, detail) = match result {
+        Success { value: _ } => false
+        Error { message } => startsWith(message, prefix) && contains(message, detail)
+    }
+
+    /// A request nobody answers ends in `http.transport` naming the method, URL and attempts (#213, #250); a GET only after its retries.
     fn nativeRetries() = checkAll("native requests to a closed port end in http.transport naming the request and pin retry schedules", [
             Native::getBudgetMs == 180000,
             structuralEquals(Native::readRetries, [2000, 5000]),
@@ -126,7 +131,7 @@ module ConformanceTests {
             Native::busyPause(1000, 4000) == 4000,
             Native::busyPause(10000, 4000) == 10000,
             Native::busyPause(-1, 2000) == 2000,
-            failsWith(fastGet("http://127.0.0.1:9", "/v1/health"), "http.transport: GET http://127.0.0.1:9/v1/health: "),
+            failsContaining(fastGet("http://127.0.0.1:9", "/v1/health"), "http.transport: GET http://127.0.0.1:9/v1/health: ", "3 attempts"),
             failsWith(post("http://127.0.0.1:9", "/v1/ci/packages/@osprey/x/intents"), "http.transport: POST http://127.0.0.1:9/v1/ci/packages/@osprey/x/intents: ")
     ])
 
@@ -154,15 +159,17 @@ module ConformanceTests {
 
     let retryNow = "Retry-After: 0\r\n"
 
-    /// `/always` is refused with 429 forever, `/always-503` with 503 forever, `/slow` sleeps 400 ms; `/busy*` refuses its first four
-    /// requests with 503 and any other path refuses its first three with 429, then answers with its method.
+    fn busyStatus(path) = if path == "/always-502" || path == "/busy-502" { 502 } else if path == "/busy-504" { 504 } else { 503 }
+
+    /// `/always` is refused with 429 forever, `/always-503` and `/always-502` with 503/502 forever, `/slow` sleeps 400 ms;
+    /// `/busy*` refuses its first four requests with 503/502/504 and any other path refuses its first three with 429, then answers with its method.
     fn throttling(root, method, path) = if path == "/always" { throttleReply(429, retryNow, "") }
     else if path == "/slow" {
         let _waited = sleep(400)
         throttleReply(200, "", method)
     }
-    else if path == "/always-503" || (startsWith(path, "/busy") && marked(busyMarks(root, path))) {
-        throttleReply(503, retryNow, "")
+    else if path == "/always-503" || path == "/always-502" || (startsWith(path, "/busy") && marked(busyMarks(root, path))) {
+        throttleReply(busyStatus(path), retryNow, "")
     } else if !startsWith(path, "/busy") && marked(marksOf(root, path)) {
         throttleReply(429, retryNow, "")
     } else { throttleReply(200, "", method) }
@@ -184,12 +191,15 @@ module ConformanceTests {
         let cappedHit = Native::web()(fn() => perform Host::Web.get(base, "/slow", cappedStart + 150))
         let cappedElapsed = nowUnixMillis() - cappedStart
         let spentHit = Native::web()(fn() => perform Host::Web.get(base, "/v1/health", cappedStart - 1))
-        checkAll("429 is resent on GET/POST, 503 on GET only (#213), and bounded budgets stop at http.deadline (#227)", [
+        checkAll("429 is resent on GET/POST, transient 5xx on GET only (#213, #250), and bounded budgets stop at http.deadline (#227)", [
                 replied(get(base), 200, "GET"),
                 replied(post(base, "/v1/ci/intents/x/authorize"), 200, "POST"),
                 replied(getAt(base, "/always"), 429, ""),
                 replied(fastGet(base, "/busy"), 200, "GET"),
-                replied(fastGet(base, "/always-503"), 503, ""),
+                replied(fastGet(base, "/busy-502"), 200, "GET"),
+                replied(fastGet(base, "/busy-504"), 200, "GET"),
+                failsWith(fastGet(base, "/always-503"), "fetch.registry-status: 503 (GET ${base}/always-503, 5 attempts)"),
+                failsWith(fastGet(base, "/always-502"), "fetch.registry-status: 502 (GET ${base}/always-502, 5 attempts)"),
                 replied(post(base, "/busy-post"), 503, ""),
                 failsWith(slowHit, "http.deadline: GET ${base}/slow") || failsWith(slowHit, "http.transport: GET ${base}/slow: "),
                 slowElapsed < 1500,
