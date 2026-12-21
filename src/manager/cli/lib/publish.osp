@@ -37,7 +37,7 @@ module Publish {
     let ciFlag = "--ci"
     let usageText = [
         "usage: osprey-pkg publish --folder <registry-root> [--breaking] [--project <dir>]",
-        "       osprey-pkg publish --registry <api-origin> (--commit <sha> | --tag <name> | --branch <name>) [--breaking] [--project <dir>]",
+        "       osprey-pkg publish [--registry <api-origin>] (--commit <sha> | --tag <name> | --branch <name>) [--breaking] [--project <dir>]",
         "       osprey-pkg publish --ci [--registry <api-origin>] [--breaking] [--project <dir>]"
     ]
 
@@ -126,8 +126,9 @@ module Publish {
     /// The single `commit:`/`tag:`/`branch:` source ref a hosted command line names, or "" when invalid.
     export fn sourceRef(cmd: CommandLine) = {
         let count = (if cmd.commit != "" { 1 } else { 0 }) + (if cmd.tag != "" { 1 } else { 0 }) + (if cmd.branch != "" { 1 } else { 0 })
+        let commit = toLowerCase(cmd.commit)
         if count != 1 { "" }
-        else if cmd.commit != "" { if Paths::commitOk(cmd.commit) { "commit:${cmd.commit}" } else { "" } }
+        else if commit != "" { if Paths::commitOk(commit) { "commit:${commit}" } else { "" } }
         else if cmd.tag != "" { if Paths::gitRefOk(cmd.tag) { "tag:${cmd.tag}" } else { "" } }
         else if Paths::gitRefOk(cmd.branch) { "branch:${cmd.branch}" } else { "" }
     }
@@ -202,12 +203,17 @@ module Publish {
             } else { Reports::failure(["${replyCode} ${reply.status}"]) }
     })
 
-    fn requestHosted(cmd, key, source, token) = withVersion(cmd, cmd.registry, key, fn(epoch, ordinal) =>
-        Reports::checked(perform Host::Auth.post(cmd.registry, "/v1/packages/${Names::display(key)}/releases",
-                versionBody(epoch, ordinal, [Json::strMember("ref", source)]), jsonHeaders(token)),
-            fn(reply) => hostedReply(key, source, epoch, ordinal, reply)))
+    fn hostedOrigin(cmd: CommandLine) = if cmd.registry != "" { cmd.registry } else { Fetch::defaultRegistry }
 
-    fn withHostedKey(cmd, source, key) = Reports::checked(storedToken(cmd.registry), fn(token) => requestHosted(cmd, key, source, token))
+    fn requestHosted(cmd, key, source, token) = {
+        let origin = hostedOrigin(cmd)
+        withVersion(cmd, origin, key, fn(epoch, ordinal) =>
+            Reports::checked(perform Host::Auth.post(origin, "/v1/packages/${Names::display(key)}/releases",
+                    versionBody(epoch, ordinal, [Json::strMember("ref", source)]), jsonHeaders(token)),
+                fn(reply) => hostedReply(key, source, epoch, ordinal, reply)))
+    }
+
+    fn withHostedKey(cmd, source, key) = Reports::checked(storedToken(hostedOrigin(cmd)), fn(token) => requestHosted(cmd, key, source, token))
 
     /// Whether the command line names a `commit:`, `tag:` or `branch:` source.
     fn namesSource(cmd: CommandLine) = cmd.commit != "" || cmd.tag != "" || cmd.branch != ""
@@ -309,7 +315,7 @@ module Publish {
     fn withCommand(cmd) = if cmd.ci { runCi(cmd) }
     else if cmd.folder != "" {
         if hasHostedFlag(cmd) { Reports::usageFor(usageCode, usageText) } else { withManifest(cmd, withKey) }
-    } else if cmd.registry != "" { runHosted(cmd) } else { Reports::usageFor(usageCode, usageText) }
+    } else if hasHostedFlag(cmd) { runHosted(cmd) } else { Reports::usageFor(usageCode, usageText) }
 
     /// The whole command.
     export fn run(args) = Flags::dispatchWith(args, [folderFlag, Fetch::registryFlag, commitFlag, tagFlag, branchFlag, Flags::projectFlag], [breakingFlag, ciFlag], usageCode, usageText, commandLine, withCommand)
