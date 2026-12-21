@@ -314,9 +314,10 @@ async function checkPackageDocsLink(page, website, api, current) {
   assert.equal((await readme.locator('strong').first().textContent()).trim(), 'fast');
   assert.equal((await readme.locator('em').first().textContent()).trim(), 'safe');
   // #142: every list line is consumed, a list switches kind without a blank line, and prose after a list is a paragraph;
-  // plus horizontal rule, GFM table, and task list render as pure DOM nodes.
+  // plus horizontal rule, GFM table, task list, and Copy control before code blocks render as pure DOM nodes.
   assert.deepEqual(await readme.locator(':scope > *').evaluateAll(nodes => nodes.map(n => n.tagName)),
-    ['H2', 'H3', 'P', 'P', 'P', 'BLOCKQUOTE', 'P', 'H4', 'UL', 'OL', 'P', 'UL', 'OL', 'PRE', 'HR', 'DIV', 'UL']);
+    ['H2', 'H3', 'P', 'P', 'P', 'BLOCKQUOTE', 'P', 'H4', 'UL', 'OL', 'P', 'UL', 'OL', 'BUTTON', 'PRE', 'HR', 'DIV', 'UL']);
+  assert.equal(await readme.locator('button.prose-copy').count(), 1, 'README code block gets a Copy button');
   assert.deepEqual(await readme.locator('ul').evaluateAll(lists => lists.map(l => [...l.children].map(li => li.textContent.trim()))),
     [['First item', 'Second item'], ['Unordered again'], ['Verified release']]);
   assert.equal(await readme.locator('table th').count(), 2);
