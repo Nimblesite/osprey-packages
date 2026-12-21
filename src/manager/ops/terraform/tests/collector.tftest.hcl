@@ -116,3 +116,16 @@ run "edge_browser_lifetime" {
     error_message = "#156: one rule, and it only makes browsers keep the origin's Cache-Control."
   }
 }
+
+run "api_uptime_monitoring" {
+  command = apply
+  plan_options { target = [google_monitoring_uptime_check_config.api_health, google_monitoring_alert_policy.api_uptime] }
+  assert {
+    condition     = google_monitoring_uptime_check_config.api_health.http_check[0].path == "/v1/health" && google_monitoring_uptime_check_config.api_health.http_check[0].use_ssl == true && google_monitoring_uptime_check_config.api_health.http_check[0].validate_ssl == true && google_monitoring_uptime_check_config.api_health.monitored_resource[0].labels.host == "packages-api.example.test"
+    error_message = "#251: uptime check must probe HTTPS /v1/health on the API hostname."
+  }
+  assert {
+    condition     = strcontains(google_monitoring_alert_policy.api_uptime.conditions[0].condition_threshold[0].filter, "monitoring.googleapis.com/uptime_check/check_passed") && strcontains(google_monitoring_alert_policy.api_uptime.conditions[0].condition_threshold[0].filter, google_monitoring_uptime_check_config.api_health.uptime_check_id) && google_monitoring_alert_policy.api_uptime.conditions[0].condition_threshold[0].duration == "180s"
+    error_message = "#251: uptime alert policy must trigger on failed API health uptime checks."
+  }
+}

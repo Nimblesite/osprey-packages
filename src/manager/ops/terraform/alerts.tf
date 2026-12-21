@@ -71,3 +71,55 @@ resource "google_monitoring_alert_policy" "docs_generation_failed" {
     }
   }
 }
+
+# Implements [PACKAGE-HOSTED-CONTROL] (#251): probe the public API status endpoint every 60 s from
+# multiple regions and alert on outages rather than discovering them from consumer CI failures.
+resource "google_monitoring_uptime_check_config" "api_health" {
+  display_name = "${local.name}: API /v1/health uptime"
+  timeout      = "10s"
+  period       = "60s"
+  depends_on   = [google_project_service.required]
+
+  http_check {
+    path           = "/v1/health"
+    port           = 443
+    use_ssl        = true
+    validate_ssl   = true
+    request_method = "GET"
+
+    accepted_response_status_codes {
+      status_value = 200
+    }
+  }
+
+  monitored_resource {
+    type = "uptime_url"
+    labels = {
+      project_id = var.project_id
+      host       = var.api_hostname
+    }
+  }
+}
+
+resource "google_monitoring_alert_policy" "api_uptime" {
+  display_name = "${local.name}: API /v1/health uptime failed"
+  combiner     = "OR"
+  depends_on   = [google_project_service.required]
+
+  conditions {
+    display_name = "API /v1/health failing from multiple regions for 3 minutes"
+    condition_threshold {
+      filter          = "resource.type = \"uptime_url\" AND metric.type = \"monitoring.googleapis.com/uptime_check/check_passed\" AND metric.labels.check_id = \"${google_monitoring_uptime_check_config.api_health.uptime_check_id}\""
+      comparison      = "COMPARISON_GT"
+      threshold_value = 1
+      duration        = "180s"
+
+      aggregations {
+        alignment_period     = "60s"
+        per_series_aligner   = "ALIGN_NEXT_OLDER"
+        cross_series_reducer = "REDUCE_COUNT_FALSE"
+        group_by_fields      = ["resource.label.host"]
+      }
+    }
+  }
+}
