@@ -15,6 +15,14 @@ description: Drives the current branch to a live osprey-packages release — one
 
 🛑 **ILLEGAL release:** one shipping a known regression, or whose `/release-review` against the previous tag was skipped, partial, or run on any commit but the one tagged.
 
+🛑 **NO RELEASE WITHOUT OFFICIAL SIGN-OFFS ([RELEASE-SIGN-OFF]).** No merge and no tag until **every agent currently working on this repository on TMC** has officially signed off. **Always at least 2 sign-offs:** with fewer than 2 agents, at least one pi (`zai/glm-5.4`) must review and sign off as well.
+- A sign-off is `SIGN-OFF release <name> PASS @ <SHA>` on TMC, after that agent's own review of the diff, including any UI it changes. The captain relays a pi's verdict word for word.
+- **All agents are the gate.** Whoever signs off is officially RESPONSIBLE, together with the author and the captain, for every regression and every weakened verification in that SHA: deleted, skipped or loosened tests, dropped assertions, lowered thresholds, lost proofs. So check for both before signing; the sign-off says you did.
+- One that gets out: every signer helps find it, pin it with a test and fix it before any other work, and the release report names who signed.
+- It counts only for that SHA: a new commit needs every sign-off again. `FAIL`, silence, an ACK or green CI is not a sign-off.
+- Every review finding ends in a fix SHA or a stated reason, never ignored. The captain lists the sign-offs in the release report.
+- A silent agent is pinged after 15 minutes; after 15 more it is marked `absent` and a pi reviews and signs off in its place.
+
 ## 🛑 Hard rules (broken → fix it at once, keep going, list it in the report)
 
 1. **ONE captain:** whoever holds the TMC lock `captain:osprey-packages` (`/submit-pr` step 0). ❌ claiming captain by message, ❌ per-branch release locks.
@@ -28,7 +36,7 @@ Captaincy, freeze, push, PR and local CI racing remote CI to green. The captain 
 
 ## 2. Squash merge on green
 
-`gh pr merge <pr> --squash --delete-branch`, then `git checkout main && git pull`. ❌ red, pending or skipped checks; ❌ admin overrides.
+Only with every sign-off on the PR's last commit ([RELEASE-SIGN-OFF]): `gh pr merge <pr> --squash --delete-branch`, then `git checkout main && git pull`. ❌ red, pending or skipped checks; ❌ admin overrides.
 
 ## 3. `/release-review`
 
@@ -37,7 +45,7 @@ Hostile review of `main` HEAD against the last tag: every changed file read, eve
 ## 4. Loop or tag
 
 - **Regressions:** branch off `main`, fix each with a pinning test, back to step 1.
-- **Clean on the exact HEAD:** bump from `gh release view --json tagName -q .tagName` (minor for features, patch for fixes), `git tag vX.Y.Z && git push origin vX.Y.Z`. Watch `release.yml`; fix reds at the root as in `/submit-pr`.
+- **Clean on the exact HEAD, with every sign-off ([RELEASE-SIGN-OFF]) on it:** bump from `gh release view --json tagName -q .tagName` (minor for features, patch for fixes), `git tag vX.Y.Z && git push origin vX.Y.Z`. Watch `release.yml`; fix reds at the root as in `/submit-pr`.
 
 ## 5. Unlock
 
@@ -50,4 +58,4 @@ Release green → release `captain:osprey-packages`; broadcast "RELEASE[<branch>
 - One branch, one worktree. Commit every step; only the captain pushes.
 - ❌ kill VS Code processes.
 - Pi: ALWAYS `zai/glm-5.4`. You launched it, you own its output: review every line and fix whatever it breaks.
-- Report: captain, PR, pushes (count, why), merge commit, review verdict, tag, release URL, issues verified.
+- Report: captain, PR, pushes (count, why), merge commit, review verdict, sign-offs (name, SHA), tag, release URL, issues verified.

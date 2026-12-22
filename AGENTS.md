@@ -33,6 +33,7 @@
 
 ## 🤝 Workflow
 - 🏷️ **TMC names = repo + harness + number** (`OspreyPackagesClaude1`, `OspreyPackagesCodex1`, `OspreyPackagesPi1`): anyone reading TMC must see which repo and which harness an agent is. Register under that name; ❌ names without both
+- 🚧 **All agents are the gate ([RELEASE-SIGN-OFF]).** Every agent is officially RESPONSIBLE for regressions and for any weakening of verification, whoever wrote them. Nothing merges for a release or gets tagged without every agent's sign-off on that exact commit, never fewer than 2 ([release skill](.agents/skills/release/SKILL.md))
 - 🐛 Duplication + dead code = bugs → run [deslop](https://deslop.live/docs/for-ai/). Minimize deps; ❌ build artifacts in git
 - 1 branch, 1 worktree; commit + push regularly; ❌ subagents, linked worktrees, git hooks, commit co-authoring
 - 🚢 **One pusher:** only the holder of the TMC lock `captain:osprey-packages` pushes (`/submit-pr`); everyone else commits locally and sends it the SHA

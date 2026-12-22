@@ -83,18 +83,20 @@ module Probes {
         else { sh("${Host::shellWord(compiler(cwd))} build ${Host::shellWord(cwd + "/" + managerDir + "/api")} --no-warnings -o ${Host::shellWord(bin)} --memory=${Host::shellWord(memory())}") }
     }
 
-    /// Build or copy the server binary and start it in the work directory, where it
-    /// reads `registry-server.json`; `exec` keeps the recorded PID the server's.
+    /// Build or copy the server binary into the work directory, with the `registry-server.json` it reads there.
     /// The publication tests reuse the binary from the repository's `.osprey/e2e/registry-server`.
-    fn start(cwd) = {
+    fn made(cwd) = {
         let bin = "${work()}/registry-server"
         let _made = perform Host::Tree.ensure(work())
         let _written = perform Host::Files.write("${work()}/registry-server.json", configText(cwd))
         let built = prepareServer(cwd, bin)
         let _shared = sh("mkdir -p ${repoRoot}/.osprey/e2e && cp ${Host::shellWord(bin)} ${repoRoot}/.osprey/e2e/registry-server")
-        let _started = sh("(cd ${work()} && exec ./registry-server > server.log 2>&1) & echo $! > ${work()}/server.pid")
         built.status
     }
+
+    /// The server, held as this run's own child: Osprey ends whatever a finished shell command left behind, so a
+    /// server started with `&` would die with its shell.
+    fn start() = spawnProcess("cd ${work()} && exec ./registry-server > server.log 2>&1", Native::quiet)
 
     fn healthy(at) = match Native::webWith([], [], [])(fn() => perform Host::Web.get(at, "/v1/health", 0)) {
         Success { value } => value.status == 200
@@ -386,10 +388,10 @@ module Probes {
     fn newest(catalog) = Release::Catalog { served: filterList(Release::servedOf(catalog), fn(s) =>
             !foldList(Release::servedOf(catalog), false, fn(newer, o) => newer || (keyOf(o) == keyOf(s) && ordinalOf(o) > ordinalOf(s)))), refused: [], yanked: [] }
 
-    fn stop() = {
-        let _killed = sh("kill $(cat ${work()}/server.pid)")
-        let _slept = sh("sleep 0.5")
-        observation("server stops", "false", "${healthy(base())}")
+    /// Ends the server `start` holds; no health answer may follow.
+    fn stop(server) = {
+        let ended = andThen(server, fn(child) => andThen(killProcess(child), fn(_) => Success { value: Native::finished(child) }))
+        observation("server stops", "killed: true, healthy: false", "killed: ${(ended ?: 0) == -9}, healthy: ${healthy(base())}")
     }
 
     fn concatAll(groups) = foldList(groups, [], fn(out, group) => listConcat(out, group))
@@ -413,7 +415,7 @@ module Probes {
         ]
     }
 
-    fn projects(cwd, catalog) = concatAll([consumer(cwd, catalog), relativeRoots(cwd), buildPaths(cwd), pythonBuildPaths(cwd), pythonConsumer(cwd), [doctorUv(), stop()]])
+    fn projects(cwd, catalog) = concatAll([consumer(cwd, catalog), relativeRoots(cwd), buildPaths(cwd), pythonBuildPaths(cwd), pythonConsumer(cwd), [doctorUv()]])
 
     fn running(cwd, catalog) = {
         let endpoints = mapList(paths(catalog), fn(p) => exchange(catalog, p))
@@ -432,10 +434,12 @@ module Probes {
     export fn observe() = {
         let cwd = trim(sh("pwd").stdout)
         let catalog = catalogOf(cwd)
-        let built = start(cwd)
+        let built = made(cwd)
+        let server = start()
         let up = awaitServer(base(), 0)
         let header = [observation("server binary builds", "0", "${built}"), observation("server answers on loopback", "true", "${up}"),
             observation("a port that never answers is retried, then given up", "false", "${awaitServer(deadBase, 97)}")]
-        if up { listConcat(header, running(cwd, catalog)) } else { listConcat(header, [stop()]) }
+        let observed = if up { listConcat(header, running(cwd, catalog)) } else { header }
+        listAppend(observed, stop(server))
     }
 }

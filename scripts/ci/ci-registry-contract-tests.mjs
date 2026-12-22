@@ -7,7 +7,7 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { test } from 'node:test'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
@@ -523,4 +523,47 @@ test('dev container shares the Osprey CI image and installs nothing after start 
   assert.ok(cfg.mounts.some((m) => m.includes('target=/home/vscode/.claude,type=volume')))
   const agyEnv = JSON.parse(readFileSync('.agents/environment.json', 'utf8'))
   assert.equal(agyEnv.install, 'bash .devcontainer/setup.sh')
+})
+
+test('the cloud registry relay dies with its command and restores the hosts file, as root or through sudo, one run at a time', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'registry-relay-'))
+  const bin = join(dir, 'bin')
+  mkdirSync(bin)
+  const stub = (name, body) => writeFileSync(join(bin, name), `#!/bin/bash\n${body}\n`, { mode: 0o755 })
+  for (const tool of ['sleep', 'kill', 'flock']) symlinkSync(spawnSync('bash', ['-c', `type -P ${tool}`], { encoding: 'utf8' }).stdout.trim(), join(bin, tool))
+  // The relay records its process, then stays until it is signalled; no stub touches the real hosts file.
+  stub('socat', 'echo $$ > "$RELAY_DIR/relay"; printf "%s\\n" "$@" > "$RELAY_DIR/arguments"; exec sleep 60')
+  stub('id', 'echo "$RELAY_UID"')
+  stub('sudo', 'echo "$1" >> "$RELAY_DIR/sudo"; exec "$@"')
+  stub('cat', '[[ -s $RELAY_DIR/hosts ]] || echo "10.0.0.1 kept" > "$RELAY_DIR/hosts"; while IFS= read -r line; do echo "$line"; done < "$RELAY_DIR/hosts"')
+  stub('tee', '[[ $1 == /etc/hosts ]] || exit 1; while IFS= read -r line; do echo "$line"; done > "$RELAY_DIR/hosts"')
+  try {
+    for (const uid of ['0', '1000']) for (const status of [0, 7]) {
+      const run = spawnSync('/bin/bash', ['scripts/packages/with-registry.sh', '/bin/bash', '-c',
+        `while IFS= read -r line; do echo "$line"; done < "$RELAY_DIR/hosts"; exit ${status}`], {
+        encoding: 'utf8', timeout: 20_000,
+        env: { PATH: bin, TMPDIR: dir, RELAY_DIR: dir, RELAY_UID: uid, CLAUDE_CODE_REMOTE: 'true', HTTPS_PROXY: 'http://user:pass@proxy.test:3128' },
+      })
+      const relay = Number(readFileSync(join(dir, 'relay'), 'utf8'))
+      let alive = true
+      try { process.kill(relay, 0) } catch { alive = false }
+      if (alive) process.kill(relay)
+      assert.equal(run.error, undefined, 'the command\'s output pipe must close with it')
+      assert.equal(run.status, status, run.stderr)
+      assert.equal(alive, false, `the relay outlived its command (uid ${uid}, exit ${status})`)
+      assert.equal(run.stdout, '10.0.0.1 kept\n127.0.0.1 packages-api.ospreylang.dev\n')
+      assert.equal(readFileSync(join(dir, 'hosts'), 'utf8'), '10.0.0.1 kept\n')
+      assert.match(readFileSync(join(dir, 'arguments'), 'utf8'), /PROXY:proxy\.test:packages-api\.ospreylang\.dev:443,proxyport=3128,proxyauth=user:pass/)
+      assert.equal(existsSync(join(dir, 'sudo')), uid !== '0')
+    }
+    // Two runs at once: the second starts while the first still holds the relay, and outlives it.
+    const pair = spawnSync('/bin/bash', ['-c', `one() { /bin/bash scripts/packages/with-registry.sh /bin/bash -c "echo start $1; sleep $2; echo end $1"; }
+      one first 1 & sleep 0.5; one second 1; wait`], {
+      encoding: 'utf8', timeout: 20_000,
+      env: { PATH: bin, TMPDIR: dir, RELAY_DIR: dir, RELAY_UID: '0', CLAUDE_CODE_REMOTE: 'true', HTTPS_PROXY: 'http://proxy.test:3128' },
+    })
+    assert.equal(pair.status, 0, pair.stderr)
+    assert.equal(pair.stdout, 'start first\nend first\nstart second\nend second\n')
+    assert.equal(readFileSync(join(dir, 'hosts'), 'utf8'), '10.0.0.1 kept\n', 'overlapping runs leave no hosts line behind')
+  } finally { rmSync(dir, { recursive: true, force: true }) }
 })
