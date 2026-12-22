@@ -108,16 +108,26 @@ browser() {
   [ -x "$(cd scripts && node -p 'require("playwright").chromium.executablePath()')" ] ||
     npx --prefix scripts playwright install --with-deps chromium
 }
+# Ubuntu's own elan looks a release up on a github.com page Claude's cloud refuses; the current one asks Lean's server.
 lean() {
-  local pin
+  local pin scratch home=${ELAN_HOME:-$HOME/.elan}
   pin=$(cat target/osprey/proof-tools/lean-model/lean-toolchain)
-  grep -qF "${pin#*:}" <<< "$(elan toolchain list)" || elan toolchain install "$pin"
+  if [ ! -x "$home/bin/elan" ]; then
+    scratch=$(mktemp -d)
+    fetch -o "$scratch/elan.tar.gz" https://github.com/leanprover/elan/releases/download/v4.5.0/elan-x86_64-unknown-linux-gnu.tar.gz
+    echo "797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4  $scratch/elan.tar.gz" | sha256sum --check --quiet
+    tar -xzf "$scratch/elan.tar.gz" -C "$scratch"
+    "$scratch/elan-init" -y --no-modify-path --default-toolchain none
+    rm -rf "$scratch"
+  fi
+  "$home/bin/elan" default "$pin"
+  "$home/bin/lean" "+$pin" --version
 }
 
 dotnet_10() {
   local version=10.0.405 home=/opt/dotnet scratch
   local sha512=04194d97c08e371b9a91fa0617ad23dc6b228d3f7c776201c01af1433d569f95f3f30c88c6617c3bbc70f54eb8b4c4333a8b02bdb3ec80fb684dce54e2a37da5
-  if dotnet --list-sdks 2>/dev/null | grep -q '^10\.0\.'; then return 0; fi
+  if grep -q '^10\.0\.' <<< "$(dotnet --list-sdks 2>/dev/null)"; then return 0; fi
   if apt-cache show dotnet-sdk-10.0 >/dev/null 2>&1; then
     apt_packages dotnet-sdk-10.0
     return 0
@@ -141,7 +151,6 @@ pg_pkg=postgresql
 if apt-cache show postgresql-16 >/dev/null 2>&1; then pg_pkg=postgresql-16; fi
 apt_packages rsync clang llvm libssl-dev libsqlite3-dev pkg-config git-lfs zstd lld socat sudo unzip ruby shellcheck xxd openssl zlib1g-dev libpq-dev \
   llvm-18 llvm-18-tools mlir-18-tools "$pg_pkg" pgbouncer haproxy
-command -v elan >/dev/null || apt_packages elan
 node_24
 dotnet_10
 session_env LLVM_BIN /usr/lib/llvm-18/bin
