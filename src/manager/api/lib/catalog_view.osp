@@ -1,0 +1,25 @@
+namespace registry_api;
+import registry::Bytes
+import registry::Canonical
+import registry::Checked
+import registry::Digests
+import registry::Json
+import registry::PublicCatalog
+import registry::Sha256
+
+/// The public catalog as every request reads it [PACKAGE-HOSTED-ROUTES-CATALOG]: checked, decoded, serialized and hashed
+/// once per database read. Doing that on each request made twelve parallel requests take seconds apiece.
+module CatalogView {
+    export let invalid = "catalog.invalid-projection"
+    /// The stored `body`, its decoded document, and that document's canonical text with its digest.
+    export type View = { body: string, doc: Json::Value, text: string, digest: string }
+
+    fn viewed(body, packages) = {
+        let doc = Json::obj([Json::member("packages", Json::arr(packages))])
+        andThen(Canonical::serialize(doc), fn(text) =>
+            Success { value: View { body: body, doc: doc, text: text, digest: Digests::format(Sha256::digest(Bytes::ofString(text))) } })
+    }
+
+    /// `body` as a view, or `invalid` whatever is wrong with it: a damaged row is never mistaken for an outage.
+    export fn decoded(body) = Checked::mapError(andThen(PublicCatalog::decode(body), fn(packages) => viewed(body, packages)), fn(_reason) => invalid)
+}

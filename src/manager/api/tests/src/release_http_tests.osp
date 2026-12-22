@@ -6,6 +6,7 @@ import registry::Digests
 import registry::Release
 import registry::ReleaseFiles
 import registry::Sha256
+import registry_api::CatalogView
 import registry_api::Budget
 import registry_api::HostedLogin
 import registry_api::MemoCell
@@ -86,7 +87,7 @@ module ReleaseHttpTests {
     /// One request through the public ingress over the fixture edge: `catalog` and `source` serve the catalog,
     /// `passkeys`, `session` and `reviews` answer the private routes; no identity is configured.
     export fn request(policy, catalog, source, passkeys, session, reviews, verb, path, headers, body) = HostedRepositories::closed()(fn() =>
-        HostedService::publicRequest(policy, "", verb, path, EdgeResponseTests::edge + headers, body, catalog, source,
+        HostedService::publicRequest(policy, "", verb, path, EdgeResponseTests::edge + headers, body, fn() => andThen(catalog(), CatalogView::decoded), source,
             unavailable, fn(_path, _headers) => unavailable(), session, passkeys, reviews))
 
     /// A request over the empty catalog and no mount: `passkeys`, `session` and `reviews` answer the private routes.
@@ -109,6 +110,8 @@ module ReleaseHttpTests {
         base { publishers: fn(_token, _routine, _casts, _values) => Error { message: code } }
     }
 
+    let ifNoneMatch = "\r\nIf-None-Match: "
+    let docsCss = "/docs/assets/theme.css"
     /// The strong ETag of `body`, as the anonymous cache answers it.
     fn etagOf(body) = "\"${Digests::format(Sha256::digest(Bytes::ofString(body)))}\""
 
@@ -137,8 +140,8 @@ module ReleaseHttpTests {
         let sourceEtag = "\"${pin(served)}\""
         let private = get(opaqueCookie, "")
         let privateDownload = get(opaqueCookie, HostedSource::attachmentSuffix)
-        let notModified = get("\r\nIf-None-Match: " + etag, "")
-        let sourceNotModified = get("\r\nIf-None-Match: " + sourceEtag, HostedSource::attachmentSuffix)
+        let notModified = get(ifNoneMatch + etag, "")
+        let sourceNotModified = get(ifNoneMatch + sourceEtag, HostedSource::attachmentSuffix)
         let immutableText = fn(r, text) => line(r) == plainOk(text) && contains(r.headers, immutable)
         checkAll("a listed release serves its metadata, source download, license and README immutably, and nothing else", [
                 line(metadata) == jsonOk(metaBody),
@@ -272,8 +275,14 @@ module ReleaseHttpTests {
         singleFlightReplies(policy, s, o, dl, both, objects, download, otherDownload, edited)
     }
 
-    fn waitUntil(cell, digest, target, count, limit) = fold(range(0, 50000), false, fn(done, _i) =>
-        done || SourceMemo::waiters(cell, digest) >= target || MemoTests::seen(count) > limit)
+    /// Until `target` followers queue for `digest`, or a read too many proves they never will. A count of polls gave up
+    /// before a busy machine had started the followers.
+    fn waitUntil(cell, digest, target, count, limit, deadline) = if SourceMemo::waiters(cell, digest) >= target || MemoTests::seen(count) > limit { true }
+    else if nowUnixMillis() > deadline { false }
+    else {
+        let _pause = sleep(2)
+        waitUntil(cell, digest, target, count, limit, deadline)
+    }
 
     fn heldLoad(enteredCh, gateCh, failFirst, edited, objects, digest) = {
         send(enteredCh, 1)
@@ -335,7 +344,7 @@ module ReleaseHttpTests {
         let _followerOne = launch(oneCh, s + HostedSource::licenseSuffix)
         let _followerTwo = launch(twoCh, s + HostedSource::readmeSuffix)
         let limit = if failFirst { 1 } else { 2 }
-        let _queued = waitUntil(memo, s, 2, countCh, limit)
+        let _queued = waitUntil(memo, s, 2, countCh, limit, nowUnixMillis() + flightMs)
         let queued = SourceMemo::waiters(memo, s)
         let beforeRelease = MemoTests::seen(countCh)
         let _released = released(gateCh)
@@ -372,10 +381,10 @@ module ReleaseHttpTests {
         ]) ?: ""
         let read = fn(key) => if key == digest + HostedDocs::docsKeySuffix { Success { value: bundle } } else { objects(served)(key) }
         let fetch = fn(host, target, suffix, extra) => HostedService::publicRequest(policy, contentHost, "GET", HostedSource::prefix + target + suffix,
-            "Host: " + host + "\r\nX-Edge-Host: " + host + "\r\nX-Edge-Secret: test-only-secret-with-at-least-32-bytes" + extra, "", fn() => Success { value: projection(served) },
+            "Host: " + host + "\r\nX-Edge-Host: " + host + "\r\nX-Edge-Secret: test-only-secret-with-at-least-32-bytes" + extra, "", fn() => CatalogView::decoded(projection(served)),
             HostedSource::direct(read), HostedLogin::unavailable, fn(_p, _h) => HostedLogin::unavailable(), noSession, HostedLogin::noPasskeys(), ReviewHttpTests::operations())
         let html = fetch(contentHost, digest, docsIndex, "")
-        let css = fetch(contentHost, digest, "/docs/assets/theme.css", "")
+        let css = fetch(contentHost, digest, docsCss, "")
         let js = fetch(contentHost, digest, "/docs/assets/site.js", "")
         let onApi = fetch("api.example.test", digest, docsIndex, "")
         let withCookie = fetch(contentHost, digest, docsIndex, opaqueCookie)
@@ -385,8 +394,11 @@ module ReleaseHttpTests {
         let readmeOnContent = fetch(contentHost, digest, HostedSource::readmeSuffix, "")
         let readmeWithCookie = fetch(contentHost, digest, HostedSource::readmeSuffix, opaqueCookie)
         let analyticsCookie = fetch(contentHost, digest, docsIndex, "\r\nCookie: _ga=GA1.1.1; cf_clearance=x")
+        let docsTag = "\"${digest}${docsIndex}:${byteLength(page)}\""
+        let revalidated = fetch(contentHost, digest, docsIndex, ifNoneMatch + docsTag)
+        let retagged = fetch(contentHost, digest, docsCss, ifNoneMatch + docsTag)
         let withBearer = fetch(contentHost, digest, docsIndex, "\r\nAuthorization: Bearer x")
-        let cssWithCookie = fetch(contentHost, digest, "/docs/assets/theme.css", opaqueCookie)
+        let cssWithCookie = fetch(contentHost, digest, docsCss, opaqueCookie)
         let withOrigin = fetch(contentHost, digest, docsIndex, "\r\nOrigin: https://packages.example.test")
         let servedOk = fn(r, mime, body) => r.status == 200 && r.contentType == mime && r.partialBody == body
         let htmlNoCookie = fn(r) => servedOk(r, htmlType, page) && !contains(r.headers, "Set-Cookie")
@@ -394,6 +406,7 @@ module ReleaseHttpTests {
                 htmlNoCookie(html) && contains(html.headers, HostedDocs::csp) && contains(html.headers, immutable) && !contains(html.headers, "Access-Control-Allow-Origin"),
                 htmlNoCookie(withOrigin) && contains(withOrigin.headers, "Access-Control-Allow-Origin: https://packages.example.test\r\n") && !contains(withOrigin.headers, "Access-Control-Allow-Credentials"),
                 servedOk(css, "text/css; charset=utf-8", themeCss),
+                contains(html.headers, "ETag: ${docsTag}\r\n"), revalidated.status == 304, revalidated.partialBody == "", retagged.status == 200,
                 servedOk(js, "application/javascript; charset=utf-8", siteScript),
                 servedOk(readmeOnContent, "text/plain; charset=utf-8", readmeText) && contains(readmeOnContent.headers, immutable),
                 servedOk(readmeWithCookie, "text/plain; charset=utf-8", readmeText) && !contains(readmeWithCookie.headers, "Set-Cookie"),

@@ -64,7 +64,7 @@ The registry runs Cloudflare → Cloud Run → Supabase with a host-rewrite Work
 
 ## Database connections `[PACKAGE-HOSTED-DB-POOL]`
 
-The Osprey runtime has no PostgreSQL client, so each API transaction is one `psql` run. A run MUST NOT open its own upstream connection: every API instance starts a local PgBouncer (`scripts/packages/registry-pool.sh`, the image entrypoint) before the API. It reads the mounted service file, keeps one warm connection per restricted login to the Supabase transaction pooler over `sslmode=verify-full` TLS, and pools in transaction mode, which matches one `BEGIN … COMMIT` per run. `psql` reaches it through a Unix socket in a `0700` directory under `/tmp`, with no TCP listener. The local service file carries no password, and each service name still maps to exactly one login, so `[PACKAGE-OWNERSHIP-RLS]` is unchanged. A malformed service file stops the instance before it serves. `src/manager/api/tests/live` runs the production journey through the same script and asserts that sequential transactions reuse one backend.
+The Osprey runtime has no PostgreSQL client, so each API transaction is one `psql` run. A run MUST NOT open its own upstream connection: every API instance starts a local PgBouncer (`scripts/packages/registry-pool.sh`, the image entrypoint) before the API. It reads the mounted service file, keeps one warm connection per restricted login to the Supabase transaction pooler over `sslmode=verify-full` TLS, and pools in transaction mode, which matches one `BEGIN … COMMIT` per run. `psql` reaches it through a Unix socket in a `0700` directory under `/tmp`, with no TCP listener. An upstream connection that stops answering is dropped after five seconds (`tcp_user_timeout`). The local service file carries no password, and each service name still maps to exactly one login, so `[PACKAGE-OWNERSHIP-RLS]` is unchanged. A malformed service file stops the instance before it serves. `src/manager/api/tests/live` runs the production journey through the same script and asserts that sequential transactions reuse one backend.
 
 ## Request lanes `[PACKAGE-HOSTED-LANES]`
 
@@ -131,7 +131,7 @@ The canonical typeDiagram and DataProvider migration define organization/members
 
 ### Public package catalog `[PACKAGE-HOSTED-ROUTES-CATALOG]`
 
-The catalog memo may serve a renewed projection only if its expiry is later than the API clock used for that read. A failed renewal may retain the previous projection only while its evidence is still valid.
+The catalog memo may serve a renewed projection only if its expiry is later than the API clock used for that read. A failed renewal may retain the previous projection only while its evidence is still valid. One reader at a time rereads a projection older than a minute, under a 30-second lease; every other request is served the unexpired one meanwhile, so a hung database connection delays one request and refuses none. The projection is checked, serialized and hashed once per database read, never per request, and a docs page's `ETag` names its immutable address and size.
 
 Osprey Packages is the public website for finding, evaluating and downloading Osprey packages. A visitor can complete this journey without an account, editor or CLI.
 

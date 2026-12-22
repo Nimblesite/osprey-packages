@@ -5,7 +5,6 @@ import registry::Bytes
 import registry::Digests
 import registry::Json
 import registry::Canonical
-import registry::PublicCatalog
 import registry::JsonRead
 import registry::Sha256
 
@@ -296,9 +295,12 @@ module HostedService {
         problemWith(503, "auth.session-unavailable", headers + expiredFlow)
     } else { unavailable(headers) }
 
-    fn catalogResponse(headers, result, path, origin, cors, source, contentHost) = match andThen(result, PublicCatalog::decode) {
-        Success { value } => catalogDocument(headers, Json::obj([Json::member("packages", Json::arr(value))]), path, origin, cors, source, contentHost)
-        Error { message: _ } => unavailable(cors)
+    fn catalogResponse(headers, result, path, origin, cors, source, contentHost) = match result {
+        Success { value } => catalogDocument(headers, value, path, origin, cors, source, contentHost)
+        Error { message } => {
+            print("catalog: " + AuthText::logCode(message))
+            unavailable(cors)
+        }
     }
 
     fn serializedReply(result, cors) = match result {
@@ -318,22 +320,27 @@ module HostedService {
     /// Cookieless public CORS for in-site API docs fetched from the content origin with `credentials: 'omit'`.
     fn docsCors(origin) = if origin == "" { "" } else { "Access-Control-Allow-Origin: ${origin}\r\nVary: Origin\r\n" }
 
+    /// Names a page of an immutable bundle by its address and size: hashing a 2 MB search index on every request took seconds.
+    fn docsTag(path, body) = "${drop(path, byteLength(HostedSource::prefix))}:${toString(byteLength(body))}"
+
     fn docsReply(headers, doc, path, origin, source, contentHost) = if contentHost != "" && (HostedRequest::publicHost(headers) ?: "") != contentHost {
         problem(404, HostedSource::unknownRelease)
     } else { match HostedDocs::request(doc, path, source.read) {
             Error { message } => problemWith(404, if message == HostedSource::unknownRelease { message } else { HostedDocs::unavailable }, docsCors(origin))
-            Success { value } => cachedReply(headers, value.contentType, value.body, immutableCache, HostedDocs::csp + docsCors(origin))
+            Success { value } => cachedTagged(headers, value.contentType, value.body, fn() => docsTag(path, value.body), immutableCache, HostedDocs::csp + docsCors(origin))
         } }
 
     /// Public health status (`GET /v1/health`): 200 `{"status":"ok"}` when the verified catalog
     /// is readable, or 503 `{"code":"registry.degraded","status":"degraded"}` during an outage (#251).
-    fn healthResponse(catalogResult, cors) = match andThen(catalogResult, PublicCatalog::decode) {
+    fn healthResponse(catalogResult, cors) = match catalogResult {
         Success { value: _ } => replyWith(200, jsonType, "{\"status\":\"ok\"}", cors)
         Error { message: _ } => replyWith(503, jsonType, "{\"code\":\"registry.degraded\",\"status\":\"degraded\"}", cors)
     }
 
-    fn catalogDocument(headers, doc, path, origin, cors, source, contentHost) = if path == "/v1/packages" { cachedJsonReply(headers, doc, cors) }
-    else if HostedDocs::isDocsPath(path) { docsReply(headers, doc, path, origin, source, contentHost) }
+    fn catalogDocument(headers, view: CatalogView::View, path, origin, cors, source, contentHost) = if path == "/v1/packages" { cachedTagged(headers, jsonType, view.text, fn() => view.digest, publicCache, cors) }
+    else { catalogEntry(headers, view.doc, path, origin, cors, source, contentHost) }
+
+    fn catalogEntry(headers, doc, path, origin, cors, source, contentHost) = if HostedDocs::isDocsPath(path) { docsReply(headers, doc, path, origin, source, contentHost) }
     else if startsWith(path, HostedSource::prefix) { releaseResponse(headers, HostedSource::request(doc, path, source), path, cors) }
     else if startsWith(path, publisherPrefix) { publisherDocument(headers, JsonRead::items(JsonRead::field(doc, "packages")), path, cors) }
     else { packageDocument(headers, doc, path, cors) }

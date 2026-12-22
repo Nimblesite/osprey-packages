@@ -46,7 +46,7 @@ module MemoTests {
         bump(renewed)
         renew()
     }
-    fn readAt(memo, fetch, renewed, renew: fn() -> Result<string, string>, clock) = CatalogMemo::read(memo, fetch, fn() => tally(renewed, renew), clock)
+    fn readAt(memo, fetch, renewed, renew: fn() -> Result<string, string>, clock) = andThen(CatalogMemo::read(memo, fetch, fn() => tally(renewed, renew), clock), fn(view) => Success { value: view.body })
 
     /// Run `run` with a fresh memo cell, counted fetches and renewals, and a settable clock.
     fn withRenewal(rows, renew, run) = match CatalogMemo::create() {
@@ -78,6 +78,56 @@ module MemoTests {
         check(c.name, c.expected, trace(at, fetches, blind, renewals, c.reads)))
 
     fn caseOf(name, rows, renew, reads, expected) -> Case = { name: name, rows: rows, renew: renew, reads: reads, expected: expected }
+
+    fn viewText(result) = Fixture::answer(andThen(result, fn(view) => Success { value: view.body }))
+
+    /// The memo whose second database read reports itself, then waits on `gate` for its row, or for an outage when that is "".
+    fn gatedMemo(memo, count, entered, gate) = {
+        let fetch = fn() => {
+            bump(count)
+            if seen(count) != 2 { Success { value: row(1000 + 1000 * seen(count)) } } else {
+                let _arrived = MemoCell::put(entered, 1, 0)
+                andThen(MemoCell::take(gate), fn(answer) => if answer == "" { Error { message: dbFailure } } else { Success { value: answer } })
+            }
+        }
+        fn(now) => viewText(CatalogMemo::read(memo, fetch, failedRenewal, fn() => Success { value: now }))
+    }
+
+    fn answered(at, now) = Success { value: at(now) }
+
+    /// A read at 1060 hangs in the database, which then answers `answer`: that read's answer, one made meanwhile,
+    /// those at `later`, and the database reads made.
+    fn hangingTrace(memo, count, entered, gate, done, answer, later) = {
+        let at = gatedMemo(memo, count, entered, gate)
+        let _warm = at(1000)
+        let _hung = spawn(deadline: 5000) { send(done, Budget::settled(try answered(at, 1060))) }
+        let _arrived = MemoCell::take(entered)
+        let meanwhile = at(1060)
+        let waiting = seen(count)
+        let _answered = MemoCell::put(gate, answer, 0)
+        let hung = Budget::awaited(done, 5000) ?: "timeout"
+        "${hung};${meanwhile}@${waiting};${join(mapList(later, at), ";")}@${seen(count)}"
+    }
+
+    fn duringHungRead(answer, later) = {
+        use memo <- andThen(CatalogMemo::create())
+        use count <- andThen(MemoCell::holding(0))
+        use entered <- andThen(Channel(1))
+        use gate <- andThen(Channel(1))
+        use done <- andThen(Channel(1))
+        Success { value: hangingTrace(memo, count, entered, gate, done, answer, later) }
+    }
+
+    /// One database read that hangs never delays another reader, and an outage is not read again until its lease lapses.
+    fn hungRead() = {
+        let traced = fn(answer, later) => duringHungRead(answer, later) ?: "no-cell"
+        checkAll("memo: a hung database read delays no other reader (#251)", [
+                traced("", [1061, 1089]) == "${body};${body}@2;${body};${body}@2",
+                traced("", [1061, 1089, 1090]) == "${body};${body}@2;${body};${body};${body}@3",
+                traced(row(5000), [1061, 1119]) == "${body};${body}@2;${body};${body}@2",
+                traced("bad-row", [1061]) == "${invalidProjection};${body}@2;${body}@3"
+        ])
+    }
 
     /// Every malformed timed row is refused on each read and never cached.
     fn malformed() = {
@@ -229,6 +279,7 @@ module MemoTests {
     })))
 
     export fn run() = {
+        test("public catalog memo under a hung database", hungRead)
         testCases(mapList(cases(), fn(c) => { name: c.name, work: fn() => memoCase(c) }))
         test("memo: malformed timed rows", malformed)
         test("source memo: leader fault clears flight", sourceMemoFaultRecovery)

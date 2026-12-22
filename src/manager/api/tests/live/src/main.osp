@@ -1,4 +1,5 @@
 namespace registry_live_tests;
+import registry_api::CatalogView
 import registry_api::HostedService
 import registry_api::HostedSource
 import registry_api::HostedLogin
@@ -119,7 +120,7 @@ fn fixtureSource(digest) = if digest == fixtureDigest {
 } else { Success { value: "{}" } }
 fn fixtureCatalog() = andThen(Database::completed(
         fixtureScript("psql -XqAt -v ON_ERROR_STOP=1 -U registry_catalog_reader", Database::timedCatalogScript()), "database.transaction-failed"),
-    fn(row) => andThen(CatalogMemo::parse(trim(row), 0), fn(entry) => Success { value: entry.body }))
+    fn(row) => andThen(CatalogMemo::parse(trim(row), 0), fn(entry) => Success { value: entry.view.body }))
 fn catalogFailure(detail) = {
     print(detail)
     Error { message: "unexpected catalog response" }
@@ -156,7 +157,7 @@ fn catalogListener() = {
     let created = fixtureRun(setup + ";" + LiveIdentity::fixtureBrowserBinding())
     if created.status != 0 { print("hosted API fixture: ${created.stderr}") } else {}
     let port = FixtureJobs::ephemeralPort()
-    let served = andThen(HostedConfig::config(Consume::edgeConfig), fn(policy) => HostedService::withListeners(perform Consume::Daemon.token(), policy { allowedHost: "127.0.0.1" }, "content.example.test", "127.0.0.1", [port], port + 1, fixtureCatalog, HostedSource::direct(fixtureSource), openLogin, loginCallback, browserSession, HostedLogin::noPasskeys(), Journey::operations(readIdentity, runRuntime), fn() => catalogRequest(port)))
+    let served = andThen(HostedConfig::config(Consume::edgeConfig), fn(policy) => HostedService::withListeners(perform Consume::Daemon.token(), policy { allowedHost: "127.0.0.1" }, "content.example.test", "127.0.0.1", [port], port + 1, fn() => andThen(fixtureCatalog(), CatalogView::decoded), HostedSource::direct(fixtureSource), openLogin, loginCallback, browserSession, HostedLogin::noPasskeys(), Journey::operations(readIdentity, runRuntime), fn() => catalogRequest(port)))
     checkAll("restricted PostgreSQL login behind public HTTP ingress", [cleaned, created.status == 0, (served ?: -1) == 0])
 }
 
