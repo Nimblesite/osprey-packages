@@ -521,4 +521,6 @@ test('dev container shares the Osprey CI image and installs nothing after start 
   for (const dir of ['target', 'scripts/node_modules']) assert.ok(volumes.includes(dir), dir)
   assert.equal(cfg.containerEnv?.CLAUDE_CONFIG_DIR, '/home/vscode/.claude')
   assert.ok(cfg.mounts.some((m) => m.includes('target=/home/vscode/.claude,type=volume')))
+  const agyEnv = JSON.parse(readFileSync('.agents/environment.json', 'utf8'))
+  assert.equal(agyEnv.install, 'bash .devcontainer/setup.sh')
 })

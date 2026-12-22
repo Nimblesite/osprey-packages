@@ -8,14 +8,41 @@ export DEBIAN_FRONTEND=noninteractive
 
 as_root() { if [ "$(id -u)" = 0 ]; then "$@"; else sudo --preserve-env=DEBIAN_FRONTEND,HTTPS_PROXY,HTTP_PROXY,https_proxy,http_proxy "$@"; fi; }
 fetch() { curl -fsSL --retry 3 --connect-timeout 20 "$@"; }
-# A variable for the rest of this script and, through CLAUDE_ENV_FILE, for the cloud session.
+ENV_PROFILE=/etc/profile.d/osprey-env.sh
+init_shell_env() {
+  local rc hook="[ -f $ENV_PROFILE ] && . $ENV_PROFILE"
+  [ -f "$ENV_PROFILE" ] || printf '#!/usr/bin/env bash\n' | as_root tee "$ENV_PROFILE" >/dev/null
+  as_root chmod 0644 "$ENV_PROFILE"
+  for rc in "$HOME/.bashrc" "$HOME/.profile"; do
+    if [ ! -f "$rc" ]; then
+      printf '%s\n' "$hook" > "$rc"
+    elif ! grep -Fqx "$hook" "$rc"; then
+      { printf '%s\n' "$hook"; cat "$rc"; } > "$rc.tmp" && mv "$rc.tmp" "$rc"
+    fi
+  done
+  grep -Eq '^BASH_ENV=' /etc/environment 2>/dev/null ||
+    printf 'BASH_ENV=%s\n' "$ENV_PROFILE" | as_root tee -a /etc/environment >/dev/null
+}
+# A variable for this script, Claude's cloud (CLAUDE_ENV_FILE), and Antigravity's cloud shells.
 session_env() {
+  local line
   export "$1=$2"
   [ -z "${CLAUDE_ENV_FILE:-}" ] || printf 'export %s=%q\n' "$1" "$2" >> "$CLAUDE_ENV_FILE"
+  init_shell_env
+  line=$(printf 'export %s=%q' "$1" "$2")
+  grep -Fqx "$line" "$ENV_PROFILE" || printf '%s\n' "$line" | as_root tee -a "$ENV_PROFILE" >/dev/null
+  if [ -n "$2" ] && ! grep -Fqx "$1=$2" /etc/environment 2>/dev/null; then
+    as_root sed -i "/^$1=/d" /etc/environment 2>/dev/null || true
+    printf '%s=%s\n' "$1" "$2" | as_root tee -a /etc/environment >/dev/null
+  fi
 }
 session_path() {
-  export PATH="$1:$PATH"
-  [ -z "${CLAUDE_ENV_FILE:-}" ] || printf 'export PATH=%q:"$PATH"\n' "$1" >> "$CLAUDE_ENV_FILE"
+  local dir=$1 line
+  export PATH="$dir:$PATH"
+  [ -z "${CLAUDE_ENV_FILE:-}" ] || printf 'export PATH=%q:"%s"\n' "$dir" "\$PATH" >> "$CLAUDE_ENV_FILE"
+  init_shell_env
+  line=$(printf 'case ":%s:" in *":%s:"*) ;; *) export PATH=%q:"%s" ;; esac' "\$PATH" "$dir" "$dir" "\$PATH")
+  grep -Fqx "$line" "$ENV_PROFILE" || printf '%s\n' "$line" | as_root tee -a "$ENV_PROFILE" >/dev/null
 }
 
 # Root in the cloud keeps its proxy variables through every `sudo` in the scripts this one calls.
@@ -87,18 +114,40 @@ lean() {
   grep -qF "${pin#*:}" <<< "$(elan toolchain list)" || elan toolchain install "$pin"
 }
 
+dotnet_10() {
+  local version=10.0.405 home=/opt/dotnet scratch
+  local sha512=04194d97c08e371b9a91fa0617ad23dc6b228d3f7c776201c01af1433d569f95f3f30c88c6617c3bbc70f54eb8b4c4333a8b02bdb3ec80fb684dce54e2a37da5
+  if dotnet --list-sdks 2>/dev/null | grep -q '^10\.0\.'; then return 0; fi
+  if apt-cache show dotnet-sdk-10.0 >/dev/null 2>&1; then
+    apt_packages dotnet-sdk-10.0
+    return 0
+  fi
+  if [ ! -x "$home/dotnet" ]; then
+    scratch=$(mktemp -d)
+    fetch -o "$scratch/dotnet.tar.gz" "https://builds.dotnet.microsoft.com/dotnet/Sdk/$version/dotnet-sdk-$version-linux-x64.tar.gz"
+    echo "$sha512  $scratch/dotnet.tar.gz" | sha512sum --check --quiet
+    as_root mkdir -p "$home"
+    as_root tar -xzf "$scratch/dotnet.tar.gz" -C "$home" --no-same-owner
+    rm -rf "$scratch"
+  fi
+  session_env DOTNET_ROOT "$home"
+  session_path "$home"
+}
+
 # A cloud machine's edited configuration files stay as they are: a package that would ask about one stops the setup.
 printf 'force-confdef\nforce-confold\n' | as_root tee /etc/dpkg/dpkg.cfg.d/keep-configuration >/dev/null
 
-apt_packages rsync clang llvm libssl-dev libsqlite3-dev pkg-config git-lfs zstd lld socat sudo unzip ruby shellcheck xxd openssl zlib1g-dev libpq-dev dotnet-sdk-10.0 \
-  llvm-18 llvm-18-tools mlir-18-tools postgresql-16 pgbouncer haproxy
+pg_pkg=postgresql
+if apt-cache show postgresql-16 >/dev/null 2>&1; then pg_pkg=postgresql-16; fi
+apt_packages rsync clang llvm libssl-dev libsqlite3-dev pkg-config git-lfs zstd lld socat sudo unzip ruby shellcheck xxd openssl zlib1g-dev libpq-dev \
+  llvm-18 llvm-18-tools mlir-18-tools "$pg_pkg" pgbouncer haproxy
 command -v elan >/dev/null || apt_packages elan
 node_24
+dotnet_10
 session_env LLVM_BIN /usr/lib/llvm-18/bin
 session_env OSPREY_WASI_SYSROOT /opt/wasi-sdk/share/wasi-sysroot
-session_path /opt/wasmtime
-session_path /opt/uv
-session_path /usr/lib/postgresql/16/bin
+pg_bin=$(command -v postgres 2>/dev/null || find /usr/lib/postgresql -maxdepth 3 -name postgres -type f 2>/dev/null | sort -V | tail -n 1 || true)
+[ -n "$pg_bin" ] && session_path "$(dirname "$pg_bin")"
 make _toolchain
 
 # The rest is independent: run it side by side, and fail when any part fails.
@@ -109,3 +158,6 @@ scripts/packages/setup-wasm.sh & pids+=($!)
 lean & pids+=($!)
 browser & pids+=($!)
 for pid in "${pids[@]}"; do wait "$pid"; done
+session_path /opt/wasmtime
+session_path /opt/uv
+[ ! -d "${ELAN_HOME:-$HOME/.elan}" ] || { session_env ELAN_HOME "${ELAN_HOME:-$HOME/.elan}"; session_path "${ELAN_HOME:-$HOME/.elan}/bin"; }
