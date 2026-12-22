@@ -49,15 +49,18 @@ node_24() {
   session_path "$home/bin"
 }
 
-# The client's integration tests run Python 3.12 through uv.
+# The client's integration tests run Python 3.12 through uv, at the version CI pins. The cloud machine has another uv.
 uv_tool() {
-  local version=0.11.3 name=uv-x86_64-unknown-linux-gnu scratch
-  ! command -v uvx >/dev/null || return 0
-  scratch=$(mktemp -d)
-  fetch -o "$scratch/uv.tar.gz" "https://github.com/astral-sh/uv/releases/download/$version/$name.tar.gz"
-  echo "c0f3236f146e55472663cfbcc9be3042a9f1092275bbe3fe2a56a6cbfd3da5ce  $scratch/uv.tar.gz" | sha256sum --check --quiet
-  as_root tar -xzf "$scratch/uv.tar.gz" -C /usr/local/bin --strip-components=1 --no-same-owner
-  rm -rf "$scratch"
+  local version=0.11.3 home=/opt/uv name=uv-x86_64-unknown-linux-gnu scratch
+  if ! grep -q "^uv $version " <<< "$("$home/uv" --version 2>/dev/null) "; then
+    scratch=$(mktemp -d)
+    fetch -o "$scratch/uv.tar.gz" "https://github.com/astral-sh/uv/releases/download/$version/$name.tar.gz"
+    echo "c0f3236f146e55472663cfbcc9be3042a9f1092275bbe3fe2a56a6cbfd3da5ce  $scratch/uv.tar.gz" | sha256sum --check --quiet
+    as_root mkdir -p "$home"
+    as_root tar -xzf "$scratch/uv.tar.gz" -C "$home" --strip-components=1 --no-same-owner
+    rm -rf "$scratch"
+  fi
+  "$home/uv" python install 3.12
 }
 
 # Terraform at the version .github/workflows/ci.yml pins.
@@ -84,13 +87,18 @@ lean() {
   grep -qF "${pin#*:}" <<< "$(elan toolchain list)" || elan toolchain install "$pin"
 }
 
-apt_packages clang llvm libssl-dev libsqlite3-dev pkg-config git-lfs zstd lld socat sudo unzip ruby shellcheck xxd openssl zlib1g-dev libpq-dev dotnet-sdk-10.0 \
+# A cloud machine's edited configuration files stay as they are: a package that would ask about one stops the setup.
+printf 'force-confdef\nforce-confold\n' | as_root tee /etc/dpkg/dpkg.cfg.d/keep-configuration >/dev/null
+
+apt_packages rsync clang llvm libssl-dev libsqlite3-dev pkg-config git-lfs zstd lld socat sudo unzip ruby shellcheck xxd openssl zlib1g-dev libpq-dev dotnet-sdk-10.0 \
   llvm-18 llvm-18-tools mlir-18-tools postgresql-16 pgbouncer haproxy
 command -v elan >/dev/null || apt_packages elan
 node_24
 session_env LLVM_BIN /usr/lib/llvm-18/bin
 session_env OSPREY_WASI_SYSROOT /opt/wasi-sdk/share/wasi-sysroot
 session_path /opt/wasmtime
+session_path /opt/uv
+session_path /usr/lib/postgresql/16/bin
 make _toolchain
 
 # The rest is independent: run it side by side, and fail when any part fails.
