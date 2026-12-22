@@ -110,10 +110,16 @@ browser() {
 }
 # Ubuntu's own elan looks a release up on a github.com page Claude's cloud refuses; the current one asks Lean's server.
 lean() {
-  local pin home=${ELAN_HOME:-$HOME/.elan}
+  local pin scratch home=${ELAN_HOME:-$HOME/.elan}
   pin=$(cat target/osprey/proof-tools/lean-model/lean-toolchain)
-  [ -x "$home/bin/elan" ] ||
-    fetch https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --no-modify-path --default-toolchain none
+  if [ ! -x "$home/bin/elan" ]; then
+    scratch=$(mktemp -d)
+    fetch -o "$scratch/elan.tar.gz" https://github.com/leanprover/elan/releases/download/v4.5.0/elan-x86_64-unknown-linux-gnu.tar.gz
+    echo "797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4  $scratch/elan.tar.gz" | sha256sum --check --quiet
+    tar -xzf "$scratch/elan.tar.gz" -C "$scratch"
+    "$scratch/elan-init" -y --no-modify-path --default-toolchain none
+    rm -rf "$scratch"
+  fi
   grep -qF "${pin#*:}" <<< "$("$home/bin/elan" toolchain list)" || "$home/bin/elan" toolchain install "$pin"
 }
 
