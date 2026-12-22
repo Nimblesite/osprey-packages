@@ -317,8 +317,8 @@ test('host archives exclude registry package files before unpacking or packaging
   assert.ok(verified >= 0 && verified < listed && listed < installer.indexOf('tar -xzf'), 'verify the digest and inspect member names before unpacking')
   assert.match(installer, /find \. -print \| verify_host_paths/)
 
-  const release = readFileSync('.github/workflows/release.yml', 'utf8')
-  const archive = release.match(/    - name: Archive\n[\s\S]*?(?=\n      - uses:)/)?.[0] ?? ''
+  const build = readFileSync('.github/actions/build-client/action.yml', 'utf8')
+  const archive = build.match(/    - name: Archive\n[\s\S]*?(?=\n    # )/)?.[0] ?? ''
   const checked = archive.indexOf('find "dist/$name" -print | bash scripts/osprey-toolchain.sh --verify-host-paths')
   assert.ok(checked > archive.indexOf('cp LICENSE') && checked < archive.indexOf('7z a') && checked < archive.indexOf('tar -czf'),
     'verify the complete client staging directory before creating ZIP or tar assets')
@@ -334,6 +334,27 @@ test('release workflow ships package-workspace.wasm alongside all 3 host archive
   assert.match(workspace, /actions\/attest-build-provenance@/)
   assert.match(publish, /needs:\s*\[client,\s*workspace\]/, 'publish waits for both client and workspace')
   assert.match(publish, /test "\$\(wc -l < SHA256SUMS\)" -eq 4/, 'SHA256SUMS covers all 4 release assets')
+})
+
+test('a pull request that changes the client toolchain builds every platform the way the release does [PACKAGE-CLIENT-RELEASE]', () => {
+  const job = (file, name) => readFileSync(`.github/workflows/${file}`, 'utf8').match(new RegExp(`^  ${name}:\\n([\\s\\S]*?)(?=\\n  [a-z][a-z0-9-]*:\\n|$(?![\\s\\S]))`, 'm'))?.[0] ?? ''
+  const check = job('clients.yml', 'client')
+  const release = job('release.yml', 'client')
+  const platforms = text => text.match(/^ +- \{ platform: .*\}$/gm) ?? []
+  assert.equal(platforms(release).length, 3, 'the release builds three platforms')
+  assert.deepEqual(platforms(check), platforms(release), 'both build the same platforms on the same runners')
+  for (const text of [check, release]) assert.match(text, /uses: \.\/\.github\/actions\/build-client\n/)
+
+  const workflow = readFileSync('.github/workflows/clients.yml', 'utf8')
+  assert.doesNotMatch(workflow, /: write\b|secrets\.|pull_request_target/, 'the check holds no release permission or secret')
+  for (const path of ['scripts/osprey-toolchain.sh', 'scripts/release/**', '.github/actions/build-client/**', '.github/workflows/clients.yml', '.github/workflows/release.yml']) {
+    assert.ok(workflow.includes(`      - '${path}'\n`), `${path} triggers the client check`)
+  }
+  const action = readFileSync('.github/actions/build-client/action.yml', 'utf8')
+  for (const step of ['make _toolchain', 'make target/osprey-pkg', 'check-link-refusal.sh', 'check-fetch.sh', '--version']) {
+    assert.ok(action.includes(step), `the shared build runs ${step}`)
+  }
+  assert.doesNotMatch(action, /continue-on-error|^ +if: false/m)
 })
 
 test('the release action installs only the signed archive from the requested tag [PACKAGE-HOSTED-PUBLISH-CI]', () => {

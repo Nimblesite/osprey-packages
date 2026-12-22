@@ -1,0 +1,114 @@
+name: Build the osprey-pkg client
+description: Builds, stamps, archives and tries out osprey-pkg on this runner's platform. The release and the client check on pull requests share it, so what a pull request proves is what ships.
+
+inputs:
+  platform:
+    description: linux-x64, darwin-arm64 or win32-x64
+    required: true
+  exe:
+    description: The executable's suffix
+    required: false
+    default: ''
+  shell:
+    description: The shell each step runs in
+    required: false
+    default: bash
+  version:
+    description: The release tag, such as v1.2.3
+    required: true
+
+outputs:
+  file:
+    description: The archive that ships
+    value: ${{ steps.archive.outputs.file }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: target/osprey
+        key: osprey-${{ runner.os }}-${{ hashFiles('scripts/osprey-toolchain.sh') }}
+    # osprey.exe links Windows programs with the MinGW UCRT64 clang, never the runner's MSVC clang
+    # (ospreylang's setup-windows-msys2): OSPREY_CC names it by a Windows path native CreateProcess finds.
+    - if: runner.os == 'Windows'
+      uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
+      with:
+        msystem: UCRT64
+        path-type: inherit
+        install: make mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-clang mingw-w64-ucrt-x86_64-llvm mingw-w64-ucrt-x86_64-openssl
+    - if: runner.os == 'Windows'
+      shell: ${{ inputs.shell }}
+      run: echo "OSPREY_CC=$(cygpath -m /ucrt64/bin/clang.exe)" >> "$GITHUB_ENV"
+    - name: The pinned Osprey toolchain
+      env:
+        OSPREY_PLATFORM: ${{ inputs.platform }}
+      shell: ${{ inputs.shell }}
+      run: make _toolchain
+    # #180: the tag, without its `v`, is the client's only version; the checked-in source says "dev".
+    - name: Stamp the release into the client
+      env:
+        VERSION: ${{ inputs.version }}
+      shell: ${{ inputs.shell }}
+      run: |
+        set -euo pipefail
+        sed -i.orig "s/^    let stamped = \"dev\"\$/    let stamped = \"${VERSION#v}\"/" src/manager/cli/lib/version.osp
+        rm src/manager/cli/lib/version.osp.orig
+        grep -Fx "    let stamped = \"${VERSION#v}\"" src/manager/cli/lib/version.osp
+    - name: Build the package client
+      env:
+        OSPREY_PLATFORM: ${{ inputs.platform }}
+      shell: ${{ inputs.shell }}
+      run: make target/osprey-pkg
+    # The compiler may or may not append .exe on Windows; the archive always carries osprey-pkg${{ inputs.exe }}.
+    - name: The client answers its own help and version
+      env:
+        VERSION: ${{ inputs.version }}
+      shell: ${{ inputs.shell }}
+      run: |
+        set -euo pipefail
+        mkdir -p stage && cp "$(ls target/osprey-pkg.exe 2>/dev/null || echo target/osprey-pkg)" "stage/osprey-pkg${{ inputs.exe }}"
+        if [ "${{ runner.os }}" = Windows ]; then
+          bash scripts/release/stage-windows-runtime.sh stage /ucrt64 "$(cygpath -u "$SYSTEMROOT")/System32"
+          (cd stage && PATH= ./osprey-pkg.exe help) | grep '^commands: ' >/dev/null
+          version=$(cd stage && PATH= ./osprey-pkg.exe --version | sed -n 1p)
+        else
+          ./stage/osprey-pkg help | grep '^commands: ' >/dev/null
+          version=$(./stage/osprey-pkg --version | sed -n 1p)
+        fi
+        test "${version%$'\r'}" = "osprey-pkg ${VERSION#v}" || { echo "--version printed '$version', not the tag" >&2; exit 1; }
+    - name: Archive
+      id: archive
+      env:
+        VERSION: ${{ inputs.version }}
+      shell: ${{ inputs.shell }}
+      run: |
+        set -euo pipefail
+        name="osprey-pkg-${VERSION}-${{ inputs.platform }}"
+        mkdir -p "dist/$name"
+        cp -R stage/. "dist/$name/"
+        cp LICENSE "dist/$name/"
+        find "dist/$name" -print | bash scripts/osprey-toolchain.sh --verify-host-paths
+        if [ "${{ runner.os }}" = Windows ]; then (cd dist && 7z a "$name.zip" "$name" >/dev/null); echo "file=dist/$name.zip" >> "$GITHUB_OUTPUT"
+        else tar -czf "dist/$name.tar.gz" -C dist "$name"; echo "file=dist/$name.tar.gz" >> "$GITHUB_OUTPUT"; fi
+    # #200: the archive about to ship, unpacked fresh, refuses hard-linked sources on this platform's real file
+    # system (and executable ones where there is an executable bit), with SYSTEMROOT spoofed on POSIX, and
+    # publishes a clean package. Testing the archive itself, not the staging copy, proves the bytes users download.
+    - name: The archived client refuses hard-linked and executable sources
+      env:
+        VERSION: ${{ inputs.version }}
+        ARCHIVE: ${{ steps.archive.outputs.file }}
+      shell: ${{ inputs.shell }}
+      run: |
+        set -euo pipefail
+        # A relative directory: 7-Zip on Windows reads no MSYS2 path.
+        proof=archive-proof
+        rm -rf "$proof" && mkdir "$proof"
+        if [ "${{ runner.os }}" = Windows ]; then 7z x -o"$proof" "$ARCHIVE" >/dev/null; else tar -xzf "$ARCHIVE" -C "$proof"; fi
+        bash scripts/release/check-link-refusal.sh "$proof/osprey-pkg-${VERSION}-${{ inputs.platform }}/osprey-pkg${{ inputs.exe }}"
+    # Every other check stays offline, so a client that cannot reach the registry would still ship.
+    - name: The archived client locks, fetches, verifies and builds with a hosted package
+      env:
+        VERSION: ${{ inputs.version }}
+      shell: ${{ inputs.shell }}
+      run: bash scripts/release/check-fetch.sh "archive-proof/osprey-pkg-${VERSION}-${{ inputs.platform }}/osprey-pkg${{ inputs.exe }}" "target/osprey/osprey${{ inputs.exe }}"
