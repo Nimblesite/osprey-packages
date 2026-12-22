@@ -506,3 +506,19 @@ test('no workflow step can read a persisted GitHub token: every checkout sets pe
   }
   assert.ok(checkouts >= 10, `expected every workflow checkout to be inspected, saw ${checkouts}`)
 })
+
+test('dev container shares the Osprey CI image and installs nothing after start [CI-LINUX-SHARED-IMAGE]', () => {
+  const cfg = JSON.parse(readFileSync('.devcontainer/devcontainer.json', 'utf8').replace(/^\s*\/\/.*$/gm, ''))
+  assert.equal(cfg.image, 'ghcr.io/nimblesite/osprey-devcontainer:amd64')
+  assert.ok(cfg.runArgs?.includes('--platform=linux/amd64'))
+  for (const hook of ['onCreateCommand', 'updateContentCommand', 'postCreateCommand', 'postStartCommand', 'postAttachCommand']) {
+    assert.equal(cfg[hook], undefined, hook)
+  }
+  assert.deepEqual(Object.keys(cfg.features ?? {}), ['ghcr.io/anthropics/devcontainer-features/claude-code:1.0'])
+  const lock = JSON.parse(readFileSync('.devcontainer/devcontainer-lock.json', 'utf8'))
+  assert.match(lock.features['ghcr.io/anthropics/devcontainer-features/claude-code:1.0']?.integrity ?? '', /^sha256:/)
+  const volumes = cfg.mounts.map((m) => m.match(/target=\/workspace\/([^,]+),type=volume$/)?.[1])
+  for (const dir of ['target', 'scripts/node_modules']) assert.ok(volumes.includes(dir), dir)
+  assert.equal(cfg.containerEnv?.CLAUDE_CONFIG_DIR, '/home/vscode/.claude')
+  assert.ok(cfg.mounts.some((m) => m.includes('target=/home/vscode/.claude,type=volume')))
+})
