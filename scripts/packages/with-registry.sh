@@ -12,7 +12,9 @@ as_root() { if [[ "$(id -u)" == 0 ]]; then "$@"; else sudo "$@"; fi; }
 proxy=${proxy#*://} proxy=${proxy%%/*} auth=
 case "$proxy" in *@*) auth=,proxyauth=${proxy%@*} proxy=${proxy##*@} ;; esac
 hosts=$(cat /etc/hosts)
-as_root socat TCP-LISTEN:443,bind=127.0.0.1,reuseaddr,fork "PROXY:${proxy%:*}:$registry:443,proxyport=${proxy##*:}$auth" &
+# The relay replaces its subshell, so killing it by process id leaves nothing listening.
+as_relay() { if [[ "$(id -u)" == 0 ]]; then exec "$@"; else exec sudo "$@"; fi; }
+as_relay socat TCP-LISTEN:443,bind=127.0.0.1,reuseaddr,fork "PROXY:${proxy%:*}:$registry:443,proxyport=${proxy##*:}$auth" &
 relay=$!
 restore() {
   as_root kill "$relay" || true

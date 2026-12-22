@@ -7,7 +7,7 @@
 # Writes OUT/graph.svg, graph.json, panel.css and issue-graph.js. Needs gh signed in or GH_TOKEN.
 # Usage: scripts/packages/issue-graph.sh OUT
 set -euo pipefail
-commit=0c69d85cde4c26e52f7e86b03362fe357f74280c # v0.44.1: the release scripts/osprey-toolchain.sh pins
+commit=a3e150b2345d2ed878cedab4cc60b079abd142c2 # v0.51.2: the release scripts/osprey-toolchain.sh pins
 digest=c01d128007d03074e41315664b8b2158ffc59c3a238b9889f3c02ecd6ea476b1
 here=$(cd "$(dirname "$0")/../.." && pwd)
 out=${1:?output directory required}
