@@ -34,7 +34,7 @@ build: target/osprey-pkg target/osprey-registry target/package-workspace.wasm
 
 .PHONY: _registry-package-sources _registry-editor-inputs _registry-core-inputs
 _registry-package-sources: target/osprey-pkg
-	scripts/packages/stage-local-registry.sh target/osprey-pkg target/osprey-packages sources
+	scripts/packages/with-registry.sh scripts/packages/stage-local-registry.sh target/osprey-pkg target/osprey-packages sources
 
 _registry-editor-inputs: _registry-package-sources
 	@for package in native graphics json vscode uitest; do \
@@ -176,7 +176,7 @@ _registry-test: build
 ##                 target/local-registry, over HTTP on 127.0.0.1:8787. Ctrl-C stops it.
 ##                 Name it with --registry http://127.0.0.1:8787; the default is the hosted registry.
 target/local-registry.stamp: target/osprey-pkg scripts/packages/stage-local-registry.sh $(OSPREY_RELEASE_PINS)
-	scripts/packages/stage-local-registry.sh target/osprey-pkg target/local-registry
+	scripts/packages/with-registry.sh scripts/packages/stage-local-registry.sh target/osprey-pkg target/local-registry
 	@touch $@
 registry-serve: target/osprey-registry target/local-registry.stamp
 	@$(MKDIR) target/local-registry-server
