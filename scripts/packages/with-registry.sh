@@ -11,10 +11,13 @@ registry=packages-api.ospreylang.dev
 as_root() { if [[ "$(id -u)" == 0 ]]; then "$@"; else sudo "$@"; fi; }
 proxy=${proxy#*://} proxy=${proxy%%/*} auth=
 case "$proxy" in *@*) auth=,proxyauth=${proxy%@*} proxy=${proxy##*@} ;; esac
+# One at a time: a second run would save the first one's hosts line, and put it back for good.
+exec 9>"${TMPDIR:-/tmp}/osprey-with-registry.lock"
+flock 9
 hosts=$(cat /etc/hosts)
 # The relay replaces its subshell, so killing it by process id leaves nothing listening.
 as_relay() { if [[ "$(id -u)" == 0 ]]; then exec "$@"; else exec sudo "$@"; fi; }
-as_relay socat TCP-LISTEN:443,bind=127.0.0.1,reuseaddr,fork "PROXY:${proxy%:*}:$registry:443,proxyport=${proxy##*:}$auth" &
+as_relay socat TCP-LISTEN:443,bind=127.0.0.1,reuseaddr,fork "PROXY:${proxy%:*}:$registry:443,proxyport=${proxy##*:}$auth" 9>&- &
 relay=$!
 restore() {
   as_root kill "$relay" || true
@@ -23,4 +26,4 @@ restore() {
 trap restore EXIT
 printf '%s\n127.0.0.1 %s\n' "$hosts" "$registry" | as_root tee /etc/hosts >/dev/null
 sleep 1
-"$@"
+"$@" 9>&-

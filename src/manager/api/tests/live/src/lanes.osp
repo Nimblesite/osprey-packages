@@ -2,6 +2,7 @@ namespace registry_live_tests;
 import registry_api::HostedService
 import registry_api::HostedSource
 import registry_host::Host
+import registry_host::Native
 
 /// A slow request never delays another [PACKAGE-HOSTED-LANES]: the real API's lanes behind the production proxy config,
 /// with every lane but one held by a release whose stored bundle is not read until this test says so. The order of
@@ -19,19 +20,9 @@ module Lanes {
 
     fn asked(base) = "api=http://127.0.0.1:${base + 100}; ready=http://127.0.0.1:${base + 101}/v1/ready; ask() { curl -s -m 30 -o /dev/null -H 'X-Edge-Host: 127.0.0.1' -H 'X-Edge-Secret: fixture-edge-secret-at-least-32-bytes' -w '%{http_code}\\n' \"$1\"; }; "
 
-    fn quiet(_pid, _kind, text) = {
-        let _dropped = text
-    }
-
     /// `held` reads of one release, each writing its status to its own file when it is finally answered. The shell
     /// waits for them all: Osprey ends whatever a finished command leaves in the background.
-    fn holding(base, dir) = spawnProcess(asked(base) + "i=0; while [ $i -lt ${held} ]; do ask $api/v1/releases/${fixtureDigest}/source > ${dir}/$i 2>/dev/null & i=$((i + 1)); done; wait", quiet)
-
-    /// Ends the reads `holding` started; every one has been answered by then, unless the lanes are stuck.
-    fn ended(reads) = andThen(reads, fn(child) => andThen(killProcess(child), fn(_) => {
-                let _code = awaitProcess(child)
-                Success { value: cleanupProcess(child) }
-    }))
+    fn holding(base, dir) = spawnProcess(asked(base) + "i=0; while [ $i -lt ${held} ]; do ask $api/v1/releases/${fixtureDigest}/source > ${dir}/$i 2>/dev/null & i=$((i + 1)); done; wait", Native::quiet)
 
     fn others(base) = perform Host::Process.run(asked(base) + "ask $api/v1/packages; ask $api/v1/unknown; ask $ready")
 
@@ -59,7 +50,7 @@ module Lanes {
         let observed = others(base)
         forEachList(range(0, held) |> toList, fn(_n) => send(gate, 1))
         let done = finished(dir)
-        let _ended = ended(reads)
+        let _ended = andThen(reads, killProcess)
         let stopped = perform Host::Process.run("kill $(cat ${pidFile}); rm -f ${configFile} ${pidFile}")
         Success { value: "${started.status}|${stopped.status}\n${waiting} held\n${observed.stdout}${trim(done.stdout)} refused once released${started.stderr}${observed.stderr}" }
     }
