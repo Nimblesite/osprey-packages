@@ -120,7 +120,7 @@ lean() {
     "$scratch/elan-init" -y --no-modify-path --default-toolchain none
     rm -rf "$scratch"
   fi
-  grep -qF "${pin#*:}" <<< "$("$home/bin/elan" toolchain list)" || "$home/bin/elan" toolchain install "$pin"
+  "$home/bin/elan" default "$pin"
 }
 
 dotnet_10() {
