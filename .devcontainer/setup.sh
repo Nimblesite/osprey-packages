@@ -14,8 +14,10 @@ init_shell_env() {
   [ -f "$ENV_PROFILE" ] || printf '#!/usr/bin/env bash\n' | as_root tee "$ENV_PROFILE" >/dev/null
   as_root chmod 0644 "$ENV_PROFILE"
   for rc in "$HOME/.bashrc" "$HOME/.profile"; do
-    if [ ! -f "$rc" ] || ! grep -Fqx "$hook" "$rc"; then
-      { printf '%s\n' "$hook"; [ -f "$rc" ] && cat "$rc"; } > "$rc.tmp" && mv "$rc.tmp" "$rc"
+    if [ ! -f "$rc" ]; then
+      printf '%s\n' "$hook" > "$rc"
+    elif ! grep -Fqx "$hook" "$rc"; then
+      { printf '%s\n' "$hook"; cat "$rc"; } > "$rc.tmp" && mv "$rc.tmp" "$rc"
     fi
   done
   grep -Eq '^BASH_ENV=' /etc/environment 2>/dev/null ||
@@ -35,18 +37,12 @@ session_env() {
   fi
 }
 session_path() {
-  local dir=$1 bin line
+  local dir=$1 line
   export PATH="$dir:$PATH"
-  [ -z "${CLAUDE_ENV_FILE:-}" ] || printf 'export PATH=%q:"$PATH"\n' "$dir" >> "$CLAUDE_ENV_FILE"
+  [ -z "${CLAUDE_ENV_FILE:-}" ] || printf 'export PATH=%q:"%s"\n' "$dir" "\$PATH" >> "$CLAUDE_ENV_FILE"
   init_shell_env
-  line=$(printf 'case ":$PATH:" in *":%s:"*) ;; *) export PATH=%q:"$PATH" ;; esac' "$dir" "$dir")
+  line=$(printf 'case ":%s:" in *":%s:"*) ;; *) export PATH=%q:"%s" ;; esac' "\$PATH" "$dir" "$dir" "\$PATH")
   grep -Fqx "$line" "$ENV_PROFILE" || printf '%s\n' "$line" | as_root tee -a "$ENV_PROFILE" >/dev/null
-  if [ "$dir" != /usr/local/bin ] && [ -d "$dir" ]; then
-    for bin in "$dir"/*; do
-      [ -f "$bin" ] && [ -x "$bin" ] || continue
-      as_root ln -sfn "$bin" "/usr/local/bin/$(basename "$bin")"
-    done
-  fi
 }
 
 # Root in the cloud keeps its proxy variables through every `sudo` in the scripts this one calls.
@@ -119,18 +115,23 @@ lean() {
 }
 
 dotnet_10() {
+  local version=10.0.405 home=/opt/dotnet scratch
+  local sha512=04194d97c08e371b9a91fa0617ad23dc6b228d3f7c776201c01af1433d569f95f3f30c88c6617c3bbc70f54eb8b4c4333a8b02bdb3ec80fb684dce54e2a37da5
   if dotnet --list-sdks 2>/dev/null | grep -q '^10\.0\.'; then return 0; fi
   if apt-cache show dotnet-sdk-10.0 >/dev/null 2>&1; then
     apt_packages dotnet-sdk-10.0
-  else
-    local scratch
-    scratch=$(mktemp -d)
-    fetch -o "$scratch/dotnet-install.sh" https://builds.dotnet.microsoft.com/dotnet/scripts/v1/dotnet-install.sh
-    as_root bash "$scratch/dotnet-install.sh" --channel 10.0 --install-dir /opt/dotnet --no-path >/dev/null
-    rm -rf "$scratch"
-    session_env DOTNET_ROOT /opt/dotnet
-    session_path /opt/dotnet
+    return 0
   fi
+  if [ ! -x "$home/dotnet" ]; then
+    scratch=$(mktemp -d)
+    fetch -o "$scratch/dotnet.tar.gz" "https://builds.dotnet.microsoft.com/dotnet/Sdk/$version/dotnet-sdk-$version-linux-x64.tar.gz"
+    echo "$sha512  $scratch/dotnet.tar.gz" | sha512sum --check --quiet
+    as_root mkdir -p "$home"
+    as_root tar -xzf "$scratch/dotnet.tar.gz" -C "$home" --no-same-owner
+    rm -rf "$scratch"
+  fi
+  session_env DOTNET_ROOT "$home"
+  session_path "$home"
 }
 
 # A cloud machine's edited configuration files stay as they are: a package that would ask about one stops the setup.
@@ -145,8 +146,8 @@ node_24
 dotnet_10
 session_env LLVM_BIN /usr/lib/llvm-18/bin
 session_env OSPREY_WASI_SYSROOT /opt/wasi-sdk/share/wasi-sysroot
-pg_bin=$(dirname "$(command -v postgres 2>/dev/null || find /usr/lib/postgresql -maxdepth 3 -name postgres -type f 2>/dev/null | sort -V | tail -n 1)")
-[ -d "$pg_bin" ] && session_path "$pg_bin"
+pg_bin=$(command -v postgres 2>/dev/null || find /usr/lib/postgresql -maxdepth 3 -name postgres -type f 2>/dev/null | sort -V | tail -n 1 || true)
+[ -n "$pg_bin" ] && session_path "$(dirname "$pg_bin")"
 make _toolchain
 
 # The rest is independent: run it side by side, and fail when any part fails.
