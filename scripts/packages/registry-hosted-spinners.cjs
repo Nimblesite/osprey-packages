@@ -16,9 +16,13 @@ function gate() {
 
 async function assertVisibleSpinner(locator, label) {
   const spinner = locator.locator('progress.prose-spinner').first();
-  await spinner.waitFor({ state: 'visible' });
-  const box = await spinner.boundingBox();
-  assert.ok(box && box.width >= 10 && box.height >= 10, `${label}: spinner has visible dimensions`);
+  let box = null;
+  // No box: the page swapped its static spinner for the live one after the wait, so wait for that one.
+  while (!box) {
+    await spinner.waitFor({ state: 'visible' });
+    box = await spinner.boundingBox();
+  }
+  assert.ok(box.width >= 10 && box.height >= 10, `${label}: spinner has visible dimensions`);
 }
 
 async function assertButtonFlow(button, label, pending, waitSettled) {
