@@ -135,6 +135,8 @@ WASM_MEMORY = arc
 # scripts/coverage.mjs gates against scripts/coverage-thresholds.json.
 REGISTRY_COVERAGE ?=
 registry_coverage = $(if $(REGISTRY_COVERAGE),--coverage-json $(REGISTRY_COVERAGE)/$(1).json)
+# Every suite must report exactly the tests scripts/packages/suite-tests.tsv says it holds.
+SUITE = scripts/packages/run-suite.sh $(OSPREY)
 .PHONY: _test_registry _test_cli _test_core _test_api _test_web
 _test_registry: _test_cli _test_core _test_api _test_web
 # A random e2e server port below the Linux ephemeral range, so concurrent runs in one tree never collide.
@@ -146,26 +148,26 @@ _test_cli:
 	@echo "==> One-shot job wrapper (log lines pass through, final status decides)..."
 	scripts/packages/test-registry-scan-once.sh
 	@echo "==> Registry fixture and schema validation (fail-fast)..."
-	$(OSPREY) test src/manager/core/fixture-check --memory=$(CLI_MEMORY) $(call registry_coverage,core-fixture-check)
+	$(SUITE) test src/manager/core/fixture-check --memory=$(CLI_MEMORY) $(call registry_coverage,core-fixture-check)
 	@echo "==> Registry CLI (package frontend) tests..."
-	$(OSPREY) test src/manager/cli/tests --memory=$(CLI_MEMORY) $(call registry_coverage,cli-tests)
+	$(SUITE) test src/manager/cli/tests --memory=$(CLI_MEMORY) $(call registry_coverage,cli-tests)
 	@echo "==> Registry end-to-end: server, fetch and consumer build..."
-	OSPREY_E2E_PORT=$(E2E_PORT) $(OSPREY) test src/manager/cli/e2e --memory=$(CLI_MEMORY) $(call registry_coverage,cli-e2e)
+	OSPREY_E2E_PORT=$(E2E_PORT) $(SUITE) test src/manager/cli/e2e --memory=$(CLI_MEMORY) $(call registry_coverage,cli-e2e)
 	@echo "==> Native publication and installed-source integrity regressions..."
 	OSPREY_PACKAGE_CLIENT="$${OSPREY_PACKAGE_CLIENT:-$(CURDIR)/target/osprey-pkg}" python3 scripts/packages/test-package-publication.py
 	OSPREY_PACKAGE_CLIENT="$${OSPREY_PACKAGE_CLIENT:-$(CURDIR)/target/osprey-pkg}" python3 scripts/packages/test-package-interruption.py
 	$(MAKE) _package-hashing
 _test_core: _registry-core-inputs
 	$(if $(REGISTRY_COVERAGE),mkdir -p $(REGISTRY_COVERAGE))
-	$(OSPREY) test src/manager/core/tests --memory=$(CLI_MEMORY) $(call registry_coverage,core-tests)
+	$(SUITE) test src/manager/core/tests --memory=$(CLI_MEMORY) $(call registry_coverage,core-tests)
 _test_api:
 	$(if $(REGISTRY_COVERAGE),mkdir -p $(REGISTRY_COVERAGE))
 	scripts/packages/sigstore-fixture.sh target/sigstore-fixture >/dev/null
-	$(OSPREY) test src/manager/api/tests --memory=$(API_MEMORY) $(call registry_coverage,api-tests)
+	$(SUITE) test src/manager/api/tests --memory=$(API_MEMORY) $(call registry_coverage,api-tests)
 _test_web: _registry-editor-inputs
 	$(if $(REGISTRY_COVERAGE),mkdir -p $(REGISTRY_COVERAGE))
-	$(OSPREY) test src/manager/web --memory=$(WASM_MEMORY) $(call registry_coverage,web)
-	$(OSPREY) test src/manager/web/editor/tests --memory=$(WASM_MEMORY) $(call registry_coverage,web-editor-tests)
+	$(SUITE) test src/manager/web --memory=$(WASM_MEMORY) $(call registry_coverage,web)
+	$(SUITE) test src/manager/web/editor/tests --memory=$(WASM_MEMORY) $(call registry_coverage,web-editor-tests)
 
 .PHONY: _registry-test registry-serve _registry-serve-sample _registry-blockers
 # _registry-test: Run the Osprey package-system suites.
@@ -279,7 +281,7 @@ _registry-migration-verify _registry-policy-verify _registry-live-db-verify:
 	  fi; \
 	  if [ "$@" != _registry-policy-verify ]; then \
 	    node scripts/packages/test-registry-front.mjs; \
-	    $(if $(REGISTRY_COVERAGE),mkdir -p $(REGISTRY_COVERAGE);) $(OSPREY) test src/manager/api/tests/live --memory=$(API_MEMORY) $(live_coverage); \
+	    $(if $(REGISTRY_COVERAGE),mkdir -p $(REGISTRY_COVERAGE);) $(SUITE) test src/manager/api/tests/live --memory=$(API_MEMORY) $(live_coverage); \
 	  fi
 
 .PHONY: _registry-integration-check _registry-integration-verify _registry-browser-verify
