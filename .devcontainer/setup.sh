@@ -121,6 +121,7 @@ lean() {
     rm -rf "$scratch"
   fi
   "$home/bin/elan" default "$pin"
+  "$home/bin/lean" "+$pin" --version
 }
 
 dotnet_10() {
