@@ -11,25 +11,28 @@ import registry::Sha256
 /// once per database read. Doing that on each request made twelve parallel requests take seconds apiece.
 module CatalogView {
     export let invalid = "catalog.invalid-projection"
-    /// The stored `body`, its decoded document, that document's canonical text with its digest, and, when the database
-    /// could not be read since, the Unix second it was read at (0 while it can).
-    export type View = { body: string, doc: Json::Value, text: string, digest: string, staleSince: int }
+    /// The stored `body`, its decoded document, that document's canonical text with its digest, how many of its
+    /// entries could not be read, and, when the database could not be read since, the Unix second it was read at (0 while it can).
+    export type View = { body: string, doc: Json::Value, text: string, digest: string, leftOut: int, staleSince: int }
 
     export fn heldSince(view: View, readAt) = view { staleSince: readAt }
 
-    /// The header that says when a catalog held through a database outage was read (#264); "" for any other.
-    export fn ageHeader(view: View) = if view.staleSince > 0 { "X-Registry-Catalog-Read-At: ${view.staleSince}\r\n" } else { "" }
+    fn noted(name, value) = if value > 0 { "X-Registry-Catalog-${name}: ${value}\r\n" } else { "" }
 
-    fn viewed(body, packages) = {
+    /// What a catalog reply says about its catalog: when one held through a database outage was read (#264), and how many
+    /// entries are left out of it. A healthy, whole catalog says neither.
+    export fn notes(view: View) = noted("Read-At", view.staleSince) + noted("Left-Out", view.leftOut)
+
+    fn viewed(body, packages, leftOut) = {
         let doc = Json::obj([Json::member("packages", Json::arr(packages))])
         andThen(Canonical::serialize(doc), fn(text) =>
-            Success { value: View { body: body, doc: doc, text: text, digest: Digests::format(Sha256::digest(Bytes::ofString(text))), staleSince: 0 } })
+            Success { value: View { body: body, doc: doc, text: text, digest: Digests::format(Sha256::digest(Bytes::ofString(text))), leftOut: leftOut, staleSince: 0 } })
     }
 
     /// `body` as a view, or `invalid` when nothing in it can be read: a damaged row is never mistaken for an outage. An
     /// entry that cannot be read is left out and named in the log.
     export fn decoded(body) = Checked::mapError(andThen(PublicCatalog::readable(body), fn(reading) => {
                 forEachList(reading.leftOut, fn(name) => print("catalog: left out ${Bytes::printable(take(name, 255))}"))
-                viewed(body, reading.packages)
+                viewed(body, reading.packages, length(reading.leftOut))
         }), fn(_reason) => invalid)
 }
