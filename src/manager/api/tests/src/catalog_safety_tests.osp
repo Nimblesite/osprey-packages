@@ -74,6 +74,21 @@ module CatalogSafetyTests {
     fn ordered() = check("a late reread never replaces a newer catalog", "before,after,after,after@3",
         traced(1060, fn(rig) => "${changing(rig)(1090)},${landed(rig, 1)},${changing(rig)(1149)}@${MemoTests::seen(rig.hold.count)}"))
 
+    /// The age each read at `times` reports, over a database that answers only before 1060 and from 1200 on.
+    fn answering(now) = if now < 1060 || now >= 1200 { Success { value: "9000 " + before() } } else { Error { message: "db.unavailable" } }
+
+    fn agesOver(times) = {
+        use memo <- andThen(CatalogMemo::create())
+        let ageAt = fn(now) => match CatalogMemo::read(memo, fn() => answering(now), HostedLogin::unavailable, fn() => Success { value: now }) {
+            Success { value } => toString(value.staleSince)
+            Error { message } => message
+        }
+        Success { value: join(mapList(times, ageAt), ",") }
+    }
+
+    /// Only a catalog the database could not refresh reports when it was read, until the first reread after the database answers again.
+    fn aged() = check("a catalog held through an outage carries its age", "0,0,1000,1000,1000,1000,0,0", agesOver([1000, 1059, 1060, 1061, 1199, 1228, 1229, 1260]) ?: "none")
+
     let package = "/v1/packages/6a1f0e8e-1c1d-4f3a-9b5e-1e2d3c4b5a71"
     /// Every kind of write: approving, publishing, granting, revoking, binding and signing.
     fn writes() = [HostedReview::bulkPath, HostedReview::prefix + "x", package + "/workflow-publishers", package + "/repository", package + "/releases",
@@ -101,6 +116,7 @@ module CatalogSafetyTests {
         test("catalog safety: a change shows within its bound", bounded)
         test("catalog safety: a refresh is all or nothing", whole)
         test("catalog safety: a late reread keeps the newer catalog", ordered)
+        test("catalog safety: an outage shows the age of the catalog", aged)
         test("catalog safety: writes never use the served catalog", fn() => Fixture::clock(1100, 0)(refusedWrites))
     }
 }
