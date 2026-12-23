@@ -95,13 +95,14 @@ module CatalogMemo {
         andThen(result, fn(entry) => Success { value: entry.view })
     }
 
-    /// Reread the database for `held`. While `held` is young enough to serve, its cell is given back first. An outage
-    /// answers `held` again under the lease, which holds off the next try.
+    /// Reread the database for `held`. Until `held` is `servedSeconds` old its cell is given back first, leased no
+    /// longer than that. An outage answers `held` again under a whole lease, which holds off the next try.
     fn rereading(cell, held: Entry, fetch, refresh, now) = {
-        let leased = held { leasedUntil: now + leaseSeconds }
-        let found = fn() => degradeOrFail(leased, now, reread(fetch, refresh, now))
-        if now < held.fetchedAt + servedSeconds {
-            let _released = MemoCell::put(cell, leased, 0)
+        let lapses = held.fetchedAt + servedSeconds
+        let leasedUntil = now + leaseSeconds
+        let found = fn() => degradeOrFail(held { leasedUntil: leasedUntil }, now, reread(fetch, refresh, now))
+        if now < lapses {
+            let _released = MemoCell::put(cell, held { leasedUntil: if lapses < leasedUntil { lapses } else { leasedUntil } }, 0)
             stored(cell, found())
         } else { settle(cell, empty(), found()) }
     }
