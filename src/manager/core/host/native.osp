@@ -252,7 +252,8 @@ module Native {
         ensure dir => ensured(dir)
     }
 
-    /// One request may wait out an API cold start (60 s at most) and the minute it takes to verify a 24 MB release (#146).
+    /// One request may wait out a registry API cold start (Cloud Run scales to zero; its startup probe allows 60 s)
+    /// and the minute the API takes to verify a 24 MB release before serving it (#146).
     let timeoutMs = 120000
     /// Overall budget for one HTTP request including all transport, 503 and 429 retries (#227).
     export let getBudgetMs = 180000
@@ -286,7 +287,6 @@ module Native {
 
     fn answerOf(response) = {
         let status = httpResponseStatus(response)
-        let _noted = Host::noteCatalogAge(httpResponseHeader(response, "x-registry-catalog-read-at") ?: "", nowUnixMillis())
         let answer = Answer {
             reply: Host::Reply { status: status, etag: httpResponseHeader(response, "etag") ?: "", body: Bytes::owned(httpResponseBody(response) ?: "") },
             wait: retryAfterOn(status, response)
@@ -333,7 +333,7 @@ module Native {
         let remaining = remainingBefore(deadlineMs)
         if remaining <= 0 || ms >= remaining { false }
         else {
-            perform Host::Notice.note("retrying ${label} in ${ms} ms: ${why}")
+            perform Host::Retry.waiting("retrying ${label} in ${ms} ms: ${why}")
             waitMs(ms)
             true
         }
@@ -492,7 +492,7 @@ module Native {
         line text => print(text)
     }
 
-    export fn noting(note) = handler Host::Notice { note text => note(text) }
+    export fn noting(note) = handler Host::Retry { waiting text => note(text) }
 
     /// Run `body` with every native handler installed, `note` taking each retry's line.
     export fn sessionNoting(note, body) = noting(note)(fn() => files()(fn() => process()(fn() => tree()(fn() => web()(fn() => auth()(fn() => console()(body)))))))

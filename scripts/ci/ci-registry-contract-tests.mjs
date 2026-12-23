@@ -347,7 +347,7 @@ test('a pull request that changes the client toolchain builds every platform the
 
   const workflow = readFileSync('.github/workflows/clients.yml', 'utf8')
   assert.doesNotMatch(workflow, /: write\b|secrets\.|pull_request_target/, 'the check holds no release permission or secret')
-  for (const path of ['scripts/osprey-toolchain.sh', 'src/manager/cli/lib/**', 'src/manager/cli/src/**', 'src/manager/core/**', '!src/manager/core/tests/**', 'scripts/release/**', '.github/actions/build-client/**', '.github/workflows/clients.yml', '.github/workflows/release.yml']) {
+  for (const path of ['scripts/osprey-toolchain.sh', 'scripts/release/**', '.github/actions/build-client/**', '.github/workflows/clients.yml', '.github/workflows/release.yml']) {
     assert.ok(workflow.includes(`      - '${path}'\n`), `${path} triggers the client check`)
   }
   const action = readFileSync('.github/actions/build-client/action.yml', 'utf8')

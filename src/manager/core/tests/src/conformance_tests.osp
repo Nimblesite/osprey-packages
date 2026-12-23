@@ -165,7 +165,6 @@ module ConformanceTests {
     /// `/always` is refused with 429 forever, `/always-503` and `/always-502` with 503/502 forever, `/slow` sleeps 400 ms;
     /// `/busy*` refuses its first four requests with 503/502/504 and any other path refuses its first three with 429, then answers with its method.
     fn throttling(root, method, path) = if path == "/always" { throttleReply(429, retryNow, "") }
-    else if startsWith(path, "/read-at/") { throttleReply(200, "X-Registry-Catalog-Read-At: ${drop(path, 9)}\r\n", method) }
     else if path == "/slow" {
         let _waited = sleep(400)
         throttleReply(200, "", method)
@@ -220,7 +219,7 @@ module ConformanceTests {
     /// Every resend says which request, how long it waits and why, and a request answered or refused at once says nothing.
     fn retriesNoted(base) = {
         mut noted = []
-        let noting = handler Host::Notice { note text => { noted = listAppend(noted, text) } }
+        let noting = handler Host::Retry { waiting text => { noted = listAppend(noted, text) } }
         let refused = noting(fn() => fastGet(base, "/always-503"))
         let _posted = noting(fn() => post(base, "/always-503"))
         let _served = noting(fn() => fastGet(base, "/slow"))
@@ -231,25 +230,11 @@ module ConformanceTests {
         ])
     }
 
-    /// A catalog the registry held through an outage is announced with its age; no other value of the header says anything,
-    /// and none of its text is repeated (#264).
-    fn agesNoted(base) = {
-        mut noted = []
-        let noting = handler Host::Notice { note text => { noted = listAppend(noted, text) } }
-        let now = intDiv(nowUnixMillis(), 1000)
-        let answered = mapList(["${now - 570}", "${now + 3600}", "0", "-5", "soon"], fn(at) => replied(noting(fn() => fastGet(base, "/read-at/" + at)), 200, "GET"))
-        checkAll("an old catalog is announced with its age", [
-                structuralEquals(answered, [true, true, true, true, true]), length(noted) == 1,
-                contains(listGet(noted, 0) ?: "", "this package list is 10 min old")
-        ])
-    }
-
     fn throttledOn(root, port) = match httpCreateServer(port, "127.0.0.1") {
         Success { value } => match httpListen(value, fn(method, path, _headers, _body) => throttling(root, method, path)) {
             Success { value: _ } => {
                 let base = "http://127.0.0.1:${port}"
                 let _noted = retriesNoted(base)
-                let _aged = agesNoted(base)
                 let ok = throttledChecks(root, base)
                 let _stopped = httpStopServer(value) ?: -1
                 ok
