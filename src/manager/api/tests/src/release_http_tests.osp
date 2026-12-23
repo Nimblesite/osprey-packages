@@ -26,7 +26,7 @@ module ReleaseHttpTests {
     let origin = EdgeResponseTests::origin
     let token = ReviewHttpTests::token
     /// A signed-in, same-origin mutation's headers.
-    fn signedHeaders() = origin + "\r\nCookie: __Host-registry=${token}\r\nX-Csrf-Token: ${HostedLogin::csrfToken(token)}"
+    export fn signedHeaders() = origin + "\r\nCookie: __Host-registry=${token}\r\nX-Csrf-Token: ${HostedLogin::csrfToken(token)}"
     /// A well-formed token whose session the store cannot verify.
     let revoked = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
     let opaqueCookie = "\r\nCookie: __Host-registry=opaque"
@@ -71,10 +71,10 @@ module ReleaseHttpTests {
     export fn pin(served) = Release::digestOf(served)
 
     /// The projection entry of one release of `@team/one`.
-    fn entry(digest, epoch, ordinal) = "{\"digest\":\"${digest}\",\"epoch\":${epoch},\"licenseExpression\":\"MIT\",\"notices\":[],\"ordinal\":${ordinal},\"publisherId\":\"${publisher}\",\"publisherName\":\"Fixture\"}"
+    export fn entry(digest, epoch, ordinal) = "{\"digest\":\"${digest}\",\"epoch\":${epoch},\"licenseExpression\":\"MIT\",\"notices\":[],\"ordinal\":${ordinal},\"publisherId\":\"${publisher}\",\"publisherName\":\"Fixture\"}"
 
     /// The projection listing `@team/one` with the release `entries`.
-    fn listing(entries) = "{\"packages\":[{\"key\":\"@team/one\",\"keywords\":[\"test\"],\"releases\":[${join(entries, ",")}],\"summary\":\"Fixture\",\"warnings\":[]}]}"
+    export fn listing(entries) = "{\"packages\":[{\"key\":\"@team/one\",\"keywords\":[\"test\"],\"releases\":[${join(entries, ",")}],\"summary\":\"Fixture\",\"warnings\":[]}]}"
 
     /// The projection listing `served` beside the `unlisted` release.
     export fn projection(served) = listing([entry(pin(served), served.id.epoch, served.id.ordinal), entry(unlisted, served.id.epoch, served.id.ordinal + 1)])
@@ -284,9 +284,9 @@ module ReleaseHttpTests {
         waitUntil(cell, digest, target, count, limit, deadline)
     }
 
-    fn heldLoad(enteredCh, gateCh, failFirst, edited, objects, digest) = {
-        send(enteredCh, 1)
-        let _go = recv(gateCh)
+    fn heldLoad(hold, failFirst, edited, objects, digest) = {
+        send(hold.entered, 1)
+        let _go = recv(hold.gate)
         if failFirst { Success { value: edited } } else { objects(digest) }
     }
 
@@ -323,37 +323,35 @@ module ReleaseHttpTests {
     /// Concurrent cold reads for the same digest share one verification while independent digests proceed unblocked.
     /// Each read runs on its own budgeted fiber and answers on its own channel.
     fn flightOutcome(policy, both, objects, s, o, dl, download, otherDownload, failFirst, edited) = {
-        use countCh <- andThen(MemoCell::holding(0))
-        use enteredCh <- andThen(Channel(1))
-        use gateCh <- andThen(Channel(1))
+        use hold <- MemoTests::holding()
         use leaderCh <- andThen(Channel(1))
         use oneCh <- andThen(Channel(1))
         use twoCh <- andThen(Channel(1))
         use memo <- andThen(SourceMemo::create())
         let source = SourceMemo::source(memo, SourceMemo::budgetBytes, fn(digest) => {
-                MemoTests::bump(countCh)
-                if digest == s && MemoTests::seen(countCh) == 1 { heldLoad(enteredCh, gateCh, failFirst, edited, objects, digest) }
+                MemoTests::bump(hold.count)
+                if digest == s && MemoTests::seen(hold.count) == 1 { heldLoad(hold, failFirst, edited, objects, digest) }
                 else { objects(digest) }
         })
         let ask = fn(suffix) => line(request(policy, fn() => Success { value: both }, source, HostedLogin::noPasskeys(), noSession,
                 ReviewHttpTests::operations(), "GET", HostedSource::prefix + suffix, "", ""))
         let launch = fn(ch, target) => spawn(deadline: flightMs) { send(ch, Budget::settled(try Success { value: ask(target) })) }
         let _leader = launch(leaderCh, s + dl)
-        let _arrived = arrived(enteredCh)
+        let _arrived = arrived(hold.entered)
         let independent = if failFirst { otherDownload } else { ask(o + dl) }
         let _followerOne = launch(oneCh, s + HostedSource::licenseSuffix)
         let _followerTwo = launch(twoCh, s + HostedSource::readmeSuffix)
         let limit = if failFirst { 1 } else { 2 }
-        let _queued = waitUntil(memo, s, 2, countCh, limit, nowUnixMillis() + flightMs)
+        let _queued = waitUntil(memo, s, 2, hold.count, limit, nowUnixMillis() + flightMs)
         let queued = SourceMemo::waiters(memo, s)
-        let beforeRelease = MemoTests::seen(countCh)
-        let _released = released(gateCh)
+        let beforeRelease = MemoTests::seen(hold.count)
+        let _released = released(hold.gate)
         let first = Budget::awaited(leaderCh, flightMs) ?: flightTimeout
         let second = Budget::awaited(oneCh, flightMs) ?: flightTimeout
         let third = Budget::awaited(twoCh, flightMs) ?: flightTimeout
-        let afterRelease = MemoTests::seen(countCh)
+        let afterRelease = MemoTests::seen(hold.count)
         let cleared = SourceMemo::waiters(memo, s)
-        let ok = if failFirst { flightFailureOk(ask, s, dl, countCh, download, queued, beforeRelease, afterRelease, cleared, first, second, third) }
+        let ok = if failFirst { flightFailureOk(ask, s, dl, hold.count, download, queued, beforeRelease, afterRelease, cleared, first, second, third) }
         else { flightSuccessOk(independent, otherDownload, download, queued, beforeRelease, afterRelease, cleared, first, second, third) }
         Success { value: ok }
     }
@@ -366,7 +364,7 @@ module ReleaseHttpTests {
     export let readmeText = "# One\n\nSafe docs.\n"
     let themeCss = "body{margin:0}"
     let htmlType = "text/html; charset=utf-8"
-    let settings = "{\"apiHost\":\"api.example.test\",\"websiteOrigin\":\"https://packages.example.test\",\"edgeSecret\":\"test-only-secret-with-at-least-32-bytes\"}"
+    export let settings = "{\"apiHost\":\"api.example.test\",\"websiteOrigin\":\"https://packages.example.test\",\"edgeSecret\":\"test-only-secret-with-at-least-32-bytes\"}"
 
     fn docsReplies(policy, served) = {
         let digest = pin(served)

@@ -1,0 +1,106 @@
+namespace registry_api_tests;
+import registry::Bytes
+import registry::Digests
+import registry::Sha256
+import registry_api::CatalogMemo
+import registry_api::CatalogView
+import registry_api::HostedConfig
+import registry_api::HostedLogin
+import registry_api::HostedReview
+import registry_api::MemoCell
+
+/// What a memoized catalog must never cost [PACKAGE-HOSTED-ROUTES-CATALOG]: a release withdrawn from or added to the
+/// database shows within a bounded time, a reader never sees half of a refresh, and no write reads the memo.
+module CatalogSafetyTests {
+    let one = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+    let two = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+    fn before() = ReleaseHttpTests::listing([ReleaseHttpTests::entry(one, 1, 1), ReleaseHttpTests::entry(two, 1, 2)])
+    /// `one` withdrawn and a newer release approved.
+    fn after() = ReleaseHttpTests::listing([ReleaseHttpTests::entry(two, 1, 2), ReleaseHttpTests::entry("sha256:" + (repeat("3", 64) ?: ""), 1, 3)])
+
+    /// "before" or "after" when every part of the view belongs to that one catalog, else "torn" or the refusal.
+    fn seenAs(result) = match result {
+        Error { message } => message
+        Success { value: view } => {
+            let whole = view.text == view.body && view.digest == Digests::format(Sha256::digest(Bytes::ofString(view.text)))
+            && (Fixture::code(CatalogView::decoded(view.body)) == "") && contains(view.body, two)
+            if !whole { "torn" } else if view.body == before() { "before" } else if view.body == after() { "after" } else { "torn" }
+        }
+    }
+
+    /// Reads of a memo whose second database read hangs until `opened`; every read after the first finds the changed
+    /// catalog.
+    fn changing(rig) = {
+        let fetch = MemoTests::gated(rig, fn(n) => "9000 " + if n == 1 { before() } else { after() }, fn(go) => Success { value: go + after() })
+        fn(now) => seenAs(CatalogMemo::read(rig.memo, fetch, fn() => Success { value: "" }, fn() => Success { value: now }))
+    }
+
+    /// A trace: the first catalog read, then the answers `run` gets while and after a read at `now` hangs.
+    fn traced(now, run) = MemoTests::rigged(fn(rig) => "${MemoTests::hanging(rig, changing(rig), now)},${run(rig)}") ?: "none"
+
+    fn also(rig, now) = MemoTests::launched(rig, changing(rig), now)
+
+    /// Let the hung read go, and the answers of `count` launched reads.
+    fn landed(rig, count) = {
+        let _go = MemoCell::put(rig.hold.gate, "9000 ", 0)
+        join(mapList(toList(range(0, count)), fn(_i) => MemoTests::finished(rig)), ",")
+    }
+
+    fn fresh(rig) = join(mapList([1000, 1059], changing(rig)), ",")
+
+    /// Held for 60 s, served during a reread until 120 s old, and never past that while the database answers.
+    fn bounded() = checkAll("a withdrawn or new release shows within 120 s on every instance, idle or busy", [
+            (MemoTests::rigged(fresh) ?: "none") == "before,before",
+            traced(1119, fn(rig) => "${changing(rig)(1119)},${landed(rig, 1)},${changing(rig)(1119)}") == "before,before,after,after",
+            traced(1120, fn(rig) => {
+                    let _waiting = also(rig, 1120)
+                    landed(rig, 2)
+            }) == "before,after,after",
+            CatalogMemo::refreshSeconds == 60, CatalogMemo::servedSeconds == 120
+    ])
+
+    /// Readers racing one refresh each get the whole old catalog or the whole new one, never a mix.
+    fn whole() = {
+        let answers = split(traced(1060, fn(rig) => {
+                    let _racing = mapList(toList(range(0, 7)), fn(_i) => also(rig, 1061))
+                    landed(rig, 8)
+            }), ",") ?: []
+        checkAll("a reader never sees half of a refresh", [
+                length(answers) == 9, isEmpty(filterList(answers, fn(a) => a != "before" && a != "after")), listContains(answers, "after")
+        ])
+    }
+
+    /// A reread that outlives its lease never puts its older catalog back over a newer one.
+    fn ordered() = check("a late reread never replaces a newer catalog", "before,after,after,after@3",
+        traced(1060, fn(rig) => "${changing(rig)(1090)},${landed(rig, 1)},${changing(rig)(1149)}@${MemoTests::seen(rig.hold.count)}"))
+
+    let package = "/v1/packages/6a1f0e8e-1c1d-4f3a-9b5e-1e2d3c4b5a71"
+    /// Every kind of write: approving, publishing, granting, revoking, binding and signing.
+    fn writes() = [HostedReview::bulkPath, HostedReview::prefix + "x", package + "/workflow-publishers", package + "/repository", package + "/releases",
+        "/v1/organizations", "/v1/invitations", "/v1/auth/webauthn/enrollments", "/v1/ci/packages/@atlas/net/intents", "/v1/ci/intents/x/authorize"]
+    let organization = "{\"handle\":\"atlas\",\"name\":\"Atlas\"}"
+
+    /// With the database down a signed-in publisher's writes are all refused, a well-formed one as unavailable, and
+    /// none reads the memo that still serves the old catalog.
+    fn refusedWrites() = constructed(HostedConfig::config(ReleaseHttpTests::settings), "hosted config", fn(policy) => MemoTests::counter(fn(reads) => {
+                let catalog = fn() => {
+                    MemoTests::bump(reads)
+                    Success { value: before() }
+                }
+                let ask = fn(verb, path, body) => EdgeResponseTests::asked(policy, verb, path, ReleaseHttpTests::signedHeaders(), body, catalog,
+                    ReleaseHttpTests::sessionProbe(""), HostedLogin::noReviews()).status
+                let accepted = filterList(writes(), fn(path) => ask("POST", path, "{}") < 400)
+                let organized = ask("POST", "/v1/organizations", organization)
+                let readsByWrites = MemoTests::seen(reads)
+                checkAll("writes are refused while the database is down and never read the served catalog", [
+                        isEmpty(accepted), organized == 503, readsByWrites == 0, ask("GET", "/v1/packages", "") == 200, MemoTests::seen(reads) == 1
+                ])
+    }))
+
+    export fn run() = {
+        test("catalog safety: a change shows within its bound", bounded)
+        test("catalog safety: a refresh is all or nothing", whole)
+        test("catalog safety: a late reread keeps the newer catalog", ordered)
+        test("catalog safety: writes never use the served catalog", fn() => Fixture::clock(1100, 0)(refusedWrites))
+    }
+}

@@ -82,41 +82,69 @@ module MemoTests {
     fn viewText(result) = Fixture::answer(andThen(result, fn(view) => Success { value: view.body }))
 
     /// The memo whose second database read reports itself, then waits on `gate` for its row, or for an outage when that is "".
-    fn gatedMemo(memo, count, entered, gate) = {
-        let fetch = fn() => {
-            bump(count)
-            if seen(count) != 2 { Success { value: row(1000 + 1000 * seen(count)) } } else {
-                let _arrived = MemoCell::put(entered, 1, 0)
-                andThen(MemoCell::take(gate), fn(answer) => if answer == "" { Error { message: dbFailure } } else { Success { value: answer } })
-            }
+    /// A read count, and the channels a held read arrives on and is let go by.
+    export type Hold<c, e, g> = { count: c, entered: e, gate: g }
+
+    export fn holding(run) = {
+        use count <- andThen(MemoCell::holding(0))
+        use entered <- andThen(Channel(1))
+        use gate <- andThen(Channel(1))
+        run(Hold { count: count, entered: entered, gate: gate })
+    }
+
+    /// A memo, the hold on its database and the channel its launched reads answer on.
+    export type Rig<m, h, d> = { memo: m, hold: h, done: d }
+
+    /// What `run` traces over a fresh rig.
+    export fn rigged(run) = {
+        use memo <- andThen(CatalogMemo::create())
+        use hold <- holding()
+        use done <- andThen(Channel(8))
+        Success { value: run(Rig { memo: memo, hold: hold, done: done }) }
+    }
+
+    /// The `n`th read of the database answers `row(n)`; the second first reports itself and waits for the gate's answer.
+    export fn gated(rig, row, released) = fn() => {
+        bump(rig.hold.count)
+        let n = seen(rig.hold.count)
+        if n != 2 { Success { value: row(n) } } else {
+            let _arrived = MemoCell::put(rig.hold.entered, 1, 0)
+            andThen(MemoCell::take(rig.hold.gate), released)
         }
-        fn(now) => viewText(CatalogMemo::read(memo, fetch, failedRenewal, fn() => Success { value: now }))
+    }
+
+    fn gatedMemo(rig) = {
+        let fetch = gated(rig, fn(n) => row(1000 + 1000 * n), fn(answer) => if answer == "" { Error { message: dbFailure } } else { Success { value: answer } })
+        fn(now) => viewText(CatalogMemo::read(rig.memo, fetch, failedRenewal, fn() => Success { value: now }))
     }
 
     fn answered(at, now) = Success { value: at(now) }
 
-    /// A read at 1060 hangs in the database, which then answers `answer`: that read's answer, one made meanwhile,
-    /// those at `later`, and the database reads made.
-    fn hangingTrace(memo, count, entered, gate, done, answer, later) = {
-        let at = gatedMemo(memo, count, entered, gate)
-        let _warm = at(1000)
-        let _hung = spawn(deadline: 5000) { send(done, Budget::settled(try answered(at, 1060))) }
-        let _arrived = MemoCell::take(entered)
-        let meanwhile = at(1060)
-        let waiting = seen(count)
-        let _answered = MemoCell::put(gate, answer, 0)
-        let hung = Budget::awaited(done, 5000) ?: "timeout"
-        "${hung};${meanwhile}@${waiting};${join(mapList(later, at), ";")}@${seen(count)}"
+    /// Read at `now` on another fiber, whose answer reaches the rig's `done`.
+    export fn launched(rig, at, now) = spawn(deadline: 20000) { send(rig.done, Budget::settled(try answered(at, now))) }
+
+    /// Read at 1000, then hang a read at `now` in the database.
+    export fn hanging(rig, at, now) = {
+        let first = at(1000)
+        let _hung = launched(rig, at, now)
+        let _arrived = MemoCell::take(rig.hold.entered)
+        first
     }
 
-    fn duringHungRead(answer, later) = {
-        use memo <- andThen(CatalogMemo::create())
-        use count <- andThen(MemoCell::holding(0))
-        use entered <- andThen(Channel(1))
-        use gate <- andThen(Channel(1))
-        use done <- andThen(Channel(1))
-        Success { value: hangingTrace(memo, count, entered, gate, done, answer, later) }
-    }
+    /// The next launched read to finish.
+    export fn finished(rig) = Budget::awaited(rig.done, 20000) ?: "timeout"
+
+    /// A read at 1060 hangs in the database, which then answers `answer`: that read's answer, one made meanwhile,
+    /// those at `later`, and the database reads made.
+    fn duringHungRead(answer, later) = rigged(fn(rig) => {
+            let at = gatedMemo(rig)
+            let _warm = hanging(rig, at, 1060)
+            let meanwhile = at(1060)
+            let waiting = seen(rig.hold.count)
+            let _answered = MemoCell::put(rig.hold.gate, answer, 0)
+            let hung = finished(rig)
+            "${hung};${meanwhile}@${waiting};${join(mapList(later, at), ";")}@${seen(rig.hold.count)}"
+    })
 
     /// One database read that hangs never delays another reader, and an outage is not read again until its lease lapses.
     fn hungRead() = {

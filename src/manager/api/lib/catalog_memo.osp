@@ -4,7 +4,7 @@ import registry::Json
 /// In-process memo of the verified public catalog [PACKAGE-HOSTED-ROUTES-CATALOG] [PLAN-ROLLOUT-EDGE].
 /// One `Channel(1)` cell is both the value and the lock. With no usable entry (none yet, expired, or the clock moved
 /// backwards) a reader keeps the cell while it reads the database, so concurrent misses wait for one `psql` read.
-/// An entry older than `refreshSeconds` that has not expired is reread by one reader holding a lease, never the cell:
+/// An entry between `refreshSeconds` and `servedSeconds` old is reread by one reader holding a lease, never the cell:
 /// everyone else is served that entry at once, so a hung database connection delays one request, not all (#251). A failed clock reads the database directly
 /// (the row's own lifetime check still applies there); a failed or malformed read is never cached.
 /// A missing, invalidated, expired or nearly expired row makes the API call `refresh` through
@@ -17,6 +17,9 @@ module CatalogMemo {
     export let renewalWindow = 600
     /// Seconds one reader has to reread the database before another may try, and between tries during an outage.
     export let leaseSeconds = 30
+    /// The oldest entry served while another reader rereads the database: an instance that sat idle makes its first
+    /// readers wait for the current catalog instead of showing them the one it held.
+    export let servedSeconds = 120
     fn empty() = Entry { view: CatalogView::View { body: "", doc: Json::Null, text: "", digest: "" }, expiresAt: 0, fetchedAt: 0, leasedUntil: 0 }
 
     export fn create() = MemoCell::holding(empty())
@@ -92,12 +95,15 @@ module CatalogMemo {
         andThen(result, fn(entry) => Success { value: entry.view })
     }
 
-    /// Reread the database under a lease, with the cell already given back. An outage answers `leased`, whose lease then
-    /// holds off the next try.
-    fn leasing(cell, held: Entry, fetch, refresh, now) = {
+    /// Reread the database for `held`. While `held` is young enough to serve, its cell is given back first. An outage
+    /// answers `held` again under the lease, which holds off the next try.
+    fn rereading(cell, held: Entry, fetch, refresh, now) = {
         let leased = held { leasedUntil: now + leaseSeconds }
-        let _released = MemoCell::put(cell, leased, 0)
-        stored(cell, degradeOrFail(leased, now, reread(fetch, refresh, now)))
+        let found = fn() => degradeOrFail(leased, now, reread(fetch, refresh, now))
+        if now < held.fetchedAt + servedSeconds {
+            let _released = MemoCell::put(cell, leased, 0)
+            stored(cell, found())
+        } else { settle(cell, empty(), found()) }
     }
 
     /// The verified catalog, read through the memo. During a transient database outage, an
@@ -106,7 +112,7 @@ module CatalogMemo {
         Error { message: _ } => direct(fetch)
         Success { value: now } => andThen(MemoCell::take(cell), fn(held: Entry) =>
             if fresh(held, now) || (usable(held, now) && now < held.leasedUntil) { settle(cell, held, Success { value: held }) }
-            else if usable(held, now) { leasing(cell, held, fetch, refresh, now) }
+            else if usable(held, now) { rereading(cell, held, fetch, refresh, now) }
             else { settle(cell, empty(), reread(fetch, refresh, now)) })
     }
 }
