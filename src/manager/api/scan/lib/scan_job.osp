@@ -83,8 +83,18 @@ module ScanJob {
                     else { Error { message: "publication.scan-pending" } }) }) }
 
     fn listedArgs(id, found: FrozenListing::Listing) = [id, found.license, found.summary, found.keywords, found.notices]
+    export let catalogFull = "publication.catalog-full"
+
+    /// Why the database refused to publish `found`: the catalog has no room for it, or its approval no longer holds. A
+    /// version refused for room stays approved and publishes once there is some.
+    fn refusal(found: FrozenListing::Listing) = {
+        let size = byteLength(found.notices) + byteLength(found.summary) + byteLength(found.keywords)
+        andThen(query(Database::routine("catalog_has_room", ["bigint"]), [toString(size)]), fn(room) =>
+            Error { message: if Database::truth(room) { "publication.release-refused" } else { catalogFull } })
+    }
+
     fn published(id, found) = andThen(query(Database::routine("publish_approved_release", ["uuid", "", "", "", ""]), listedArgs(id, found)),
-        Database::confirmedRow(id, "publication.release-refused"))
+        fn(row) => if row == id { Success { value: id } } else { refusal(found) })
 
     let docsRecorded = "publication.docs-unrecorded"
 

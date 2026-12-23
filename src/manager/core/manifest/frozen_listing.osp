@@ -16,12 +16,38 @@ module FrozenListing {
     /// What the public catalog lists for a release, as its frozen manifest and notice files declare it [PACKAGE-HOSTED-PUBLISH-FLOW].
     export type Listing = { license: string, summary: string, keywords: string, notices: string }
 
-    fn listing(release: Release::Served, publication: ManifestModel::Publication) = {
-        let notices = filterList(release.files, fn(file) => startsWith(file.relPath, "NOTICE"))
-        andThen(Canonical::serialize(Json::arr(mapList(publication.discovery.keywords, Json::str))), fn(keywords) =>
-            andThen(Canonical::serialize(Json::arr(mapList(notices, Bundle::fileValue))), fn(attributions) => Success { value: Listing {
-                        license: publication.licenseExpression, summary: publication.discovery.summary, keywords: keywords, notices: attributions } }))
+    /// A release's notices are repeated in the catalog every client reads, so together they stay within this many bytes.
+    let maxNoticeBytes = 32768
+
+    fn listedNotice(file: Release::File) = startsWith(file.relPath, "NOTICE") && Paths::noticeDocument(file.relPath)
+
+    /// The release as the catalog would list it alone.
+    fn entryOf(release: Release::Served, publication: ManifestModel::Publication, keywords, notices) = Json::obj([
+            Json::strMember("key", Names::display(release.id.key)), Json::strMember("summary", publication.discovery.summary),
+            Json::member("keywords", keywords), Json::member("warnings", Json::arr([])),
+            Json::member("releases", Json::arr([Json::obj([
+                                Json::strMember("digest", release.id.digest), Json::numMember("epoch", 1), Json::numMember("ordinal", 1),
+                                Json::strMember("publisherId", "00000000-0000-4000-8000-000000000000"), Json::strMember("publisherName", "publisher"),
+                                Json::strMember("licenseExpression", publication.licenseExpression), Json::member("notices", notices)
+            ])]))
+    ])
+
+    /// One release the catalog's reader refuses would refuse every package with it, so the reader's own check runs here,
+    /// before anything is frozen.
+    fn listing(release, publication) = {
+        let files = filterList(release.files, listedNotice)
+        let notices = Json::arr(mapList(files, Bundle::fileValue))
+        let keywords = Json::arr(mapList(publication.discovery.keywords, Json::str))
+        if foldList(files, 0, fn(sum, file) => sum + byteLength(file.content)) > maxNoticeBytes { Error { message: "release.notices-too-long" } }
+        else if !PublicCatalog::validEntry(entryOf(release, publication, keywords, notices)) { Error { message: "release.unlistable" } }
+        else {
+            andThen(Canonical::serialize(keywords), fn(words) => andThen(Canonical::serialize(notices), fn(attributions) => Success { value: Listing {
+                            license: publication.licenseExpression, summary: publication.discovery.summary, keywords: words, notices: attributions } }))
+        }
     }
+
+    /// `release` itself when the catalog can list it, so a publisher hears of a refusal before signing anything.
+    export fn listable(release) = andThen(ofRelease(release), fn(_listing) => Success { value: release })
 
     export fn ofRelease(release) = andThen(publicationOf(release), fn(publication) => listing(release, publication))
 }

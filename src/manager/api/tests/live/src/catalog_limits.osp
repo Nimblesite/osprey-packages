@@ -1,0 +1,41 @@
+namespace registry_live_tests;
+import registry_scan::ScanJob
+
+/// What one bad row or a full catalog may cost: that release, never the catalog [PACKAGE-HOSTED-ROUTES-CATALOG].
+module CatalogLimits {
+    fn served(path) = Consume::apiGet(fn() => Success { value: CatalogWriter::readerBody() }, path)
+    fn lists(catalog, keys) = startsWith(catalog, "200|") && isEmpty(filterList(keys, fn(key) => !contains(catalog, "\"${key}\"")))
+    fn others() = ["@atlas/net", PublicationFixtures::nativeKey]
+
+    /// The published `@atlas/app` release `job`, its stored notices made unreadable, is left out by the real API while
+    /// every other package is served; it is back once its row is readable.
+    export fn badRowServed(job, digest) = {
+        let everything = listAppend(others(), PublicationFixtures::appKey)
+        let listed = fn() => lists(served("/v1/packages"), everything)
+        let stored = fn(from, to) => Ownership::owner("UPDATE registry.releases SET notices=replace(notices,'${from}','${to}') WHERE id='${job}'").status == 0 && CatalogWriter::refreshed()
+        let path = "\"path\":\""
+        let before = listed()
+        let broken = stored(path, path + "src/")
+        let without = served("/v1/packages")
+        Publication::eachStep("one unreadable stored release leaves every other package served", [
+                before, broken, lists(without, others()), !contains(without, PublicationFixtures::appKey), startsWith(served("/v1/releases/${digest}/source"), "404|"),
+                stored(path + "src/", path), listed()
+        ])
+    }
+
+    /// With the catalog full, the publish run says so, `job` stays approved and in line, and the catalog still
+    /// refreshes and reads. The trailing spaces weigh on the sum and change no notice.
+    export fn fullCatalogRefuses(job, publish: fn() -> Result<string, string>, waits: fn() -> bool) = {
+        let weighed = fn(notices) => Ownership::owner("UPDATE registry.releases SET notices=${notices}").status == 0
+        let full = weighed("notices||repeat(' ',1048576)")
+        let refused = match publish() {
+            Success { value } => value
+            Error { message } => message
+        }
+        Publication::eachStep("a full catalog refuses the next publication and never a read", [
+                full, refused == ScanJob::catalogFull, waits(),
+                Ownership::answers("SELECT count(*) FROM registry.releases WHERE id='${job}'", "0"),
+                CatalogWriter::refreshed(), contains(CatalogWriter::readerBody(), "@atlas/net"), weighed("rtrim(notices)")
+        ])
+    }
+}

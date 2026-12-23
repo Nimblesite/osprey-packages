@@ -44,8 +44,12 @@ module CollectJob {
             [id, JsonRead::textOf(doc, "packageId"), JsonRead::textOf(doc, "epoch"), JsonRead::textOf(doc, "ordinal"), digest, JsonRead::textOf(doc, "publisherId"),
                 listing.license, listing.summary, listing.keywords, listing.notices]), fn(_) => Success { value: id })
 
-    fn quarantined(id, doc, release, digest) = andThen(FrozenListing::ofRelease(release), fn(listing) => andThen(Bundle::encode(release), fn(bytes) =>
-            andThen(perform Inputs.quarantine(id, digest, bytes), fn(_) => submitted(id, doc, digest, listing))))
+    /// A release the catalog could not list retires its intent here; frozen, it would refuse the catalog for every package.
+    fn quarantined(id, doc, release: Release::Served, digest) = match FrozenListing::ofRelease(release) {
+        Error { message } => refusedTree(id, doc, release.files, message)
+        Success { value: listing } => andThen(Bundle::encode(release), fn(bytes) =>
+            andThen(perform Inputs.quarantine(id, digest, bytes), fn(_) => submitted(id, doc, digest, listing)))
+    }
 
     /// A source byte-identical to a published release can never publish (the digest is unique), so its intent
     /// retires as `release.unchanged` before quarantine instead of blocking every later approved version (#132).
@@ -144,10 +148,12 @@ module CollectJob {
 
     fn assembled(doc, tree) = match assembleTree(JsonRead::textOf(doc, "dir"), tree) {
         Success { value } => Success { value: value }
-        Error { message } => {
-            print(refusalLine(message, JsonRead::textOf(doc, subdirectoryKey), tree))
-            rejectSource(JsonRead::textOf(doc, "id"), message)
-        }
+        Error { message } => refusedTree(JsonRead::textOf(doc, "id"), doc, tree, message)
+    }
+
+    fn refusedTree(id, doc, tree, code) = {
+        print(refusalLine(code, JsonRead::textOf(doc, subdirectoryKey), tree))
+        rejectSource(id, code)
     }
 
     fn withRepository(doc, work) = {

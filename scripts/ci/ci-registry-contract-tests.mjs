@@ -310,6 +310,31 @@ test('deploy verifies the live catalog after Cloud Run rolls [PACKAGE-HOSTED-REL
   assert.notEqual(check('{"packages":[]}', 22), 0, 'HTTP failure must fail the step even with a valid body')
 })
 
+test('the catalog limits agree everywhere and a nearly full catalog warns [PACKAGE-HOSTED-ROUTES-CATALOG]', () => {
+  const schema = readFileSync('src/manager/ops/supabase/migrations/schema.yaml', 'utf8')
+  const reader = readFileSync('src/manager/core/src/public_catalog.osp', 'utf8')
+  const script = 'scripts/packages/check-catalog-room.sh'
+  const readable = Number(reader.match(/maxBytes = (\d+)/)?.[1])
+  const stored = Number(schema.match(/octet_length\(body\) BETWEEN 1 AND (\d+)/)?.[1])
+  const publishing = Number(readFileSync(script, 'utf8').match(/^limit=(\d+)$/m)?.[1])
+  assert.equal(stored, readable, 'the database stores exactly what the API and client read')
+  assert.match(schema, new RegExp(`<= ${publishing}\\b`), 'the warning measures the limit publishing enforces')
+  assert.ok(publishing * 2 <= readable, 'publishing stops well before reading would')
+  const room = body => spawnSync('bash', [script], { input: body, encoding: 'utf8' })
+  const catalog = padding => JSON.stringify({ packages: [{ summary: 'é', keywords: [], releases: [{ notices: [] }, { notices: ['x'.repeat(padding)] }] }] })
+  // Each release counts its summary (2 bytes), keywords (2) and 1024; one notice list is 2 bytes, the other its text and 4.
+  const fixed = 2 * (2 + 2 + 1024) + 2 + 4
+  const warnsAt = Math.ceil(publishing * 0.8) - fixed
+  assert.equal(room('{"packages":[]}').stdout, `The catalog uses 0% of its publishing limit (0 of ${publishing} bytes).\n`)
+  for (const [padding, warns] of [[0, false], [warnsAt - 1, false], [warnsAt, true], [publishing, true]]) {
+    const seen = room(catalog(padding))
+    assert.equal(seen.status, 0, seen.stderr)
+    assert.ok(seen.stdout.includes(`(${fixed + padding} of ${publishing} bytes)`), seen.stdout)
+    assert.equal(seen.stdout.includes('::warning '), warns, seen.stdout)
+  }
+  for (const body of ['', '[]', '{"packages":null}', '{"packages":[]} {}', '<html>']) assert.notEqual(room(body).status, 0, body)
+})
+
 test('host archives exclude registry package files before unpacking or packaging [PACKAGE-RELEASED-OSPREY]', () => {
   const installer = readFileSync('scripts/osprey-toolchain.sh', 'utf8')
   const verified = installer.indexOf('sha256_check "$sha" "$scratch/$name.tar.gz"')

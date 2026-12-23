@@ -300,7 +300,13 @@ module Publication {
         let wrongKey = refusedSource(ada, eve, org, "mismatch", PublicationFixtures::files(), invalidManifest)
         let projectOnly = [Release::File { relPath: "osprey.toml", content: "[project]\nname = \"local\"\nsource_roots = [\"src\"]\n" }]
         let notPackaged = refusedSource(ada, eve, org, "local", projectOnly, invalidManifest)
-        unsafe && missing && invalid && wrongKey && notPackaged && staleAssetRefused(ada, eve, org, invalidManifest) && gatedAssetRefused(ada, eve, org)
+        unsafe && missing && invalid && wrongKey && notPackaged && staleAssetRefused(ada, eve, org, invalidManifest) && gatedAssetRefused(ada, eve, org) && longNoticeRefused(ada, eve, org)
+    }
+
+    /// Notices the catalog cannot carry retire their intent, and are never frozen for a reviewer to approve.
+    fn longNoticeRefused(ada, eve, org) = {
+        let named = replace(PublicationFixtures::manifest, "@atlas/net", "@atlas/long-notice") ?: ""
+        refusedSource(ada, eve, org, "long-notice", PublicationFixtures::bundleFiles(named, repeat("n", 32769) ?: "", trivialMain()), "release.source-invalid")
     }
 
     /// A declared asset its kind's format gate refuses is as immutable as a bad manifest: the intent retires (#168).
@@ -308,14 +314,15 @@ module Publication {
         let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>"
         let declared = (replace(PublicationFixtures::manifest, "@atlas/net", "@atlas/gated-asset") ?: "") +
         "\n[[assets]]\npath = \"docs/mark.svg\"\nkind = \"svg\"\nrole = \"documentation\"\nbyte_length = ${byteLength(svg)}\ndigest = \"sha256:${registry::Sha256::hex(registry::Bytes::ofString(svg))}\"\n"
-        let source = listAppend(PublicationFixtures::bundleFiles(declared, PublicationFixtures::attribution, "fn main() = 0\n"), Release::File { relPath: "docs/mark.svg", content: svg })
+        let source = listAppend(PublicationFixtures::bundleFiles(declared, PublicationFixtures::attribution, trivialMain()), Release::File { relPath: "docs/mark.svg", content: svg })
         refusedSource(ada, eve, org, "gated-asset", source, "release.source-invalid")
     }
 
+    fn trivialMain() = "fn main() = 0\n"
     fn staleAssetRefused(ada, eve, org, expected) = {
         let declared = (replace(PublicationFixtures::manifest, "@atlas/net", "@atlas/stale-asset") ?: "") +
         "\n[[assets]]\npath = \"docs/summary.txt\"\nkind = \"text\"\nrole = \"documentation\"\nbyte_length = 1\ndigest = \"sha256:0000000000000000000000000000000000000000000000000000000000000000\"\n"
-        let source = listAppend(PublicationFixtures::bundleFiles(declared, PublicationFixtures::attribution, "fn main() = 0\n"),
+        let source = listAppend(PublicationFixtures::bundleFiles(declared, PublicationFixtures::attribution, trivialMain()),
             Release::File { relPath: "docs/summary.txt", content: "hi" })
         refusedSource(ada, eve, org, "stale-asset", source, expected)
     }
@@ -328,6 +335,7 @@ module Publication {
                     listConcat(approvedCollection(rex, job, digest, bytes), [
                             staleSource(job, digest, bytes), queuedRelease() == "", quietWhilePublishing(digest, bytes),
                             Ownership::answers("SELECT count(*) FROM registry.releases WHERE id='${job}'", "0"), stageExpired(job), wakeFails(digest, bytes),
+                            CatalogLimits::fullCatalogRefuses(job, fn() => worker(job, digest, bytes, ScanJob::publish), fn() => stageExpired(job) && queuedFirst(job)),
                             publishing(job, digest, bytes) == job, Consume::detailed(digest), CatalogWriter::refreshed(),
                             Consume::fromPublished(fn() => Success { value: CatalogWriter::readerBody() }, PublicationFixtures::nativeKey, "e1.r1", digest, unknownDigest())
                 ]))
@@ -350,7 +358,7 @@ module Publication {
                                 indexLinks(),
                                 startsWith(page("app-planner-opened.html"), "200|") && contains(page("app-planner-opened.html"), "hosts::Hosts::Window"),
                                 startsWith(page("hosts-hosts-window.html"), "200|"), startsWith(page("hosts-hosts-open.html"), "200|"),
-                                startsWith(page("missing.html"), "404|")
+                                startsWith(page("missing.html"), "404|"), CatalogLimits::badRowServed(job, digest)
                 ])))
     }))
     fn twinFrozen(ordinal) = ReleaseFiles::assemble("${PublicationFixtures::twinKey}/1.${ordinal}", PublicationFixtures::twinFiles())
