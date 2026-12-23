@@ -66,12 +66,51 @@ module PublicCatalog {
             _ => false
         }
     }
+    fn invalid() = Error { message: "catalog.invalid-projection" }
     fn entries(doc) = match field(doc, "packages") {
         Json::Arr { items } => if exact(doc, 1) && allOf(items, validEntry) {
             Success { value: items }
-        } else { Error { message: "catalog.invalid-projection" } }
-        _ => Error { message: "catalog.invalid-projection" }
+        } else { invalid() }
+        _ => invalid()
     }
-    export fn decode(body) = if byteLength(body) > 262144 { Error { message: "catalog.size" } }
-    else { andThen(Json::parse(body), entries) }
+    /// The largest catalog read; the database's `public_catalog` holds no more either. Publishing stops at half of it
+    /// (`registry.catalog_has_room`), so what a published release adds later, such as its docs outcome, always fits.
+    export let maxBytes = 2097152
+
+    fn parsed(body, read) = if byteLength(body) > maxBytes { Error { message: "catalog.size" } } else { andThen(Json::parse(body), read) }
+
+    export fn decode(body) = parsed(body, entries)
+
+    /// The packages a stored projection can serve, and what was left out of it.
+    export type Reading = { packages: List<Json::Value>, leftOut: List<string> }
+
+    fn versionOf(release) = "e${number(release, "epoch")}.r${number(release, "ordinal")}"
+
+    /// The package without its unreadable releases, each named in its warnings, so leaving one out is never silent.
+    fn withReadable(item, unread) = Json::obj([
+            Json::member("key", field(item, "key")), Json::member("summary", field(item, "summary")), Json::member("keywords", field(item, "keywords")),
+            Json::member("releases", Json::arr(filterList(items(item, "releases"), validRelease))),
+            Json::member("warnings", Json::arr(listConcat(items(item, "warnings"), mapList(unread, fn(release) =>
+                            Json::str("${versionOf(release)} is not listed: the registry cannot read its entry")))))
+    ])
+
+    fn readEntry(found: Reading, item) = if validEntry(item) { found { packages: listAppend(found.packages, item) } } else {
+        let unread = filterList(items(item, "releases"), fn(release) => !validRelease(release))
+        let kept = withReadable(item, unread)
+        let named = fn(release) => text(item, "key") + " " + versionOf(release)
+        if exact(item, 5) && validEntry(kept) { Reading { packages: listAppend(found.packages, kept), leftOut: listConcat(found.leftOut, mapList(unread, named)) } }
+        else { found { leftOut: listAppend(found.leftOut, text(item, "key")) } }
+    }
+
+    fn readAll(doc) = match field(doc, "packages") {
+        Json::Arr { items } => {
+            let reading = foldList(items, Reading { packages: [], leftOut: [] }, readEntry)
+            if exact(doc, 1) && (isEmpty(items) || !isEmpty(reading.packages)) { Success { value: reading } } else { invalid() }
+        }
+        _ => invalid()
+    }
+
+    /// What the API serves of a stored projection: one release or package it cannot read is left out, never the rest.
+    /// A body that is no projection, or holds nothing readable, is refused whole.
+    export fn readable(body) = parsed(body, readAll)
 }

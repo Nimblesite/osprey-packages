@@ -1026,7 +1026,7 @@ tables:
       - { name: id, type: Int, isNullable: false, checkConstraint: "id = 1" }
       - { name: verified_at, type: DateTimeOffset, isNullable: false }
       - { name: expires_at, type: DateTimeOffset, isNullable: false }
-      - { name: body, type: Text, isNullable: false, checkConstraint: "octet_length(body) BETWEEN 1 AND 262144" }
+      - { name: body, type: Text, isNullable: false, checkConstraint: "octet_length(body) BETWEEN 1 AND 2097152" }
     primaryKey: { columns: [id] }
     checkConstraints:
       - { name: ck_public_catalog_lifetime, expression: "expires_at > verified_at AND expires_at <= verified_at + interval '24 hours'" }
@@ -2504,6 +2504,19 @@ functions:
       WHERE r.state='eligible' AND (c.release_id IS NULL OR c.checked_at < statement_timestamp() - interval '6 hours')
       ORDER BY c.release_id IS NOT NULL,c.checked_at,r.id LIMIT 1
 
+  # [PACKAGE-HOSTED-ROUTES-CATALOG] Whether a release with `incoming` bytes of listing text still fits: a full catalog
+  # refuses the next publication and never stops a read. Each release counts its text and 1,024 bytes for the rest, up to
+  # half of what `public_catalog.body` holds. scripts/packages/check-catalog-room.sh warns at 80% of the same sum.
+  - schema: registry
+    name: catalog_has_room
+    arguments: [{ name: incoming, type: bigint }]
+    returns: boolean
+    volatility: stable
+    executeRoles: [registry_scan_worker]
+    body: >-
+      SELECT COALESCE(sum(octet_length(r.notices)+octet_length(r.summary)+octet_length(r.keywords)+1024),0)+incoming+1024 <= 1048576
+      FROM registry.releases r WHERE r.state='eligible'
+
   # Publish the approved version with the discovery text its frozen manifest declares; a replay answers the same id.
   - schema: registry
     name: publish_approved_release
@@ -2520,6 +2533,7 @@ functions:
       FROM registry.release_approvals a JOIN registry.review_submissions j ON j.id=a.submission_id
       JOIN registry.packages p ON p.id=a.package_id JOIN registry.organizations o ON o.id=p.organization_id
       WHERE a.submission_id=job_id AND j.listing_hash=registry.listing_hash(license,about,tags,attributions)
+      AND registry.catalog_has_room(octet_length(attributions)+octet_length(about)+octet_length(tags))
       ON CONFLICT DO NOTHING RETURNING id), dirty AS (
       INSERT INTO registry.catalog_dirty(id) SELECT 1 FROM published
       ON CONFLICT (id) DO UPDATE SET id=excluded.id)

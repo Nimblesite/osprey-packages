@@ -2,10 +2,15 @@ namespace registry_tests;
 import registry::Json
 import registry::JsonRead
 import registry::PublicCatalog
+import registry::FrozenListing
+import registry::Release
+import registry::ReleaseFiles
 
 /// The anonymous catalog projection decodes whole or not at all [PACKAGE-HOSTED-ROUTES-CATALOG]:
 /// one well-formed projection decodes, and each hostile rewrite of one of its parts is refused.
 module PublicCatalogTests {
+    fn invalid() = "catalog.invalid-projection"
+    fn noWarnings() = "\"warnings\":[]"
     let notice = "{\"path\":\"NOTICE.md\",\"text\":\"Atlas attribution.\"}"
     fn release(notices) = "{\"digest\":\"sha256:${repeat("a", 64) ?: ""}\",\"epoch\":1,\"ordinal\":1,\"publisherId\":\"6a1f0e8e-1c1d-4f3a-9b5e-1e2d3c4b5a71\",\"publisherName\":\"Atlas\",\"licenseExpression\":\"MIT\",\"notices\":${notices}}"
     fn entry() = "{\"key\":\"@atlas/net\",\"summary\":\"HTTP tools\",\"keywords\":[\"http\",\"web\"],\"releases\":[${release("[${notice}]")}],\"warnings\":[]}"
@@ -17,15 +22,15 @@ module PublicCatalogTests {
     fn hostile() = [
         ["packages not a list", "{\"packages\":{}}"],
         ["extra top-level member", "{\"packages\":[${entry()}],\"next\":1}"],
-        ["oversized body", "{\"packages\":[],\"pad\":\"${repeat("x", 262144) ?: ""}\"}", "catalog.size"],
+        ["oversized body", "{\"packages\":[],\"pad\":\"${repeat("x", PublicCatalog::maxBytes) ?: ""}\"}", "catalog.size"],
         ["unparseable body", "{\"packages\":[", "json.unexpected-end@13"],
         ["entry not an object", projection("[]")],
         ["unscoped key", rewritten("@atlas/net", "net")],
         ["blank summary", rewritten("HTTP tools", " ")],
         ["keywords not a list", rewritten("[\"http\",\"web\"]", "\"http\"")],
         ["keywords out of order", rewritten("[\"http\",\"web\"]", "[\"web\",\"http\"]")],
-        ["warnings not a list", rewritten("\"warnings\":[]", "\"warnings\":\"none\"")],
-        ["blank warning", rewritten("\"warnings\":[]", "\"warnings\":[\" \"]")],
+        ["warnings not a list", rewritten(noWarnings(), "\"warnings\":\"none\"")],
+        ["blank warning", rewritten(noWarnings(), "\"warnings\":[\" \"]")],
         ["releases not a list", releasesAs("{}")],
         ["no releases", releasesAs("[]")],
         ["notices not a list", rewritten("[${notice}]", "{}")],
@@ -57,8 +62,81 @@ module PublicCatalogTests {
                 isEmpty(PublicCatalog::notices(item)), length(PublicCatalog::notices(release)) == 1, PublicCatalog::number(release, "ordinal") == 1])
     }
 
+    let manifest = "[project]\nname = \"net\"\nsource_roots = [\"src\", \"NOTICES-src\"]\n[package]\nname = \"@atlas/net\"\nlicense = \"MIT\"\nsummary = \"HTTP tools\"\nkeywords = [\"web\"]\n"
+    fn file(path, content) = Release::File { relPath: path, content: content }
+
+    /// What freezing @atlas/net with `extra` files does to the one catalog every package shares: "listed" when it still
+    /// decodes, "broken" when this release would refuse it whole, or the code the release is refused with first.
+    fn frozen(extra) = match andThen(ReleaseFiles::assemble("@atlas/net/1.1", listConcat([file("osprey.toml", manifest), file("src/main.osp", "fn main() = 0\n")], extra)), FrozenListing::ofRelease) {
+        Error { message } => message
+        Success { value: listing } => {
+            let own = replace(replace(entry(), "[${notice}]", listing.notices) ?: "", "\"MIT\"", "\"${listing.license}\"") ?: ""
+            match PublicCatalog::decode(projection(own)) {
+                Success { value: _ } => "listed"
+                Error { message: _ } => "broken"
+            }
+        }
+    }
+
+    let tooLong = "release.notices-too-long"
+    fn sized(bytes) = repeat("n", bytes) ?: ""
+
+    /// No release that freezes can make the shared catalog undecodable: a file that only looks like a notice is not listed
+    /// as one, and notices the catalog cannot carry refuse that release alone.
+    fn freezes() = forEachList([
+            ["listed"],
+            ["listed", "NOTICE", "Atlas"], ["listed", "NOTICE.txt", "Atlas"], ["listed", "NOTICES.md", "Atlas \"é\"\n"],
+            ["listed", "NOTICES-src/extra.osp", "fn extra() = 1\n"], ["listed", "NOTICE.osp", "fn extra() = 1\n"],
+            ["listed", "NOTICE", sized(32768)], [tooLong, "NOTICE", sized(32769)],
+            [tooLong, "NOTICE", sized(16384), "NOTICES.txt", sized(16385)], ["listed", "NOTICE", sized(16384), "NOTICES.txt", sized(16384)]
+        ], fn(case) => {
+            let at = fn(i) => listGet(case, i) ?: ""
+            let extra = if length(case) == 1 { [] } else if length(case) == 3 { [file(at(1), at(2))] } else { [file(at(1), at(2)), file(at(3), at(4))] }
+            check("freezing with ${at(1)} (${byteLength(at(2))} bytes) ${at(3)}", at(0), frozen(extra))
+    })
+
+    let unread = "e1.r1 is not listed: the registry cannot read its entry"
+
+    /// A stored projection as the API reads it: each package kept with its release count and warnings, then what is left out.
+    fn reading(body) = match PublicCatalog::readable(body) {
+        Error { message } => message
+        Success { value } => join(mapList(value.packages, fn(item) => {
+                    let warnings = join(mapList(PublicCatalog::items(item, "warnings"), JsonRead::text), ";")
+                    "${PublicCatalog::text(item, "key")}(${length(PublicCatalog::items(item, "releases"))})${warnings}"
+            }), ",") + "|" + join(value.leftOut, ",")
+    }
+
+    fn releaseAs(ordinal, notices) = replace(release(notices), "\"ordinal\":1", "\"ordinal\":${ordinal}") ?: ""
+    fn packaged(key, releases) = replace(replace(entry(), "@atlas/net", key) ?: "", "[${release("[${notice}]")}]", "[${releases}]") ?: ""
+
+    /// The three packages that made the whole catalog unreadable, already stored: each is left out by name, its other
+    /// releases and every other package are served, and its package says which release is missing.
+    fn leavesOut() = {
+        let good = releaseAs(2, "[${notice}]")
+        let other = packaged("@atlas/tls", good)
+        let bad = [replace(notice, "NOTICE.md", "NOTICES-src/extra.osp") ?: "", replace(notice, "NOTICE.md", "NOTICE.osp") ?: "", replace(notice, "Atlas attribution.", sized(32769)) ?: ""]
+        forEachList(bad, fn(hostile) => {
+                let broken = release("[${hostile}]")
+                checkAll("one unreadable release never takes the catalog down", [
+                        refusal(["", projection(packaged("@atlas/net", broken) + "," + other)]) == invalid(),
+                        reading(projection(packaged("@atlas/net", broken + "," + good) + "," + other)) == "@atlas/net(1)${unread},@atlas/tls(1)|@atlas/net e1.r1",
+                        reading(projection(packaged("@atlas/net", broken) + "," + other)) == "@atlas/tls(1)|@atlas/net",
+                        reading(projection(packaged("@atlas/net", broken))) == invalid()
+                ])
+        })
+        checkAll("a readable catalog is served as stored and a damaged one is refused whole", [
+                reading(projection(entry() + "," + other)) == "@atlas/net(1),@atlas/tls(1)|", reading(projection("")) == "|",
+                reading(projection("7," + other)) == "@atlas/tls(1)|", reading("{\"packages\":{}}") == invalid(),
+                reading("{\"packages\":[${other}],\"next\":1}") == invalid(), reading("{\"packages\":[") == "json.unexpected-end@13",
+                reading(replace(projection(packaged("@atlas/net", release("{}") + "," + good)), noWarnings(), "\"warnings\":[\"e1.r9 is withdrawn\"]") ?: "")
+                == "@atlas/net(1)e1.r9 is withdrawn;${unread}|@atlas/net e1.r1"
+        ])
+    }
+
     export fn run() = {
         test("public catalog: a well-formed projection decodes", readBack)
-        test("public catalog: every hostile projection is refused", fn() => forEachList(hostile(), fn(case) => check("refused: ${listGet(case, 0) ?: ""}", listGet(case, 2) ?: "catalog.invalid-projection", refusal(case))))
+        test("public catalog: no frozen release can break it", freezes)
+        test("public catalog: an unreadable release is left out alone", leavesOut)
+        test("public catalog: every hostile projection is refused", fn() => forEachList(hostile(), fn(case) => check("refused: ${listGet(case, 0) ?: ""}", listGet(case, 2) ?: invalid(), refusal(case))))
     }
 }
