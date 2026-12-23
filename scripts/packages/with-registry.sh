@@ -11,8 +11,9 @@ registry=packages-api.ospreylang.dev
 as_root() { if [[ "$(id -u)" == 0 ]]; then "$@"; else sudo "$@"; fi; }
 proxy=${proxy#*://} proxy=${proxy%%/*} auth=
 case "$proxy" in *@*) auth=,proxyauth=${proxy%@*} proxy=${proxy##*@} ;; esac
-# One at a time: a second run would save the first one's hosts line, and put it back for good.
-exec 9>"${TMPDIR:-/tmp}/osprey-with-registry.lock"
+# One at a time: a second run would save the first one's hosts line, and put it back for good. The lock is on the
+# hosts file, opened for reading, which every user may do.
+exec 9</etc/hosts
 flock 9
 hosts=$(cat /etc/hosts)
 # The relay replaces its subshell, so killing it by process id leaves nothing listening.

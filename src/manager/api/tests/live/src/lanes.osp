@@ -26,8 +26,8 @@ module Lanes {
 
     fn others(base) = perform Host::Process.run(asked(base) + "ask $api/v1/packages; ask $api/v1/unknown; ask $ready")
 
-    /// How many of the held reads finished, and how many of them with the fixture's 503.
-    fn finished(dir) = perform Host::Process.run("n=0; while [ $n -lt 200 ] && [ $(cat ${dir}/* | wc -l) -lt ${held} ]; do sleep 0.05; n=$((n + 1)); done; grep -l '^503$' ${dir}/* | wc -l | tr -d ' '; rm -rf ${dir}")
+    /// How many of the held reads ended with the fixture's 503, once the shell that started them has: curl's own limit ends a hang.
+    fn refused(dir) = perform Host::Process.run("grep -l '^503$' ${dir}/* | wc -l | tr -d ' '; rm -rf ${dir}")
 
     /// Reads that have started, counted until all `held` wait at once or none arrives any more.
     fn arrived(arrivals: Channel<int>, count: int) -> int = if count == held { count } else { select {
@@ -49,10 +49,10 @@ module Lanes {
         let waiting = arrived(arrivals, 0)
         let observed = others(base)
         forEachList(range(0, held) |> toList, fn(_n) => send(gate, 1))
-        let done = finished(dir)
-        let _ended = andThen(reads, killProcess)
+        let ended = andThen(reads, fn(child) => Success { value: Native::finished(child) }) ?: -1
+        let done = refused(dir)
         let stopped = perform Host::Process.run("kill $(cat ${pidFile}); rm -f ${configFile} ${pidFile}")
-        Success { value: "${started.status}|${stopped.status}\n${waiting} held\n${observed.stdout}${trim(done.stdout)} refused once released${started.stderr}${observed.stderr}" }
+        Success { value: "${started.status}|${stopped.status}\n${waiting} held\n${observed.stdout}${trim(done.stdout)} refused once released, reads ended ${ended}${started.stderr}${observed.stderr}" }
     }
 
     /// What `fronted` saw through the production proxy config, on free ports, in front of the real API.
@@ -66,5 +66,5 @@ module Lanes {
             fn(text) => Success { value: "${moved.status}|${text}" })
     }
 
-    export fn exercise() = check("the catalog, a refusal and the probe answer while fifteen requests are held", "0|0|0\n15 held\n200\n404\n200\n15 refused once released", seen() ?: "not serving")
+    export fn exercise() = check("the catalog, a refusal and the probe answer while fifteen requests are held", "0|0|0\n15 held\n200\n404\n200\n15 refused once released, reads ended 0", seen() ?: "not serving")
 }

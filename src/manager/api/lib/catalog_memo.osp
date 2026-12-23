@@ -1,20 +1,26 @@
 namespace registry_api;
+import registry::Json
 
 /// In-process memo of the verified public catalog [PACKAGE-HOSTED-ROUTES-CATALOG] [PLAN-ROLLOUT-EDGE].
-/// One `Channel(1)` cell is both the value and the lock: a reader takes the entry, rereads the
-/// database when the entry is older than `refreshSeconds`, its evidence has expired or the clock
-/// moved backwards, and puts an entry back before answering, so concurrent misses wait for one
-/// `psql` read instead of each spawning their own. A failed clock reads the database directly
+/// One `Channel(1)` cell is both the value and the lock. With no usable entry (none yet, expired, or the clock moved
+/// backwards) a reader keeps the cell while it reads the database, so concurrent misses wait for one `psql` read.
+/// An entry between `refreshSeconds` and `servedSeconds` old is reread by one reader holding a lease, never the cell:
+/// everyone else is served that entry at once, so a hung database connection delays one request, not all (#251). A failed clock reads the database directly
 /// (the row's own lifetime check still applies there); a failed or malformed read is never cached.
 /// A missing, invalidated, expired or nearly expired row makes the API call `refresh` through
 /// its dedicated catalog writer login, so the projection stays attested without a scheduler.
 module CatalogMemo {
-    type Entry = { body: string, expiresAt: int, fetchedAt: int }
+    type Entry = { view: CatalogView::View, expiresAt: int, fetchedAt: int, leasedUntil: int }
     export let refreshSeconds = 60
-    export let invalid = "catalog.invalid-projection"
+    export let invalid = CatalogView::invalid
     /// Seconds before expires_at at which the API asks the database to re-attest the catalog.
     export let renewalWindow = 600
-    fn empty() = Entry { body: "", expiresAt: 0, fetchedAt: 0 }
+    /// Seconds one reader has to reread the database before another may try, and between tries during an outage.
+    export let leaseSeconds = 30
+    /// The oldest entry served while another reader rereads the database: an instance that sat idle makes its first
+    /// readers wait for the current catalog instead of showing them the one it held.
+    export let servedSeconds = 120
+    fn empty() = Entry { view: CatalogView::View { body: "", doc: Json::Null, text: "", digest: "" }, expiresAt: 0, fetchedAt: 0, leasedUntil: 0 }
 
     export fn create() = MemoCell::holding(empty())
 
@@ -37,13 +43,13 @@ module CatalogMemo {
         Success { value: space } => match timed(row, space) {
             Error { message } => Error { message: message }
             Success { value: expiry } => match substring(row, space + 1, byteLength(row)) {
-                Success { value: body } => if body == "" { Error { message: invalid } } else { Success { value: Entry { body: body, expiresAt: expiry, fetchedAt: now } } }
+                Success { value: body } => andThen(CatalogView::decoded(body), fn(view) => Success { value: Entry { view: view, expiresAt: expiry, fetchedAt: now, leasedUntil: 0 } })
                 Error { message: _ } => Error { message: invalid }
             }
         }
     }
 
-    fn fresh(entry: Entry, now) = entry.body != "" && MemoCell::within(now, entry.fetchedAt, refreshSeconds) && now < entry.expiresAt
+    fn fresh(entry: Entry, now) = entry.expiresAt > 0 && MemoCell::within(now, entry.fetchedAt, refreshSeconds) && now < entry.expiresAt
 
     fn renewed(fetch, refresh, now) = andThen(refresh(), fn(_) => andThen(fetch(), fn(row) =>
             andThen(parse(row, now), fn(entry) => if entry.expiresAt > now { Success { value: entry } }
@@ -59,30 +65,17 @@ module CatalogMemo {
     fn assess(entry, fetch, refresh, now) = if entry.expiresAt <= now { renewed(fetch, refresh, now) }
     else if entry.expiresAt - now < renewalWindow { keepOn(renewed(fetch, refresh, now), entry) } else { Success { value: entry } }
 
-    fn reread(fetch, refresh, now) = match fetch() {
-        Error { message } => Error { message: message }
-        Success { value } => if value == "" { renewed(fetch, refresh, now) } else {
-            match parse(value, now) {
-                Success { value: entry } => assess(entry, fetch, refresh, now)
-                Error { message } => Error { message: message }
-            }
-        }
-    }
+    fn reread(fetch, refresh, now) = andThen(fetch(), fn(row) => if row == "" { renewed(fetch, refresh, now) }
+        else { andThen(parse(row, now), fn(entry) => assess(entry, fetch, refresh, now)) })
 
     fn settle(cell, kept: Entry, result) = match result {
-        Success { value } => MemoCell::put(cell, value, Success { value: value.body })
+        Success { value } => MemoCell::put(cell, value, Success { value: value.view })
         Error { message } => MemoCell::put(cell, kept, Error { message: message })
     }
 
-    fn direct(fetch) = match fetch() {
-        Success { value } => match parse(value, 0) {
-            Success { value: entry } => Success { value: entry.body }
-            Error { message } => Error { message: message }
-        }
-        Error { message } => Error { message: message }
-    }
+    fn direct(fetch) = andThen(fetch(), fn(row) => andThen(parse(row, 0), fn(entry) => Success { value: entry.view }))
 
-    fn usable(entry: Entry, now) = entry.body != "" && now >= entry.fetchedAt && now < entry.expiresAt
+    fn usable(entry: Entry, now) = entry.expiresAt > 0 && now >= entry.fetchedAt && now < entry.expiresAt
 
     fn degradeOrFail(held, now, result) = match result {
         Success { value } => Success { value: value }
@@ -91,12 +84,36 @@ module CatalogMemo {
         } else { Error { message: message } }
     }
 
-    /// The verified catalog body, read through the memo. During a transient database outage, an
+    fn newer(current: Entry, entry: Entry) = if current.fetchedAt > entry.fetchedAt { current } else { entry }
+
+    /// Keep what a leased reread found: a new entry unless a later reread already stored one, nothing after a refusal.
+    fn stored(cell, result: Result<Entry, string>) = {
+        let _kept = andThen(MemoCell::take(cell), fn(current) => MemoCell::put(cell, match result {
+                    Success { value } => newer(current, value)
+                    Error { message: _ } => empty()
+                }, Success { value: 0 }))
+        andThen(result, fn(entry) => Success { value: entry.view })
+    }
+
+    /// Reread the database for `held`. Until `held` is `servedSeconds` old its cell is given back first, leased no
+    /// longer than that. An outage answers `held` again under a whole lease, which holds off the next try.
+    fn rereading(cell, held: Entry, fetch, refresh, now) = {
+        let lapses = held.fetchedAt + servedSeconds
+        let leasedUntil = now + leaseSeconds
+        let found = fn() => degradeOrFail(held { leasedUntil: leasedUntil }, now, reread(fetch, refresh, now))
+        if now < lapses {
+            let _released = MemoCell::put(cell, held { leasedUntil: if lapses < leasedUntil { lapses } else { leasedUntil } }, 0)
+            stored(cell, found())
+        } else { settle(cell, empty(), found()) }
+    }
+
+    /// The verified catalog, read through the memo. During a transient database outage, an
     /// unexpired verified snapshot stays served until its `expires_at`; corrupt or expired rows fail closed (#251).
     export fn read(cell, fetch, refresh, clock) = match clock() {
         Error { message: _ } => direct(fetch)
         Success { value: now } => andThen(MemoCell::take(cell), fn(held: Entry) =>
-            if fresh(held, now) { settle(cell, held, Success { value: held }) }
-            else { settle(cell, empty(), degradeOrFail(held, now, reread(fetch, refresh, now))) })
+            if fresh(held, now) || (usable(held, now) && now < held.leasedUntil) { settle(cell, held, Success { value: held }) }
+            else if usable(held, now) { rereading(cell, held, fetch, refresh, now) }
+            else { settle(cell, empty(), reread(fetch, refresh, now)) })
     }
 }

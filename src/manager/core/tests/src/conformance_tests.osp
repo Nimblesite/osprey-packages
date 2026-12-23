@@ -216,10 +216,26 @@ module ConformanceTests {
         ])
     }
 
+    /// Every resend says which request, how long it waits and why, and a request answered or refused at once says nothing.
+    fn retriesNoted(base) = {
+        mut noted = []
+        let noting = handler Host::Retry { waiting text => { noted = listAppend(noted, text) } }
+        let refused = noting(fn() => fastGet(base, "/always-503"))
+        let _posted = noting(fn() => post(base, "/always-503"))
+        let _served = noting(fn() => fastGet(base, "/slow"))
+        let line = "retrying GET ${base}/always-503 in 0 ms: 503"
+        checkAll("each retry of a read is announced, a write is never resent on 503", [
+                failsWith(refused, "fetch.registry-status: 503 (GET ${base}/always-503, 5 attempts)"),
+                structuralEquals(noted, [line, line, line, line])
+        ])
+    }
+
     fn throttledOn(root, port) = match httpCreateServer(port, "127.0.0.1") {
         Success { value } => match httpListen(value, fn(method, path, _headers, _body) => throttling(root, method, path)) {
             Success { value: _ } => {
-                let ok = throttledChecks(root, "http://127.0.0.1:${port}")
+                let base = "http://127.0.0.1:${port}"
+                let _noted = retriesNoted(base)
+                let ok = throttledChecks(root, base)
                 let _stopped = httpStopServer(value) ?: -1
                 ok
             }

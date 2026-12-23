@@ -74,7 +74,7 @@ make help             # every target
 
 CI runs three phases, once each. Phase 1 builds the client and the hosted fixture site. Phase 2 runs every suite once with line coverage, under its app's one memory strategy: GC for the client, ARC for the folder registry, the hosted API and the WASM editor and website. Phase 3 gates the merged coverage against [`scripts/coverage-thresholds.json`](scripts/coverage-thresholds.json), which only goes up.
 
-Work on it from any device: [the dev container](.devcontainer/README.md) is the Linux machine CI runs on, and [CLOUD-SETUP.md](CLOUD-SETUP.md) sets the repository up in Claude's cloud.
+Work on it from any device: [the dev container](.devcontainer/README.md) holds the tools the Linux checks need, and [CLOUD-SETUP.md](CLOUD-SETUP.md) sets the repository up in Claude's cloud.
 
 ## Specs
 

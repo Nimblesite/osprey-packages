@@ -328,11 +328,12 @@ module Native {
 
     fn waitMs(ms) = if ms > 0 { let _slept = sleep(ms) } else {}
 
-    /// Pause `ms` only while `deadlineMs` still leaves time after the wait (#227).
-    fn waitWithin(ms, deadlineMs) = {
+    /// Pause `ms` before resending `label`, saying `why`, only while `deadlineMs` still leaves time after the wait (#227).
+    fn waitWithin(ms, deadlineMs, label, why) = {
         let remaining = remainingBefore(deadlineMs)
         if remaining <= 0 || ms >= remaining { false }
         else {
+            perform Host::Retry.waiting("retrying ${label} in ${ms} ms: ${why}")
             waitMs(ms)
             true
         }
@@ -347,7 +348,7 @@ module Native {
     /// The answer to `request`, resent after each of `waits` while refused with 429 within `deadlineMs`.
     fn throttled(base, label, request, waits, deadlineMs) = match requestedWithin(base, label, request, deadlineMs) {
         Success { value } => if value.reply.status != 429 { Success { value: value } } else { match waits {
-                [wait, ...rest] => if waitWithin(pauseFor(value, wait), deadlineMs) {
+                [wait, ...rest] => if waitWithin(pauseFor(value, wait), deadlineMs, label, "429") {
                     throttled(base, label, request, rest, deadlineMs)
                 } else { deadlineFailure(label) }
                 _ => Success { value: value }
@@ -360,7 +361,7 @@ module Native {
         let label = "GET ${base}${path}"
         match throttled(base, label, fn(client) => httpGetResponse(client, path, ""), throttleWaits, deadlineMs) {
             Success { value } => if !transientBusy(value.reply.status) { Success { value: value.reply } } else { match busyWaits {
-                    [wait, ...rest] => if waitWithin(busyPause(value.wait, wait), deadlineMs) {
+                    [wait, ...rest] => if waitWithin(busyPause(value.wait, wait), deadlineMs, label, toString(value.reply.status)) {
                         busyFetched(base, path, rest, throttleWaits, deadlineMs, attempts + 1)
                     } else { deadlineFailure(label) }
                     _ => if attempts > 1 {
@@ -377,7 +378,7 @@ module Native {
     fn fetchedAfter(base, path, readWaits, busyWaits, throttleWaits, deadlineMs, attempts) = match busyFetched(base, path, busyWaits, throttleWaits, deadlineMs, 1) {
         Success { value } => Success { value: value }
         Error { message } => if stopRetrying(message) { Error { message: message } } else { match readWaits {
-                [wait, ...rest] => if waitWithin(wait, deadlineMs) {
+                [wait, ...rest] => if waitWithin(wait, deadlineMs, "GET ${base}${path}", message) {
                     fetchedAfter(base, path, rest, busyWaits, throttleWaits, deadlineMs, attempts + 1)
                 } else { deadlineFailure("GET ${base}${path}") }
                 _ => if remainingBefore(deadlineMs) <= 0 { deadlineFailure("GET ${base}${path}") }
@@ -399,10 +400,8 @@ module Native {
     /// The per-GET budget's end, cut short by the caller's overall deadline when it comes first (#244).
     fn earlier(budgetEnd, deadlineMs) = if deadlineMs > 0 && deadlineMs < budgetEnd { deadlineMs } else { budgetEnd }
 
-    /// Web answered by the runtime HTTP client with explicit retry pause schedules.
     export fn webWith(readWaits, busyWaits, throttleWaits) = webWithBudget(readWaits, busyWaits, throttleWaits, getBudgetMs)
 
-    /// Web answered by the runtime HTTP client.
     export fn web() = webWith(readRetries, busyRetries, throttleRetries)
 
     let callbackPolls = 480
@@ -493,6 +492,9 @@ module Native {
         line text => print(text)
     }
 
-    /// Run `body` with every native handler installed.
-    export fn session(body) = files()(fn() => process()(fn() => tree()(fn() => web()(fn() => auth()(fn() => console()(body))))))
+    export fn noting(note) = handler Host::Retry { waiting text => note(text) }
+
+    /// Run `body` with every native handler installed, `note` taking each retry's line.
+    export fn sessionNoting(note, body) = noting(note)(fn() => files()(fn() => process()(fn() => tree()(fn() => web()(fn() => auth()(fn() => console()(body)))))))
+    export fn session(body) = sessionNoting(fn(text) => print(text), body)
 }

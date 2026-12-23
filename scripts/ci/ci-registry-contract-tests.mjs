@@ -59,6 +59,9 @@ function registryFixture() {
 const fs = require('node:fs');
 fs.appendFileSync(process.env.REGISTRY_TEST_RECEIPT, JSON.stringify({ argv: process.argv.slice(2),
   OSPREY_E2E_COMPILER: process.env.OSPREY_E2E_COMPILER, OSPREY_E2E_MEMORY: process.env.OSPREY_E2E_MEMORY }) + '\\n');
+const line = fs.readFileSync('scripts/packages/suite-tests.tsv', 'utf8').split('\\n').find((text) => text.startsWith(process.argv[3] + '\\t'));
+const count = line.split('\\t')[1];
+console.log(\`1..\${count}\\n# tests=\${count} passed=\${count} failed=0 skipped=0\`);
 `, { mode: 0o755 })
   nativePythonFixture(root)
   return { root, compiler, receipt: join(root, 'receipt.jsonl') }
@@ -261,7 +264,7 @@ function withRegistryFixture(body) {
     assert.ok(makeRecipe('_test_cli').includes('$(MAKE) _package-hashing'), 'allocation-free hashing runs with the client group')
     for (const script of ['publication', 'interruption']) assert.match(commands.join('\n'), new RegExp(`OSPREY_PACKAGE_CLIENT=.*target/osprey-pkg.*python3 scripts/packages/test-package-${script}\\.py`))
     for (const suite of registrySuites) {
-      const expected = `$(OSPREY) test src/manager/${suite} --memory=$(${variableOf(suite)}) $(call registry_coverage,${suite.replaceAll('/', '-')})`
+      const expected = `$(SUITE) test src/manager/${suite} --memory=$(${variableOf(suite)}) $(call registry_coverage,${suite.replaceAll('/', '-')})`
       assert.ok(commands.some(command => command === expected || command === `OSPREY_E2E_PORT=$(E2E_PORT) ${expected}`), suite)
     }
   })
@@ -314,8 +317,8 @@ test('host archives exclude registry package files before unpacking or packaging
   assert.ok(verified >= 0 && verified < listed && listed < installer.indexOf('tar -xzf'), 'verify the digest and inspect member names before unpacking')
   assert.match(installer, /find \. -print \| verify_host_paths/)
 
-  const release = readFileSync('.github/workflows/release.yml', 'utf8')
-  const archive = release.match(/    - name: Archive\n[\s\S]*?(?=\n      - uses:)/)?.[0] ?? ''
+  const build = readFileSync('.github/actions/build-client/action.yml', 'utf8')
+  const archive = build.match(/    - name: Archive\n[\s\S]*?(?=\n    # )/)?.[0] ?? ''
   const checked = archive.indexOf('find "dist/$name" -print | bash scripts/osprey-toolchain.sh --verify-host-paths')
   assert.ok(checked > archive.indexOf('cp LICENSE') && checked < archive.indexOf('7z a') && checked < archive.indexOf('tar -czf'),
     'verify the complete client staging directory before creating ZIP or tar assets')
@@ -331,6 +334,27 @@ test('release workflow ships package-workspace.wasm alongside all 3 host archive
   assert.match(workspace, /actions\/attest-build-provenance@/)
   assert.match(publish, /needs:\s*\[client,\s*workspace\]/, 'publish waits for both client and workspace')
   assert.match(publish, /test "\$\(wc -l < SHA256SUMS\)" -eq 4/, 'SHA256SUMS covers all 4 release assets')
+})
+
+test('a pull request that changes the client toolchain builds every platform the way the release does [PACKAGE-CLIENT-RELEASE]', () => {
+  const job = (file, name) => readFileSync(`.github/workflows/${file}`, 'utf8').match(new RegExp(`^  ${name}:\\n([\\s\\S]*?)(?=\\n  [a-z][a-z0-9-]*:\\n|$(?![\\s\\S]))`, 'm'))?.[0] ?? ''
+  const check = job('clients.yml', 'client')
+  const release = job('release.yml', 'client')
+  const platforms = text => text.match(/^ +- \{ platform: .*\}$/gm) ?? []
+  assert.equal(platforms(release).length, 3, 'the release builds three platforms')
+  assert.deepEqual(platforms(check), platforms(release), 'both build the same platforms on the same runners')
+  for (const text of [check, release]) assert.match(text, /uses: \.\/\.github\/actions\/build-client\n/)
+
+  const workflow = readFileSync('.github/workflows/clients.yml', 'utf8')
+  assert.doesNotMatch(workflow, /: write\b|secrets\.|pull_request_target/, 'the check holds no release permission or secret')
+  for (const path of ['scripts/osprey-toolchain.sh', 'scripts/release/**', '.github/actions/build-client/**', '.github/workflows/clients.yml', '.github/workflows/release.yml']) {
+    assert.ok(workflow.includes(`      - '${path}'\n`), `${path} triggers the client check`)
+  }
+  const action = readFileSync('.github/actions/build-client/action.yml', 'utf8')
+  for (const step of ['make _toolchain', 'make target/osprey-pkg', 'check-link-refusal.sh', 'check-fetch.sh', '--version']) {
+    assert.ok(action.includes(step), `the shared build runs ${step}`)
+  }
+  assert.doesNotMatch(action, /continue-on-error|^ +if: false/m)
 })
 
 test('the release action installs only the signed archive from the requested tag [PACKAGE-HOSTED-PUBLISH-CI]', () => {
@@ -565,5 +589,28 @@ test('the cloud registry relay dies with its command and restores the hosts file
     assert.equal(pair.status, 0, pair.stderr)
     assert.equal(pair.stdout, 'start first\nend first\nstart second\nend second\n')
     assert.equal(readFileSync(join(dir, 'hosts'), 'utf8'), '10.0.0.1 kept\n', 'overlapping runs leave no hosts line behind')
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('a suite that stops partway, skips or grows unrecorded fails, whatever its exit code', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'registry-suite-'))
+  const compiler = join(dir, 'osprey')
+  writeFileSync(compiler, '#!/bin/bash\nprintf "%b" "$SUITE_OUTPUT"\nexit "$SUITE_STATUS"\n', { mode: 0o755 })
+  const run = (suite, output, status = 0, shard = '') => spawnSync('scripts/packages/run-suite.sh', [compiler, 'test', suite, '--memory=gc'], {
+    encoding: 'utf8', env: { ...process.env, SUITE_OUTPUT: output, SUITE_STATUS: String(status), REGISTRY_LIVE_SHARD: shard } })
+  const report = (plan, total, passed, failed, skipped) => `ok 1 - one\\n1..${plan}\\n# tests=${total} passed=${passed} failed=${failed} skipped=${skipped}\\n`
+  try {
+    const good = run('src/manager/core/fixture-check', report(6, 6, 6, 0, 0))
+    assert.equal(good.status, 0, good.stderr)
+    assert.match(good.stdout, /^ok 1 - one$/m, 'the suite\'s own output passes through')
+    assert.equal(run('src/manager/api/tests/live', report(21, 21, 21, 0, 0), 0, 'workflow-and-db').status, 0)
+    assert.equal(run('src/manager/core/fixture-check', report(6, 6, 6, 0, 0), 3).status, 3, 'the suite\'s own failure is kept')
+    for (const [why, output, shard] of [
+      ['stopped before its plan', 'ok 1 - one\\nUnhandled exception:\\n'], ['printed nothing', ''],
+      ['lost a test', report(5, 5, 5, 0, 0)], ['gained a test nobody recorded', report(7, 7, 7, 0, 0)],
+      ['skipped one', report(6, 6, 5, 0, 1)], ['failed one and still exited 0', report(6, 6, 5, 1, 0)],
+      ['ran twice', report(6, 6, 6, 0, 0).repeat(2)], ['ran a shard nobody recorded', report(6, 6, 6, 0, 0), 'other'],
+    ]) assert.notEqual(run('src/manager/core/fixture-check', output, 0, shard).status, 0, why)
+    assert.equal(run('src/manager/unknown', report(6, 6, 6, 0, 0)).status, 2, 'a suite without a recorded count is refused')
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })

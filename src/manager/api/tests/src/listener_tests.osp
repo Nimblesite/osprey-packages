@@ -1,4 +1,5 @@
 namespace registry_api_tests;
+import registry_api::CatalogView
 import registry_api::HostedReview
 import registry_api::HostedService
 import registry_api::HostedSource
@@ -193,7 +194,7 @@ module ListenerTests {
     fn unavailableSession(_method, _token) = HostedLogin::unavailable()
 
     fn opened(daemon, policy, session, address, publicPort, probePort, active) = RepositoryTests::fakeGateway("")(fn() => HostedService::withListeners(daemon,
-            policy { allowedHost: "127.0.0.1" }, "content.example.test", address, [publicPort], probePort, fn() => Success { value: projection }, HostedSource::direct(fn(_digest) => Error { message: "missing" }), HostedLogin::unavailable, fn(_path, _headers) => HostedLogin::unavailable(), session, PasskeyTests::passkeys(), ReviewHttpTests::operations(), active))
+            policy { allowedHost: "127.0.0.1" }, "content.example.test", address, [publicPort], probePort, fn() => CatalogView::decoded(projection), HostedSource::direct(fn(_digest) => Error { message: "missing" }), HostedLogin::unavailable, fn(_path, _headers) => HostedLogin::unavailable(), session, PasskeyTests::passkeys(), ReviewHttpTests::operations(), active))
 
     fn randomPort() = 20000 + (random() ?: 0) % 12000
 
@@ -270,21 +271,41 @@ module ListenerTests {
             refusesOverlap(oldSecret, "900")
     ])
 
-    fn healthDegraded() = constructed(HostedConfig::config(valid), "hosted config", fn(policy) => {
-            let ask = fn(catalogFn) => HostedService::publicRequest(policy, "", "GET", "/v1/health",
-                "Host: api.example.test\r\nX-Edge-Host: api.example.test\r\nX-Edge-Secret: test-only-secret-with-at-least-32-bytes", "",
-                catalogFn, HostedSource::direct(fn(_k) => Error { message: "absent" }), HostedLogin::unavailable, fn(_p, _h) => HostedLogin::unavailable(),
-                fn(_a, _b) => Error { message: "auth.session-required" }, HostedLogin::noPasskeys(), ReviewHttpTests::operations())
-            let ok = ask(fn() => Success { value: "{\"packages\":[]}" })
-            let down = ask(fn() => Error { message: "database.transaction-failed" })
-            let corrupt = ask(fn() => Success { value: "not-json" })
-            let degraded = "{\"code\":\"registry.degraded\",\"status\":\"degraded\"}"
-            checkAll("GET /v1/health reports ok when catalog is readable and 503 degraded on outage (#251)", [
-                    ok.status == 200 && ok.partialBody == "{\"status\":\"ok\"}" && contains(ok.headers, "Cache-Control: no-store"),
-                    down.status == 503 && down.partialBody == degraded && contains(down.headers, "Cache-Control: no-store"),
-                    corrupt.status == 503 && corrupt.partialBody == degraded
-            ])
-    })
+    fn configured(run) = constructed(HostedConfig::config(valid), "hosted config", run)
+
+    /// The catalog is prepared once per database read: a request answers with the text and digest its view holds.
+    fn catalogPrepared(policy) = {
+        let view = CatalogView::decoded(projection)
+        let marked = andThen(view, fn(v) => Success { value: v { text: "prepared", digest: "sha256:prepared" } })
+        let ask = fn(extra) => asked(policy, v1Packages, extra, fn() => marked)
+        let first = ask("")
+        checkAll("the public catalog answers its prepared text and digest", [
+                first.status == 200, first.partialBody == "prepared", contains(first.headers, "ETag: \"sha256:prepared\"\r\n"),
+                ask("\r\nIf-None-Match: \"sha256:prepared\"").status == 304,
+                ask("\r\nCookie: a=b").partialBody == "prepared",
+                Fixture::code(CatalogView::decoded("not-json")) == CatalogView::invalid,
+                Fixture::code(CatalogView::decoded("{\"packages\":[],\"next\":1}")) == CatalogView::invalid
+        ])
+    }
+
+    /// One GET of `path` through the public ingress over `catalog`, signed out and with no mounted object.
+    fn asked(policy, path, extra, catalog) = HostedService::publicRequest(policy, "", "GET", path,
+        "Host: api.example.test\r\nX-Edge-Host: api.example.test\r\nX-Edge-Secret: test-only-secret-with-at-least-32-bytes" + extra, "",
+        catalog, HostedSource::direct(fn(_k) => Error { message: "absent" }), HostedLogin::unavailable, fn(_p, _h) => HostedLogin::unavailable(),
+        fn(_a, _b) => Error { message: "auth.session-required" }, HostedLogin::noPasskeys(), ReviewHttpTests::operations())
+
+    fn healthDegraded(policy) = {
+        let ask = fn(catalogFn) => asked(policy, "/v1/health", "", fn() => andThen(catalogFn(), CatalogView::decoded))
+        let ok = ask(fn() => Success { value: "{\"packages\":[]}" })
+        let down = ask(fn() => Error { message: "database.transaction-failed" })
+        let corrupt = ask(fn() => Success { value: "not-json" })
+        let degraded = "{\"code\":\"registry.degraded\",\"status\":\"degraded\"}"
+        checkAll("GET /v1/health reports ok when catalog is readable and 503 degraded on outage (#251)", [
+                ok.status == 200 && ok.partialBody == "{\"status\":\"ok\"}" && contains(ok.headers, "Cache-Control: no-store"),
+                down.status == 503 && down.partialBody == degraded && contains(down.headers, "Cache-Control: no-store"),
+                corrupt.status == 503 && corrupt.partialBody == degraded
+        ])
+    }
 
     export fn run(daemon) = {
         // Rotation starts five listener pairs: it runs first because the v0.35 native runtime stops
@@ -297,12 +318,13 @@ module ListenerTests {
         test("folder registry loads its configuration file", TransportTests::configuration)
         test("folder registry refuses the releases it cannot read", fn() => TransportTests::refusedReleases(daemon))
         test("hosted browser preflight and upstream outages", fn() => EdgeResponseTests::exercise(valid))
-        test("hosted listeners release resources after a partial bind", fn() => constructed(HostedConfig::config(valid), "hosted config", fn(policy) => failedStartup(daemon, policy)))
+        test("hosted listeners release resources after a partial bind", fn() => configured(fn(policy) => failedStartup(daemon, policy)))
         test("hosted configuration", invalidConfig)
         test("read-only registry refuses all native identity operations", fn() => DisabledLoginTests::exercise(valid))
         // One listener pair serves both sequences: the native runtime caps the listeners one process opens.
         test("hosted API live listeners", fn() => live(daemon, valid, probed, fn(port) => andThen(requests(port), fn(_done) => probeRequests(port))))
         test("hosted configuration edge overlap", invalidOverlap)
-        test("hosted health: ok and degraded public status (#251)", healthDegraded)
+        test("hosted health: ok and degraded public status (#251)", fn() => configured(healthDegraded))
+        test("hosted catalog is prepared once", fn() => configured(catalogPrepared))
     }
 }

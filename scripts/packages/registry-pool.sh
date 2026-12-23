@@ -44,6 +44,8 @@ awk -v dir="$dir" -v ca="$ca" -v pool="$dir/pgbouncer.ini" -v svc="$dir/pg_servi
     printf "server_tls_sslmode = verify-full\nserver_tls_ca_file = %s\n", ca > pool
     printf "server_connect_timeout = 5\nserver_login_retry = 1\nquery_wait_timeout = 10\n" > pool
     printf "server_idle_timeout = 0\nserver_lifetime = 3600\nserver_check_delay = 5\nserver_fast_close = 1\n" > pool
+    # A connection the network dropped without a word answers nothing: give up on it in 5 s, not when keepalive notices (#251).
+    printf "tcp_user_timeout = 5000\n" > pool
     printf "tcp_keepalive = 1\ntcp_keepidle = 30\ntcp_keepintvl = 10\ntcp_keepcnt = 3\n" > pool
     printf "log_connections = 0\nlog_disconnections = 0\n" > pool
     printf "%s", services > svc
