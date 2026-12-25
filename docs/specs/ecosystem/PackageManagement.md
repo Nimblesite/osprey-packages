@@ -138,7 +138,7 @@ Confinement requires every published package's file, process, network and termin
   `writeFile`, `gpuLoad`, `loadTensor`), `io/process` (`spawnProcess`,
   `awaitProcess`, `cleanupProcess`), `io/network` (every `http*` and
   `websocket*` builtin) and `io/terminal` (`input`, `termRawMode`). The map is a
-  fixture validated against the compiler's declared ambient builtin groups; adding an unclassified builtin to those groups fails the inventory regression. At publication, unknown `term` names followed by an uppercase letter become `io/unknown` and reject publication. The current source scan does not automatically identify arbitrary new ambient builtin names.
+  fixture, and `scripts/packages/check-builtin-inventory.sh` holds it against the released compiler: every builtin in the compiler's own reference is gated (`builtins.json`), inert, gated by prefix, or ungoverned with its issue (`inert-builtins.json`), in exactly one list, so a compiler with a builtin nobody classified fails lint. Ungoverned today (#268): `env`, `args`, `print` and the four `native*` drawing builtins reach outside the program with no grant. At publication, unknown `term` names followed by an uppercase letter become `io/unknown` and reject publication. The current source scan does not automatically identify arbitrary new ambient builtin names.
 - A release's **capability surface** is the set of ambient capabilities whose
   builtins its canonical source tree names, plus its `[system.*]` capabilities.
   The conformance scan of `[PACKAGE-CONFORMANCE]` computes it over the tree and
