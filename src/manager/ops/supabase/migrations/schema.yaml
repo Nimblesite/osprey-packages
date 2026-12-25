@@ -1291,6 +1291,15 @@ tables:
           using: >-
             current_setting('session_authorization') = 'registry_session_runtime' AND registry.review_session_principal() IS NOT NULL
             AND EXISTS (SELECT 1 FROM registry.release_intents i WHERE i.id = collection_rejections.intent_id)
+        # [PACKAGE-HOSTED-PUBLISH-CI] A workflow reads the refusal of an intent its own grant requested (#214), and no other.
+        - name: workflow_reads_collection_rejection
+          permissive: true
+          operations: [Select]
+          roles: [registry_session_runtime]
+          using: >-
+            current_setting('session_authorization') = 'registry_session_runtime' AND registry.context_uuid('registry.workflow_grant') IS NOT NULL
+            AND EXISTS (SELECT 1 FROM registry.release_intents i WHERE i.id = collection_rejections.intent_id
+              AND i.workflow_grant_id = registry.context_uuid('registry.workflow_grant'))
         - name: collector_rejects_source
           permissive: true
           operations: [Insert]
@@ -3448,6 +3457,26 @@ functions:
         JOIN registry.packages p ON p.id=i.package_id JOIN registry.organizations o ON o.id=p.organization_id
         WHERE i.id=intent AND i.workflow_grant_id=grant_id AND i.authorized_at IS NULL AND i.invalidated_at IS NULL AND i.workflow_invocation IS NOT NULL
         AND wp.revoked_at IS NULL AND wp.expires_at>statement_timestamp();
+        RETURN result;
+      END
+
+  # [PACKAGE-HOSTED-PUBLISH-CI] What became of an intent this grant requested (#214): refused at collection with its
+  # reason, invalidated, or still on its way. NULL for any other grant's intent.
+  - schema: registry
+    name: workflow_release_status
+    arguments: [{name: intent, type: uuid}, {name: grant_id, type: uuid}]
+    returns: text
+    language: plpgsql
+    volatility: volatile
+    executeRoles: [registry_session_runtime]
+    body: >-
+      DECLARE result text;
+      BEGIN
+        PERFORM set_config('registry.workflow_grant',grant_id::text,true);
+        SELECT json_build_object('id',i.id,'reason',COALESCE(rejection.reason,''),'status',CASE
+        WHEN rejection.reason IS NOT NULL THEN 'source-refused' WHEN i.invalidated_at IS NOT NULL THEN 'invalidated' ELSE 'pending' END)::text INTO result
+        FROM registry.release_intents i LEFT JOIN registry.collection_rejections rejection ON rejection.intent_id=i.id
+        WHERE i.id=intent AND i.workflow_grant_id=grant_id;
         RETURN result;
       END
 

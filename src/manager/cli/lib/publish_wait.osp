@@ -1,12 +1,15 @@
 namespace registry_cli;
 import registry_host::Host
+import registry::Json
+import registry::JsonRead
 import registry::Names
 
 /// `publish --ci --wait <seconds>` [PACKAGE-HOSTED-PUBLISH-CI] (#214): an authorized intent is only queued. The
 /// collector still fetches the commit, checks it and scans it, so a workflow that stops at "authorized" is green
 /// whether or not the release ever goes live. With `--wait`, the client reads the package's public listing until it
 /// names the authorized version and prints `release live`; when the time runs out it fails with
-/// `publish.ci-not-live`. It reads only what anyone can read: the reason for a refusal stays on the private receipt.
+/// `publish.ci-not-live`. Between reads it asks the registry, as the workflow, whether the release was refused, and
+/// fails at once with `publish.ci-refused` and the reason instead of waiting the time out.
 module PublishWait {
     /// The flag that asks for the wait, in whole seconds.
     export let flag = "--wait"
@@ -19,6 +22,23 @@ module PublishWait {
     /// What the poll ended as, when it is not a digest.
     let notListed = ""
     let pauseFailed = "!"
+    /// The release was refused: this mark, then the reason.
+    let refusedMark = "?"
+    /// The registry refused the release, or the intent was withdrawn.
+    export let refusedCode = "publish.ci-refused"
+    let statusRefused = "source-refused"
+    let statusInvalidated = "invalidated"
+
+    /// Why the status reply says the release will never go live, or "" when it says nothing of the kind: any
+    /// other status, an error reply and a body that is not the expected JSON all mean "keep waiting".
+    export fn refusalIn(reply: Host::Reply) = if reply.status != 200 { "" } else { match Json::parse(reply.body) {
+            Success { value } => refusalOf(JsonRead::textOf(value, "status"), JsonRead::textOf(value, "reason"))
+            Error { message: _ } => ""
+        } }
+
+    fn refusalOf(status, reason) = if status == statusRefused { if reason == "" { statusRefused } else { reason } }
+    else if status == statusInvalidated { "the release intent was withdrawn" }
+    else { "" }
 
     /// The seconds `text` asks for: 0 when the flag is absent, else a plain number from 1 to 3600.
     export fn seconds(text) = if text == "" { Success { value: 0 } } else { match parseInt(text) {
@@ -39,26 +59,31 @@ module PublishWait {
 
     /// After a pause of `asked` ms that lasted `held` ms: read again with the time that is left, or stop when the
     /// pause was cut short (a real pause lasts at least what was asked). A host that cannot pause would otherwise read the registry back to back.
-    fn resumed(origin, key, epoch, ordinal, leftMs, asked, held) = if held < asked { pauseFailed } else { polled(origin, key, epoch, ordinal, leftMs - held) }
+    fn resumed(origin, key, epoch, ordinal, refusal, leftMs, asked, held) = if held < asked { pauseFailed } else { polled(origin, key, epoch, ordinal, refusal, leftMs - held) }
+
+    /// The version is not listed: stop when `refusal` gives a reason or no time is left, else pause and read again.
+    fn unlisted(origin, key, epoch, ordinal, refusal, leftMs, reason) = if reason != "" { refusedMark + reason } else if leftMs <= 0 { notListed } else {
+        let asked = if leftMs < pauseMs { leftMs } else { pauseMs }
+        resumed(origin, key, epoch, ordinal, refusal, leftMs, asked, perform Host::Process.pause(asked))
+    }
 
     /// One read of the listing, then a pause and another while any of `leftMs` remains. Only pauses count against
     /// it, on the host's monotonic clock, so the wait is never shorter than asked.
-    fn polled(origin, key, epoch, ordinal, leftMs) = match listedDigest(origin, key, epoch, ordinal) {
-        "" => if leftMs <= 0 { notListed } else {
-            let asked = if leftMs < pauseMs { leftMs } else { pauseMs }
-            resumed(origin, key, epoch, ordinal, leftMs, asked, perform Host::Process.pause(asked))
-        }
+    fn polled(origin, key, epoch, ordinal, refusal, leftMs) = match listedDigest(origin, key, epoch, ordinal) {
+        "" => unlisted(origin, key, epoch, ordinal, refusal, leftMs, refusal())
         digest => digest
     }
 
     /// `lines` alone when no wait was asked for. Otherwise `lines` and `release live <package> <version> <digest>`
     /// once the registry lists the version, or the failure `publish.ci-not-live` after `waitSeconds`, or
-    /// `publish.ci-wait-pause` when a pause did not hold.
-    export fn followed(waitSeconds, origin, key, epoch, ordinal, lines) = if waitSeconds <= 0 { Reports::success(lines) } else {
-        match polled(origin, key, epoch, ordinal, waitSeconds * 1000) {
-            "!" => Reports::failure(listAppend(lines, "${pauseCode} ${version(key, epoch, ordinal)}: this host could not pause between reads"))
-            "" => Reports::failure(listAppend(lines, "${notLiveCode} ${version(key, epoch, ordinal)} is not listed after ${toString(waitSeconds)} s"))
-            digest => Reports::success(listAppend(lines, "release live ${version(key, epoch, ordinal)} ${digest}"))
-        }
+    /// `publish.ci-wait-pause` when a pause did not hold, or `publish.ci-refused` and the reason as soon as
+    /// `refusal` (asked after each read that does not list the version) gives one.
+    export fn followed(waitSeconds, origin, key, epoch, ordinal, refusal, lines) = if waitSeconds <= 0 { Reports::success(lines) } else {
+        ended(polled(origin, key, epoch, ordinal, refusal, waitSeconds * 1000), waitSeconds, version(key, epoch, ordinal), lines)
     }
+
+    fn ended(outcome, waitSeconds, named, lines) = if outcome == pauseFailed { Reports::failure(listAppend(lines, "${pauseCode} ${named}: this host could not pause between reads")) }
+    else if outcome == notListed { Reports::failure(listAppend(lines, "${notLiveCode} ${named} is not listed after ${toString(waitSeconds)} s")) }
+    else if startsWith(outcome, refusedMark) { Reports::failure(listAppend(lines, "${refusedCode} ${named}: ${drop(outcome, byteLength(refusedMark))}")) }
+    else { Reports::success(listAppend(lines, "release live ${named} ${outcome}")) }
 }

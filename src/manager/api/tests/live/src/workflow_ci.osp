@@ -409,6 +409,26 @@ module WorkflowCi {
         ])
     }
 
+    /// How many collection refusals the API's database role reads with `grant` as its workflow grant ("" for none).
+    fn refusalsSeenBy(grant) = {
+        let scope = "SET LOCAL registry.session_digest = ''; SET LOCAL registry.session_issuer = ''; SET LOCAL registry.session_subject = ''; SET LOCAL registry.session_provider = ''; SET LOCAL registry.workflow_grant = '${grant}';"
+        trim(CatalogWriter::piped("registry_session_runtime", "BEGIN; ${scope} SELECT count(*) FROM registry.collection_rejections; COMMIT;").stdout)
+    }
+
+    /// [PACKAGE-HOSTED-PUBLISH-CI] (#214): a workflow reads what became of an intent its own grant requested, pending
+    /// and then refused with the collector's reason; another grant reads nothing, by the routine or from the table.
+    fn verifyStatus(grantId, intentId) = {
+        let stranger = "99999999-9999-4999-8999-999999999999"
+        let status = fn(grant) => workflowCall("workflow_release_status", ["uuid", "uuid"], [intentId, grant]) ?: "!"
+        let said = fn(grant) => "${Ownership::textAt(status(grant), "id")} ${Ownership::textAt(status(grant), "status")} ${Ownership::textAt(status(grant), "reason")}"
+        let before = [said(grantId), status(stranger), refusalsSeenBy(grantId)]
+        let refused = Ownership::owner("INSERT INTO registry.collection_rejections(intent_id,reason) VALUES('${intentId}','release.unchanged')").status == 0
+        let after = [said(grantId), status(stranger), refusalsSeenBy(grantId), refusalsSeenBy(stranger), refusalsSeenBy("")]
+        let restored = Ownership::owner("DELETE FROM registry.collection_rejections WHERE intent_id='${intentId}'").status == 0
+        refused && restored && structuralEquals(before, ["${intentId} pending ", "", "0"])
+        && structuralEquals(after, ["${intentId} source-refused release.unchanged", "", "1", "0", "0"]) && said(grantId) == "${intentId} pending "
+    }
+
     fn runScenario(cell, count, ada, eve) = {
         let pkg = setupPkg(ada, "acme", "Acme Corp")
         let enrolled = Passkeys::enrolFresh(ada)
@@ -423,6 +443,7 @@ module WorkflowCi {
         && numAt(created, "payload/epoch") == 1 && ordinalOf(created) == 1
         let replayed = autoIntent(cell, count, true, "prod") == "!" + WorkflowRoutes::jtiReplayed
         let authorized = verifyAuthorization(cell, count, grantProd, intentId, Ownership::textAt(created, "paeBase64"))
+        let followed = verifyStatus(grantProd, intentId)
         let delivered = verifyPipeline(intentId)
         let followUp = verifyRevokeAndBump(cell, count, ada, pkg, grantProd)
         let ospreyCosign = verifyOspreyCosign(cell, count, ada)
@@ -434,7 +455,7 @@ module WorkflowCi {
         }
         checkAll("GitHub Actions workflow release E2E on real PostgreSQL [PACKAGE-HOSTED-PUBLISH-CI-IDENTITY]", [
                 pkg != "", enrolled, Bytes::canonicalUuid(grantProd), adminOk, refusals,
-                Bytes::canonicalUuid(intentId), version1, replayed, authorized, delivered, followUp, ospreyCosign, quarantineCleared, grouped, cachedJwks
+                Bytes::canonicalUuid(intentId), version1, replayed, authorized, followed, delivered, followUp, ospreyCosign, quarantineCleared, grouped, cachedJwks
         ])
     }
 

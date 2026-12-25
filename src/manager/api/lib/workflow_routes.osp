@@ -23,6 +23,8 @@ module WorkflowRoutes {
     export let quarantineClearChallengesSuffix = "/quarantine-clear/challenges"
     export let ciPackagesPrefix = "/v1/ci/packages/"
     export let ciIntentsPrefix = "/v1/ci/intents/"
+    let statusSuffix = "/status"
+    let uuidBytes = 36
     export let badRequest = "ci.request"
     export let jtiReplayed = "ci.jti-replayed"
     export let grantDenied = "ci.grant-denied"
@@ -38,7 +40,8 @@ module WorkflowRoutes {
         commitReachable: fn(string, string, string) -> Result<bool, string>,
         requestIntent: fn(string, string, int, int, string) -> Result<string, string>,
         intentDetails: fn(string, string) -> Result<string, string>,
-        authorizeIntent: fn(string, string, string) -> Result<string, string>
+        authorizeIntent: fn(string, string, string) -> Result<string, string>,
+        intentStatus: fn(string, string) -> Result<string, string>
     }
 
     /// Build `CiOperations` over one database routine runner, a commit-reachability check and an expiry transform.
@@ -51,7 +54,8 @@ module WorkflowRoutes {
         requestIntent: fn(grantId, sha, epoch, ordinal, run) => routine("request_workflow_release",
             ["uuid", "", "bigint", "bigint", ""], [grantId, sha, toString(epoch), toString(ordinal), run]),
         intentDetails: fn(intentId, grantId) => routine("workflow_intent_details", ["uuid", "uuid"], [intentId, grantId]),
-        authorizeIntent: fn(intentId, grantId, bundle) => routine("authorize_workflow_release", ["uuid", "uuid", ""], [intentId, grantId, bundle])
+        authorizeIntent: fn(intentId, grantId, bundle) => routine("authorize_workflow_release", ["uuid", "uuid", ""], [intentId, grantId, bundle]),
+        intentStatus: fn(intentId, grantId) => routine("workflow_release_status", ["uuid", "uuid"], [intentId, grantId])
     }
 
     /// The text of `path` between `prefix` and a trailing `suffix` of `suffixBytes` bytes.
@@ -68,7 +72,7 @@ module WorkflowRoutes {
         || (startsWith(tail(path), grantsSuffix + "/") && endsWith(tail(path), "/revoke")))
 
     /// True for GitHub Actions CI routes (Bearer OIDC or Sigstore bundle, no browser cookie).
-    export fn ownsCi(path) = (startsWith(path, ciPackagesPrefix) && endsWith(path, "/intents"))
+    export fn ownsCi(path) = (startsWith(path, ciPackagesPrefix) && (endsWith(path, "/intents") || endsWith(path, statusSuffix)))
     || (startsWith(path, ciIntentsPrefix) && endsWith(path, "/authorize"))
 
     /// `text` is `low` to 255 bytes, starts with one of `prefixes` and never contains any of `banned`.
@@ -238,27 +242,40 @@ module WorkflowRoutes {
             Error { message: _ } => explicitVersion(doc)
     })
 
-    fn createCiWithGrant(ops, pkgKey, claims, ver) =
+    /// `next` of the most specific live grant that lets `claims` release `pkgKey`.
+    fn withGrant(ops: CiOperations, pkgKey: Names::Key, claims, next) =
     andThen(ops.matchGrants(claims.repositoryId, pkgKey.scope, pkgKey.name), fn(rawGrants) =>
-        andThen(WorkflowOidc::parseGrants(rawGrants), fn(grants) =>
-            andThen(WorkflowOidc::matchGrant(claims, grants), fn(grant) =>
-                andThen(ops.commitReachable(grant.repositoryId, grant.branch, claims.sha), fn(reachable) =>
-                    if !reachable { Error { message: HostedRepositories::outsideBranch } }
-                    else { issueCiIntent(ops, grant, claims, listGet(ver, 0) ?: 1, listGet(ver, 1) ?: 1) }))))
+        andThen(WorkflowOidc::parseGrants(rawGrants), fn(grants) => andThen(WorkflowOidc::matchGrant(claims, grants), next)))
 
-    fn createCiWithToken(ops, token, path, body) =
-    andThen(parseCiPackagePath(path), fn(pkgKey) =>
-        andThen(parseVersion(body), fn(ver) =>
-            andThen(ops.now(), fn(now) =>
-                andThen(WorkflowOidc::verify(ops.jwksOrigin, ops.audience, now, token), fn(claims) =>
-                    andThen(ops.claimJti(claims.jtiDigest, claims.expiresAt), fn(claimed) =>
-                        if !claimed { Error { message: jtiReplayed } }
-                        else { createCiWithGrant(ops, pkgKey, claims, ver) })))))
+    fn createCiWithGrant(ops, pkgKey, claims, ver) = withGrant(ops, pkgKey, claims, fn(grant) =>
+        andThen(ops.commitReachable(grant.repositoryId, grant.branch, claims.sha), fn(reachable) =>
+            if !reachable { Error { message: HostedRepositories::outsideBranch } }
+            else { issueCiIntent(ops, grant, claims, listGet(ver, 0) ?: 1, listGet(ver, 1) ?: 1) }))
 
-    fn createCiIntent(ops, headers, path, body) = {
+    /// `next` of the claims of the request's GitHub OIDC token, verified and spent: a token answers one request.
+    fn withClaims(ops: CiOperations, headers, next) = {
         let token = bearerToken(headers)
         if token == "" { Error { message: WorkflowOidc::invalid } }
-        else { createCiWithToken(ops, token, path, body) }
+        else { andThen(ops.now(), fn(now) =>
+                andThen(WorkflowOidc::verify(ops.jwksOrigin, ops.audience, now, token), fn(claims) =>
+                    andThen(ops.claimJti(claims.jtiDigest, claims.expiresAt), fn(claimed) =>
+                        if !claimed { Error { message: jtiReplayed } } else { next(claims) }))) }
+    }
+
+    fn createCiIntent(ops, headers, path, body) = andThen(parseCiPackagePath(path), fn(pkgKey) =>
+        andThen(parseVersion(body), fn(ver) => withClaims(ops, headers, fn(claims) => createCiWithGrant(ops, pkgKey, claims, ver))))
+
+    /// What became of intent `intentId` of `pkgKey`, for the workflow whose grant requested it (#214).
+    fn ciStatusOf(ops, headers, pkgKey, intentId) = withClaims(ops, headers, fn(claims) => withGrant(ops, pkgKey, claims, fn(grant: WorkflowOidc::GrantRow) =>
+            andThen(ops.intentStatus(intentId, grant.grantId), fn(raw) => andThen(JsonRead::parsed(raw, intentRefused), Canonical::serialize))))
+
+    /// `/v1/ci/packages/@scope/name/intents/<intent>/status`.
+    fn ciIntentStatus(ops, headers, path) = {
+        let named = between(path, ciPackagesPrefix, byteLength(statusSuffix))
+        let intentId = drop(named, byteLength(named) - uuidBytes)
+        let owner = take(named, byteLength(named) - uuidBytes)
+        if !Bytes::canonicalUuid(intentId) || !endsWith(owner, "/intents/") { Error { message: badRequest } }
+        else { andThen(Checked::mapError(Names::parse(Bytes::stripSuffix(owner, "/intents/")), fn(_r) => badRequest), fn(pkgKey) => ciStatusOf(ops, headers, pkgKey, intentId)) }
     }
 
     fn issueCiIntent(ops: CiOperations, grant: WorkflowOidc::GrantRow, claims, epoch, ordinal) = {
@@ -305,6 +322,7 @@ module WorkflowRoutes {
     /// Route GitHub Actions CI intent creation and Sigstore bundle authorization.
     export fn routeCi(ops: CiOperations, headers, path, body) =
     if startsWith(path, ciPackagesPrefix) && endsWith(path, "/intents") { createCiIntent(ops, headers, path, body) }
+    else if startsWith(path, ciPackagesPrefix) && endsWith(path, statusSuffix) { ciIntentStatus(ops, headers, path) }
     else if startsWith(path, ciIntentsPrefix) && endsWith(path, "/authorize") { authorizeCiIntent(ops, path, body) }
     else { Error { message: badRequest } }
 

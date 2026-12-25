@@ -390,7 +390,11 @@ module PublishTests {
     /// `publish --ci --wait` reads the public listing until it names the authorized version (#214).
     fn ciWait() = {
         let ciArgs = ["--ci", "--registry", apiOrigin, "--project", project]
-        let run = fn(flags, routes) => hostedWith(listConcat(ciArgs, flags), ciCommands(true, true, commitHash), ciIntentReply(Dsse::base64(Dsse::workflowIntentPae(signedIntent)), "{\"id\":\"${intentId}\",\"status\":\"authorized\"}"), routes)
+        let granted = ciIntentReply(Dsse::base64(Dsse::workflowIntentPae(signedIntent)), "{\"id\":\"${intentId}\",\"status\":\"authorized\"}")
+        let run = fn(flags, routes) => hostedWith(listConcat(ciArgs, flags), ciCommands(true, true, commitHash), granted, routes)
+        let refused = hostedWith(listConcat(ciArgs, ["--wait", "3600"]), ciCommands(true, true, commitHash), fn(path) => if endsWith(path, "/status") {
+                registry_host::Host::Reply { status: 200, etag: "", body: "{\"id\":\"${intentId}\",\"reason\":\"source.tree-mismatch\",\"status\":\"source-refused\"}" }
+            } else { granted(path) }, [])
         let digest = "sha256:edd3a863872a04239eb29ad4bc12fc892b3d4ae57cc7e786a3697816f8e141c2"
         let listing = fn(ordinal) => "{\"key\":\"@demo/one\",\"releases\":[{\"digest\":\"${digest}\",\"epoch\":2,\"ordinal\":${ordinal}}]}"
         let sleeps = fn(r) => length(filterList(r.commands, fn(c) => startsWith(c, "pause ")))
@@ -401,8 +405,10 @@ module PublishTests {
         let outside = hostedRun(hostedFlags(["--commit", commitHash, "--wait", "30"]), 0, "tok-1\n", [], createdIntentReply())
         checkAll("publish --ci --wait ends live, or fails once the wait runs out", [
                 structuralEquals([live.report.status, sleeps(live)], [0, 0]), linesOf(live) == "${authorized}|release live @demo/one e2.r8 ${digest}",
-                structuralEquals([late.report.status, sleeps(late)], [1, 3]), linesOf(late) == "${authorized}|publish.ci-not-live @demo/one e2.r8 is not listed after 25 s",
-                structuralEquals([absent.report.status, sleeps(absent), length(absent.posted)], [1, 1, 2]),
+                structuralEquals([late.report.status, sleeps(late), length(late.posted)], [1, 3, 6]), linesOf(late) == "${authorized}|publish.ci-not-live @demo/one e2.r8 is not listed after 25 s",
+                structuralEquals([absent.report.status, sleeps(absent), length(absent.posted)], [1, 1, 4]),
+                structuralEquals([refused.report.status, sleeps(refused), length(refused.posted)], [1, 0, 3]), linesOf(refused) == "${authorized}|publish.ci-refused @demo/one e2.r8: source.tree-mismatch",
+                postOf(refused, 2) == "${apiOrigin}/v1/ci/packages/@demo/one/intents/${intentId}/status\nAuthorization: Bearer gh-oidc-jwt\r\nContent-Type: application/json\r\nAccept: application/json\r\n{}",
                 linesOf(run(["--wait", ""], [])) == authorized,
                 foldList(["0", "-1", "3601", "1.5", "abc", "010", "1e2"], true, fn(all, w) => all && structuralEquals([run(["--wait", w], []).report.status, length(run(["--wait", w], []).posted)], [2, 0])),
                 outside.report.status == 2 && isEmpty(outside.posted)

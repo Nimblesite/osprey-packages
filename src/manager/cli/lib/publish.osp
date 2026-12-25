@@ -267,11 +267,19 @@ module Publish {
 
     fn ciAuthorizeBody(grantId, bundleDoc) = Canonical::objectText([Json::member("bundle", bundleDoc), Json::strMember("grantId", grantId)])
 
+    /// Asks the registry, as this workflow run, why the intent's release was refused: "" while it was not, and on
+    /// any failure to ask. Each ask spends a fresh OIDC token, as every workflow request does.
+    fn ciRefusal(origin, key, intentId) = fn() => match andThen(fetchOidcToken(origin), fn(jwt) =>
+        perform Host::Auth.post(origin, "/v1/ci/packages/${Names::display(key)}/intents/${intentId}/status", "{}", jsonHeaders(jwt))) {
+        Success { value } => PublishWait::refusalIn(value)
+        Error { message: _ } => ""
+    }
+
     fn ciAuthorize(origin, key, epoch, ordinal, intentId, grantId, paeBase64, wait) =
     Reports::checked(signPae(paeBase64), fn(bundleDoc) =>
         Reports::checked(perform Host::Auth.post(origin, "/v1/ci/intents/${intentId}/authorize", ciAuthorizeBody(grantId, bundleDoc), jsonHeaders("")),
             fn(reply) => replied(reply, 200, fn(doc) =>
-                if JsonRead::textOf(doc, "id") == intentId && JsonRead::textOf(doc, "status") == "authorized" { PublishWait::followed(wait, origin, key, epoch, ordinal, [
+                if JsonRead::textOf(doc, "id") == intentId && JsonRead::textOf(doc, "status") == "authorized" { PublishWait::followed(wait, origin, key, epoch, ordinal, ciRefusal(origin, key, intentId), [
                             "release authorized ${Names::display(key)} e${epoch}.r${ordinal}",
                             Reports::field("intent", intentId)
                     ]) } else { Reports::failure([ciAuthorizationCode]) })))
