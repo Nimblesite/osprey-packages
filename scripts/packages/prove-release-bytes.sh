@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # [PACKAGE-HOSTED-PUBLISH-FLOW] Check the ARC hosted API's emitted IR with Osprey's IR-to-Lean translator.
+# Usage: prove-release-bytes.sh [AUDITOR…]   Each theorem's compiled module is on LEAN_PATH when AUDITOR runs ([PROOF-GUARD]).
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 toolchain="$root/target/osprey"
@@ -45,16 +46,18 @@ for unit in $units; do
 done
 # One Lean file per theorem: the kernel checks one theorem on one core, so each gets its own process.
 proofs="$root/scripts/packages/proofs/ReleaseBytes.lean"
-mkdir "$out/parts"
+theorems=$(sed -n 's/^theorem \([A-Za-z]*\) .*/\1/p' "$proofs" | grep -v 'Mutation$')
+required=17
+[[ $(wc -w <<< "$theorems") -eq $required ]] || { echo "Expected $required release theorems, found $(wc -w <<< "$theorems")" >&2; exit 1; }
+mutations=(commitHexMutation uriByteMutation)
+for theorem in $theorems "${mutations[@]}"; do mkdir -p "$out/parts/$theorem"; done
 awk -v parts="$out/parts" '
   /^theorem / { name = $2; held = 1 }
   held { body[name] = body[name] $0 "\n"; if ($0 == "") held = 0; next }
   $0 != "end ReleaseBytes" { shared = shared $0 "\n" }
-  END { for (name in body) printf "%s%send ReleaseBytes\n", shared, body[name] > (parts "/" name ".lean") }
+  END { for (name in body) printf "%s%send ReleaseBytes\n", shared, body[name] > (parts "/" name "/ReleaseBytes.lean") }
 ' "$proofs"
-theorems=$(sed -n 's/^theorem \([A-Za-z]*\) .*/\1/p' "$proofs" | grep -v 'Mutation$')
-mutations=(commitHexMutation uriByteMutation)
-for theorem in $theorems "${mutations[@]}"; do [[ -s $out/parts/$theorem.lean ]] || { echo "Lost theorem $theorem" >&2; exit 1; }; done
+for theorem in $theorems "${mutations[@]}"; do [[ -s $out/parts/$theorem/ReleaseBytes.lean ]] || { echo "Lost theorem $theorem" >&2; exit 1; }; done
 # Translate an IR file in its own copy of the model.
 translate() {
   cp -R "$out/$model" "$out/$1" && cd "$out/$1" && export LEAN_PATH="$PWD"
@@ -71,9 +74,9 @@ if cmp -s "$out/release.ll" "$out/mutant.ll"; then echo "Missing release predica
 wait "$accepted" && wait "$changed"
 # Both the release theorems and the counterexamples against the mutant must pass the kernel.
 export out
-{ for theorem in $theorems; do echo "release $theorem"; done; for theorem in "${mutations[@]}"; do echo "mutant $theorem"; done; } |
-  xargs -P "$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)" -n 2 sh -c '
-    cd "$out/$0" && LEAN_PATH="$PWD" lean -DwarningAsError=true "$out/parts/$1.lean" > "$out/$0.$1.out" 2>&1 ||
+everyTheorem() { for theorem in $theorems; do echo "release $theorem"; done; for theorem in "${mutations[@]}"; do echo "mutant $theorem"; done; }
+everyTheorem | xargs -P "$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)" -n 2 sh -c '
+    cd "$out/parts/$1" && cp "$out/$0/lean-toolchain" . && LEAN_PATH="$out/$0" lean -DwarningAsError=true -o ReleaseBytes.olean ReleaseBytes.lean > "$out/$0.$1.out" 2>&1 ||
       : > "$out/$0.$1.refused"'
 checkProof() {
   [[ -e $out/$1.$2.out ]] || { echo "Lean never checked $2 against $1" >&2; exit 1; }
@@ -83,4 +86,9 @@ for theorem in $theorems; do checkProof release "$theorem"; done
 for theorem in "${mutations[@]}"; do
   checkProof mutant "$theorem"
 done
-echo 'Lean verified seventeen release, authentication and JSON byte predicates over all 256 bytes and proved both mutation counterexamples.'
+echo "Lean verified $required release, authentication and JSON byte predicates over all 256 bytes and proved both mutation counterexamples."
+[[ $# -gt 0 ]] || exit 0
+# Two at a time: checking one theorem again from nothing holds up to 7 GB.
+everyTheorem | nice xargs -P 2 -n 2 bash -c '
+    ir=${*: -2:1} theorem=${*: -1}
+    cd "$out/parts/$theorem" && LEAN_PATH="$PWD:$out/$ir" "${@:1:$#-2}" || { echo "The audit refuses $theorem" >&2; exit 1; }' audit "$@"
