@@ -9,6 +9,7 @@
 #      replays        a model whose cases a test runs on the shipped function. Evidence: `table;test`: the table the model
 #                     prints and the test that reads it. A make, shell or workflow file must name the table too (the diff).
 #      kani           a file of Kani harnesses inside a shipped crate. Evidence: that crate's Cargo.toml.
+#      unfinished     like `kani`, but Kani has not finished one harness in it. No document may cite it as a proof.
 #      tool           a Lean program or build file. It holds no theorem.
 #      fixture        test input, not a proof about this repository. Evidence: the test that names it or its folder.
 #      condemned      tied to nothing and waiting for deletion. Evidence: why it still exists. Runner: the date (YYYY-MM-DD)
@@ -20,7 +21,9 @@
 #    manifest with that runner: proof-guard/Audit.lean asks Lean what each theorem rests on, whether it is about the shipped
 #    code, and whether it still holds with that code taken away; `cargo kani list` says which files hold harnesses.
 # 3. A line of a document that says proved, theorem, formally verified, machine-checked or the like names the tied proof file
-#    behind it, or proof-guard/allow.txt says why it is no claim. A plain "proves" counts beside the name of a prover.
+#    behind it, by a path that no other file ends with, or proof-guard/allow.txt says why it is no claim. Naming an
+#    `unfinished` or `condemned` file as well does not do. A plain "proves", "verifies" or "verified" counts beside a
+#    prover's name.
 #
 # Usage: proof-guard.sh [--audit RUNNER [module…]]
 # PROOF_GUARD_ROOT, PROOF_GUARD_CONFIG and PROOF_GUARD_TODAY override the repository, the lists and the date.
@@ -53,8 +56,9 @@ kani() {
   while IFS= read -r crate; do
     [ -n "$crate" ] || continue
     rm -f "$work/kani-list.json"
-    # It writes its list, with paths from the root of the cargo workspace, to the folder it runs in.
-    if ! (cd "$work" && cargo kani --manifest-path "$root/$crate" list --format json) > "$work/kani.log" 2>&1 || [ ! -f "$work/kani-list.json" ]; then
+    # It writes its list, with paths from the root of the cargo workspace, to the folder it runs in. Kani's own compiler may
+    # not know a lint the crate turns on, and a list needs none.
+    if ! (cd "$work" && RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--cap-lints=warn" cargo kani --manifest-path "$root/$crate" list --format json) > "$work/kani.log" 2>&1 || [ ! -f "$work/kani-list.json" ]; then
       cat "$work/kani.log"; echo "proof-guard: Kani could not list the harnesses of $crate"; return 1
     fi
     while IFS= read -r found; do
@@ -66,7 +70,7 @@ kani() {
     else echo "proof-guard: $file holds no Kani harness"; failed=1; fi
   done < <(printf '%s' "$2")
   while IFS= read -r file; do
-    [ "$(kind_of "$file")" = kani ] || { echo "proof-guard: $file holds Kani harnesses and has no 'kani' line in $lists/manifest.txt"; failed=1; }
+    case "$(kind_of "$file")" in kani | unfinished) ;; *) echo "proof-guard: $file holds Kani harnesses and has no 'kani' line in $lists/manifest.txt"; failed=1 ;; esac
   done < <(LC_ALL=C sort -u "$work/harnesses")
   return "$failed"
 }
@@ -80,8 +84,10 @@ audit() {
       proves-source) jobs+=("proves:$(module "$path"):$(module "$evidence")"); sources="$sources$evidence"$'\n' ;;
       proves-ir) jobs+=("proves:$(module "$path"):$(IFS=,; echo "$*")") ;;
       replays) jobs+=("replays:$(module "$path"):") ;;
-      tool) lean --root="$(dirname "$root/$path")" -o "$work/$(basename "$path" .lean).olean" "$root/$path"; jobs+=("tool:$(module "$path"):") ;;
-      kani) crates="$crates$evidence"$'\n'; harnessed="$harnessed$path"$'\n' ;;
+      tool) jobs+=("tool:$(module "$path"):")
+        # What the program prints is its own business; what the compiler says matters when it fails.
+        lean --root="$(dirname "$root/$path")" -o "$work/$(basename "$path" .lean).olean" "$root/$path" > "$work/tool.log" 2>&1 || { cat "$work/tool.log"; return 1; } ;;
+      kani | unfinished) crates="$crates$evidence"$'\n'; harnessed="$harnessed$path"$'\n' ;;
     esac
   done < "$entries"
   while IFS= read -r evidence; do
@@ -137,15 +143,17 @@ done < "$proofs"
 dups=$(cut -d'|' -f1 "$entries" | LC_ALL=C sort | uniq -d | tr '\n' ' ')
 [ -z "$dups" ] || say "$lists/manifest.txt lists a file twice: $dups"
 tied=$work/tied
+idle=$work/idle
 condemned=$work/condemned
 : > "$tied"
+: > "$idle"
 : > "$condemned"
 while IFS='|' read -r path kind evidence runner; do
   if ! grep -qxF -- "$path" "$files" || [ ! -f "$path" ]; then say "$lists/manifest.txt names $path, which is not a tracked file"; continue; fi
   case "$kind:$path" in
-    source:*.lean | proves-source:*.lean | proves-ir:*.lean | replays:*.lean | tool:*.lean | kani:*.rs | fixture:* | condemned:*) ;;
-    source:* | proves-source:* | proves-ir:* | replays:* | tool:* | kani:*) say "$path: '$kind' is for Lean files (and 'kani' for Rust): nothing here can question any other proof"; continue ;;
-    *) say "$path: unknown kind '$kind' (source, proves-source, proves-ir, replays, kani, tool, fixture, condemned)"; continue ;;
+    source:*.lean | proves-source:*.lean | proves-ir:*.lean | replays:*.lean | tool:*.lean | kani:*.rs | unfinished:*.rs | fixture:* | condemned:*) ;;
+    source:* | proves-source:* | proves-ir:* | replays:* | tool:* | kani:* | unfinished:*) say "$path: '$kind' is for Lean files (and 'kani' or 'unfinished' for Rust): nothing here can question any other proof"; continue ;;
+    *) say "$path: unknown kind '$kind' (source, proves-source, proves-ir, replays, kani, unfinished, tool, fixture, condemned)"; continue ;;
   esac
   case "$kind" in
     source) names "$evidence" "$(basename "$path" .lean)" || say "$path: '$evidence' never uses this file, so nothing shows it is shipped code" ;;
@@ -157,7 +165,7 @@ while IFS='|' read -r path kind evidence runner; do
       names "$replay" "$(basename "$table")" || say "$path: $replay never reads $table, so nothing replays the model on the shipped code"
       some_file "$(literal "$(basename "$table")")" "$replay" "${makefiles[@]}" '*.sh' '.github/workflows/*' \
         || say "$path: no make, shell or workflow file regenerates $table from the model, so the table can drift from it" ;;
-    kani)
+    kani | unfinished)
       crate=$(dirname "$evidence")
       case "$evidence" in */Cargo.toml | Cargo.toml) [ -f "$evidence" ] || say "$path: $evidence does not exist" ;; *) say "$path: evidence must be the Cargo.toml of the shipped crate (got '$evidence')" ;; esac
       case "$path" in "$crate"/*) ;; *) [ "$crate" = . ] || say "$path is not inside the crate of $evidence" ;; esac ;;
@@ -168,23 +176,28 @@ while IFS='|' read -r path kind evidence runner; do
       elif [ "$today" \> "$runner" ]; then say "$path was condemned until $runner and is still here: delete it"; fi
       echo "$path (until $runner)" >> "$condemned" ;;
   esac
-  case "$kind" in proves-source | proves-ir | replays | kani) echo "$path" >> "$tied" ;; esac
   case "$kind" in
-    proves-source | proves-ir | replays | kani | tool)
+    proves-source | proves-ir | replays | kani) echo "$path" >> "$tied" ;;
+    unfinished | condemned) echo "$path" >> "$idle" ;;
+  esac
+  case "$kind" in
+    proves-source | proves-ir | replays | kani | unfinished | tool)
       problem=$(runner_problem "$runner")
       [ -z "$problem" ] || say "$path: CI never questions it: $problem"
-      [ -f "$config/Audit.lean" ] || [ "$kind" = kani ] || say "$path: $lists/Audit.lean is missing: copy it from another Nimblesite repository" ;;
+      [ -f "$config/Audit.lean" ] || [ "${path##*.}" = rs ] || say "$path: $lists/Audit.lean is missing: copy it from another Nimblesite repository" ;;
   esac
 done < "$entries"
 
 claims='formally[ -]verif|formal verification|formal proof|formally prov|machine[- ]checked|kernel[- ]checked|mechani[sz]ed proof|(^|[^A-Za-z])(proved|proven|theorems?|QED)([^A-Za-z]|$)'
-prover='(lean|z3|smt|kani|muro|dafny|coq|rocq|tla|isabelle|agda|kernel|solver|formal|formally|axioms?)'
-claims="$claims|(^|[^a-z])proves([^a-z].*)?[^a-z]$prover([^a-z]|\$)|(^|[^a-z])$prover([^a-z].*)?[^a-z]proves([^a-z]|\$)"
+# near VERBS PROVERS: one of each on a line, in either order.
+near() { printf '%s' "(^|[^a-z])$1([^a-z].*)?[^a-z]$2([^a-z]|\$)|(^|[^a-z])$2([^a-z].*)?[^a-z]$1([^a-z]|\$)"; }
+provers='lean|z3|smt|kani|muro|dafny|coq|rocq|tla|isabelle|agda'
+claims="$claims|$(near proves "($provers|kernel|solver|formal|formally|axioms?)")|$(near '(verifies|verified)' "($provers)")"
 hits=$work/hits
 tracked '*.md' '*.mdx' '*.markdown' '*.html' '*.htm' '*.njk' '*.liquid' '*.astro' '*.rst' '*.adoc' 'llms*.txt' '**/llms*.txt' | LC_ALL=C sort -u | while IFS= read -r doc; do
   if [ -f "$doc" ]; then grep -nHiE -- "$claims" "$doc" || [ $? -eq 1 ]; fi
 done > "$hits"
-awk -v claims="$claims" -v allow="$config/allow.txt" -v tied="$tied" -v fault='claims a proof and names no tied proof file: cite the file or fix the sentence' \
+awk -v claims="$claims" -v allow="$config/allow.txt" -v tied="$tied" -v idle="$idle" -v files="$files" -v fault='claims a proof and names no tied proof file: cite the file or fix the sentence' \
   -f "$here/proof-guard/explain.awk" "$hits" >> "$fail" || say "the scan of claims crashed"
 
 if [ -s "$fail" ]; then

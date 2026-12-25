@@ -337,11 +337,13 @@ A publisher releases from GitHub: they submit a signed intent for a commit in th
 
 Three checks fail CI. The same scripts sit in every Nimblesite repository.
 
-- `scripts/proof-guard.sh` (Analysis) fails on a proof file with no line in `scripts/proof-guard/manifest.txt`, or whose line does not hold, and on a line of a document that claims a proof without naming the tied proof file. `scripts/proof-guard/allow.txt` explains the sentences that claim nothing.
+- `scripts/proof-guard.sh` (Analysis) fails on a proof file with no line in `scripts/proof-guard/manifest.txt`, or whose line does not hold, and on a line of a document that claims a proof without naming the tied proof file, by its path or by an end of the path that no other file has. `scripts/proof-guard/allow.txt` explains the sentences that claim nothing.
 - `scripts/proof-guard/Audit.lean` (Proofs) asks Lean about each theorem of `ReleaseBytes.lean`: whether the kernel accepts it from nothing on Lean's own three axioms, whether its statement leads to the emitted IR, and whether it still holds once the IR is taken away. A theorem that would hold for any code is refused.
 - `scripts/hollow-assertions.sh` (Analysis) fails on an assertion that passes whatever the code does.
 
 `scripts/proof-guard.test.sh`, `scripts/hollow-assertions.test.sh` and `make _proof-guard` plant each fake and require its refusal.
+
+A green guard does not make a sentence true. Three things still need a reader: a sentence that names a tied proof file is taken at its word; in a document that `allow.txt` counts by lines, an edit to a counted line goes unnoticed; and `scripts/hollow-assertions.sh` reads one line at a time, so it misses an assertion that compares two constants the test itself typed.
 
 ### Releasing from a GitHub repository `[PACKAGE-HOSTED-PUBLISH-FLOW]`
 

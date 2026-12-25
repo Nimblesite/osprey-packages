@@ -71,6 +71,11 @@ def unprinted (n : Nat) : Nat := n + 1
 theorem next_twice (busy : Bool) : next (next busy) = busy := by cases busy <;> rfl
 theorem notInTheTable (n : Nat) : unprinted n = n + 1 := rfl
 theorem arithmetic : 1 + 1 = 2 := rfl
+def handTyped (busy : Bool) : Bool := next (next busy)
+def InStep (busy : Bool) : Prop := next busy = !busy
+theorem besideThePrinted (busy : Bool) : handTyped busy = !(next busy) := by cases busy <;> rfl
+theorem behindAPredicate (busy : Bool) : InStep (handTyped busy) := rfl
+theorem aboutAPredicate (busy : Bool) : InStep busy := rfl
 def printTables : IO Unit := IO.println s!"{next true} {next false}"
 EOF
 cat > NoTable.lean <<'EOF'
@@ -128,8 +133,11 @@ refused 'rests on .*, not only on Lean.s own axioms' byNativeDecide byDecideNati
 refused 'is about nothing in \[Shipped\]' copyOfTheCode saysTrue hiddenTrue
 refused 'says nothing about the code' sameBothSides trueOfAnyCode
 refused 'is about nothing in the table it prints' notInTheTable arithmetic
+refused 'speaks of \[handTyped\], which the table it prints never runs' besideThePrinted behindAPredicate
 # said WORDS: the report holds them.
 said() { cases=$((cases + 1)); grep -qF -- "$1" out || bad "the report does not say '$1'"; }
+cases=$((cases + 1))
+if grep -qF aboutAPredicate out; then bad "a theorem about a predicate of what is printed was refused"; fi
 said "Unchecked: Lean's kernel refuses kernelSkipped"
 said 'Unimported does not import [Shipped]'
 said 'NoTable prints no table'

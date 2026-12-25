@@ -2,7 +2,8 @@
 read from the compiled modules. `proof-guard.sh --audit` runs it with the manifest's lines as jobs, `kind:Module:Module,…`:
 
   proves:Proofs:Shipped,…     every theorem in Proofs is about the shipped modules it imports
-  replays:Model:              every theorem in Model is about what `printTables` (or `main`) prints, the table a test replays
+  replays:Model:              every theorem in Model is about what `printTables` (or `main`) prints, the table a test replays,
+                              and speaks of no function that the table never runs
   covers:Shipped:Proofs,…     every definition in Shipped is named in a theorem of the proof modules
   tool:Module:                Module declares no theorem
 
@@ -199,11 +200,18 @@ def proves (module : Name) (shipped : List Name) (replays : Bool) : IO Answer :=
   let printers := mine.filter fun info => info matches .defnInfo _ | .opaqueInfo _ && ["printTables", "main"].contains (shown info.name).getString!
   if replays && printers.isEmpty then return { faults := faults ++ refused ++ [s!"{module} prints no table: it has no printTables and no main"] }
   let speaks := theorems.map fun info => (info, reach env ownNames.contains false {} info.type.getUsedConstants.toList |>.toList)
+  let printed := reach env (fun name => mineNames.contains name && !printers.any (·.name == name)) false {}
+    (printers.flatMap fun info => info.getUsedConstantsAsSet.toList)
   let anchors : NameSet :=
-    if replays then
-      grown (speaks.map (·.2)) (reach env (fun name => mineNames.contains name && !printers.any (·.name == name)) false {}
-        (printers.flatMap fun info => info.getUsedConstantsAsSet.toList))
+    if replays then grown (speaks.map (·.2)) printed
     else code.foldl (fun held info => held.insert info.name) {}
+  -- A function typed by hand beside the printed ones is a copy no test replays. A predicate only says what is meant.
+  let unrun := fun name => replays && !printed.contains name && !structural env name &&
+    (env.find? name).any fun info => info matches .defnInfo _ | .opaqueInfo _ && !isPredicate info.type && written env info
+  let beside := speaks.filterMap fun (info, spoken) =>
+    match spoken.filter unrun with
+    | [] => none
+    | names => some s!"{module}: {shown info.name} speaks of {names.map shown}, which the table it prints never runs"
   let about := speaks.filter (·.2.any anchors.contains) |>.map (·.1)
   -- The same theorems with the code's bodies gone.
   let gone := if replays then mineNames else code.foldl (fun held info => held.insert info.name) ({} : NameSet)
@@ -226,7 +234,7 @@ def proves (module : Name) (shipped : List Name) (replays : Bool) : IO Answer :=
     else if empty.any (·.name == info.name) then some s!"{module}: {shown info.name} says nothing about the code: it holds whatever {subject} does"
     else some s!"{module}: {shown info.name} is about nothing in {subject}, and no proof that is uses it"
   return {
-    faults := faults ++ refused ++ idle ++ (if real.isEmpty then [s!"{module} proves nothing about {subject}"] else [])
+    faults := faults ++ refused ++ idle ++ beside ++ (if real.isEmpty then [s!"{module} proves nothing about {subject}"] else [])
     notes := [s!"{module}: {real.length} theorems about {subject}, {theorems.length - real.length} lemmas under them"] }
 
 /-- The opaque `Float` functions that the definitions in `next` are built on, which no proof can look inside. -/
