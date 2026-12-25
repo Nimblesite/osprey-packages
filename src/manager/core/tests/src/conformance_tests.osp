@@ -165,6 +165,7 @@ module ConformanceTests {
     /// `/always` is refused with 429 forever, `/always-503` and `/always-502` with 503/502 forever, `/slow` sleeps 400 ms;
     /// `/busy*` refuses its first four requests with 503/502/504 and any other path refuses its first three with 429, then answers with its method.
     fn throttling(root, method, path) = if path == "/always" { throttleReply(429, retryNow, "") }
+    else if startsWith(path, "/read-at/") { throttleReply(200, "X-Registry-Catalog-Read-At: ${drop(path, 9)}\r\n", method) }
     else if path == "/slow" {
         let _waited = sleep(400)
         throttleReply(200, "", method)
@@ -216,18 +217,36 @@ module ConformanceTests {
         ])
     }
 
-    /// Every resend says which request, how long it waits and why, and a request answered or refused at once says nothing.
-    fn retriesNoted(base) = {
+    fn recording(work, verify) = {
         mut noted = []
-        let noting = handler Host::Retry { waiting text => { noted = listAppend(noted, text) } }
-        let refused = noting(fn() => fastGet(base, "/always-503"))
-        let _posted = noting(fn() => post(base, "/always-503"))
-        let _served = noting(fn() => fastGet(base, "/slow"))
-        let line = "retrying GET ${base}/always-503 in 0 ms: 503"
-        checkAll("each retry of a read is announced, a write is never resent on 503", [
-                failsWith(refused, "fetch.registry-status: 503 (GET ${base}/always-503, 5 attempts)"),
-                structuralEquals(noted, [line, line, line, line])
-        ])
+        let result = handler Host::Notice { note text => { noted = listAppend(noted, text) } }(work)
+        verify(result, noted)
+    }
+
+    /// Every resend says which request, how long it waits and why, and a request answered or refused at once says nothing.
+    fn retriesNoted(base) = recording(fn() => {
+            let refused = fastGet(base, "/always-503")
+            let _posted = post(base, "/always-503")
+            let _served = fastGet(base, "/slow")
+            refused
+        }, fn(refused, noted) => {
+            let line = "retrying GET ${base}/always-503 in 0 ms: 503"
+            checkAll("each retry of a read is announced, a write is never resent on 503", [
+                    failsWith(refused, "fetch.registry-status: 503 (GET ${base}/always-503, 5 attempts)"),
+                    structuralEquals(noted, [line, line, line, line])
+            ])
+    })
+
+    /// A catalog the registry held through an outage is announced with its age; no other value of the header says anything,
+    /// and none of its text is repeated (#264).
+    fn agesNoted(base) = {
+        let now = intDiv(nowUnixMillis(), 1000)
+        let values = ["${now - 570}", "${now + 3600}", "0", "-5", "-9223372036854775808", "-9223372036854775000", "9223372036854775807", "soon"]
+        recording(fn() => mapList(values, fn(at) => replied(fastGet(base, "/read-at/" + at), 200, "GET")), fn(answered, noted) =>
+            checkAll("an old catalog is announced with its age", [
+                    isEmpty(filterList(answered, fn(ok) => !ok)), length(answered) == length(values), length(noted) == 1,
+                    contains(listGet(noted, 0) ?: "", "this package list is 10 min old")
+        ]))
     }
 
     fn throttledOn(root, port) = match httpCreateServer(port, "127.0.0.1") {
@@ -235,6 +254,7 @@ module ConformanceTests {
             Success { value: _ } => {
                 let base = "http://127.0.0.1:${port}"
                 let _noted = retriesNoted(base)
+                let _aged = agesNoted(base)
                 let ok = throttledChecks(root, base)
                 let _stopped = httpStopServer(value) ?: -1
                 ok

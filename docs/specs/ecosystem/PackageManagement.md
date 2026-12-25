@@ -318,6 +318,7 @@ Each row is asserted by name in a registry test.
 | Lock with `"scope": "../.."`, `"digest": "sha256:../x"`, unsorted or duplicate packages | `lock.shape`, `lock.order`, `lock.duplicate-key`; no install path formed | `lockfile_tests` |
 | Lock edited to another digest with the manifest untouched | `verify.manifest-digest` or `verify.digest`; `build` runs no compiler | `verify_tests`, `build_tests` |
 | Registry now serves a different digest for a locked `e1.r2` | `lock.release-replaced`, nothing written | `lock_tests` |
+| Registry warns about a reachable package (withdrawn or unlisted release) | `listing.warning <package> <text>` before the choices; the lock is still written | `lock_tests` |
 | Registry drops a locked release from its listing | `lock.release-vanished` unless `--accept-removals` | `lock_tests` |
 | Problem title or package key containing `\x1b[2J` | printed as `?[2J` | `reports_tests` |
 | Interop `pyproject.toml` with a `git` source or an extra index | `python.source-forbidden`, `python.index-forbidden` | `python_tests` (with the uv plane, [PLAN-ENGINE-LOCK]) |

@@ -294,14 +294,16 @@ test('deploy verifies the live catalog after Cloud Run rolls [PACKAGE-HOSTED-REL
   const probe = deploy.match(/id: catalog-smoke\n        run: \|\n((?: {10}[^\n]+\n)+)/)?.[1]
   assert.ok(probe, 'the deploy workflow must probe the public catalog')
   assert.ok(deploy.indexOf('id: catalog-smoke') > deploy.indexOf('run: scripts/packages/roll-registry-image.sh'))
+  const temp = mkdtempSync(join(tmpdir(), 'rollout-'))
   const curl = `curl() {
     [[ "$*" == *"--fail"* && "$*" == *"https://packages-api.ospreylang.dev/v1/packages"* &&
        "$*" == *"Cookie: registry-deploy-probe=1"* ]] || return 90
+    printf 'HTTP/2 200\\r\\n\\r\\n' > "$RUNNER_TEMP/catalog-headers"
     printf '%s' "$FIXTURE_REPLY"
     return "$FIXTURE_EXIT"
   }`
   const check = (body, status = 0) => spawnSync('bash', ['-euo', 'pipefail', '-c', curl + '\n' + probe], {
-    env: { ...process.env, FIXTURE_REPLY: body, FIXTURE_EXIT: String(status) }
+    env: { ...process.env, RUNNER_TEMP: temp, FIXTURE_REPLY: body, FIXTURE_EXIT: String(status) }
   }).status
   assert.equal(check('{"packages":[]}'), 0)
   for (const body of ['{"code":"registry.not-ready"}', '[]', '{"packages":null}', '<html>', '{"packages":[]} {}']) {
@@ -331,6 +333,16 @@ test('the catalog limits agree everywhere and a nearly full catalog warns [PACKA
     assert.equal(seen.status, 0, seen.stderr)
     assert.ok(seen.stdout.includes(`(${fixed + padding} of ${publishing} bytes)`), seen.stdout)
     assert.equal(seen.stdout.includes('::warning '), warns, seen.stdout)
+  }
+  const headed = lines => {
+    const headers = join(mkdtempSync(join(tmpdir(), 'catalog-')), 'headers')
+    writeFileSync(headers, ['HTTP/2 200', ...lines, '', ''].join('\r\n'))
+    return spawnSync('bash', [script, headers], { input: '{"packages":[]}', encoding: 'utf8' })
+  }
+  for (const [lines, count] of [[[], ''], [['x-registry-catalog-left-out: 0'], ''], [['X-Registry-Catalog-Left-Out: 2'], '2'], [['etag: "a"', 'x-registry-catalog-left-out: 13'], '13']]) {
+    const seen = headed(lines)
+    assert.equal(seen.status, 0, seen.stderr)
+    assert.equal(seen.stdout.match(/The API left out (\d+) entries/)?.[1] ?? '', count, seen.stdout)
   }
   for (const body of ['', '[]', '{"packages":null}', '{"packages":[]} {}', '<html>']) assert.notEqual(room(body).status, 0, body)
 })
@@ -372,7 +384,7 @@ test('a pull request that changes the client toolchain builds every platform the
 
   const workflow = readFileSync('.github/workflows/clients.yml', 'utf8')
   assert.doesNotMatch(workflow, /: write\b|secrets\.|pull_request_target/, 'the check holds no release permission or secret')
-  for (const path of ['scripts/osprey-toolchain.sh', 'scripts/release/**', '.github/actions/build-client/**', '.github/workflows/clients.yml', '.github/workflows/release.yml']) {
+  for (const path of ['scripts/osprey-toolchain.sh', 'src/manager/cli/lib/**', 'src/manager/cli/src/**', 'src/manager/core/**', '!src/manager/core/tests/**', 'scripts/release/**', '.github/actions/build-client/**', '.github/workflows/clients.yml', '.github/workflows/release.yml']) {
     assert.ok(workflow.includes(`      - '${path}'\n`), `${path} triggers the client check`)
   }
   const action = readFileSync('.github/actions/build-client/action.yml', 'utf8')

@@ -8,6 +8,7 @@ import registry::Digests
 import registry::Identity
 import registry::Json
 import registry::JsonRead
+import registry::PublicCatalog
 import registry::Names
 import registry::Order
 import registry::Release
@@ -53,7 +54,7 @@ module Fetch {
     export type Row = { digest: string, epoch: int, ordinal: int, yanked: bool }
 
     /// One listed release and whether the registry marks it yanked.
-    export type Listed = { release: Identity::ReleaseId, yanked: bool }
+    export type Listed = { release: Identity::ReleaseId, yanked: bool, warnings: List<string> }
 
     /// What the target word asks for: the newest release, the newest ordinal
     /// of one epoch, or the release of one digest.
@@ -176,15 +177,18 @@ module Fetch {
 
     fn releaseOf(key, row: Row) = Identity::ReleaseId { key: key, epoch: row.epoch, ordinal: row.ordinal, digest: row.digest }
 
-    fn listedOf(key, row) = Listed { release: releaseOf(key, row), yanked: row.yanked }
+    fn listedOf(key, warnings, row) = Listed { release: releaseOf(key, row), yanked: row.yanked, warnings: warnings }
 
-    fn keyedRows(key, rows) = Folds::mapped(rows, fn(value) => mapList(value, fn(row) => listedOf(key, row)))
+    fn keyedRows(key, warnings, rows) = Folds::mapped(rows, fn(value) => mapList(value, fn(row) => listedOf(key, warnings, row)))
+
+    /// The registry's warnings about a package, such as a release it withdrew or cannot list, safe to print.
+    fn warningsOf(item) = filterList(mapList(PublicCatalog::items(item, "warnings"), fn(w) => Bytes::printable(take(JsonRead::text(w), 255))), fn(line) => trim(line) != "")
 
     /// The `key` member as a package key; one that does not parse is `fetch.package-shape`.
     fn keyOfItem(item) = andThen(JsonRead::requiredText(item, "key", shapeCode), fn(value) => Checked::mapError(Names::parse(value), fn(_reason) => shapeCode))
 
-    /// The releases of one `{"key","releases"}` package item, each with its yank mark.
-    fn packageReleases(item) = andThen(keyOfItem(item), fn(value) => keyedRows(value, releasesOf(item)))
+    /// The releases of one `{"key","releases"}` package item, each with its yank mark and the package's warnings.
+    fn packageReleases(item) = andThen(keyOfItem(item), fn(value) => keyedRows(value, warningsOf(item), releasesOf(item)))
 
     /// The `packages` array of the listing document, every item's releases in order.
     fn packagesOf(root) = andThen(JsonRead::requiredItems(root, "packages", shapeCode), fn(items) =>
