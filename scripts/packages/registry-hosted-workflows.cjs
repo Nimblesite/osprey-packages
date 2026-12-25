@@ -92,12 +92,12 @@ async function quarantineClearJourney(page, website, state) {
   await page.locator('details summary', {hasText:'End quarantine early (passkey required)'}).click();
   const clearForm = page.locator('form[data-console-action="quarantine-clear"]');
   const sentBefore = state.posts.length;
-  await fill(page, 'Reason', '   ');
+  await clearForm.getByLabel('Reason', {exact:true}).fill('   ');
   await clearForm.getByRole('button', {name:'Clear quarantine with passkey', exact:true}).click();
   await clearForm.locator('[data-console-error]').getByText('Give a short reason for clearing the quarantine (1 to 500 characters).', {exact:true}).waitFor();
   assert.equal(state.posts.length, sentBefore, 'blank quarantine clear reason must not POST');
   state.answers.push(403);
-  await fill(page, 'Reason', 'verified migration');
+  await clearForm.getByLabel('Reason', {exact:true}).fill('verified migration');
   await clearForm.getByRole('button', {name:'Clear quarantine with passkey', exact:true}).click();
   await clearForm.locator('[data-console-error]').getByText(clearDenied, {exact:true}).waitFor();
   await clearForm.getByRole('button', {name:'Clear quarantine with passkey', exact:true}).click();
