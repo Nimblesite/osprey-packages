@@ -67,7 +67,7 @@ for (const [url, tls] of [['http://packages-api.ospreylang.dev/v1/packages', 'TL
 }
 // #245: every answer names the Worker's revision once Terraform binds it, and none before.
 const revised = { ...env, EDGE_REVISION: 'a'.repeat(64) };
-for (const [url, tls, status] of [['http://packages-api.ospreylang.dev/v1/packages', 'TLSv1.3', 308], ['https://packages-api.ospreylang.dev/v1/packages', 'TLSv1.1', 426], ['https://packages-api.ospreylang.dev/v1/health', 'TLSv1.3', 200], ['https://package.ospreylang.dev/docs/', 'TLSv1.3', 308]]) {
+for (const [url, tls, status] of [['http://packages-api.ospreylang.dev/v1/packages', 'TLSv1.3', 308], ['https://packages-api.ospreylang.dev/v1/packages', 'TLSv1.1', 426], ['https://packages-api.ospreylang.dev/v1/revision-probe', 'TLSv1.3', 200], ['https://package.ospreylang.dev/docs/', 'TLSv1.3', 308]]) {
   const unbound = await worker.fetch(req(url, {}, tls), env, ctx);
   const bound = await worker.fetch(req(url, {}, tls), revised, ctx);
   assert.equal(unbound.status, status);
