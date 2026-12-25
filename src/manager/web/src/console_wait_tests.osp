@@ -1,0 +1,102 @@
+namespace registry_web;
+
+/// [PACKAGE-HOSTED-ROUTES-CONSOLE-CONTROLS] on every console form: the button the bridge turns off while it works is
+/// described by a reason line directly after it, whose id is its own however often the form repeats on a page.
+module ConsoleWaitTests {
+    let first = "44444444-4444-4444-8444-444444444444"
+    let second = "66666666-6666-4666-8666-666666666666"
+    let digest = "sha256:abababababababababababababababababababababababababababababababab"
+    let publisherPath = "/publishers/acme/settings/"
+    let packagePath = "/packages/@acme/net/settings/"
+    let releasePath = "/packages/@acme/net/release/"
+    let minePath = "/publishers/mine/"
+    let registryAnswers = ConsoleReleaseFormTests::registryAnswers
+    let passkeyAnswers = ConsoleReleaseFormTests::passkeyAnswers
+    let describedButton = "<button class=\"console-button\" aria-describedby=\""
+    let bareButton = "<button class=\"console-button\">"
+    let reasonAfter = "</button><p class=\"console-hint console-wait\" id=\""
+    let formMark = "<form "
+    let actionMark = "data-console-action=\""
+    let waitSuffix = "-wait"
+
+    fn count(text, needle) = ConsoleReleaseFormTests::count(text, needle)
+    fn off(wait, button, reason) = ConsoleReleaseFormTests::offButton(wait, button, reason)
+    fn reply(action, body, path) = Console::reply(action, 200, body, path)
+    /// A reply document whose `name` list holds one row for each of the two ids.
+    fn pair(name, render) = "{\"${name}\":[${render(first)},${render(second)}]}"
+    fn memberRow(id) = "{\"id\":\"${id}\",\"githubLogin\":\"ada\",\"role\":\"member\",\"state\":\"active\"}"
+    fn invitations() = reply("invitations", pair("invitations", fn(id) => "{\"id\":\"${id}\",\"handle\":\"atlas\",\"name\":\"Atlas\",\"role\":\"member\"}"), minePath)
+    /// `doc` with the publisher's members beside its own list, as the permissions reply carries them.
+    fn withMembers(doc) = "{\"members\":[${memberRow(first)}]," + drop(doc, 1)
+    fn members() = reply("members", pair("members", memberRow), publisherPath)
+    fn permissions() = reply("permissions", withMembers(pair("permissions", fn(id) => "{\"id\":\"${id}\",\"githubLogin\":\"ada\",\"permission\":\"publish-release\",\"state\":\"active\",\"expiresAt\":null}")), publisherPath + "?package=@acme/net")
+    fn workflows() = reply("workflows", pair("workflows", fn(id) => "{\"id\":\"${id}\",\"repositoryFullName\":\"acme/net\",\"workflowPath\":\".github/workflows/release.yml\",\"refPattern\":\"refs/heads/main\",\"environment\":\"\",\"expiresAt\":\"2027-01-01T00:00:00Z\",\"revokedAt\":\"\",\"active\":true}"), packagePath)
+    fn passkeys(listed) = reply("passkeys", "{\"passkeys\":[${listed}]}", minePath)
+    fn paused() = ConsoleTests::accountWith(replace(ConsoleTests::account, "\"bound\":true", "\"bound\":true,\"quarantineUntil\":\"2026-12-05T09:00:00Z\"") ?: "", releasePath)
+    fn linking() = ConsoleTests::accountWith(ConsoleLinkTests::unlinkedAccount(), "/packages/mine/?link=all")
+    fn approvable() = reply("receipt", "{\"canApprove\":true,\"digest\":\"${digest}\",\"epoch\":2,\"messages\":[],\"ordinal\":7,\"status\":\"awaiting-admin\",\"submissionId\":\"${first}\"}", releasePath + "?release=" + first)
+    fn approvals() = reply("account", "{\"readyReviews\":[{\"id\":\"${first}\",\"key\":\"@acme/net\",\"epoch\":1,\"ordinal\":2,\"digest\":\"${digest}\",\"scannedAt\":\"2026-12-06T07:00:00Z\",\"signedBy\":\"passkey\",\"run\":\"\"}]}", "/approvals/")
+
+    /// The ids of the reason lines on a page, in page order.
+    fn waits(html) = join(filterList(ConsoleReleaseFormTests::values(html, " id=\""), fn(id) => endsWith(id, waitSuffix)), " ")
+    /// `forms` console forms and no other: each button is described, its reason line follows it directly, and no id repeats.
+    fn reasoned(html, forms) = count(html, actionMark) == forms && count(html, describedButton) == forms && count(html, reasonAfter) == forms &&
+    count(html, "console-wait") == forms && count(html, "</form>") == count(html, formMark) && ConsoleReleaseFormTests::tied(html)
+    /// Each `[action, id]` names one reason line: `<action>-<id>-wait`.
+    fn named(pairs) = join(mapList(pairs, fn(p) => "${listGet(p, 0) ?: ""}-${listGet(p, 1) ?: ""}${waitSuffix}"), " ")
+
+    fn everyForm() = {
+        let filtered = ConsoleTests::okAccount("/packages/mine/")
+        checkAll("console forms: every button the bridge turns off is described by the reason after it", [
+                reasoned(ConsoleTests::okAccount("/publishers/new/"), 1), reasoned(ConsoleTests::okAccount(publisherPath), 1),
+                reasoned(ConsoleTests::okAccount("/publishers/acme/packages/new/"), 1), reasoned(ConsoleTests::okAccount(packagePath), 3),
+                reasoned(ConsoleTests::okAccount(releasePath), 2), reasoned(paused(), 1), reasoned(linking(), 1),
+                reasoned(invitations(), 4), reasoned(members(), 5), reasoned(permissions(), 5), reasoned(workflows(), 2),
+                reasoned(passkeys(""), 1), reasoned(passkeys("{\"name\":\"Key\",\"createdAt\":\"\"}"), 1), reasoned(approvable(), 1), reasoned(approvals(), 1),
+                !reasoned(ConsoleTests::okAccount(releasePath), 3), !reasoned(members() + members(), 10),
+                count(filtered, "<form method=\"get\" action=\"/packages/mine/\" class=\"console-filter\">") == 1,
+                count(filtered, bareButton + "Apply</button>") == 1, count(filtered, actionMark) == 0, count(filtered, "console-wait") == 0,
+                ConsoleTests::lacksAll(join([ConsoleTests::okAccount(publisherPath), ConsoleTests::okAccount(packagePath), paused(), linking(), invitations(), members(), permissions(), workflows(), approvable(), approvals()], ""),
+                    [bareButton, " disabled", "aria-disabled", "console-wait\" hidden", "id=\"-wait\"", "--wait"])
+        ])
+    }
+
+    fn reasons() = {
+        let settings = ConsoleTests::okAccount(packagePath)
+        checkAll("console forms: the reason names what the button waits for", [
+                count(ConsoleTests::okAccount(publisherPath), off("publisher-edit", "Save publisher", registryAnswers)) == 1,
+                count(ConsoleTests::okAccount("/publishers/acme/packages/new/"), off("package-create", "Create package", registryAnswers)) == 1,
+                count(settings, off("repository-link", "Change source repository", registryAnswers)) == 1,
+                count(settings, off("workflow-grant", "Grant with your passkey", passkeyAnswers)) == 1,
+                count(settings, off("release-yank", "Yank this version", passkeyAnswers)) == 1,
+                count(paused(), off("quarantine-clear", "Clear quarantine with passkey", passkeyAnswers)) == 1,
+                count(linking(), replace(off("link-each", "Connect 2 packages to this repository", registryAnswers), "</form>", "<ol id=\"link-results\"></ol></form>") ?: "") == 1,
+                count(members(), off("invite", "Invite member", registryAnswers)) == 1,
+                count(passkeys(""), off("passkey", "Add a passkey for sign-in", passkeyAnswers)) == 1,
+                count(passkeys("{\"name\":\"Key\",\"createdAt\":\"\"}"), off("passkey", "Add this device", passkeyAnswers)) == 1,
+                count(approvable(), off("approve", "Approve e2.r7", registryAnswers)) == 1,
+                count(approvals(), off("approve-all", "Approve all", registryAnswers)) == 1,
+                count(workflows(), off("workflow-revoke-${first}", "Revoke", registryAnswers)) == 1, count(workflows(), off("workflow-revoke-${second}", "Revoke", registryAnswers)) == 1,
+                count(invitations(), off("invitation-decline-${second}", "Decline", registryAnswers)) == 1, count(members(), off("member-remove-${first}", "Remove member", registryAnswers)) == 1,
+                count(permissions(), off("permission-grant--acme-net", "Grant publish-release", registryAnswers)) == 1
+        ])
+    }
+
+    fn repeats() = checkAll("console forms: a form that repeats on a page keeps a reason id of its own", [
+            waits(invitations()) == named([["invitation-accept", first], ["invitation-decline", first], ["invitation-accept", second], ["invitation-decline", second]]),
+            waits(members()) == named([["member-role", first], ["member-remove", first], ["member-role", second], ["member-remove", second]]) + " invite-wait",
+            waits(permissions()) == named([["permission-renew", first], ["permission-revoke", first], ["permission-renew", second], ["permission-revoke", second]]) + " permission-grant--acme-net-wait",
+            waits(workflows()) == named([["workflow-revoke", first], ["workflow-revoke", second]]),
+            waits(ConsoleTests::okAccount(packagePath)) == "repository-link-wait workflow-grant-wait release-yank-wait",
+            waits(paused()) == "quarantine-clear-wait",
+            ConsoleReleaseFormTests::tied(join([ConsoleTests::okAccount(publisherPath), members(), permissions()], "")),
+            ConsoleReleaseFormTests::tied(join([ConsoleTests::okAccount(packagePath), workflows()], "")),
+            !ConsoleReleaseFormTests::tied(replace(workflows(), second, first) ?: "")
+    ])
+
+    export fn run() = {
+        test("console forms: every off button is described", everyForm)
+        test("console forms: reason wording", reasons)
+        test("console forms: repeated forms", repeats)
+    }
+}
