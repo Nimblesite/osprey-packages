@@ -39,13 +39,21 @@ module CatalogReleases {
             release("json", "atlas", "workflow-one", "1", "9", "eligible", "JSON tools"),
             release("net", "atlas", "person", "1", "a", "eligible", "HTTP tools"),
             release("net", "atlas", "workflow-renewed", "2", "b", "eligible", "HTTP tools v2"),
-            release("net", "atlas", "person", "3", "c", "yanked", "Yanked tools"),
+            release("net", "atlas", "person", "3", "c", "yanked", "Yanked tools"), yank("net", "3", repeat("leaked key ", 30) ?: ""),
+            release("json", "atlas", "person", "2", "8", "yanked", "Unrecorded yank"),
             release("render", "atlas", "person", "1", "d", "revoked", "Revoked"),
             release("sketch", "atlas", "person", "1", "e", "eligible", "Draft"),
             release("old", "gone", "person", "1", "f", "eligible", "Gone")
         ], "\n")
 
-    let unseed = "DELETE FROM registry.release_docs; DELETE FROM registry.release_checks; DELETE FROM registry.releases; DELETE FROM registry.release_approvals; DELETE FROM registry.review_scans; DELETE FROM registry.scan_claims; DELETE FROM registry.review_submissions; DELETE FROM registry.packages; DELETE FROM registry.memberships; DELETE FROM registry.organizations; DELETE FROM registry.principals;"
+    /// The record of who yanked `pkg`'s e1.r`ordinal` and why [PACKAGE-HOSTED-YANK].
+    fn yank(pkg, ordinal, reason) = "SET session_replication_role = replica; INSERT INTO registry.release_yanks VALUES (${id(pkg + ordinal)},${id(pkg)},${id("person")},${id("credential")},${id("challenge")},repeat('A',50),repeat('A',20),repeat('A',8),'${reason}',statement_timestamp()); SET session_replication_role = origin;"
+
+    /// A yanked release's package warns of it with the first 200 characters of the recorded reason; a yank with no record says nothing.
+    fn yankWarned(entries) = join(mapList(entries, fn(e) => join(mapList(PublicCatalog::items(e, "warnings"), registry::JsonRead::text), ",")), ";")
+    == "Network access;Network access,e1.r3 was yanked by its publisher: ${take(repeat("leaked key ", 30) ?: "", 200)}"
+
+    let unseed = "DELETE FROM registry.release_docs; DELETE FROM registry.release_checks; DELETE FROM registry.release_yanks; DELETE FROM registry.releases; DELETE FROM registry.release_approvals; DELETE FROM registry.review_scans; DELETE FROM registry.scan_claims; DELETE FROM registry.review_submissions; DELETE FROM registry.packages; DELETE FROM registry.memberships; DELETE FROM registry.organizations; DELETE FROM registry.principals;"
 
     fn releasesOf(entry) = match PublicCatalog::field(entry, "releases") {
         Json::Arr { items } => items
@@ -81,7 +89,7 @@ module CatalogReleases {
         Error { message: _ } => false
     }
 
-    fn published(body) = CatalogWriter::decoded(body, fn(entries) => expected(entries))
+    fn published(body) = CatalogWriter::decoded(body, fn(entries) => expected(entries) && yankWarned(entries))
 
     export fn check() = {
         let seeded = CatalogWriter::sql(seed()).status == 0

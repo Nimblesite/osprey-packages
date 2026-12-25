@@ -75,15 +75,16 @@ module ReviewHttpTests {
 
     /// The package-administration call behind the yank route: e1.r5 is yanked, e1.r6 is not this person's, any other
     /// version is a bad request and a failing database is neither; every other administration route is unavailable.
-    fn yankAdmin(cookie, _method, path, body) = if !endsWith(path, WorkflowRoutes::yanksSuffix) { HostedLogin::unavailable() }
+    fn yankAdmin(cookie, _method, path, body) = if !WorkflowRoutes::yanks(path) { HostedLogin::unavailable() }
     else if cookie != token { Error { message: HostedLogin::sessionRequired } }
     else if contains(body, "\"ordinal\":5") { Success { value: "{\"id\":\"${submission}\"}" } }
     else if contains(body, "\"ordinal\":6") { Error { message: WorkflowRoutes::yankDenied } }
     else if contains(body, "\"ordinal\":7") { Error { message: "database.unavailable" } }
     else { Error { message: WorkflowRoutes::badRequest } }
 
-    /// [PACKAGE-HOSTED-YANK] (#149) The yank route over HTTP: browser session, origin and CSRF token, then 200 with the
-    /// release id, 403 `release.yank-denied`, 400 for a bad request and 503 when the database cannot answer.
+    /// [PACKAGE-HOSTED-YANK] (#149) The yank routes over HTTP: browser session, origin and CSRF token, then 200 with the
+    /// release id, 403 `release.yank-denied`, 400 for a bad request and 503 when the database cannot answer. The
+    /// challenge route answers with the same statuses.
     fn yanks(client, origin, cookie, auth) = {
         let path = WorkflowRoutes::packagesPrefix + pkg + WorkflowRoutes::yanksSuffix
         let yank = fn(ordinal) => "{\"epoch\":1,\"ordinal\":${ordinal},\"reason\":\"bad build\"}"
@@ -93,7 +94,10 @@ module ReviewHttpTests {
                 startsWith(answer(client, path, json(auth), yank("6")), "403|") && contains(answer(client, path, json(auth), yank("6")), WorkflowRoutes::yankDenied),
                 status(client, path, json(auth), yank("8")) == 400,
                 status(client, path, json(auth), yank("7")) == 503 && !contains(answer(client, path, json(auth), yank("7")), "database"),
-                status(client, WorkflowRoutes::packagesPrefix + "net" + WorkflowRoutes::yanksSuffix, json(auth), yank("5")) != 200
+                status(client, WorkflowRoutes::packagesPrefix + "net" + WorkflowRoutes::yanksSuffix, json(auth), yank("5")) != 200,
+                structuralEquals(mapList(["5", "6", "8", "7"], fn(ordinal) => status(client, WorkflowRoutes::packagesPrefix + pkg + WorkflowRoutes::yankChallengesSuffix, json(auth), yank(ordinal))), [200, 403, 400, 503]),
+                structuralEquals(mapList([json(origin), json(cookie)], fn(headers) => status(client, WorkflowRoutes::packagesPrefix + pkg + WorkflowRoutes::yankChallengesSuffix, headers, yank("5"))), [401, 403]),
+                contains(answer(client, WorkflowRoutes::packagesPrefix + pkg + WorkflowRoutes::yankChallengesSuffix, json(auth), yank("6")), WorkflowRoutes::yankDenied)
         ])
     }
 

@@ -20,8 +20,9 @@ module WorkflowRoutes {
     export let grantsSuffix = "/workflow-publishers"
     export let challengesSuffix = "/workflow-publishers/challenges"
     export let quarantineClearSuffix = "/quarantine-clear"
-    /// [PACKAGE-HOSTED-YANK] `POST /v1/packages/<package id>/yanks`.
+    /// [PACKAGE-HOSTED-YANK] `POST /v1/packages/<package id>/yanks`, after `/yanks/challenges`.
     export let yanksSuffix = "/yanks"
+    export let yankChallengesSuffix = "/yanks/challenges"
     /// The release is unknown, already yanked or not this person's to yank.
     export let yankDenied = "release.yank-denied"
     export let quarantineClearChallengesSuffix = "/quarantine-clear/challenges"
@@ -72,8 +73,11 @@ module WorkflowRoutes {
     /// True for package-admin workflow grant and quarantine-clear routes (cookie + CSRF protected).
     export fn ownsAdmin(path) = startsWith(path, packagesPrefix) && Bytes::canonicalUuid(pkgId(path))
     && (tail(path) == grantsSuffix || tail(path) == challengesSuffix
-        || tail(path) == yanksSuffix || tail(path) == quarantineClearSuffix || tail(path) == quarantineClearChallengesSuffix
+        || tail(path) == yanksSuffix || tail(path) == yankChallengesSuffix || tail(path) == quarantineClearSuffix || tail(path) == quarantineClearChallengesSuffix
         || (startsWith(tail(path), grantsSuffix + "/") && endsWith(tail(path), "/revoke")))
+
+    /// True for the two yank routes of a package.
+    export fn yanks(path) = ownsAdmin(path) && (tail(path) == yanksSuffix || tail(path) == yankChallengesSuffix)
 
     /// True for GitHub Actions CI routes (Bearer OIDC or Sigstore bundle, no browser cookie).
     export fn ownsCi(path) = (startsWith(path, ciPackagesPrefix) && (endsWith(path, "/intents") || endsWith(path, statusSuffix)))
@@ -203,16 +207,41 @@ module WorkflowRoutes {
             andThen(s.call("clear_repository_quarantine", ["uuid", "", "", "", "", "", ""],
                     listConcat([pkg, reason], PublisherSigning::assertionValues(a))), idReply)))
 
-    /// [PACKAGE-HOSTED-YANK] (#149) `{"epoch","ordinal","reason"}`: the package's administrator yanks that version.
-    /// The database decides who may and records who did and why; it answers no row for anyone or anything else.
-    fn yankRelease(s: PublisherSigning::Signer, pkg, body) = withClearReason(body, fn(doc, reason) => {
+    /// [PACKAGE-HOSTED-YANK] (#149) The version and trimmed reason a yank body of `members` members names, as
+    /// `next(doc, epoch, ordinal, reason)`.
+    fn withYank(body, members, next) = withClearReason(body, fn(doc, reason) => {
             let epoch = JsonRead::numberOf(doc, "epoch")
             let ordinal = JsonRead::numberOf(doc, "ordinal")
-            if !Checked::succeeded(Json::objectOfSize(body, 3, badRequest)) || epoch < 1 || ordinal < 1 { Error { message: badRequest } }
-            else { andThen(s.call("yank_release", ["uuid", "bigint", "bigint", ""], [pkg, toString(epoch), toString(ordinal), reason]), fn(id) => identifiedReply(id, [], yankDenied)) }
+            if !Checked::succeeded(Json::objectOfSize(body, members, badRequest)) || epoch < 1 || ordinal < 1 { Error { message: badRequest } }
+            else { next(doc, toString(epoch), toString(ordinal), reason) }
     })
 
+    /// What the administrator's passkey signs for a yank: this package, this version, this reason and nothing else.
+    fn yankPayload(pkg, epoch, ordinal, reason) = Canonical::serialize(Json::obj([Json::strMember("action", "yank-release"),
+                Json::member("epoch", Json::num(parseInt(epoch) ?: 0)), Json::member("ordinal", Json::num(parseInt(ordinal) ?: 0)),
+                Json::strMember("packageId", pkg), Json::strMember("reason", reason)]))
+
+    /// A passkey failure in the yank routes' own codes, so each has its HTTP status: a malformed credential is a bad
+    /// request and a passkey proof the registry does not accept is a denied yank. Any other failure is kept as it is.
+    fn yankFailure(code) = if code == PublisherSigning::badRequest { badRequest } else if code == PublisherSigning::refused { yankDenied } else { code }
+
+    /// `{"epoch","ordinal","reason"}`: a passkey challenge over that exact yank, issued only when the signed-in
+    /// person administers the package and the version is published and not yanked.
+    fn yankChallenge(s: PublisherSigning::Signer, pkg, body) = withYank(body, 3, fn(_doc, epoch, ordinal, reason) => {
+            use release <- andThen(s.call("yankable_release", ["uuid", "bigint", "bigint"], [pkg, epoch, ordinal]))
+            use payload <- andThen(if Bytes::canonicalUuid(release) { yankPayload(pkg, epoch, ordinal, reason) } else { Error { message: yankDenied } })
+            Checked::mapError(issuePayloadChallenge(s, "release-yank", "yank", payload), yankFailure)
+    })
+
+    /// `{"credential","epoch","ordinal","reason"}`: the verified assertion and the exact yank go to the database, which
+    /// decides who may yank, checks the challenge was issued for this yank, and records who did and why.
+    fn yankRelease(s: PublisherSigning::Signer, pkg, body) = withYank(body, 4, fn(doc, epoch, ordinal, reason) =>
+        andThen(Checked::mapError(verifyDocCredential(s, doc), yankFailure), fn(a) =>
+            andThen(s.call("yank_release", ["uuid", "bigint", "bigint", "", "", "", "", "", ""],
+                    listConcat([pkg, epoch, ordinal, reason], PublisherSigning::assertionValues(a))), fn(id) => identifiedReply(id, [], yankDenied))))
+
     fn postAdmin(s: PublisherSigning::Signer, pkg, rest, body) = match rest {
+        "/yanks/challenges" => yankChallenge(s, pkg, body)
         "/yanks" => yankRelease(s, pkg, body)
         "/workflow-publishers/challenges" => grantChallenge(s, pkg, body)
         "/workflow-publishers" => createGrant(s, pkg, body)

@@ -1,39 +1,88 @@
 namespace registry_live_tests;
-import registry_host::Host
+import registry_api::WorkflowRoutes
 
-/// [PACKAGE-HOSTED-YANK] (#149): the package's administrator yanks an eligible release through `registry.yank_release`.
-/// Nobody else can, by the routine or by writing the tables as the session role; the yank records who and why, leaves
-/// the public catalog and the download at the next refresh, and no role makes the release eligible again or rewrites the record.
+/// [PACKAGE-HOSTED-YANK] (#149): the package's administrator yanks an eligible release with their passkey, through
+/// the registry's two routes over real PostgreSQL. A passkey signature covers one package, version and reason; nobody
+/// else can yank, by the routes or by writing the tables as the session role; the yank records who, why and with which
+/// passkey, leaves the public catalog and the download at the next refresh, and is never undone or rewritten.
 module Yank {
+    type Version = { epoch: string, ordinal: string }
+
+    let denied = "!" + WorkflowRoutes::yankDenied
+    let needsPasskey = "a yank requires a fresh consumed release-yank passkey challenge"
+    let stateOnly = "a yank changes a release's state and nothing else"
+
     fn standing(digest) = trim(Ownership::owner("SELECT r.state||'|'||(SELECT count(*) FROM registry.release_yanks y WHERE y.release_id=r.id) FROM registry.releases r WHERE r.digest='${digest}'").stdout)
     fn dirty() = Ownership::answers("SELECT count(*) FROM registry.catalog_dirty", "1")
     fn source(digest) = Consume::apiGet(fn() => Success { value: CatalogWriter::readerBody() }, "/v1/releases/${digest}/source")
     fn listed(digest) = CatalogWriter::refreshed() && contains(CatalogWriter::readerBody(), digest)
-    fn refusedByOwner(statement) = Ownership::owner(statement).status != 0
+    fn ownerRefusal(statement) = trim(Ownership::owner(statement).stderr)
 
-    /// `who` asks the routine to yank `version` (`<epoch>,<ordinal>`) of `pkg` for `reason`.
-    fn yank(who, pkg, version, reason) = Ownership::asSession(who, "registry.yank_release('${pkg}',${version},'${reason}')")
+    fn named(v: Version, reason) = "\"epoch\":${v.epoch},\"ordinal\":${v.ordinal},\"reason\":\"${reason}\""
+    fn post(who, pkg, suffix, body) = WorkflowCi::admin(who, "POST", WorkflowRoutes::packagesPrefix + pkg + suffix, body)
 
-    /// `who` writes `statement` directly as the session role, after a harmless read.
-    fn direct(who, statement) = Ownership::asSession(who, "1; ${statement}")
+    /// `who` asks for a passkey challenge over the yank of `v` of `pkg` for `reason`: the reply, or `!<code>`.
+    fn challenge(who, pkg, v, reason) = post(who, pkg, WorkflowRoutes::yankChallengesSuffix, "{" + named(v, reason) + "}")
 
-    fn audit(job, pkg) = Ownership::answers("SELECT y.reason||'|'||(y.package_id='${pkg}')||'|'||(y.yanked_by=(SELECT m.principal_id FROM registry.packages p JOIN registry.memberships m ON m.id=p.admin_membership_id WHERE p.id=y.package_id))||'|'||(y.yanked_at <= now()) FROM registry.release_yanks y WHERE y.release_id='${job}'", "bad build|true|true|true")
+    /// The challenge the registry issues the administrator for that yank, or "".
+    fn issued(admin, pkg, v, reason) = Ownership::textAt(challenge(admin, pkg, v, reason), "publicKey/challenge")
 
-    /// Published `job` at `digest` in `pkg`, administered by `admin`; `others` are signed in but do not administer it.
+    /// `who` submits the yank of `v` of `pkg` for `reason` with the passkey assertion `cred`.
+    fn submit(who, pkg, v, reason, cred) = post(who, pkg, WorkflowRoutes::yanksSuffix, "{\"credential\":${cred}," + named(v, reason) + "}")
+
+    /// A yank record written past the routine, beside a real credential and a real issued challenge.
+    fn forgedRecord(job, pkg) = "INSERT INTO registry.release_yanks SELECT '${job}','${pkg}',c.principal_id,c.id,w.id,repeat('A',50),repeat('A',20),repeat('A',8),'forged',statement_timestamp()"
+    + " FROM registry.publisher_credentials c JOIN registry.webauthn_challenges w ON w.principal_id=c.principal_id AND w.purpose='release-yank' WHERE c.revoked_at IS NULL LIMIT 1"
+
+    /// A stranger's own yank record: they see no credential or challenge of the administrator's to put beside it.
+    fn strangerRecord(job, pkg) = "INSERT INTO registry.release_yanks VALUES ('${job}','${pkg}',registry.review_session_principal(),gen_random_uuid(),gen_random_uuid(),repeat('A',50),repeat('A',20),repeat('A',8),'forged',statement_timestamp())"
+
+    fn audit(job, pkg) = Ownership::answers("SELECT y.reason||'|'||(y.package_id='${pkg}')||'|'||(y.yanked_by=(SELECT m.principal_id FROM registry.packages p JOIN registry.memberships m ON m.id=p.admin_membership_id WHERE p.id=y.package_id))"
+        + "||'|'||(SELECT w.purpose||'|'||(w.consumed_at=y.yanked_at) FROM registry.webauthn_challenges w WHERE w.id=y.challenge_id)"
+        + "||'|'||(SELECT c.revoked_at IS NULL FROM registry.publisher_credentials c WHERE c.id=y.credential_id AND c.principal_id=y.yanked_by)"
+        + "||'|'||(y.yanked_at <= now()) FROM registry.release_yanks y WHERE y.release_id='${job}'", "bad build|true|true|release-yank|true|true|true")
+
+    /// Nobody but the administrator gets a challenge, yanks with the administrator's signature, or writes the tables.
+    fn strangersRefused(others, pkg, v, job, stolen) = foldList(others, true, fn(all, who) => all && challenge(who, pkg, v, "bad build") == denied
+        && submit(who, pkg, v, "bad build", stolen) == denied
+        && contains(Ownership::sessionRefusal(who, strangerRecord(job, pkg)), needsPasskey)
+        && Ownership::asSession(who, "1; UPDATE registry.releases SET state='yanked' WHERE id='${job}'") == "1")
+
+    /// A signature covers one yank: not another reason or version, not a forged signature, and not a request with no version.
+    fn boundToItsYank(admin, pkg, v, spare) = {
+        let forged = Passkeys::forgeChallenge(issued(admin, pkg, v, "bad build"))
+        [spare != "", submit(admin, pkg, v, "worse build", spare) == denied, submit(admin, pkg, Version { epoch: v.epoch, ordinal: "999" }, "bad build", spare) == denied,
+            submit(admin, pkg, v, "bad build", forged) == denied, submit(admin, pkg, v, "bad build", "{}") == "!" + WorkflowRoutes::badRequest,
+            challenge(admin, pkg, v, "   ") == "!" + WorkflowRoutes::badRequest, challenge(admin, pkg, Version { epoch: "0", ordinal: v.ordinal }, "bad build") == "!" + WorkflowRoutes::badRequest,
+            challenge(admin, pkg, Version { epoch: v.epoch, ordinal: "999" }, "bad build") == denied, challenge(admin, pkg, Version { epoch: "99", ordinal: "1" }, "bad build") == denied]
+    }
+
+    /// Past the routine the database still refuses: no state change without the record, no record without the consumed
+    /// challenge whichever role writes it, and no other column of a release changed by the session role.
+    fn tablesRefuse(admin, pkg, job) = [
+        Ownership::sessionRefusal(admin, "UPDATE registry.releases SET state='yanked' WHERE id='${job}'") != "",
+        Ownership::sessionRefusal(admin, forgedRecord(job, pkg)) != "", contains(ownerRefusal(forgedRecord(job, pkg)), needsPasskey),
+        contains(Ownership::sessionRefusal(admin, "UPDATE registry.releases SET summary='rewritten' WHERE id='${job}'"), stateOnly),
+        contains(Ownership::sessionRefusal(admin, "UPDATE registry.releases SET state='yanked', notices='[]' WHERE id='${job}'"), stateOnly)]
+
+    /// Once yanked: the signature and a new challenge are refused, and neither the administrator nor the table owner restores the release or rewrites the record.
+    fn final(admin, pkg, v, job, cred) = [submit(admin, pkg, v, "bad build", cred) == denied, challenge(admin, pkg, v, "again") == denied,
+        Ownership::asSession(admin, "1; UPDATE registry.releases SET state='eligible' WHERE id='${job}'") == "1",
+        ownerRefusal("UPDATE registry.releases SET state='eligible' WHERE id='${job}'") != "", ownerRefusal("UPDATE registry.releases SET state='eligible'") != "",
+        ownerRefusal("UPDATE registry.release_yanks SET reason='rewritten' WHERE release_id='${job}'") != ""]
+
+    /// Published `job` at `digest` in `pkg`, administered by `admin` who holds the enrolled passkey; `others` are signed in but do not administer it.
     export fn steps(admin, others, pkg, job, digest) = {
-        let version = trim(Ownership::owner("SELECT epoch||','||ordinal FROM registry.releases WHERE id='${job}'").stdout)
-        let mark = "UPDATE registry.releases SET state='yanked' WHERE id='${job}'"
-        let record = "INSERT INTO registry.release_yanks VALUES ('${job}','${pkg}',registry.review_session_principal(),'forged',statement_timestamp())"
-        [version != "", listed(digest), !dirty(), startsWith(source(digest), "200|"),
-            foldList(others, true, fn(all, who) => all && yank(who, pkg, version, "bad build") == "" && direct(who, mark) == "1" && direct(who, record) == "error"),
-            yank(admin, pkg, version, "   ") == "", yank(admin, pkg, version, "") == "", yank(admin, pkg, "1,999", "bad build") == "", yank(admin, pkg, "99,1", "bad build") == "",
-            direct(admin, mark) == "error",
-            standing(digest) == "eligible|0", !dirty(),
-            yank(admin, pkg, version, "  bad build ") == job, standing(digest) == "yanked|1", audit(job, pkg), dirty(),
-            yank(admin, pkg, version, "again") == "", direct(admin, "UPDATE registry.releases SET state='eligible' WHERE id='${job}'") == "1",
-            refusedByOwner("UPDATE registry.releases SET state='eligible' WHERE id='${job}'"), refusedByOwner("UPDATE registry.releases SET state='eligible'"),
-            refusedByOwner("UPDATE registry.release_yanks SET reason='rewritten' WHERE release_id='${job}'"),
-            standing(digest) == "yanked|1", audit(job, pkg),
-            !listed(digest), !dirty(), startsWith(source(digest), "404|") && contains(source(digest), "catalog.unknown-release")]
+        let part = fn(column) => trim(Ownership::owner("SELECT ${column} FROM registry.releases WHERE id='${job}'").stdout)
+        let v = Version { epoch: part("epoch"), ordinal: part("ordinal") }
+        let before = [v.ordinal != "", listed(digest), !dirty(), startsWith(source(digest), "200|")]
+        let spare = Passkeys::assertChallenge(issued(admin, pkg, v, "bad build"))
+        let attacked = listConcat(listConcat(before, [strangersRefused(others, pkg, v, job, spare)]), listConcat(boundToItsYank(admin, pkg, v, spare), tablesRefuse(admin, pkg, job)))
+        let untouched = [standing(digest) == "eligible|0", !dirty()]
+        let cred = Passkeys::assertChallenge(issued(admin, pkg, v, "  bad build "))
+        let yanked = [Ownership::textAt(submit(admin, pkg, v, "  bad build ", cred), "id") == job, standing(digest) == "yanked|1", audit(job, pkg), dirty()]
+        let after = listConcat(final(admin, pkg, v, job, cred), [standing(digest) == "yanked|1", audit(job, pkg),
+                !listed(digest), !dirty(), startsWith(source(digest), "404|") && contains(source(digest), "catalog.unknown-release")])
+        listConcat(listConcat(attacked, untouched), listConcat(yanked, after))
     }
 }
