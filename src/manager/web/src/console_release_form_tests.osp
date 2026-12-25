@@ -23,10 +23,16 @@ module ConsoleReleaseFormTests {
     let shownRule = ".console-button:disabled + .console-wait { display: block }"
 
     export fn count(text, needle) = length(split(text, needle) ?: [text]) - 1
-    fn upTo(text, stop) = listGet(split(text, stop) ?: [], 0) ?: ""
-    fn after(text, start) = listGet(split(text, start) ?: [], 1) ?: ""
+    fn part(text, mark, at) = listGet(split(text, mark) ?: [], at) ?: ""
+    fn upTo(text, stop) = part(text, stop, 0)
+    /// The markup of the fieldset that `legend` opens.
+    fn groupOf(html, legend) = upTo(part(html, legend, 1), "</fieldset>")
+    /// How many radio buttons called `name` that fieldset holds.
+    fn radios(html, legend, name) = count(groupOf(html, legend), "type=\"radio\" name=\"${name}\"")
+    /// `inRelease` is once in the release form and `inResolve` once in the source form.
+    fn onceEach(html, inRelease, inResolve) = count(formOf(html, "release"), inRelease) == 1 && count(formOf(html, "resolve"), inResolve) == 1
     /// The markup of the console form that sends `action`.
-    fn formOf(html, action) = upTo(after(html, "data-console-action=\"${action}\""), "</form>")
+    fn formOf(html, action) = upTo(part(html, "data-console-action=\"${action}\"", 1), "</form>")
     /// Every value of the attribute that `attr` opens, in page order.
     export fn values(html, attr) = filterList(mapList(split("\"" + html, attr) ?: [], fn(part) => upTo(part, "\"")), fn(value) => value != "")
     fn ids(html) = join(values(html, idAttr), " ")
@@ -36,17 +42,21 @@ module ConsoleReleaseFormTests {
     export fn tied(html) = described(html) != "" && isEmpty(filterList(split("${ids(html)} ${described(html)}", " ") ?: [], fn(id) => !once(html, id)))
     fn resolveRequest(sha) = Console::request("resolve", releasePath, ConsoleTests::account, ["commit", sha])
     export fn offButton(action, button, reason) = "<button class=\"console-button\" aria-describedby=\"${action}-wait\">${button}</button><p class=\"console-hint console-wait\" id=\"${action}-wait\">Once pressed, ${button} stays unavailable until ${reason}.</p></form>"
-    fn requested() = Console::reply("release", 201, "{\"id\":\"${intent}\"}", releasePath)
-    fn enrolFirst() = Console::reply("sign", 200, "{\"publicKey\":{\"allowCredentials\":[],\"challenge\":\"abc\"}}", signPath)
+    /// The page has one `button` for `action`, described as waiting for the registry, or for the passkey and the registry.
+    export fn asksRegistry(html, action, button) = asks(html, action, button, registryAnswers)
+    export fn asksPasskey(html, action, button) = asks(html, action, button, passkeyAnswers)
+    fn asks(html, action, button, reason) = count(html, offButton(action, button, reason)) == 1
+    /// The console once a release is requested, and once signing it needs a passkey first.
+    export fn requested() = Console::reply("release", 201, "{\"id\":\"${intent}\"}", releasePath)
+    export fn enrolFirst() = Console::reply("sign", 200, "{\"publicKey\":{\"allowCredentials\":[],\"challenge\":\"abc\"}}", signPath)
 
     fn groups() = {
         let html = ConsoleTests::okAccount(releasePath)
         checkAll("release form: each group of choices is a fieldset whose legend names it", [
                 count(html, "<fieldset") == 2, count(html, "<legend>") == 2, count(html, "</fieldset>") == 2,
-                count(formOf(html, "release"), commitLegend) == 1, count(formOf(html, "resolve"), sourceLegend) == 1,
-                count(upTo(after(html, commitLegend), "</fieldset>"), "type=\"radio\" name=\"commit\"") == 1,
-                count(upTo(after(html, sourceLegend), "</fieldset>"), "type=\"radio\" name=\"source\"") == 3,
-                contains(upTo(after(html, commitLegend), "</fieldset>"), "id=\"latest-commit\" data-console-load=\"latest\""),
+                onceEach(html, commitLegend, sourceLegend),
+                radios(html, commitLegend, "commit") == 1, radios(html, sourceLegend, "source") == 3,
+                contains(groupOf(html, commitLegend), "id=\"latest-commit\" data-console-load=\"latest\""),
                 count(html, "<dialog id=\"source-dialog\" aria-labelledby=\"source-dialog-title\"><h2 id=\"source-dialog-title\">Another commit, tag or branch</h2>") == 1,
                 ConsoleTests::lacksAll(html, ["<legend>Commit</legend>", "<legend></legend>", "<fieldset>"])
         ])
@@ -70,7 +80,7 @@ module ConsoleReleaseFormTests {
                 tied(html), tied(ConsoleTests::okAccount(signPath)), tied(requested()), tied(enrolFirst()),
                 ids(html) == "resolved-source latest-commit chosen-commit release-error release-wait source-dialog source-dialog-title source-hint source-reference source-reference-hint source-reference-error resolve-wait",
                 described(html) == "release-error release-wait source-hint source-reference-hint source-reference-error resolve-wait",
-                count(formOf(html, "release"), errorMark) == 1, count(formOf(html, "resolve"), errorMark) == 1,
+                onceEach(html, errorMark, errorMark),
                 contains(formOf(html, "release"), "<p class=\"console-error\" id=\"release-error\" data-console-error role=\"status\"></p>"),
                 ConsoleTests::before(formOf(html, "release"), "aria-describedby=\"release-error\"", "id=\"release-error\""),
                 ConsoleTests::before(formOf(html, "resolve"), "aria-describedby=\"source-reference-hint source-reference-error\"", "id=\"source-reference-error\" data-console-error"),
@@ -84,15 +94,13 @@ module ConsoleReleaseFormTests {
         let signPage = ConsoleTests::okAccount(signPath)
         let plain = ConsoleTests::okAccount("/publishers/new/")
         checkAll("release form: a button the bridge turns off says why next to it", [
-                count(html, offButton("release", "Request release", registryAnswers)) == 1,
-                count(html, offButton("resolve", "Use this commit", registryAnswers)) == 1,
-                count(signPage, offButton("sign", "Sign with your passkey", passkeyAnswers)) == 1,
-                count(requested(), offButton("sign", "Sign with your passkey", passkeyAnswers)) == 1,
-                count(enrolFirst(), offButton("enrol", "Enrol a passkey", passkeyAnswers)) == 1,
+                asksRegistry(html, "release", "Request release"), asksRegistry(html, "resolve", "Use this commit"),
+                asksPasskey(signPage, "sign", "Sign with your passkey"), asksPasskey(requested(), "sign", "Sign with your passkey"),
+                asksPasskey(enrolFirst(), "enrol", "Enrol a passkey"),
                 count(html, waitClass) == 2, count(signPage, waitClass) == 1, count(requested(), waitClass) == 1, count(enrolFirst(), waitClass) == 1,
                 ConsoleTests::lacksAll(html + signPage + requested() + enrolFirst(), [" disabled", "aria-disabled", "console-wait\" hidden"]),
                 contains(html, "<button type=\"button\" class=\"console-button\" data-console-close>Cancel</button></dialog>"),
-                count(plain, offButton("publisher-create", "Create publisher", registryAnswers)) == 1, count(plain, waitClass) == 1,
+                asksRegistry(plain, "publisher-create", "Create publisher"), count(plain, waitClass) == 1,
                 ConsoleTests::lacksAll(plain, ["<button class=\"console-button\">", "console-wait\" hidden", " disabled"])
         ])
     }

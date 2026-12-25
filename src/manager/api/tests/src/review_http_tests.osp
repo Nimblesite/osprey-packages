@@ -86,18 +86,21 @@ module ReviewHttpTests {
     /// release id, 403 `release.yank-denied`, 400 for a bad request and 503 when the database cannot answer. The
     /// challenge route answers with the same statuses.
     fn yanks(client, origin, cookie, auth) = {
-        let path = WorkflowRoutes::packagesPrefix + pkg + WorkflowRoutes::yanksSuffix
-        let yank = fn(ordinal) => "{\"epoch\":1,\"ordinal\":${ordinal},\"reason\":\"bad build\"}"
+        let route = fn(package, suffix) => WorkflowRoutes::packagesPrefix + package + suffix
+        let yank = route(pkg, WorkflowRoutes::yanksSuffix)
+        let challenge = route(pkg, WorkflowRoutes::yankChallengesSuffix)
+        let body = fn(ordinal) => "{\"epoch\":1,\"ordinal\":${ordinal},\"reason\":\"bad build\"}"
+        let said = fn(path, ordinal) => answer(client, path, json(auth), body(ordinal))
+        // Without a session, then without the CSRF token.
+        let outside = fn(path) => mapList([json(origin), json(cookie)], fn(headers) => status(client, path, headers, body("5")))
+        let inside = fn(path) => mapList(["5", "6", "8", "7"], fn(ordinal) => status(client, path, json(auth), body(ordinal)))
         checkAll("yank requires the browser, origin and CSRF token, and tells denied from malformed from unavailable", [
-                status(client, path, json(origin), yank("5")) == 401, status(client, path, json(cookie), yank("5")) == 403,
-                answer(client, path, json(auth), yank("5")) == "200|{\"id\":\"${submission}\"}",
-                startsWith(answer(client, path, json(auth), yank("6")), "403|") && contains(answer(client, path, json(auth), yank("6")), WorkflowRoutes::yankDenied),
-                status(client, path, json(auth), yank("8")) == 400,
-                status(client, path, json(auth), yank("7")) == 503 && !contains(answer(client, path, json(auth), yank("7")), "database"),
-                status(client, WorkflowRoutes::packagesPrefix + "net" + WorkflowRoutes::yanksSuffix, json(auth), yank("5")) != 200,
-                structuralEquals(mapList(["5", "6", "8", "7"], fn(ordinal) => status(client, WorkflowRoutes::packagesPrefix + pkg + WorkflowRoutes::yankChallengesSuffix, json(auth), yank(ordinal))), [200, 403, 400, 503]),
-                structuralEquals(mapList([json(origin), json(cookie)], fn(headers) => status(client, WorkflowRoutes::packagesPrefix + pkg + WorkflowRoutes::yankChallengesSuffix, headers, yank("5"))), [401, 403]),
-                contains(answer(client, WorkflowRoutes::packagesPrefix + pkg + WorkflowRoutes::yankChallengesSuffix, json(auth), yank("6")), WorkflowRoutes::yankDenied)
+                structuralEquals([outside(yank), outside(challenge)], [[401, 403], [401, 403]]),
+                structuralEquals([inside(yank), inside(challenge)], [[200, 403, 400, 503], [200, 403, 400, 503]]),
+                said(yank, "5") == "200|{\"id\":\"${submission}\"}",
+                contains(said(yank, "6"), WorkflowRoutes::yankDenied), contains(said(challenge, "6"), WorkflowRoutes::yankDenied),
+                !contains(said(yank, "7"), "database"),
+                !startsWith(said(route("net", WorkflowRoutes::yanksSuffix), "5"), "200|")
         ])
     }
 

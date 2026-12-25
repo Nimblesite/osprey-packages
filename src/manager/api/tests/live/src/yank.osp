@@ -50,11 +50,15 @@ module Yank {
 
     /// A signature covers one yank: not another reason or version, not a forged signature, and not a request with no version.
     fn boundToItsYank(admin, pkg, v, spare) = {
+        let badRequest = "!" + WorkflowRoutes::badRequest
+        let other = fn(epoch, ordinal) => Version { epoch: epoch, ordinal: ordinal }
+        let sent = fn(version, reason, cred) => submit(admin, pkg, version, reason, cred)
+        let asked = fn(version, reason) => challenge(admin, pkg, version, reason)
         let forged = Passkeys::forgeChallenge(issued(admin, pkg, v, "bad build"))
-        [spare != "", submit(admin, pkg, v, "worse build", spare) == denied, submit(admin, pkg, Version { epoch: v.epoch, ordinal: "999" }, "bad build", spare) == denied,
-            submit(admin, pkg, v, "bad build", forged) == denied, submit(admin, pkg, v, "bad build", "{}") == "!" + WorkflowRoutes::badRequest,
-            challenge(admin, pkg, v, "   ") == "!" + WorkflowRoutes::badRequest, challenge(admin, pkg, Version { epoch: "0", ordinal: v.ordinal }, "bad build") == "!" + WorkflowRoutes::badRequest,
-            challenge(admin, pkg, Version { epoch: v.epoch, ordinal: "999" }, "bad build") == denied, challenge(admin, pkg, Version { epoch: "99", ordinal: "1" }, "bad build") == denied]
+        [spare != "", sent(v, "worse build", spare) == denied, sent(other(v.epoch, "999"), "bad build", spare) == denied,
+            sent(v, "bad build", forged) == denied, sent(v, "bad build", "{}") == badRequest,
+            asked(v, "   ") == badRequest, asked(other("0", v.ordinal), "bad build") == badRequest,
+            asked(other(v.epoch, "999"), "bad build") == denied, asked(other("99", "1"), "bad build") == denied]
     }
 
     /// Past the routine the database still refuses: no state change without the record, no record without the consumed
@@ -76,10 +80,11 @@ module Yank {
         let part = fn(column) => trim(Ownership::owner("SELECT ${column} FROM registry.releases WHERE id='${job}'").stdout)
         let v = Version { epoch: part("epoch"), ordinal: part("ordinal") }
         let before = [v.ordinal != "", listed(digest), !dirty(), startsWith(source(digest), "200|")]
-        let spare = Passkeys::assertChallenge(issued(admin, pkg, v, "bad build"))
+        let proof = fn(reason) => Passkeys::assertChallenge(issued(admin, pkg, v, reason))
+        let spare = proof("bad build")
         let attacked = listConcat(listConcat(before, [strangersRefused(others, pkg, v, job, spare)]), listConcat(boundToItsYank(admin, pkg, v, spare), tablesRefuse(admin, pkg, job)))
         let untouched = [standing(digest) == "eligible|0", !dirty()]
-        let cred = Passkeys::assertChallenge(issued(admin, pkg, v, "  bad build "))
+        let cred = proof("  bad build ")
         let yanked = [Ownership::textAt(submit(admin, pkg, v, "  bad build ", cred), "id") == job, standing(digest) == "yanked|1", audit(job, pkg), dirty()]
         let after = listConcat(final(admin, pkg, v, job, cred), [standing(digest) == "yanked|1", audit(job, pkg),
                 !listed(digest), !dirty(), startsWith(source(digest), "404|") && contains(source(digest), "catalog.unknown-release")])

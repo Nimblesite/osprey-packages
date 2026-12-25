@@ -166,11 +166,14 @@ module ConsoleWorkflows {
     else if action == clearedAction { sentSigned(ConsoleData::pair(fields, signedClear), pkg, clearSuffix) }
     else { revoke(pkg, ConsoleData::field(fields, 0)) }
 
-    /// `METHOD\npath\nbody` for one workflow grant action on the page's package.
-    export fn request(action, path, account, fields) = {
+    /// What `next` says of the page's package, or the refusal when the account does not administer it.
+    export fn forAdministered(account, path, next) = {
         let pkg = ConsoleData::packageAt(account, path)
-        if Json::isNull(pkg) { ConsoleMessage::invalid("You do not administer ${ConsoleData::packageKey(path)}.") } else { forPackage(pkg, action, fields, account) }
+        if Json::isNull(pkg) { ConsoleMessage::invalid(ConsoleData::missingPackage(path)) } else { next(pkg) }
     }
+
+    /// `METHOD\npath\nbody` for one workflow grant action on the page's package.
+    export fn request(action, path, account, fields) = forAdministered(account, path, fn(pkg) => forPackage(pkg, action, fields, account))
 
     fn row(g) = {
         let id = JsonRead::textOf(g, "id")
@@ -184,13 +187,15 @@ module ConsoleWorkflows {
 
     fn listed(body) = ConsoleMessage::fromJson(body, fn(value) => ConsoleMessage::ok("", "", ConsolePages::listed(JsonRead::itemsOf(value, "workflows"), "<p>No workflow can release this package yet.</p>", row)))
 
+    /// Nothing the registry did not show is signed: a reply without `fieldName` runs no ceremony.
     fn runCeremony(value, next, fieldName, asText) = {
-        let carried = if asText { JsonRead::textOf(JsonRead::field(value, fieldName), "reason") }
-        else { Canonical::serialize(JsonRead::field(value, fieldName)) ?: "" }
+        let shown = JsonRead::field(value, fieldName)
+        let carried = if Json::isNull(shown) { "" } else if asText { JsonRead::textOf(shown, "reason") } else { Canonical::serialize(shown) ?: "" }
         if carried == "" { ConsoleMessage::unavailable } else { ConsoleSigning::ceremony("get", value, next, carried) }
     }
 
-    fn challenged(body, next, fieldName, asText) = ConsoleMessage::fromJson(body, fn(value) => if isEmpty(JsonRead::items(JsonRead::at(value, "publicKey/allowCredentials"))) {
+    /// The passkey ceremony over what the registry showed under `fieldName`, carried to the action `next` as shown.
+    export fn challenged(body, next, fieldName, asText) = ConsoleMessage::fromJson(body, fn(value) => if isEmpty(JsonRead::items(JsonRead::at(value, "publicKey/allowCredentials"))) {
             ConsoleMessage::error("Enrol a passkey first: release this package once from its release page, which enrols one.")
         } else { runCeremony(value, next, fieldName, asText) })
 
@@ -214,7 +219,7 @@ module ConsoleWorkflows {
         Success { value } => grantedSummary(value)
     }
 
-    fn okSettings(message, path) = ConsoleMessage::ok(message, settingsPath(path), "")
+    export fn okSettings(message, path) = ConsoleMessage::ok(message, settingsPath(path), "")
 
     export fn reply(action, code, body, path) = if code == 401 { ConsoleMessage::sessionEnded }
     else if action == listAction && code == 200 { listed(body) }

@@ -43,6 +43,9 @@ module PublishTests {
     fn oneRelease(rel) = "${folder}/@demo/one/1.1/${rel}"
 
     /// The host entry's path inside the release.
+    /// None of `paths` reached the published release.
+    fn noneWritten(a, paths) = isEmpty(filterList(paths, fn(path) => !nothingWritten(a, oneRelease(path))))
+
     fn hostEntry() = "host/entry.ospml"
 
     fn excludedAt(a, dir) = foldList(excludedFiles(), true, fn(ok, path) => ok && nothingWritten(a, "${folder}/${dir}/${path}"))
@@ -104,8 +107,7 @@ module PublishTests {
         let a = publish(reads)
         checkAll("unclassified native externs are refused before registry writes", [
                 RegistryFixture::statusOf(a) == 1,
-                nothingWritten(a, oneRelease("osprey.toml")),
-                nothingWritten(a, oneRelease("src/main.osp"))
+                noneWritten(a, ["osprey.toml", "src/main.osp"])
         ])
     }
 
@@ -157,8 +159,7 @@ module PublishTests {
                 shipped(hostEntry()) == "fn hostEntry() = 2\n",
                 shipped("host/nested/slices.osp") == "fn slice() = 1\n",
                 shipped("osprey.toml") == hostManifest(),
-                nothingWritten(a, oneRelease("host/osprey.toml")),
-                nothingWritten(a, oneRelease("host/README.md")),
+                noneWritten(a, ["host/osprey.toml", "host/README.md"]),
                 RegistryFixture::statusOf(refused) != 0,
                 nothingWritten(refused, oneRelease(hostEntry()))
         ])
@@ -233,6 +234,8 @@ module PublishTests {
     fn linesOf(run) = join(run.report.lines, "|")
     fn postOf(run, i) = listGet(run.posted, i) ?: ""
     fn commandOf(run, i) = listGet(run.commands, i) ?: ""
+    /// A usage refusal: exit 2 and nothing sent.
+    fn unsent(run) = run.report.status == 2 && isEmpty(run.posted)
     /// The run failed with exactly `code` and posted nothing it should not have.
     fn refusedWith(run, code) = RegistryFixture::reportRefusedOnly(run.report, code)
 
@@ -242,14 +245,18 @@ module PublishTests {
     fn hostedRun(args, tokenStatus, tokenOut, webRoutes, reply) = hostedWith(args, fn(_cmd) =>
         registry_host::Host::Run { status: tokenStatus, stdout: tokenOut, stderr: "" }, fn(_path) => reply, webRoutes)
 
+    /// A hosted publish with `flags` by a person the login helper knows; the registry answers `reply`.
+    fn signedIn(flags, reply) = hostedRun(hostedFlags(flags), 0, "tok-1\n", [], reply)
+
     /// `--commit`, `--tag` and `--branch` post canonical `{epoch,ordinal,ref}` intents [PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE].
     fn hostedSources() = {
         let ok = createdIntentReply()
-        let byCommit = hostedRun(hostedFlags(["--commit", commitHash]), 0, "tok-1\n", [], ok)
+        let postsRef = fn(post, ref) => contains(post, "{\"epoch\":1,\"ordinal\":1,\"ref\":\"${ref}\"}")
+        let byCommit = signedIn(["--commit", commitHash], ok)
         let byTrailing = hostedRun(["--registry", apiOrigin + "/", "--commit", commitHash, "--project", project], 0, "tok-1\n", [], ok)
         let byDefaultUpper = hostedRun(["--commit", toUpperCase(commitHash), "--project", project], 0, "tok-1\n", [], ok)
-        let byTag = hostedRun(hostedFlags(["--tag", "v1.2.0"]), 0, "tok-1\n", [], ok)
-        let byBranch = hostedRun(hostedFlags(["--branch", "release/1", "--breaking"]), 0, "tok-1\n", [], ok)
+        let byTag = signedIn(["--tag", "v1.2.0"], ok)
+        let byBranch = signedIn(["--branch", "release/1", "--breaking"], ok)
         let commitPost = postOf(byCommit, 0)
         let defaultPost = postOf(byDefaultUpper, 0)
         checkAll("hosted publish accepts --commit, --tag and --branch", [
@@ -258,11 +265,11 @@ module PublishTests {
                 contains(commitPost, "${apiOrigin}/v1/packages/@demo/one/releases"),
                 contains(postOf(byTrailing, 0), "${apiOrigin}/v1/packages/@demo/one/releases"),
                 contains(commitPost, "Authorization: Bearer tok-1\r\n"),
-                contains(commitPost, "{\"epoch\":1,\"ordinal\":1,\"ref\":\"commit:${commitHash}\"}"),
+                postsRef(commitPost, "commit:${commitHash}"),
                 contains(defaultPost, "${registry_cli::Fetch::defaultRegistry}/v1/packages/@demo/one/releases"),
-                contains(defaultPost, "{\"epoch\":1,\"ordinal\":1,\"ref\":\"commit:${commitHash}\"}"),
-                contains(postOf(byTag, 0), "{\"epoch\":1,\"ordinal\":1,\"ref\":\"tag:v1.2.0\"}"),
-                contains(postOf(byBranch, 0), "{\"epoch\":1,\"ordinal\":1,\"ref\":\"branch:release/1\"}")
+                postsRef(defaultPost, "commit:${commitHash}"),
+                postsRef(postOf(byTag, 0), "tag:v1.2.0"),
+                postsRef(postOf(byBranch, 0), "branch:release/1")
         ])
     }
 
@@ -279,8 +286,7 @@ module PublishTests {
         ]
         let badRuns = mapList(badCases, fn(args) => hostedRun(args, 0, "tok-1\n", [], ok))
         let noLogin = hostedRun(hostedFlags(["--branch", "main"]), 1, "", [], ok)
-        let outside = hostedRun(hostedFlags(["--tag", "outside"]), 0, "tok-1\n", [],
-            registry_host::Host::Reply { status: 409, etag: "", body: ciBody(409, outsideBranch()) })
+        let outside = signedIn(["--tag", "outside"], registry_host::Host::Reply { status: 409, etag: "", body: ciBody(409, outsideBranch()) })
         checkAll("hosted publish refuses bad flags, bad refs, missing login and outside-branch tags", [
                 foldList(badRuns, true, fn(all, r) => all && r.report.status == 2 && isEmpty(r.posted)),
                 refusedWith(noLogin, "publish.login-required") && isEmpty(noLogin.posted),
@@ -357,7 +363,7 @@ module PublishTests {
                 contains(postOf(normal(listAppend(ciArgs, "--breaking"), true, true, pae), 0), "{\"breaking\":true}"),
                 contains(postOf(ok, 1), "${apiOrigin}/v1/ci/intents/${intentId}/authorize"),
                 contains(postOf(ok, 1), "\"grantId\":\"${grantId}\""),
-                badMix.report.status == 2 && isEmpty(badMix.posted),
+                unsent(badMix),
                 refusedWith(normal(ciArgs, false, true, pae), "publish.ci-oidc"),
                 refusedWith(normal(ciArgs, true, false, pae), "publish.ci-sign"),
                 length(normal(ciArgs, true, true, "RFNTRXYx").posted) == 1,
@@ -398,6 +404,7 @@ module PublishTests {
         let digest = "sha256:edd3a863872a04239eb29ad4bc12fc892b3d4ae57cc7e786a3697816f8e141c2"
         let listing = fn(ordinal) => "{\"key\":\"@demo/one\",\"releases\":[{\"digest\":\"${digest}\",\"epoch\":2,\"ordinal\":${ordinal}}]}"
         let sleeps = fn(r) => length(filterList(r.commands, fn(c) => startsWith(c, "pause ")))
+        let counts = fn(r) => [r.report.status, sleeps(r), length(r.posted)]
         let authorized = "release authorized @demo/one e2.r8|intent: ${intentId}"
         let live = run(["--wait", "30"], [listing("8")])
         let late = run(["--wait", "25"], [listing("7")])
@@ -405,13 +412,13 @@ module PublishTests {
         let outside = hostedRun(hostedFlags(["--commit", commitHash, "--wait", "30"]), 0, "tok-1\n", [], createdIntentReply())
         checkAll("publish --ci --wait ends live, or fails once the wait runs out", [
                 structuralEquals([live.report.status, sleeps(live)], [0, 0]), linesOf(live) == "${authorized}|release live @demo/one e2.r8 ${digest}",
-                structuralEquals([late.report.status, sleeps(late), length(late.posted)], [1, 3, 6]), linesOf(late) == "${authorized}|publish.ci-not-live @demo/one e2.r8 is not listed after 25 s",
-                structuralEquals([absent.report.status, sleeps(absent), length(absent.posted)], [1, 1, 4]),
-                structuralEquals([refused.report.status, sleeps(refused), length(refused.posted)], [1, 0, 3]), linesOf(refused) == "${authorized}|publish.ci-refused @demo/one e2.r8: source.tree-mismatch",
+                structuralEquals(counts(late), [1, 3, 6]), linesOf(late) == "${authorized}|publish.ci-not-live @demo/one e2.r8 is not listed after 25 s",
+                structuralEquals(counts(absent), [1, 1, 4]),
+                structuralEquals(counts(refused), [1, 0, 3]), linesOf(refused) == "${authorized}|publish.ci-refused @demo/one e2.r8: source.tree-mismatch",
                 postOf(refused, 2) == "${apiOrigin}/v1/ci/packages/@demo/one/intents/${intentId}/status\nAuthorization: Bearer gh-oidc-jwt\r\nContent-Type: application/json\r\nAccept: application/json\r\n{}",
                 linesOf(run(["--wait", ""], [])) == authorized,
                 foldList(["0", "-1", "3601", "1.5", "abc", "010", "1e2"], true, fn(all, w) => all && structuralEquals([run(["--wait", w], []).report.status, length(run(["--wait", w], []).posted)], [2, 0])),
-                outside.report.status == 2 && isEmpty(outside.posted)
+                unsent(outside)
         ])
     }
 
@@ -454,18 +461,18 @@ module PublishTests {
     }
 
     /// Every publish test.
-    export fn run() = testCases([
-            { name: "publish: the next ordinal", work: nextOrdinal },
-            { name: "publish: epochs", work: epochs },
-            { name: "publish: refusals", work: refusals },
-            { name: "publish: rejects unclassified raw native externs", work: rejectsRawExtern },
-            { name: "publish: licenses survive publication", work: licenses },
-            { name: "publish: host_roots ships scanned host sources only", work: hostRoots },
-            { name: "publish: hosted --commit, --tag and --branch", work: hostedSources },
-            { name: "publish: hosted refusals", work: hostedRefusals },
-            { name: "publish: --ci OIDC + cosign workflow release", work: ciPublish },
-            { name: "publish: --ci refusals", work: ciRefusals },
-            { name: "publish: --ci preflight validates assets and source before OIDC", work: ciPreflight },
-            { name: "publish: --ci --wait follows the version to the listing", work: ciWait }
-    ])
+    export fn run() = {
+        test("publish: the next ordinal", nextOrdinal)
+        test("publish: epochs", epochs)
+        test("publish: refusals", refusals)
+        test("publish: rejects unclassified raw native externs", rejectsRawExtern)
+        test("publish: licenses survive publication", licenses)
+        test("publish: host_roots ships scanned host sources only", hostRoots)
+        test("publish: hosted --commit, --tag and --branch", hostedSources)
+        test("publish: hosted refusals", hostedRefusals)
+        test("publish: --ci OIDC + cosign workflow release", ciPublish)
+        test("publish: --ci refusals", ciRefusals)
+        test("publish: --ci preflight validates assets and source before OIDC", ciPreflight)
+        test("publish: --ci --wait follows the version to the listing", ciWait)
+    }
 }

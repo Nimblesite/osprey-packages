@@ -243,7 +243,7 @@ module SigningTests {
     fn adminOn(variant, s, method, path, body) = Fixture::answer(RepositoryTests::fakeGateway(variant)(fn() => WorkflowRoutes::routeAdmin(s, method, path, body)))
     fn admin(s, method, path, body) = adminOn("", s, method, path, body)
 
-    fn grantCreation(grant) = "{\"credential\":${credential(get, WebAuthn::intentChallenge(grantSigned) ?: "", assertionSig)},\"grant\":${grant}}"
+    fn grantCreation(grant) = assertedBody(grantSigned, "\"grant\":${grant}")
     let signedGrant = "{\"environment\":\"\",${grantFields},\"expiresDays\":30}"
 
     /// A package admin lists, signs, creates and revokes workflow grants; malformed grants and unrecorded rows never land.
@@ -294,24 +294,32 @@ module SigningTests {
         quarantineClear()
     }
 
+    let badCode = "!" + WorkflowRoutes::badRequest
+    let accepted = "{\"id\":\"${row}\"}"
+
+    fn packageRoute(suffix) = WorkflowRoutes::packagesPrefix + packageId + suffix
+    /// A challenge reply shows, under `key`, exactly the payload `signed`, and asks the passkey to sign its digest.
+    fn showsSigned(reply, key, signed) = contains(reply, "\"${key}\":${signed}") && contains(reply, "\"challenge\":\"${WebAuthn::intentChallenge(signed) ?: ""}\"")
+    /// The request body that sends the passkey's assertion over `signed` beside `members`.
+    fn assertedBody(signed, members) = "{\"credential\":${credential(get, WebAuthn::intentChallenge(signed) ?: "", assertionSig)},${members}}"
+
     fn quarantineClear() = {
         let s = standard()
-        let clearPath = WorkflowRoutes::packagesPrefix + packageId + WorkflowRoutes::quarantineClearSuffix
-        let clearChallenges = WorkflowRoutes::packagesPrefix + packageId + WorkflowRoutes::quarantineClearChallengesSuffix
+        let clearPath = packageRoute(WorkflowRoutes::quarantineClearSuffix)
+        let clearChallenges = packageRoute(WorkflowRoutes::quarantineClearChallengesSuffix)
         let signed = "{\"action\":\"clear-quarantine\",\"bindingCheckId\":\"${intent}\",\"nonce\":\"${nonce}\",\"packageId\":\"${packageId}\",\"quarantineUntil\":\"2026-12-06T12:00:00Z\",\"reason\":\"verified rebind\"}"
-        let chal = WebAuthn::intentChallenge(signed) ?: ""
-        let clearReq = "{\"credential\":${credential(get, chal, assertionSig)},\"reason\":\"verified rebind\"}"
-        let badCode = "!" + WorkflowRoutes::badRequest
+        let clearReq = assertedBody(signed, "\"reason\":\"verified rebind\"")
         let denied = "!" + WorkflowRoutes::grantDenied
-        let clearOptions = admin(s, "POST", clearChallenges, "{\"reason\":\"verified rebind\"}")
+        let ask = fn(reason) => admin(s, "POST", clearChallenges, "{\"reason\":\"${reason}\"}")
+        let clearAs = fn(who) => admin(who, "POST", clearPath, clearReq)
         checkAll("quarantine clear: passkey-signed challenge and audited clear (#109, #124)", [
                 WorkflowRoutes::ownsAdmin(clearPath), WorkflowRoutes::ownsAdmin(clearChallenges),
-                isEmpty(filterList(["\"quarantineClear\":${signed}", "\"challenge\":\"${chal}\""], fn(expected) => !contains(clearOptions, expected))),
-                admin(s, "POST", clearChallenges, "{\"reason\":\"   \"}") == badCode,
+                showsSigned(ask("verified rebind"), "quarantineClear", signed),
+                ask("   ") == badCode,
                 admin(answering("package_quarantine_details", ""), "POST", clearChallenges, "{\"reason\":\"ok\"}") == denied,
-                admin(s, "POST", clearPath, clearReq) == "{\"id\":\"${row}\"}",
-                admin(answering("clear_repository_quarantine", noRow), "POST", clearPath, clearReq) == denied,
-                admin(signer(session, false), "POST", clearPath, clearReq) == "!" + refused,
+                clearAs(s) == accepted,
+                clearAs(answering("clear_repository_quarantine", noRow)) == denied,
+                clearAs(signer(session, false)) == "!" + refused,
                 admin(s, "POST", clearPath, "{\"credential\":{},\"reason\":\"\"}") == badCode
         ])
     }
@@ -321,37 +329,35 @@ module SigningTests {
     /// same yank handed to the database. Every other body is refused before the database or the passkey is asked.
     fn yanks() = {
         let s = standard()
-        let path = WorkflowRoutes::packagesPrefix + packageId + WorkflowRoutes::yanksSuffix
-        let challenges = WorkflowRoutes::packagesPrefix + packageId + WorkflowRoutes::yankChallengesSuffix
+        let path = packageRoute(WorkflowRoutes::yanksSuffix)
+        let challenges = packageRoute(WorkflowRoutes::yankChallengesSuffix)
         let signed = "{\"action\":\"yank-release\",\"epoch\":1,\"nonce\":\"${nonce}\",\"ordinal\":5,\"packageId\":\"${packageId}\",\"reason\":\"bad build\"}"
-        let chal = WebAuthn::intentChallenge(signed) ?: ""
         let named = "\"epoch\":1,\"ordinal\":5,\"reason\":\" bad build \""
         let ask = "{${named}}"
-        let yank = "{\"credential\":${credential(get, chal, assertionSig)},${named}}"
-        let badCode = "!" + WorkflowRoutes::badRequest
+        let yank = assertedBody(signed, named)
         let denied = "!" + WorkflowRoutes::yankDenied
         let asked = fn(target, body) => admin(signer(fn(routine) => if routine == yankRoutine || routine == yankableRoutine { Error { message: "asked" } } else { session(routine) }, true), "POST", target, body)
-        let options = admin(s, "POST", challenges, ask)
+        let yankAs = fn(who) => admin(who, "POST", path, yank)
         let malformed = ["", "[]", "{}", "{\"epoch\":1,\"ordinal\":5}", "{\"epoch\":1,\"ordinal\":5,\"reason\":\"   \"}", "{\"epoch\":0,\"ordinal\":5,\"reason\":\"x\"}",
             "{\"epoch\":1,\"ordinal\":0,\"reason\":\"x\"}", "{\"epoch\":\"1\",\"ordinal\":5,\"reason\":\"x\"}", "{\"epoch\":1,\"ordinal\":-5,\"reason\":\"x\"}",
             "{\"epoch\":1,\"ordinal\":5,\"reason\":7}", yank]
         checkAll("yank: a passkey challenge over the exact yank, then the audited yank (#149)", [
                 WorkflowRoutes::ownsAdmin(path), WorkflowRoutes::ownsAdmin(challenges), WorkflowRoutes::yanks(path), WorkflowRoutes::yanks(challenges),
                 !WorkflowRoutes::ownsAdmin(path + "/"), !WorkflowRoutes::yanks(WorkflowRoutes::packagesPrefix + "net" + WorkflowRoutes::yanksSuffix),
-                !WorkflowRoutes::yanks(WorkflowRoutes::packagesPrefix + packageId + WorkflowRoutes::quarantineClearSuffix),
-                isEmpty(filterList(["\"yank\":${signed}", "\"challenge\":\"${chal}\""], fn(expected) => !contains(options, expected))),
+                !WorkflowRoutes::yanks(packageRoute(WorkflowRoutes::quarantineClearSuffix)),
+                showsSigned(admin(s, "POST", challenges, ask), "yank", signed),
                 admin(answering(yankableRoutine, ""), "POST", challenges, ask) == denied,
                 admin(answering(yankableRoutine, noRow), "POST", challenges, ask) == denied,
                 asked(challenges, ask) == "!asked",
                 structuralEquals(mapList(malformed, fn(body) => asked(challenges, body)), mapList(malformed, fn(_body) => badCode)),
-                admin(s, "POST", path, yank) == "{\"id\":\"${row}\"}",
-                admin(answering(yankRoutine, noRow), "POST", path, yank) == denied,
-                admin(answering(yankRoutine, ""), "POST", path, yank) == denied,
+                yankAs(s) == accepted,
+                yankAs(answering(yankRoutine, noRow)) == denied,
+                yankAs(answering(yankRoutine, "")) == denied,
                 asked(path, yank) == "!asked",
-                admin(signer(session, false), "POST", path, yank) == denied,
+                yankAs(signer(session, false)) == denied,
                 admin(s, "POST", path, ask) == badCode,
                 admin(s, "POST", path, "{\"credential\":{},${named}}") == badCode,
-                admin(s, "POST", path, "{\"credential\":${credential(get, chal, assertionSig)},${named},\"state\":\"revoked\"}") == badCode,
+                admin(s, "POST", path, assertedBody(signed, named + ",\"state\":\"revoked\"")) == badCode,
                 admin(s, "GET", path, yank) == badCode,
                 structuralEquals([WorkflowRoutes::errorStatus(WorkflowRoutes::yankDenied), WorkflowRoutes::errorStatus(WorkflowRoutes::badRequest)], [403, 400])
         ])
