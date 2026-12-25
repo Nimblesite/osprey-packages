@@ -1,0 +1,89 @@
+namespace registry_cli;
+import registry_host::Host
+import registry::Json
+import registry::JsonRead
+import registry::Names
+
+/// `publish --ci --wait <seconds>` [PACKAGE-HOSTED-PUBLISH-CI] (#214): an authorized intent is only queued. The
+/// collector still fetches the commit, checks it and scans it, so a workflow that stops at "authorized" is green
+/// whether or not the release ever goes live. With `--wait`, the client reads the package's public listing until it
+/// names the authorized version and prints `release live`; when the time runs out it fails with
+/// `publish.ci-not-live`. Between reads it asks the registry, as the workflow, whether the release was refused, and
+/// fails at once with `publish.ci-refused` and the reason instead of waiting the time out.
+module PublishWait {
+    /// The flag that asks for the wait, in whole seconds.
+    export let flag = "--wait"
+    /// The authorized version is still not listed.
+    export let notLiveCode = "publish.ci-not-live"
+    /// The pause could not be held, so the wait stopped instead of reading the registry without a break.
+    export let pauseCode = "publish.ci-wait-pause"
+    let pauseMs = 10000
+    let maxSeconds = 3600
+    /// How the poll ended: the registry lists the version at `digest`, the time ran out, a pause was cut short, or
+    /// the registry refused the release for `reason`.
+    type Outcome = Listed { digest: string } | NotListed | PauseFailed | Refused { reason: string }
+    /// The registry refused the release, or the intent was withdrawn.
+    export let refusedCode = "publish.ci-refused"
+    let statusRefused = "source-refused"
+    let statusInvalidated = "invalidated"
+
+    /// Why the status reply says the release will never go live, or "" when it says nothing of the kind: any
+    /// other status, an error reply and a body that is not the expected JSON all mean "keep waiting".
+    export fn refusalIn(reply: Host::Reply) = if reply.status != 200 { "" } else { match Json::parse(reply.body) {
+            Success { value } => refusalOf(JsonRead::textOf(value, "status"), JsonRead::textOf(value, "reason"))
+            Error { message: _ } => ""
+        } }
+
+    fn refusalOf(status, reason) = if status == statusRefused { if reason == "" { statusRefused } else { reason } }
+    else if status == statusInvalidated { "the release intent was withdrawn" }
+    else { "" }
+
+    /// The seconds `text` asks for: 0 when the flag is absent, else a plain number from 1 to 3600.
+    export fn seconds(text) = if text == "" { Success { value: 0 } } else { match parseInt(text) {
+            Success { value } => if value >= 1 && value <= maxSeconds && toString(value) == text { Success { value: value } } else { Error { message: flag } }
+            Error { message: _ } => Error { message: flag }
+        } }
+
+    fn digestIn(rows, epoch, ordinal) = foldList(rows, "", fn(found, row: Fetch::Row) => if row.epoch == epoch && row.ordinal == ordinal { row.digest } else { found })
+
+    /// The digest the registry lists for the version, or "" while it lists none: an unknown package, a busy
+    /// registry and a listing that does not parse all mean "not yet".
+    fn listedDigest(origin, key, epoch, ordinal) = match andThen(Fetch::getBody(origin, Fetch::listingPath(key)), Fetch::parseListing) {
+        Success { value } => digestIn(value, epoch, ordinal)
+        Error { message: _ } => ""
+    }
+
+    fn version(key, epoch, ordinal) = "${Names::display(key)} e${toString(epoch)}.r${toString(ordinal)}"
+
+    /// After a pause of `asked` ms that lasted `held` ms: read again with the time that is left, or stop when the
+    /// pause was cut short (a real pause lasts at least what was asked). A host that cannot pause would otherwise read the registry back to back.
+    fn resumed(origin, key, epoch, ordinal, refusal, leftMs, asked, held) = if held < asked { PauseFailed } else { polled(origin, key, epoch, ordinal, refusal, leftMs - held) }
+
+    /// The version is not listed: stop when `refusal` gives a reason or no time is left, else pause and read again.
+    fn unlisted(origin, key, epoch, ordinal, refusal, leftMs, reason) = if reason != "" { Refused { reason: reason } } else if leftMs <= 0 { NotListed } else {
+        let asked = if leftMs < pauseMs { leftMs } else { pauseMs }
+        resumed(origin, key, epoch, ordinal, refusal, leftMs, asked, perform Host::Process.pause(asked))
+    }
+
+    /// One read of the listing, then a pause and another while any of `leftMs` remains. Only pauses count against
+    /// it, on the host's monotonic clock, so the wait is never shorter than asked.
+    fn polled(origin, key, epoch, ordinal, refusal, leftMs) = match listedDigest(origin, key, epoch, ordinal) {
+        "" => unlisted(origin, key, epoch, ordinal, refusal, leftMs, refusal())
+        digest => Listed { digest: digest }
+    }
+
+    /// `lines` alone when no wait was asked for. Otherwise `lines` and `release live <package> <version> <digest>`
+    /// once the registry lists the version, or the failure `publish.ci-not-live` after `waitSeconds`, or
+    /// `publish.ci-wait-pause` when a pause did not hold, or `publish.ci-refused` and the reason as soon as
+    /// `refusal` (asked after each read that does not list the version) gives one.
+    export fn followed(waitSeconds, origin, key, epoch, ordinal, refusal, lines) = if waitSeconds <= 0 { Reports::success(lines) } else {
+        ended(polled(origin, key, epoch, ordinal, refusal, waitSeconds * 1000), waitSeconds, version(key, epoch, ordinal), lines)
+    }
+
+    fn ended(outcome: Outcome, waitSeconds, named, lines) = match outcome {
+        Listed { digest } => Reports::success(listAppend(lines, "release live ${named} ${digest}"))
+        NotListed => Reports::failure(listAppend(lines, "${notLiveCode} ${named} is not listed after ${toString(waitSeconds)} s"))
+        PauseFailed => Reports::failure(listAppend(lines, "${pauseCode} ${named}: this host could not pause between reads"))
+        Refused { reason } => Reports::failure(listAppend(lines, "${refusedCode} ${named}: ${reason}"))
+    }
+}

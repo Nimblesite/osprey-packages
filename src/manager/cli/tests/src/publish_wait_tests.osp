@@ -1,0 +1,138 @@
+namespace registry_tests;
+import registry_host::Host
+import registry::Names
+import registry_cli::PublishWait
+import registry_cli::Reports
+
+/// `publish --ci --wait` against a registry whose listing changes between reads [PACKAGE-HOSTED-PUBLISH-CI] (#214).
+module PublishWaitTests {
+    let origin = "https://packages-api.example.test"
+    let sourceRefused = "source-refused"
+    let digest = "sha256:edd3a863872a04239eb29ad4bc12fc892b3d4ae57cc7e786a3697816f8e141c2"
+
+    type Followed = { report: Reports::Report, reads: List<string>, pauses: List<string>, asks: int }
+
+    fn row(epoch, ordinal) = "{\"digest\":\"${digest}\",\"epoch\":${toString(epoch)},\"ordinal\":${toString(ordinal)}}"
+
+    fn listing(rows) = Host::Reply { status: 200, etag: "", body: "{\"key\":\"@demo/one\",\"releases\":[${join(rows, ",")}]}" }
+
+    /// The listing that holds the version the wait is for.
+    fn listed() = listing([row(2, 8)])
+
+    fn status(code) = Host::Reply { status: code, etag: "", body: "{}" }
+
+    /// The reply that stands for a request that never got an answer.
+    fn dropped() = status(0)
+
+    fn answered(reply: Host::Reply) = if reply.status == 0 { Error { message: "http.transport: GET" } } else { Success { value: reply } }
+
+    /// Follow `@demo/one` e2.r8 for `waitSeconds` against a registry that answers `replies` in order, then the last one
+    /// again, on a host whose pauses last `percent` percent of what was asked. The status route answers `statuses`
+    /// the same way, and 404 when there are none.
+    fn followAll(percent, waitSeconds, replies, statuses) = {
+        mut reads = []
+        mut pauses = []
+        mut asks = 0
+        let refusal = fn() => match perform Host::Auth.post(origin, "/status", "{}", "") {
+            Success { value } => PublishWait::refusalIn(value)
+            Error { message: _ } => ""
+        }
+        let auth = handler Host::Auth { post _base _path _body _headers => {
+                let reply = listGet(statuses, if asks < length(statuses) { asks } else { length(statuses) - 1 }) ?: status(404)
+                asks = asks + 1
+                answered(reply)
+            } }
+        let web = handler Host::Web {
+            get base path _deadline => {
+                let reply = listGet(replies, if length(reads) < length(replies) { length(reads) } else { length(replies) - 1 }) ?: dropped()
+                reads = listAppend(reads, base + path)
+                answered(reply)
+            }
+        }
+        let process = handler Host::Process { pause ms => {
+                pauses = listAppend(pauses, toString(ms))
+                intDiv(ms * percent, 100)
+            } }
+        let report = auth(fn() => web(fn() => process(fn() => PublishWait::followed(waitSeconds, origin, Names::Key { scope: "demo", name: "one" }, 2, 8, refusal, ["authorized"]))))
+        Followed { report: report, reads: reads, pauses: pauses, asks: asks }
+    }
+
+    fn followOn(percent, waitSeconds, replies) = followAll(percent, waitSeconds, replies, [])
+
+    fn stated(answer, reason) = Host::Reply { status: 200, etag: "", body: "{\"id\":\"1\",\"reason\":\"${reason}\",\"status\":\"${answer}\"}" }
+
+    /// The wait stops as soon as the registry says the release was refused or withdrawn, with the reason; every
+    /// other answer keeps it waiting, and a listed version is live whatever the status route would say.
+    fn refused() = {
+        let ended = fn(f: Followed) => "${shown(f)}|asks ${toString(f.asks)}"
+        let stopped = fn(reason, reads, pauses, asks) => "1|authorized|publish.ci-refused @demo/one e2.r8: ${reason}|reads ${toString(reads)}|pauses ${pauses}|asks ${toString(asks)}"
+        let unknown = [status(404), status(401), status(503), dropped(), Host::Reply { status: 200, etag: "", body: "<html>" }, stated("pending", ""), stated("live", "x"), Host::Reply { status: 409, etag: "", body: stated(sourceRefused, "x").body }]
+        let told = fn(answers) => ended(followAll(100, 3600, [status(404)], answers))
+        checkAll("a refused release ends the wait as publish.ci-refused with the registry's reason", [
+                told([stated(sourceRefused, "source.manifest-mismatch")]) == stopped("source.manifest-mismatch", 1, "", 1),
+                told([stated("pending", ""), stated("pending", ""), stated(sourceRefused, "scan.refused")]) == stopped("scan.refused", 3, "10000,10000", 3),
+                told([stated(sourceRefused, "")]) == stopped(sourceRefused, 1, "", 1),
+                told([stated("invalidated", "")]) == stopped("the release intent was withdrawn", 1, "", 1),
+                ended(followAll(100, 1, [status(404)], [stated("pending", ""), stated("invalidated", "")])) == stopped("the release intent was withdrawn", 2, "1000", 2),
+                ended(followAll(100, 80, [status(404)], unknown)) == "${notLive(80, 9, "10000,10000,10000,10000,10000,10000,10000,10000")}|asks 9",
+                ended(followAll(100, 3600, [listed()], [stated(sourceRefused, "x")])) == "${live(1, "")}|asks 0",
+                ended(followAll(0, 3600, [status(404)], [stated("pending", "")])) == "1|authorized|publish.ci-wait-pause @demo/one e2.r8: this host could not pause between reads|reads 1|pauses 10000|asks 1"
+        ])
+    }
+
+    fn follow(waitSeconds, replies) = followOn(100, waitSeconds, replies)
+
+    fn shown(f: Followed) = "${toString(f.report.status)}|${join(f.report.lines, "|")}|reads ${toString(length(f.reads))}|pauses ${join(f.pauses, ",")}"
+
+    /// The registry never lists the version, on a host whose pauses last `percent` percent of what was asked.
+    fn unlisted(percent, waitSeconds) = shown(followOn(percent, waitSeconds, [status(404)]))
+
+    fn live(reads, pauses) = "0|authorized|release live @demo/one e2.r8 ${digest}|reads ${toString(reads)}|pauses ${pauses}"
+
+    fn notLive(seconds, reads, pauses) = "1|authorized|publish.ci-not-live @demo/one e2.r8 is not listed after ${toString(seconds)} s|reads ${toString(reads)}|pauses ${pauses}"
+
+    /// The version appears after a 404, a transport failure, a 503, a listing that is not JSON and one naming other versions.
+    fn appears() = {
+        let before = [status(404), dropped(), status(503), Host::Reply { status: 200, etag: "", body: "<html>" }, listing([row(2, 7), row(1, 8)])]
+        let f = follow(60, listAppend(before, listing([row(1, 8), row(2, 8)])))
+        checkAll("the wait reads the package's own listing until the version is there", [
+                shown(f) == live(6, "10000,10000,10000,10000,10000"),
+                structuralEquals(f.reads, mapList(range(0, 6) |> toList, fn(_i) => "${origin}/v1/packages/demo/one")),
+                shown(follow(1, [listed()])) == live(1, ""),
+                shown(follow(3600, [status(404), listed()])) == live(2, "10000")
+        ])
+    }
+
+    /// The wait is bounded by the time its pauses took: a read, then one more after each pause, the last pause cut
+    /// to what is left; a slow pause counts for what it took.
+    fn runsOut() = checkAll("the wait ends as publish.ci-not-live once its seconds have passed", [
+            unlisted(100, 1) == notLive(1, 2, "1000"),
+            shown(follow(10, [listing([row(2, 7)])])) == notLive(10, 2, "10000"),
+            shown(follow(11, [listing([])])) == notLive(11, 3, "10000,1000"),
+            shown(follow(30, [dropped()])) == notLive(30, 4, "10000,10000,10000"),
+            unlisted(300, 30) == notLive(30, 2, "10000"),
+            unlisted(150, 30) == notLive(30, 3, "10000,10000"),
+            unlisted(100, 0) == "0|authorized|reads 0|pauses ",
+            length(follow(3600, [status(404)]).reads) == 361,
+            structuralEquals(mapList(["", "1", "3600", "0", "3601", "-5", "07", "1.5", "x"], fn(w) => PublishWait::seconds(w) ?: -1), [0, 1, 3600, -1, -1, -1, -1, -1, -1])
+    ])
+
+    /// A host that cannot pause (the pause returns at once, or early) stops the wait at its first pause:
+    /// it never reads the registry back to back.
+    fn cannotPause() = {
+        let stopped = fn(pauses) => "1|authorized|publish.ci-wait-pause @demo/one e2.r8: this host could not pause between reads|reads 1|pauses ${pauses}"
+        checkAll("a pause that does not hold ends the wait as publish.ci-wait-pause", [
+                unlisted(0, 3600) == stopped("10000"),
+                unlisted(99, 3600) == stopped("10000"),
+                unlisted(0, 1) == stopped("1000"),
+                shown(followOn(0, 3600, [listed()])) == live(1, "")
+        ])
+    }
+
+    export fn run() = {
+        test("publish wait: the version appears", appears)
+        test("publish wait: the wait runs out", runsOut)
+        test("publish wait: a host that cannot pause", cannotPause)
+        test("publish wait: a refused release", refused)
+    }
+}

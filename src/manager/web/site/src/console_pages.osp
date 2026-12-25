@@ -9,6 +9,8 @@ module ConsolePages {
     let packagesPath = "/packages/mine/"
     let packagesHeading = "Your packages"
     let subdirectory = "subdirectory"
+    /// The actions whose button also waits for the browser's passkey prompt.
+    let passkeyActions = ["sign", "enrol", "passkey", ConsoleWorkflows::grantAction, ConsoleWorkflows::clearAction, ConsoleYanks::yankAction]
     fn esc(text) = Html::escape(text)
     /// The escaped text of the string member `key` of `doc`.
     export fn cell(doc, key) = esc(JsonRead::textOf(doc, key))
@@ -36,9 +38,24 @@ module ConsolePages {
     else if listContains(["release", "sign", "enrol"], action) { " data-console-target=\"resolved-source\"" }
     else if action == "approve" { " data-console-target=\"release-status\"" } else { "" }
 
-    /// A console form; `opening` is extra markup inside its opening tag.
-    export fn formWith(opening, action, body, button) =
-    "<form ${opening}class=\"console-form\" data-console-action=\"${action}\"${targetOf(action)}>${body}<button class=\"console-button\">${esc(button)}</button></form>"
+    /// A console form whose reason line is `<wait>-wait`; `opening` is extra markup inside its opening tag.
+    fn built(opening, action, wait, body, button) =
+    "<form ${opening}class=\"console-form\" data-console-action=\"${action}\"${targetOf(action)}>${body}${submit(wait, action, button)}</form>"
+
+    /// A console form that is on a page once; `opening` is extra markup inside its opening tag.
+    export fn formWith(opening, action, body, button) = built(opening, action, action, body, button)
+
+    /// A console form a page can repeat: `about` is the value that tells this copy from the others (the row's id or
+    /// the package's key, as its field ids use), so its reason line has an id of its own.
+    export fn formFor(about, action, body, button) = built("", action, "${action}-${Html::id(about)}", body, button)
+
+    /// What a button waits for while the bridge keeps it off: a passkey action also waits for the browser's prompt.
+    fn waitOf(action) = if listContains(passkeyActions, action) { "your passkey and the registry answer" } else { "the registry answers" }
+
+    /// The button of the form that sends `action`. The bridge turns it off while it works, so it is described by the
+    /// reason `<wait>-wait`, shown beside it only then [PACKAGE-HOSTED-ROUTES-CONSOLE-CONTROLS].
+    fn submit(wait, action, button) = "<button class=\"console-button\" aria-describedby=\"${wait}-wait\">${esc(button)}</button>" +
+    "<p class=\"console-hint console-wait\" id=\"${wait}-wait\">Once pressed, ${esc(button)} stays unavailable until ${waitOf(action)}.</p>"
 
     export fn form(action, body, button) = formWith("", action, body, button)
     export fn loader(action, target, fields) = "<div data-console-load=\"${action}\" data-console-target=\"${target}\">${fields}</div>"
@@ -127,7 +144,7 @@ module ConsolePages {
         "<form class=\"console-form\" data-console-action=\"link-each\" data-console-each=\"${esc(join(keys, " "))}\">${hidden("package", listGet(keys, 0) ?: "")}" +
         "<div id=\"repository-fields\">${loader("candidates", "repository-fields", "")}</div><div id=\"branch-fields\"></div>" +
         field("package-pattern", "Folder pattern", "pattern", "packages/{name}", "{name} is the package name; {name_} writes _ for each -. Blank means the repository root.", "maxlength=\"255\" autocomplete=\"off\"") +
-        "<button class=\"console-button\">Connect ${counted(keys)} to this repository</button><ol id=\"link-results\"></ol></form></section>"
+        submit("link-each", "link-each", "Connect ${counted(keys)} to this repository") + "<ol id=\"link-results\"></ol></form></section>"
     }
 
     fn unknownPublisher(path) = heading("Publisher unavailable", ConsoleData::missingPublisher(path)) + back("/publishers/mine/", "Back to your publishers")
@@ -192,11 +209,11 @@ module ConsolePages {
         "<p>Package name: <strong>${esc(key)}</strong>. The name never changes.</p>" + binding(pkg) +
         "<section><h2>GitHub repository</h2><form class=\"console-form\" data-console-action=\"repository-link\"${saved(pkg)}><div id=\"repository-fields\">${loader("candidates", "repository-fields", "")}</div><div id=\"branch-fields\"></div>" +
         field("package-subdirectory", "Subdirectory", subdirectory, JsonRead::textOf(pkg, subdirectory), "Package directory, or blank for the repository root.", "maxlength=\"255\" autocomplete=\"off\"") +
-        "<button class=\"console-button\">${action}</button></form></section>" +
-        (if ConsoleData::bool(pkg, "bound") { ConsoleWorkflows::section(pkg, account) } else { "" })
+        submit("repository-link", "repository-link", action) + "</form></section>" +
+        (if ConsoleData::bool(pkg, "bound") { ConsoleWorkflows::section(pkg, account) } else { "" }) + ConsoleYanks::section()
     }
 
-    fn sourceChoices() = "<fieldset class=\"console-source\" aria-describedby=\"source-hint source-error\"><legend>Source</legend><label><input type=\"radio\" name=\"source\" value=\"commit\" checked> Commit</label><label><input type=\"radio\" name=\"source\" value=\"tag\"> Tag</label><label><input type=\"radio\" name=\"source\" value=\"branch\"> Branch</label><p class=\"console-hint\" id=\"source-hint\">Choose a commit hash, tag name or branch name.</p>${error("source")}</fieldset>"
+    fn sourceChoices() = "<fieldset class=\"console-source\" aria-describedby=\"source-hint\"><legend>Source</legend><label><input type=\"radio\" name=\"source\" value=\"commit\" checked> Commit</label><label><input type=\"radio\" name=\"source\" value=\"tag\"> Tag</label><label><input type=\"radio\" name=\"source\" value=\"branch\"> Branch</label><p class=\"console-hint\" id=\"source-hint\">Choose a commit hash, tag name or branch name.</p></fieldset>"
 
     /// A release receipt shows the digest and approval without offering another release.
     fn release(path, account) = releaseView(ConsoleReview::section(path), path, account)
@@ -234,14 +251,14 @@ module ConsolePages {
     fn flightId(pkg) = JsonRead::textOf(JsonRead::field(pkg, "inFlight"), "id")
 
     /// [PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE-PANEL]: the branch head resolves itself into a checked radio; the one button requests and signs.
-    fn releasePanel(branch, version) = form("release", "<fieldset class=\"console-source\"><legend>Commit</legend>" +
+    fn releasePanel(branch, version) = form("release", "<fieldset class=\"console-source\" aria-describedby=\"release-error\"><legend>Commit to release</legend>" +
         "<div id=\"latest-commit\" data-console-load=\"latest\" data-console-target=\"latest-commit\">${hidden("source", "branch")}${hidden("reference", branch)}<p>Reading the head of ${esc(branch)}.</p></div>" +
         "<div id=\"chosen-commit\"></div><label><input type=\"radio\" name=\"commit\" value=\"\" data-console-dialog=\"source-dialog\"> Another commit, tag or branch…</label></fieldset>" +
         "<p>Version <strong>${esc(version)}</strong></p>${hidden("version", version)}${error("release")}", "Request release")
 
     /// [PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE-MODAL]: the only place a commit, tag or branch is named and resolved.
     fn sourceDialog() = "<dialog id=\"source-dialog\" aria-labelledby=\"source-dialog-title\"><h2 id=\"source-dialog-title\">Another commit, tag or branch</h2>" +
-    form("resolve", sourceChoices() + field("source-reference", "Source value", "reference", "", "Commit: 40-character Git commit hash. Tag or branch: a valid Git ref.", "required maxlength=\"255\" autocomplete=\"off\""), "Use this commit") +
+    form("resolve", sourceChoices() + field("source-reference", "Source value", "reference", "", "Commit: all 40 hexadecimal characters of its hash (0–9, a–f). Tag or branch: a valid Git ref.", "required maxlength=\"255\" autocomplete=\"off\""), "Use this commit") +
     "<button type=\"button\" class=\"console-button\" data-console-close>Cancel</button></dialog>"
 
     export fn account(path, account) = match ConsoleData::pathOnly(path) {

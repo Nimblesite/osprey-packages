@@ -20,9 +20,16 @@ module WorkflowRoutes {
     export let grantsSuffix = "/workflow-publishers"
     export let challengesSuffix = "/workflow-publishers/challenges"
     export let quarantineClearSuffix = "/quarantine-clear"
+    /// [PACKAGE-HOSTED-YANK] `POST /v1/packages/<package id>/yanks`, after `/yanks/challenges`.
+    export let yanksSuffix = "/yanks"
+    export let yankChallengesSuffix = "/yanks/challenges"
+    /// The release is unknown, already yanked or not this person's to yank.
+    export let yankDenied = "release.yank-denied"
     export let quarantineClearChallengesSuffix = "/quarantine-clear/challenges"
     export let ciPackagesPrefix = "/v1/ci/packages/"
     export let ciIntentsPrefix = "/v1/ci/intents/"
+    let statusSuffix = "/status"
+    let uuidBytes = 36
     export let badRequest = "ci.request"
     export let jtiReplayed = "ci.jti-replayed"
     export let grantDenied = "ci.grant-denied"
@@ -38,7 +45,8 @@ module WorkflowRoutes {
         commitReachable: fn(string, string, string) -> Result<bool, string>,
         requestIntent: fn(string, string, int, int, string) -> Result<string, string>,
         intentDetails: fn(string, string) -> Result<string, string>,
-        authorizeIntent: fn(string, string, string) -> Result<string, string>
+        authorizeIntent: fn(string, string, string) -> Result<string, string>,
+        intentStatus: fn(string, string) -> Result<string, string>
     }
 
     /// Build `CiOperations` over one database routine runner, a commit-reachability check and an expiry transform.
@@ -50,8 +58,9 @@ module WorkflowRoutes {
         commitReachable: commitReachable,
         requestIntent: fn(grantId, sha, epoch, ordinal, run) => routine("request_workflow_release",
             ["uuid", "", "bigint", "bigint", ""], [grantId, sha, toString(epoch), toString(ordinal), run]),
-        intentDetails: fn(intentId, grantId) => routine("workflow_intent_details", ["uuid", "uuid"], [intentId, grantId]),
-        authorizeIntent: fn(intentId, grantId, bundle) => routine("authorize_workflow_release", ["uuid", "uuid", ""], [intentId, grantId, bundle])
+        intentDetails: fn(intentId, grantId) => routine("workflow_intent_details", twoIds, [intentId, grantId]),
+        authorizeIntent: fn(intentId, grantId, bundle) => routine("authorize_workflow_release", ["uuid", "uuid", ""], [intentId, grantId, bundle]),
+        intentStatus: fn(intentId, grantId) => routine("workflow_release_status", twoIds, [intentId, grantId])
     }
 
     /// The text of `path` between `prefix` and a trailing `suffix` of `suffixBytes` bytes.
@@ -64,11 +73,14 @@ module WorkflowRoutes {
     /// True for package-admin workflow grant and quarantine-clear routes (cookie + CSRF protected).
     export fn ownsAdmin(path) = startsWith(path, packagesPrefix) && Bytes::canonicalUuid(pkgId(path))
     && (tail(path) == grantsSuffix || tail(path) == challengesSuffix
-        || tail(path) == quarantineClearSuffix || tail(path) == quarantineClearChallengesSuffix
+        || tail(path) == yanksSuffix || tail(path) == yankChallengesSuffix || tail(path) == quarantineClearSuffix || tail(path) == quarantineClearChallengesSuffix
         || (startsWith(tail(path), grantsSuffix + "/") && endsWith(tail(path), "/revoke")))
 
+    /// True for the two yank routes of a package.
+    export fn yanks(path) = ownsAdmin(path) && (tail(path) == yanksSuffix || tail(path) == yankChallengesSuffix)
+
     /// True for GitHub Actions CI routes (Bearer OIDC or Sigstore bundle, no browser cookie).
-    export fn ownsCi(path) = (startsWith(path, ciPackagesPrefix) && endsWith(path, "/intents"))
+    export fn ownsCi(path) = (startsWith(path, ciPackagesPrefix) && (endsWith(path, "/intents") || endsWith(path, statusSuffix)))
     || (startsWith(path, ciIntentsPrefix) && endsWith(path, "/authorize"))
 
     /// `text` is `low` to 255 bytes, starts with one of `prefixes` and never contains any of `banned`.
@@ -85,6 +97,8 @@ module WorkflowRoutes {
 
     let packageIdsKey = "packageIds"
     let maxPackages = 256
+    /// The casts of a routine that takes two ids.
+    let twoIds = ["uuid", "uuid"]
 
     /// The packages one passkey signature grants: `pkg` plus any the request lists, sorted and distinct. Each must be
     /// bound to the same repository and administered by the signer; the database checks that per package.
@@ -161,7 +175,7 @@ module WorkflowRoutes {
 
     fn revokeGrant(s: PublisherSigning::Signer, pkg, grantId) =
     if !Bytes::canonicalUuid(grantId) { Error { message: badRequest } }
-    else { andThen(s.call("revoke_workflow_publisher", ["uuid", "uuid"], [pkg, grantId]), idReply) }
+    else { andThen(s.call("revoke_workflow_publisher", twoIds, [pkg, grantId]), idReply) }
 
     fn clearReason(doc) = {
         let reason = trim(JsonRead::textOf(doc, "reason"))
@@ -195,7 +209,41 @@ module WorkflowRoutes {
             andThen(s.call("clear_repository_quarantine", ["uuid", "", "", "", "", "", ""],
                     listConcat([pkg, reason], PublisherSigning::assertionValues(a))), idReply)))
 
+    /// [PACKAGE-HOSTED-YANK] (#149) The version and trimmed reason a yank body of `members` members names, as
+    /// `next(doc, epoch, ordinal, reason)`.
+    fn withYank(body, members, next) = withClearReason(body, fn(doc, reason) => {
+            use _exact <- andThen(Json::objectOfSize(body, members, badRequest))
+            use v <- andThen(explicitVersion(doc))
+            next(doc, toString(listGet(v, 0) ?: 0), toString(listGet(v, 1) ?: 0), reason)
+    })
+
+    /// What the administrator's passkey signs for a yank: this package, this version, this reason and nothing else.
+    fn yankPayload(pkg, epoch, ordinal, reason) = Canonical::serialize(Json::obj([Json::strMember("action", "yank-release"),
+                Json::numMember("epoch", parseInt(epoch) ?: 0), Json::numMember("ordinal", parseInt(ordinal) ?: 0),
+                Json::strMember("packageId", pkg), Json::strMember("reason", reason)]))
+
+    /// A passkey failure in the yank routes' own codes, so each has its HTTP status: a malformed credential is a bad
+    /// request and a passkey proof the registry does not accept is a denied yank. Any other failure is kept as it is.
+    fn yankFailure(code) = if code == PublisherSigning::badRequest { badRequest } else if code == PublisherSigning::refused { yankDenied } else { code }
+
+    /// `{"epoch","ordinal","reason"}`: a passkey challenge over that exact yank, issued only when the signed-in
+    /// person administers the package and the version is published and not yanked.
+    fn yankChallenge(s: PublisherSigning::Signer, pkg, body) = withYank(body, 3, fn(_doc, epoch, ordinal, reason) => {
+            use release <- andThen(s.call("yankable_release", ["uuid", "bigint", "bigint"], [pkg, epoch, ordinal]))
+            use payload <- andThen(if Bytes::canonicalUuid(release) { yankPayload(pkg, epoch, ordinal, reason) } else { Error { message: yankDenied } })
+            Checked::mapError(issuePayloadChallenge(s, "release-yank", "yank", payload), yankFailure)
+    })
+
+    /// `{"credential","epoch","ordinal","reason"}`: the verified assertion and the exact yank go to the database, which
+    /// decides who may yank, checks the challenge was issued for this yank, and records who did and why.
+    fn yankRelease(s: PublisherSigning::Signer, pkg, body) = withYank(body, 4, fn(doc, epoch, ordinal, reason) =>
+        andThen(Checked::mapError(verifyDocCredential(s, doc), yankFailure), fn(a) =>
+            andThen(s.call("yank_release", ["uuid", "bigint", "bigint", "", "", "", "", "", ""],
+                    listConcat([pkg, epoch, ordinal, reason], PublisherSigning::assertionValues(a))), fn(id) => identifiedReply(id, [], yankDenied))))
+
     fn postAdmin(s: PublisherSigning::Signer, pkg, rest, body) = match rest {
+        "/yanks/challenges" => yankChallenge(s, pkg, body)
+        "/yanks" => yankRelease(s, pkg, body)
         "/workflow-publishers/challenges" => grantChallenge(s, pkg, body)
         "/workflow-publishers" => createGrant(s, pkg, body)
         "/quarantine-clear/challenges" => quarantineClearChallenge(s, pkg, body)
@@ -238,27 +286,40 @@ module WorkflowRoutes {
             Error { message: _ } => explicitVersion(doc)
     })
 
-    fn createCiWithGrant(ops, pkgKey, claims, ver) =
+    /// `next` of the most specific live grant that lets `claims` release `pkgKey`.
+    fn withGrant(ops: CiOperations, pkgKey: Names::Key, claims, next) =
     andThen(ops.matchGrants(claims.repositoryId, pkgKey.scope, pkgKey.name), fn(rawGrants) =>
-        andThen(WorkflowOidc::parseGrants(rawGrants), fn(grants) =>
-            andThen(WorkflowOidc::matchGrant(claims, grants), fn(grant) =>
-                andThen(ops.commitReachable(grant.repositoryId, grant.branch, claims.sha), fn(reachable) =>
-                    if !reachable { Error { message: HostedRepositories::outsideBranch } }
-                    else { issueCiIntent(ops, grant, claims, listGet(ver, 0) ?: 1, listGet(ver, 1) ?: 1) }))))
+        andThen(WorkflowOidc::parseGrants(rawGrants), fn(grants) => andThen(WorkflowOidc::matchGrant(claims, grants), next)))
 
-    fn createCiWithToken(ops, token, path, body) =
-    andThen(parseCiPackagePath(path), fn(pkgKey) =>
-        andThen(parseVersion(body), fn(ver) =>
-            andThen(ops.now(), fn(now) =>
-                andThen(WorkflowOidc::verify(ops.jwksOrigin, ops.audience, now, token), fn(claims) =>
-                    andThen(ops.claimJti(claims.jtiDigest, claims.expiresAt), fn(claimed) =>
-                        if !claimed { Error { message: jtiReplayed } }
-                        else { createCiWithGrant(ops, pkgKey, claims, ver) })))))
+    fn createCiWithGrant(ops, pkgKey, claims, ver) = withGrant(ops, pkgKey, claims, fn(grant) =>
+        andThen(ops.commitReachable(grant.repositoryId, grant.branch, claims.sha), fn(reachable) =>
+            if !reachable { Error { message: HostedRepositories::outsideBranch } }
+            else { issueCiIntent(ops, grant, claims, listGet(ver, 0) ?: 1, listGet(ver, 1) ?: 1) }))
 
-    fn createCiIntent(ops, headers, path, body) = {
+    /// `next` of the claims of the request's GitHub OIDC token, verified and spent: a token answers one request.
+    fn withClaims(ops: CiOperations, headers, next) = {
         let token = bearerToken(headers)
         if token == "" { Error { message: WorkflowOidc::invalid } }
-        else { createCiWithToken(ops, token, path, body) }
+        else { andThen(ops.now(), fn(now) =>
+                andThen(WorkflowOidc::verify(ops.jwksOrigin, ops.audience, now, token), fn(claims) =>
+                    andThen(ops.claimJti(claims.jtiDigest, claims.expiresAt), fn(claimed) =>
+                        if !claimed { Error { message: jtiReplayed } } else { next(claims) }))) }
+    }
+
+    fn createCiIntent(ops, headers, path, body) = andThen(parseCiPackagePath(path), fn(pkgKey) =>
+        andThen(parseVersion(body), fn(ver) => withClaims(ops, headers, fn(claims) => createCiWithGrant(ops, pkgKey, claims, ver))))
+
+    /// What became of intent `intentId` of `pkgKey`, for the workflow whose grant requested it (#214).
+    fn ciStatusOf(ops, headers, pkgKey, intentId) = withClaims(ops, headers, fn(claims) => withGrant(ops, pkgKey, claims, fn(grant: WorkflowOidc::GrantRow) =>
+            andThen(ops.intentStatus(intentId, grant.grantId), fn(raw) => andThen(JsonRead::parsed(raw, intentRefused), Canonical::serialize))))
+
+    /// `/v1/ci/packages/@scope/name/intents/<intent>/status`.
+    fn ciIntentStatus(ops, headers, path) = {
+        let named = between(path, ciPackagesPrefix, byteLength(statusSuffix))
+        let intentId = drop(named, byteLength(named) - uuidBytes)
+        let owner = take(named, byteLength(named) - uuidBytes)
+        if !Bytes::canonicalUuid(intentId) || !endsWith(owner, "/intents/") { Error { message: badRequest } }
+        else { andThen(Checked::mapError(Names::parse(Bytes::stripSuffix(owner, "/intents/")), fn(_r) => badRequest), fn(pkgKey) => ciStatusOf(ops, headers, pkgKey, intentId)) }
     }
 
     fn issueCiIntent(ops: CiOperations, grant: WorkflowOidc::GrantRow, claims, epoch, ordinal) = {
@@ -305,12 +366,13 @@ module WorkflowRoutes {
     /// Route GitHub Actions CI intent creation and Sigstore bundle authorization.
     export fn routeCi(ops: CiOperations, headers, path, body) =
     if startsWith(path, ciPackagesPrefix) && endsWith(path, "/intents") { createCiIntent(ops, headers, path, body) }
+    else if startsWith(path, ciPackagesPrefix) && endsWith(path, statusSuffix) { ciIntentStatus(ops, headers, path) }
     else if startsWith(path, ciIntentsPrefix) && endsWith(path, "/authorize") { authorizeCiIntent(ops, path, body) }
     else { Error { message: badRequest } }
 
     export fn errorStatus(code) = if code == badRequest { 400 }
     else if code == WorkflowOidc::invalid || code == WorkflowOidc::expired || code == WorkflowOidc::keyFailed || code == jtiReplayed { 401 }
     else if code == HostedRepositories::outsideBranch || code == intentRefused { 409 }
-    else if startsWith(code, "ci.") { 403 }
+    else if startsWith(code, "ci.") || code == yankDenied { 403 }
     else { 503 }
 }

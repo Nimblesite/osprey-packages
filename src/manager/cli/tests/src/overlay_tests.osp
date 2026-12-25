@@ -132,6 +132,30 @@ module OverlayTests {
         ])
     }
 
+    /// The registry once `@demo/one` e1.r2 is out.
+    fn servedNewer() = [RegistryFixture::one(), RegistryFixture::one2(), RegistryFixture::two()]
+    /// The overlay's baseline and the development lock both moved to `@demo/one` e1.r2.
+    fn rebasedOnOne2(a) = RegistryFixture::writtenTo(a, overlayPath) == Overlay::render([mapping2()]) && RegistryFixture::writtenTo(a, localLockPath) == expectedDevLockAt(localPackage2())
+    /// The development lock's lines for the checkout at e1.r2 beside an unchanged `@demo/two`.
+    fn checkoutRaisedLines() = [localLine("~", localRelease2()), RegistryFixture::deltaLine("=", RegistryFixture::two())]
+
+    /// `use <path>` again for a key the development lock already overrides, after the release lock moved to a
+    /// newer ordinal: the development lock has no published node for the key, so the baseline is the release
+    /// lock's node, the checkout takes its ordinal, and the report ends with where the key came from, through
+    /// the same lock step as `add`, `remove` and `update` ([PACKAGE-API] [PACKAGE-LOCAL-OVERRIDE]).
+    fn useMovesLocked() = {
+        let one2 = RegistryFixture::one2()
+        let newer = servedNewer()
+        let locks = [Fixture::readRoute(localLockPath, expectedDevLock()), Fixture::readRoute(RegistryFixture::lockPath, RegistryFixture::previousLock(one2, RegistryFixture::two()))]
+        let a = RegistryFixture::runWith(listConcat(RegistryFixture::reads(rootText(), newer), listConcat(overlaidLocalReads(), locks)), [localWalk()], RegistryFixture::websOf(newer), ["use", localPath, "--project", project])
+        checkAll("use prints where the checkout's key came from", [
+                RegistryFixture::accepted(a), rebasedOnOne2(a),
+                RegistryFixture::writtenTo(a, RegistryFixture::lockPath) == "",
+                RegistryFixture::writtenTo(a, RegistryFixture::manifestPath) == "",
+                RegistryFixture::hasLines(a, listAppend(listPrepend(checkoutRaisedLines(), "use @demo/one ${localPath} e1 baseline ${Identity::display(Fixture::idOf(one2))}"), RegistryFixture::oneMovedLine()))
+        ])
+    }
+
     fn installedTwoPath() = Fetch::installDir(Fixture::idOf(RegistryFixture::two()))
 
     fn installedTwoDir() = "${project}/${installedTwoPath()}"
@@ -161,6 +185,29 @@ module OverlayTests {
                 RegistryFixture::reported(a, 1, "build.overrides-active @demo/one"),
                 RegistryFixture::writtenTo(a, derivedPath()) == "",
                 isEmpty(RegistryFixture::ranOf(a))
+        ])
+    }
+
+    /// While the overlay is active a bare `build`, `run`, `test`, `docs` and `verify` select the development lock
+    /// and never fall back to the release lock beside it: with `osprey.local.lock` gone each fails with its own
+    /// code and the host's reason, then `lock --local` as the only remedy; nothing is derived and no compiler
+    /// runs ([PACKAGE-LOCAL-OVERRIDE]).
+    fn noDevelopmentLock() = {
+        let reads = listPrepend(filterList(devReads(), fn(r) => r.path != localLockPath), Fixture::readRoute(RegistryFixture::lockPath, RegistryFixture::expectedLock(rootText(), RegistryFixture::one(), RegistryFixture::two())))
+        let over = fn(words) => RegistryFixture::runWith(reads, [localWalk(), twoWalk()], [], listConcat(words, ["--project", project]))
+        let refused = fn(words, code) => {
+            let a = over(words)
+            RegistryFixture::statusOf(a) == 1 && RegistryFixture::hasLines(a, ["${code} fixture: no read ${localLockPath}", "run `lock --local` to write osprey.local.lock"])
+            && RegistryFixture::writtenTo(a, derivedPath()) == "" && isEmpty(RegistryFixture::ranOf(a))
+        }
+        let noLock = "build.no-local-lock"
+        checkAll("no development lock is build.no-local-lock or verify.no-local-lock with lock --local as the remedy", [
+                refused(["build"], noLock),
+                refused(["run"], noLock),
+                refused(["test"], noLock),
+                refused(["docs", "--docs-dir", "site"], noLock),
+                refused(["verify"], "verify.no-local-lock"),
+                refused(["verify", "--offline"], "verify.no-local-lock")
         ])
     }
 
@@ -194,21 +241,17 @@ module OverlayTests {
     /// lock is relocked with the checkout at the new baseline's ordinal.
     fn updateOverOverlay() = {
         let one2 = RegistryFixture::one2()
-        let served = [RegistryFixture::one(), one2, RegistryFixture::two()]
+        let served = servedNewer()
         let reads = listConcat(RegistryFixture::readsWithLock(rootText(), RegistryFixture::previousLock(RegistryFixture::one(), RegistryFixture::two()), served), overlaidLocalReads())
         let a = RegistryFixture::runWith(reads, [localWalk()], RegistryFixture::websOf(served), ["update", "--project", project])
         checkAll("update rebases the overlay onto the new published base", [
                 RegistryFixture::accepted(a),
                 RegistryFixture::writtenTo(a, RegistryFixture::lockPath) == RegistryFixture::expectedLock(rootText(), one2, RegistryFixture::two()),
-                RegistryFixture::writtenTo(a, overlayPath) == Overlay::render([mapping2()]),
-                RegistryFixture::writtenTo(a, localLockPath) == expectedDevLockAt(localPackage2()),
-                RegistryFixture::hasLines(a, [
-                        RegistryFixture::deltaLine("~", one2),
-                        RegistryFixture::deltaLine("=", RegistryFixture::two()),
-                        "baseline @demo/one ${Identity::display(Fixture::idOf(RegistryFixture::one()))} -> ${Identity::display(Fixture::idOf(one2))}",
-                        localLine("~", localRelease2()),
-                        RegistryFixture::deltaLine("=", RegistryFixture::two())
-                ])
+                rebasedOnOne2(a),
+                RegistryFixture::hasLines(a, listConcat(listConcat(RegistryFixture::oneRaisedLines(), [
+                                RegistryFixture::oneMovedLine(),
+                                "baseline @demo/one ${Identity::display(Fixture::idOf(RegistryFixture::one()))} -> ${Identity::display(Fixture::idOf(one2))}"
+                        ]), checkoutRaisedLines()))
         ])
     }
 
@@ -256,5 +299,5 @@ module OverlayTests {
     }
 
     /// Every overlay test.
-    export fn run() = testCases([{ name: "add <path>: a published key", work: addLocalPublished }, { name: "add <path>: an unpublished key", work: addLocalUnpublished }, { name: "update: rebases an active overlay", work: updateOverOverlay }, { name: "use: a local checkout replaces the published key", work: useLocal }, { name: "use: --list", work: listMappings }, { name: "use: --published", work: publishedAgain }, { name: "build: the development lock compiles the checkout", work: buildLocal }, { name: "build --release: overrides are fatal", work: buildRelease }, { name: "use: a checkout that is not a dependency, a malformed overlay", work: useRefusals }, { name: "lock --local: a rejected checkout manifest", work: lockLocalRefusal }])
+    export fn run() = testCases([{ name: "add <path>: a published key", work: addLocalPublished }, { name: "add <path>: an unpublished key", work: addLocalUnpublished }, { name: "update: rebases an active overlay", work: updateOverOverlay }, { name: "use: a local checkout replaces the published key", work: useLocal }, { name: "use: --list", work: listMappings }, { name: "use: --published", work: publishedAgain }, { name: "use: a moved key is printed", work: useMovesLocked }, { name: "build: the development lock compiles the checkout", work: buildLocal }, { name: "build --release: overrides are fatal", work: buildRelease }, { name: "build, run, test, docs and verify: no development lock", work: noDevelopmentLock }, { name: "use: a checkout that is not a dependency, a malformed overlay", work: useRefusals }, { name: "lock --local: a rejected checkout manifest", work: lockLocalRefusal }])
 }

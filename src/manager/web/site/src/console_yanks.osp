@@ -1,0 +1,72 @@
+namespace registry_web;
+import registry::Canonical
+import registry::Json
+import registry::JsonRead
+
+/// "Yank a release" in package settings [PACKAGE-HOSTED-YANK] (#149): the package administrator names one published
+/// version twice and why it should no longer be installed, then confirms that exact yank with their enrolled passkey.
+/// The registry decides who may yank and records who did.
+module ConsoleYanks {
+    export let yankAction = "release-yank"
+    /// The bridge's step after the passkey ceremony: the signed yank and the credential that signed it.
+    export let yankedAction = "release-yanked"
+    export let actions = [yankAction, yankedAction]
+    let badYank = "Name the version as e<epoch>.r<release>, for example e1.r5, and give a short reason (at most 500 bytes: 500 plain letters, fewer with accents or emoji)."
+    let unconfirmed = "Type the same version in both boxes to confirm which release you are yanking."
+    let denied = "Only the package administrator can yank a release, only a published version that is not already yanked, and only with their enrolled passkey."
+    let missingCredential = "Your passkey returned no credential. Try again."
+
+    /// A whole number from 1 written with no sign, space or leading zero; 0 otherwise.
+    fn counted(text) = match parseInt(text) {
+        Success { value } => if value >= 1 && toString(value) == text { value } else { 0 }
+        Error { message: _ } => 0
+    }
+
+    type Version = { epoch: int, ordinal: int }
+    fn unwritten() = Version { epoch: 0, ordinal: 0 }
+
+    /// The version written `e<epoch>.r<ordinal>`; a 0 marks one that is not written that way.
+    fn versionOf(text) = match split(text, ".r") ?: [] {
+        [epoch, ordinal] => if startsWith(epoch, "e") { Version { epoch: counted(drop(epoch, 1)), ordinal: counted(ordinal) } } else { unwritten() }
+        _ => unwritten()
+    }
+
+    fn body(v: Version, reason, extra) = if v.epoch < 1 || v.ordinal < 1 || byteLength(reason) < 1 || byteLength(reason) > 500 { Error { message: badYank } }
+    else { Canonical::serialize(Json::obj(listConcat(extra, [Json::numMember("epoch", v.epoch), Json::numMember("ordinal", v.ordinal), Json::strMember("reason", reason)]))) }
+
+    fn posted(pkg, rest, result, refusal) = match result {
+        Success { value } => "POST\n/v1/packages/${JsonRead::textOf(pkg, "id")}/yanks${rest}\n${value}"
+        Error { message: _ } => ConsoleMessage::invalid(refusal)
+    }
+
+    /// The passkey challenge for the version typed twice and the trimmed reason.
+    fn challenge(pkg, fields) = {
+        let typed = trim(ConsoleData::field(fields, 0))
+        if typed != trim(ConsoleData::field(fields, 2)) { ConsoleMessage::invalid(unconfirmed) }
+        else { posted(pkg, "/challenges", body(versionOf(typed), trim(ConsoleData::field(fields, 1)), []), badYank) }
+    }
+
+    /// The yank the passkey signed (`signed`, as the registry showed it) beside the credential that signed it.
+    fn yank(pkg, signed, credential) = posted(pkg, "", andThen(Json::parse(signed), fn(y) => andThen(Json::parse(credential), fn(c) =>
+                body(Version { epoch: JsonRead::numberOf(y, "epoch"), ordinal: JsonRead::numberOf(y, "ordinal") }, JsonRead::textOf(y, "reason"), [Json::member("credential", c)]))), missingCredential)
+
+    /// `METHOD\npath\nbody` for one step of the yank of one version of the page's package.
+    export fn request(action, path, account, fields) = ConsoleWorkflows::forAdministered(account, path, fn(pkg) =>
+        if action == yankedAction { ConsoleData::pair(fields, fn(signed, credential) => yank(pkg, signed, credential)) } else { challenge(pkg, fields) })
+
+    fn input(name, label, hint, most) = ConsolePages::field("yank-${name}", label, name, "", hint, "required maxlength=\"${most}\" autocomplete=\"off\"")
+
+    export fn section() = "<section id=\"release-yank\"><h2>Yank a release</h2><p>Withdraw a published version that should no longer be installed. " +
+    "It leaves the catalog and its download within a few minutes, and <code>osprey-pkg audit</code> reports it to projects that already locked it. " +
+    "A yank is permanent. You confirm it with your passkey, and the registry records your account, your passkey and your reason.</p>" +
+    ConsolePages::form(yankAction, ConsolePages::errorSlot + input("version", "Version", "For example e1.r5.", "24") +
+        input("reason", "Reason", "Kept in the registry's record and shown to people who install the package. At most 500 bytes.", "500") +
+        input("confirm", "Type the version again to confirm", "A yank cannot be undone.", "24"), "Yank this version") + "</section>"
+
+    export fn reply(action, code, body, path) = if code == 401 { ConsoleMessage::sessionEnded }
+    else if action == yankAction && code == 200 { ConsoleWorkflows::challenged(body, yankedAction, "yank", false) }
+    else if code == 200 { ConsoleWorkflows::okSettings("Yanked. The version leaves the catalog within a few minutes.", path) }
+    else if code == 400 { ConsoleMessage::error(badYank) }
+    else if code == 403 { ConsoleMessage::error(denied) }
+    else { ConsoleMessage::unavailable }
+}

@@ -107,13 +107,18 @@ async function websitePackage(request, url, env) {
 // from a returning visitor's sign-in or publish console. No includeSubDomains: the registry owns no zone-wide policy.
 const HSTS = "max-age=63072000";
 
-function pinned(response) {
-  return withHeaders(response, (h) => h.set("Strict-Transport-Security", HSTS));
+// (#245) Terraform binds EDGE_REVISION to this file's SHA-256, and every answer carries it, so the deploy can see
+// when the live Worker is not the one on main: the Worker ships only through `terraform apply`.
+function pinned(response, env) {
+  return withHeaders(response, (h) => {
+    h.set("Strict-Transport-Security", HSTS);
+    if (env.EDGE_REVISION) h.set("X-Edge-Revision", env.EDGE_REVISION);
+  });
 }
 
 export default {
   async fetch(request, env, ctx) {
-    return pinned(await route(request, env, ctx));
+    return pinned(await route(request, env, ctx), env);
   },
 };
 

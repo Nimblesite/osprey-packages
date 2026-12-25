@@ -249,7 +249,26 @@ module WorkflowTests {
             Success { value: readFile(dir + "intent.json") ?: "" }
         } else { Success { value: "not-json" } },
         intentDetails: fn(intent, grant) => if grant == grantId { detailsFor(intent) } else { Error { message: dbDown } },
-        authorizeIntent: fn(intent, grant, _bundle) => Success { value: if intent == intentId && grant == grantId { intent } else { "no" } }
+        authorizeIntent: fn(intent, grant, _bundle) => Success { value: if intent == intentId && grant == grantId { intent } else { "no" } },
+        intentStatus: fn(intent, grant) => if grant != grantId { Error { message: dbDown } } else { Success { value: if intent == intentId { refusedStatus() } else { "" } } }
+    }
+
+    fn refusedStatus() = "{\"id\":\"${intentId}\",\"reason\":\"release.unchanged\",\"status\":\"source-refused\"}"
+
+    /// A workflow reads what became of an intent its own grant requested, with a fresh token each time (#214).
+    fn ciIntentStatus() = {
+        let path = fn(pkg, intent) => "/v1/ci/packages/@acme/${pkg}/intents/${intent}/status"
+        let asked = fn(name, at) => ciReply(jwksOk, bearer("Bearer " + token(name)), at, "{}")
+        checkAll("CI: an intent's status goes to the workflow its grant belongs to, and to no other request", [
+                asked("good", path("net", intentId)) == refusedStatus(), asked("listed", path("net", intentId)) == refusedStatus(),
+                asked("good", path("net", unrecorded)) == refusedWith(WorkflowRoutes::intentRefused),
+                asked("replayed", path("net", intentId)) == refusedWith(WorkflowRoutes::jtiReplayed),
+                asked("expired", path("net", intentId)) == refusedWith(WorkflowOidc::expired),
+                asked("stranger", path("net", intentId)) == refusedWith("ci.grant-mismatch repository granted acme/net presented evil/net"),
+                ciReply(jwksOk, [], path("net", intentId), "{}") == refusedWith(WorkflowOidc::invalid),
+                structuralEquals(mapList([path("net", "not-an-intent"), "/v1/ci/packages/@acme/net/other/${intentId}/status", path("NET", intentId), "/v1/ci/packages/${intentId}/status"], fn(at) => asked("good", at)), mapList(range(0, 4) |> toList, fn(_i) => refusedWith(WorkflowRoutes::badRequest))),
+                WorkflowRoutes::ownsCi(path("net", intentId)), !WorkflowRoutes::ownsCi(path("net", intentId) + "es"), WorkflowRoutes::errorStatus(WorkflowRoutes::intentRefused) == 409
+        ])
     }
 
     /// GitHub's key set at each origin: the fixture key, an EC key under the same id, unparsable, and an outage.
@@ -409,6 +428,7 @@ module WorkflowTests {
     /// One workflow run's journey through the CI routes, then every way each step refuses.
     fn ciRoutes() = {
         ciIntentIssued()
+        ciIntentStatus()
         ciTokenPermutations()
         ciRequestPermutations()
         ciGrantPermutations()

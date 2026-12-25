@@ -2,6 +2,7 @@
 // builds every request; these mocks assert methods, paths, canonical bodies and CSRF on each mutation.
 const assert = require('node:assert/strict');
 const { withHostedPage, open, openRedirect, follow, followTo, fill, fitsViewport, overflowing } = require('./registry-browser-fixture.cjs');
+const { checkReleasePanel, checkSourceModal, refusalOnField } = require('./registry-hosted-release-form.cjs');
 
 const csrfToken = 'sha256:' + 'd'.repeat(64);
 const org = '22222222-2222-4222-8222-222222222222';
@@ -302,6 +303,7 @@ async function releaseLatest(page, state, website) {
   assert.equal(await page.getByLabel('Source value', {exact:true}).isVisible(), false, 'the source field lives only in the modal');
   assert.equal(await page.getByRole('button', {name:'Request release', exact:true}).isDisabled(), false);
   assert.equal(await page.locator('form[data-console-action="release"] button').count(), 1, 'Request release is the only button');
+  await checkReleasePanel(page);
   assert.equal(await page.locator('.console-resolution ready').count(), 0);
   assert.match(await page.locator('.console-resolution').first().innerText(), /Network tools <ready>/);
   assert.match(await latest.locator('xpath=..').innerText(), /0123456/);
@@ -412,6 +414,7 @@ async function otherSource(page, state, website) {
   const latest = await latestChecked(page);
   let dialog = await sourceDialog(page);
   assert.equal(await dialog.getByLabel('Source value', {exact:true}).isVisible(), true);
+  await checkSourceModal(dialog);
   await checkControls(page);
   await dialog.getByRole('button', {name:'Cancel', exact:true}).click();
   await dialog.waitFor({state:'hidden'});
@@ -426,6 +429,7 @@ async function otherSource(page, state, website) {
   state.override = {status:409, body:{code:'source.outside-branch'}};
   await submit(page, 'resolve', 'Use this commit');
   await dialog.getByText('That tag/commit is not on the release branch main.', {exact:true}).waitFor();
+  await refusalOnField(dialog, 'That tag/commit is not on the release branch main.');
   assert.equal(await dialog.isVisible(), true, 'a refusal stays in the modal');
   lastCall(state, 'GET', `${scope}/source-resolutions?ref=tag:v1.0.0`);
   await dialog.getByLabel('Source value', {exact:true}).fill('v2.0.0');

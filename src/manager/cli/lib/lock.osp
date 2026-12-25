@@ -275,7 +275,30 @@ module Lock {
 
     fn removedLines(previous, next, locals) = mapList(filterList(previous, fn(p) => !stillLocked(next, p)), fn(p) => marked("-", p, locals))
 
-    fn deltaLines(next, previous, locals) = listConcat(mapList(next, fn(p) => deltaOf(previous, p, locals)), removedLines(previous, next, locals))
+    fn surfaceLines(mark, p, had, has) = mapList(filterList(has, fn(c) => !listContains(had, c)), fn(c) => "capability ${mark} ${Names::display(Lockfile::keyOf(p))} ${c}")
+
+    /// What a selected release can newly reach (`capability +`) and what it no longer can (`capability -`), against
+    /// the surface the previous lock pinned for its key; a newly locked key gains its whole surface.
+    fn surfaceDelta(previous, p: Lockfile::Package) = {
+        let had = Lockfile::pinnedSurface(Lockfile::packageFor(previous, Lockfile::keyOf(p)) ?: Lockfile::blankPackage())
+        listConcat(surfaceLines("+", p, had, p.surface), surfaceLines("-", p, p.surface, had))
+    }
+
+    /// `epoch` when the epoch moved, a breaking line; `ordinal` when the release moved inside its epoch.
+    fn moveWord(was, now) = if Identity::epochOf(was) == Identity::epochOf(now) { "ordinal" } else { "epoch" }
+
+    fn movedLine(was, now) = "${moveWord(was, now)} ~ ${Names::display(Identity::keyOf(now))} ${Lockfile::versionOf(was)} -> ${Lockfile::versionOf(now)}"
+
+    /// Where a selected release's key moved from, when the previous lock pinned it at another epoch or ordinal:
+    /// `epoch ~ <package> e1.r4 -> e2.r5` or `ordinal ~ <package> e1.r4 -> e1.r5`. A newly locked key and a key
+    /// still in its slot print nothing ([PACKAGE-API]).
+    fn versionDelta(previous, p) = match Lockfile::packageFor(previous, Lockfile::keyOf(p)) {
+        Error { message: _ } => []
+        Success { value } => if Identity::sameSpot(Lockfile::releaseOf(value), Lockfile::releaseOf(p)) { [] } else { [movedLine(Lockfile::releaseOf(value), Lockfile::releaseOf(p))] }
+    }
+
+    /// The per-release lines, the dropped releases, each moved key's old and new version, then each capability change.
+    fn deltaLines(next, previous, locals) = Folds::flatMap([mapList(next, fn(p) => deltaOf(previous, p, locals)), removedLines(previous, next, locals), Folds::flatMap(next, fn(p) => versionDelta(previous, p)), Folds::flatMap(next, fn(p) => surfaceDelta(previous, p))], fn(lines) => lines)
 
     fn writeLock(cmd, lock) = andThen(Lockfile::encode(lock), fn(value) => perform Host::Files.write(Transaction::lockPath(cmd), value))
 

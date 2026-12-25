@@ -1,0 +1,81 @@
+namespace registry_web;
+
+/// Guest contract for "Yank a release" in package settings [PACKAGE-HOSTED-YANK] (#149): the form sits on the settings
+/// page of a package the account administers, the version typed twice and the reason are checked before any request,
+/// the registry's challenge becomes a passkey ceremony over the yank it showed, and each reply maps to its words.
+module ConsoleYankTests {
+    let org = "22222222-2222-4222-8222-222222222222"
+    let pkg = "33333333-3333-4333-8333-333333333333"
+    let path = "/packages/@acme/net/settings/"
+    let ghostPath = "/packages/@ghost/nope/settings/"
+    let account = "{\"organizations\":[{\"id\":\"${org}\",\"handle\":\"acme\",\"name\":\"Acme\"}],\"packages\":[{\"id\":\"${pkg}\",\"key\":\"@acme/net\",\"organizationId\":\"${org}\",\"epoch\":1,\"nextOrdinal\":6,\"bound\":false}]}"
+    let action = ConsoleYanks::yankAction
+    let signedAction = ConsoleYanks::yankedAction
+    let badYank = "Name the version as e<epoch>.r<release>, for example e1.r5, and give a short reason (at most 500 bytes: 500 plain letters, fewer with accents or emoji)."
+    let unconfirmed = "invalid\nType the same version in both boxes to confirm which release you are yanking."
+    let noCredential = "invalid\nYour passkey returned no credential. Try again."
+    let denied = "error\nOnly the package administrator can yank a release, only a published version that is not already yanked, and only with their enrolled passkey."
+    let unavailable = "error\nThe registry is unavailable. Try again shortly."
+    let credential = "{\"id\":\"k\",\"response\":{\"signature\":\"s\"}}"
+    let shown = "{\"action\":\"yank-release\",\"epoch\":1,\"nonce\":\"n\",\"ordinal\":5,\"packageId\":\"${pkg}\",\"reason\":\"bad build\"}"
+    let publicKey = "{\"allowCredentials\":[{\"id\":\"k\"}],\"challenge\":\"c\"}"
+
+    fn request(fields) = Console::request(action, path, account, fields)
+    /// The form as a careful person fills it: the version typed twice.
+    fn twice(version, reason) = request([version, reason, version])
+    fn signedRequest(fields) = Console::request(signedAction, path, account, fields)
+    fn reply(code, body) = Console::reply(action, code, body, path)
+    fn signedReply(code, body) = Console::reply(signedAction, code, body, path)
+    fn asked(epoch, ordinal, reason) = "POST\n/v1/packages/${pkg}/yanks/challenges\n{\"epoch\":${epoch},\"ordinal\":${ordinal},\"reason\":\"${reason}\"}"
+
+    fn requests() = checkAll("yank: the challenge request names the exact version, typed twice, and the trimmed reason, and refuses every malformed one", [
+            twice("e1.r5", "bad build") == asked("1", "5", "bad build"),
+            request(["  e12.r340 ", "  leaked a key  ", "e12.r340"]) == asked("12", "340", "leaked a key"),
+            twice("e1.r5", "say \"why\" <b>") == asked("1", "5", "say \\\"why\\\" <b>"),
+            isEmpty(filterList([repeat("x", 500) ?: "", repeat("é", 250) ?: ""], fn(longest) => twice("e1.r5", longest) != asked("1", "5", longest))),
+            twice("e1.r5", repeat("é", 251) ?: "") == "invalid\n" + badYank,
+            isEmpty(filterList([["", "why"], ["1.5", "why"], ["e1", "why"], ["e1.r", "why"], ["e.r5", "why"], ["e0.r5", "why"], ["e1.r0", "why"], ["e01.r5", "why"], ["e1.r05", "why"],
+                        ["e-1.r5", "why"], ["e1.r-5", "why"], ["E1.R5", "why"], ["e1.r5.r6", "why"], ["e1 .r5", "why"], ["e1.r5x", "why"], ["v1.r5", "why"], ["e1.r5", ""], ["e1.r5", "   "],
+                        ["e1.r5", repeat("x", 501) ?: ""]], fn(fields) => twice(listGet(fields, 0) ?: "", listGet(fields, 1) ?: "") != "invalid\n" + badYank)),
+            isEmpty(filterList([["e1.r5", "why", "e1.r6"], ["e1.r5", "why", ""], ["e1.r5", "why"], ["e1.r5", "why", "E1.R5"], ["e1.r5"]], fn(fields) => request(fields) != unconfirmed)),
+            request([]) == "invalid\n" + badYank,
+            Console::request(action, ghostPath, account, ["e1.r5", "why", "e1.r5"]) == "invalid\nYou do not administer @ghost/nope."
+    ])
+
+    fn signedRequests() = checkAll("yank: the signed request repeats exactly the yank the registry showed, beside the passkey credential", [
+            signedRequest([shown, credential]) == "POST\n/v1/packages/${pkg}/yanks\n{\"credential\":${credential},\"epoch\":1,\"ordinal\":5,\"reason\":\"bad build\"}",
+            signedRequest([shown, ""]) == noCredential, signedRequest([shown, "not json"]) == noCredential, signedRequest(["", credential]) == noCredential,
+            signedRequest(["{\"epoch\":0,\"ordinal\":5,\"reason\":\"bad build\"}", credential]) == noCredential,
+            signedRequest(["{\"epoch\":1,\"ordinal\":5}", credential]) == noCredential, signedRequest([]) == noCredential,
+            Console::request(signedAction, ghostPath, account, [shown, credential]) == "invalid\nYou do not administer @ghost/nope."
+    ])
+
+    fn replies() = checkAll("yank: each reply maps to its passkey step or its words", [
+            reply(200, "{\"publicKey\":${publicKey},\"yank\":${shown}}") == "webauthn\nget\n${publicKey}\n${signedAction}\n${shown}\nThe passkey step was cancelled or failed. Try again.",
+            reply(200, "{\"publicKey\":{\"allowCredentials\":[],\"challenge\":\"c\"},\"yank\":${shown}}") == "error\nEnrol a passkey first: release this package once from its release page, which enrols one.",
+            reply(200, "{\"publicKey\":${publicKey}}") == unavailable, reply(200, "<html>") == unavailable,
+            signedReply(200, "{\"id\":\"${pkg}\"}") == "ok\nYanked. The version leaves the catalog within a few minutes.\n/packages/@acme/net/settings/\n",
+            reply(401, "") == "error\nYour session has ended. Sign in again.", signedReply(401, "") == "error\nYour session has ended. Sign in again.",
+            reply(400, "") == "error\n" + badYank, signedReply(400, "") == "error\n" + badYank,
+            reply(403, "{\"code\":\"release.yank-denied\"}") == denied, signedReply(403, "{\"code\":\"release.yank-denied\"}") == denied,
+            reply(503, "") == unavailable, signedReply(500, "<html>") == unavailable
+    ])
+
+    fn page() = {
+        let settings = Console::reply("account", 200, account, path)
+        checkAll("yank: the settings page of an administered package carries the form, bound or not", [
+                contains(settings, "<section id=\"release-yank\"><h2>Yank a release</h2>"),
+                contains(settings, "data-console-action=\"${action}\""),
+                contains(settings, "name=\"version\"") && contains(settings, "name=\"reason\"") && contains(settings, "name=\"confirm\""),
+                contains(settings, "A yank is permanent. You confirm it with your passkey") && contains(settings, "At most 500 bytes."),
+                !contains(Console::reply("account", 200, account, ghostPath), "release-yank")
+        ])
+    }
+
+    export fn run() = {
+        test("console yank: requests", requests)
+        test("console yank: signed requests", signedRequests)
+        test("console yank: replies", replies)
+        test("console yank: settings page", page)
+    }
+}

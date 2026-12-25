@@ -1014,9 +1014,9 @@ tables:
       enabled: true
       forced: true
       policies:
-        - { name: catalog_dirty_read, permissive: true, operations: [Select], roles: [registry_catalog_reader, registry_catalog_writer, registry_scan_worker], using: "id = 1" }
-        - { name: catalog_dirty_create, permissive: true, operations: [Insert], roles: [registry_scan_worker], withCheck: "id = 1" }
-        - { name: catalog_dirty_keep, permissive: true, operations: [Update], roles: [registry_scan_worker], using: "id = 1", withCheck: "id = 1" }
+        - { name: catalog_dirty_read, permissive: true, operations: [Select], roles: [registry_catalog_reader, registry_catalog_writer, registry_scan_worker, registry_session_runtime], using: "id = 1" }
+        - { name: catalog_dirty_create, permissive: true, operations: [Insert], roles: [registry_scan_worker, registry_session_runtime], withCheck: "id = 1" }
+        - { name: catalog_dirty_keep, permissive: true, operations: [Update], roles: [registry_scan_worker, registry_session_runtime], using: "id = 1", withCheck: "id = 1" }
         - { name: catalog_dirty_clear, permissive: true, operations: [Delete], roles: [registry_catalog_writer], using: "id = 1" }
 
   # Materialized only by the trusted publication pipeline after evidence verification.
@@ -1291,6 +1291,15 @@ tables:
           using: >-
             current_setting('session_authorization') = 'registry_session_runtime' AND registry.review_session_principal() IS NOT NULL
             AND EXISTS (SELECT 1 FROM registry.release_intents i WHERE i.id = collection_rejections.intent_id)
+        # [PACKAGE-HOSTED-PUBLISH-CI] A workflow reads the refusal of an intent its own grant requested (#214), and no other.
+        - name: workflow_reads_collection_rejection
+          permissive: true
+          operations: [Select]
+          roles: [registry_session_runtime]
+          using: >-
+            current_setting('session_authorization') = 'registry_session_runtime' AND registry.context_uuid('registry.workflow_grant') IS NOT NULL
+            AND EXISTS (SELECT 1 FROM registry.release_intents i WHERE i.id = collection_rejections.intent_id
+              AND i.workflow_grant_id = registry.context_uuid('registry.workflow_grant'))
         - name: collector_rejects_source
           permissive: true
           operations: [Insert]
@@ -1477,11 +1486,36 @@ tables:
       - { columns: [id, publisher_principal_id], referencedSchema: registry, referencedTable: review_submissions, referencedColumns: [id, publisher_id], onDelete: Restrict, onUpdate: Restrict }
       - { columns: [organization_id, package_id], referencedSchema: registry, referencedTable: packages, referencedColumns: [organization_id, id], onDelete: Restrict, onUpdate: Restrict }
       - { columns: [publisher_principal_id], referencedSchema: registry, referencedTable: principals, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
+    triggers:
+      # [PACKAGE-HOSTED-YANK] (#149) A release's state only moves forward: Eligible to Yanked or Revoked, Yanked to
+      # Revoked. The trigger refuses any other move whichever role asks.
+      - name: preserve_release_state
+        events: [Update]
+        raiseWhen: "old.state <> new.state and not ((old.state = 'eligible' and new.state in ('yanked', 'revoked')) or (old.state = 'yanked' and new.state = 'revoked'))"
+        errorMessage: a release's state only moves from eligible to yanked or revoked
+      # The session role may update a release only to yank it, so it changes the state and nothing else.
+      - name: preserve_release_listing
+        events: [Update]
+        raiseWhen: "current_setting('session_authorization') = 'registry_session_runtime' and (old.id <> new.id or old.organization_id <> new.organization_id or old.package_id <> new.package_id or old.epoch <> new.epoch or old.ordinal <> new.ordinal or old.digest <> new.digest or old.publisher_principal_id <> new.publisher_principal_id or old.publisher_name <> new.publisher_name or old.license_expression <> new.license_expression or old.summary <> new.summary or old.keywords <> new.keywords or old.warnings <> new.warnings or old.notices <> new.notices or old.published_at <> new.published_at)"
+        errorMessage: a yank changes a release's state and nothing else
     rowLevelSecurity:
       enabled: true
       forced: true
       policies:
-        - { name: catalog_writer_releases, permissive: true, operations: [Select], roles: [], using: "pg_catalog.\"current_user\"() = 'registry_catalog_writer' AND state = 'eligible'" }
+        # [PACKAGE-HOSTED-YANK] (#149) The package's administrator yanks an eligible release, and only together with
+        # the audit row that says who and why, written in the same statement.
+        - name: admin_yanks_release
+          permissive: true
+          operations: [Update]
+          roles: [registry_session_runtime]
+          using: >-
+            current_setting('session_authorization') = 'registry_session_runtime' AND state = 'eligible'
+            AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = releases.package_id AND p.state = 'active'
+            AND p.admin_membership_id IN (SELECT m.id FROM registry.memberships m WHERE m.state = 'active' AND m.principal_id = registry.review_session_principal()))
+          withCheck: >-
+            current_setting('session_authorization') = 'registry_session_runtime' AND state = 'yanked'
+            AND EXISTS (SELECT 1 FROM registry.release_yanks y WHERE y.release_id = releases.id AND y.package_id = releases.package_id AND y.yanked_by = registry.review_session_principal() AND y.yanked_at = statement_timestamp())
+        - { name: catalog_writer_releases, permissive: true, operations: [Select], roles: [], using: "pg_catalog.\"current_user\"() = 'registry_catalog_writer' AND state IN ('eligible', 'yanked')" }
         - { name: scanner_released, permissive: true, operations: [Select], roles: [registry_scan_worker], using: "current_setting('session_authorization') = 'registry_scan_worker'" }
         - { name: collector_sees_released, permissive: true, operations: [Select], roles: [registry_publication_collector], using: "current_setting('session_authorization') = 'registry_publication_collector'" }
         - { name: receipt_reads_released, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND EXISTS (SELECT 1 FROM registry.review_submissions j WHERE j.id = releases.id)" }
@@ -1551,7 +1585,7 @@ tables:
     columns:
       - { name: id, type: Uuid, isNullable: false }
       - { name: principal_id, type: Uuid, isNullable: false }
-      - { name: purpose, type: Text, isNullable: false, checkConstraint: "purpose IN ('enroll','release','workflow-grant','cosign','quarantine-clear')" }
+      - { name: purpose, type: Text, isNullable: false, checkConstraint: "purpose IN ('enroll','release','workflow-grant','cosign','quarantine-clear','release-yank')" }
       - { name: intent_id, type: Uuid, isNullable: true }
       - { name: challenge, type: Text, isNullable: false, checkConstraint: "challenge ~ '^[A-Za-z0-9_-]{43}$'" }
       - { name: expires_at, type: DateTimeOffset, isNullable: false }
@@ -1578,6 +1612,7 @@ tables:
             AND ((purpose = 'enroll' AND intent_id IS NULL AND payload IS NULL)
               OR (purpose = 'workflow-grant' AND intent_id IS NULL AND payload IS NOT NULL)
               OR (purpose = 'quarantine-clear' AND intent_id IS NULL AND payload IS NOT NULL)
+              OR (purpose = 'release-yank' AND intent_id IS NULL AND payload IS NOT NULL)
               OR (purpose = 'release' AND intent_id IS NOT NULL AND payload IS NOT NULL
                 AND EXISTS (SELECT 1 FROM registry.release_intents i WHERE i.id = webauthn_challenges.intent_id
                 AND i.publisher_id = webauthn_challenges.principal_id AND i.authorized_at IS NULL))
@@ -1589,6 +1624,65 @@ tables:
           using: "current_setting('session_authorization') = 'registry_session_runtime' AND principal_id = registry.review_session_principal() AND consumed_at IS NULL AND expires_at > statement_timestamp()"
           withCheck: "current_setting('session_authorization') = 'registry_session_runtime' AND principal_id = registry.review_session_principal() AND consumed_at = statement_timestamp()"
         - { name: collector_reads_release_challenges, permissive: true, operations: [Select], roles: [registry_publication_collector], using: "current_setting('session_authorization') = 'registry_publication_collector' AND purpose IN ('release', 'cosign') AND consumed_at IS NOT NULL" }
+
+  # [PACKAGE-HOSTED-YANK] (#149) Who yanked a release, when, why and the passkey assertion that authorized it: one row
+  # per yanked release, written by the package's administrator in the statement that yanks it, and never updated.
+  - name: release_yanks
+    schema: registry
+    columns:
+      - { name: release_id, type: Uuid, isNullable: false }
+      - { name: package_id, type: Uuid, isNullable: false }
+      - { name: yanked_by, type: Uuid, isNullable: false }
+      - { name: credential_id, type: Uuid, isNullable: false }
+      - { name: challenge_id, type: Uuid, isNullable: false }
+      - { name: authenticator_data, type: Text, isNullable: false, checkConstraint: "length(authenticator_data) BETWEEN 50 AND 1400 AND authenticator_data ~ '^[A-Za-z0-9_-]+$'" }
+      - { name: client_data_json, type: Text, isNullable: false, checkConstraint: "length(client_data_json) BETWEEN 20 AND 2800 AND client_data_json ~ '^[A-Za-z0-9_-]+$'" }
+      - { name: signature, type: Text, isNullable: false, checkConstraint: "signature ~ '^[A-Za-z0-9_-]{8,200}$'" }
+      - { name: reason, type: Text, isNullable: false, checkConstraint: "length(btrim(reason)) BETWEEN 1 AND 500" }
+      - { name: yanked_at, type: DateTimeOffset, isNullable: false }
+    primaryKey: { columns: [release_id] }
+    uniqueConstraints:
+      - { name: uq_release_yank_challenge, columns: [challenge_id] }
+    foreignKeys:
+      - { columns: [release_id], referencedSchema: registry, referencedTable: releases, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
+      - { columns: [package_id], referencedSchema: registry, referencedTable: packages, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
+      - { columns: [yanked_by], referencedSchema: registry, referencedTable: principals, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
+      - { columns: [credential_id], referencedSchema: registry, referencedTable: publisher_credentials, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
+      - { columns: [challenge_id], referencedSchema: registry, referencedTable: webauthn_challenges, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
+    triggers:
+      # Whichever role inserts, a yank record needs the administrator's fresh consumed release-yank challenge over
+      # this exact package, version and reason, and a passkey assertion that no other record carries.
+      - name: require_yank_challenge
+        events: [Insert]
+        raiseWhen: "new.yanked_at <> statement_timestamp() or not registry.release_yank_challenge_valid(new.release_id, new.package_id, new.reason, new.yanked_by, new.credential_id, new.challenge_id)"
+        errorMessage: a yank requires a fresh consumed release-yank passkey challenge over the exact package, version and reason
+      - name: refuse_copied_yank_assertion
+        events: [Insert]
+        raiseWhen: "registry.release_yank_assertion_reused(new.release_id, new.signature, new.client_data_json)"
+        errorMessage: a yank's passkey assertion must be its own
+      - name: preserve_release_yanks
+        events: [Update]
+        raiseWhen: "true"
+        errorMessage: a recorded yank is immutable
+    rowLevelSecurity:
+      enabled: true
+      forced: true
+      policies:
+        - name: admin_records_yank
+          permissive: true
+          operations: [Insert]
+          roles: [registry_session_runtime]
+          withCheck: >-
+            current_setting('session_authorization') = 'registry_session_runtime'
+            AND yanked_by = registry.review_session_principal() AND yanked_at = statement_timestamp()
+            AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = release_yanks.package_id AND p.state = 'active'
+            AND p.admin_membership_id IN (SELECT m.id FROM registry.memberships m WHERE m.state = 'active' AND m.principal_id = release_yanks.yanked_by))
+            AND EXISTS (SELECT 1 FROM registry.releases r WHERE r.id = release_yanks.release_id AND r.package_id = release_yanks.package_id AND r.state = 'eligible')
+            AND EXISTS (SELECT 1 FROM registry.publisher_credentials c WHERE c.id = release_yanks.credential_id AND c.principal_id = release_yanks.yanked_by AND c.revoked_at IS NULL)
+            AND EXISTS (SELECT 1 FROM registry.webauthn_challenges w WHERE w.id = release_yanks.challenge_id
+            AND w.principal_id = release_yanks.yanked_by AND w.purpose = 'release-yank' AND w.consumed_at = statement_timestamp())
+        - { name: catalog_writer_reads_yanks, permissive: true, operations: [Select], roles: [], using: "pg_catalog.\"current_user\"() = 'registry_catalog_writer'" }
+        - { name: member_reads_yanks, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = release_yanks.package_id)" }
 
   # [PACKAGE-HOSTED-PUBLISH-FLOW] Audited, passkey-signed early rebind quarantine clears (#109, #124).
   - name: quarantine_clear_events
@@ -1665,8 +1759,8 @@ grants:
   - { schema: registry, target: Schema, privileges: [USAGE], roles: [registry_catalog_reader, registry_login_runtime, registry_session_issuer, registry_session_runtime, registry_session_revoker, registry_publication_collector, registry_scan_worker, registry_catalog_writer] }
   - { schema: registry, target: Table, objectName: public_catalog, privileges: [SELECT], roles: [registry_catalog_reader] }
   - { schema: registry, target: Table, objectName: public_catalog, privileges: [SELECT, INSERT, UPDATE], roles: [registry_catalog_writer] }
-  - { schema: registry, target: Table, objectName: catalog_dirty, privileges: [SELECT], roles: [registry_catalog_reader, registry_catalog_writer, registry_scan_worker] }
-  - { schema: registry, target: Table, objectName: catalog_dirty, privileges: [INSERT, UPDATE], roles: [registry_scan_worker] }
+  - { schema: registry, target: Table, objectName: catalog_dirty, privileges: [SELECT], roles: [registry_catalog_reader, registry_catalog_writer, registry_scan_worker, registry_session_runtime] }
+  - { schema: registry, target: Table, objectName: catalog_dirty, privileges: [INSERT, UPDATE], roles: [registry_scan_worker, registry_session_runtime] }
   - { schema: registry, target: Table, objectName: catalog_dirty, privileges: [DELETE], roles: [registry_catalog_writer] }
   - { schema: registry, target: Table, objectName: pending_logins, privileges: [INSERT, SELECT, DELETE], roles: [registry_login_runtime] }
   - { schema: registry, target: Table, objectName: auth_bindings, privileges: [SELECT], roles: [registry_session_issuer, registry_session_runtime, registry_session_revoker] }
@@ -1725,6 +1819,7 @@ grants:
   - { schema: registry, target: Table, objectName: releases, privileges: [SELECT], roles: [registry_catalog_writer] }
   - { schema: registry, target: Table, objectName: release_docs, privileges: [SELECT], roles: [registry_catalog_writer] }
   - { schema: registry, target: Table, objectName: release_checks, privileges: [SELECT], roles: [registry_catalog_writer] }
+  - { schema: registry, target: Table, objectName: release_yanks, privileges: [SELECT], roles: [registry_catalog_writer] }
   - { schema: registry, target: Table, objectName: releases, privileges: [SELECT, INSERT], roles: [registry_scan_worker] }
   - { schema: registry, target: Table, objectName: release_docs, privileges: [SELECT, INSERT, UPDATE], roles: [registry_scan_worker] }
   - { schema: registry, target: Table, objectName: release_checks, privileges: [SELECT, INSERT, UPDATE], roles: [registry_scan_worker] }
@@ -1734,7 +1829,8 @@ grants:
   - { schema: registry, target: Table, objectName: publication_source_authorities, privileges: [SELECT, INSERT, UPDATE], roles: [registry_publication_collector] }
   - { schema: registry, target: Table, objectName: publication_source_authorities, privileges: [SELECT], roles: [registry_scan_worker] }
   - { schema: registry, target: Table, objectName: publication_source_authorities, privileges: [SELECT], roles: [registry_session_runtime] }
-  - { schema: registry, target: Table, objectName: releases, privileges: [SELECT], roles: [registry_session_runtime] }
+  - { schema: registry, target: Table, objectName: releases, privileges: [SELECT, UPDATE], roles: [registry_session_runtime] }
+  - { schema: registry, target: Table, objectName: release_yanks, privileges: [SELECT, INSERT], roles: [registry_session_runtime] }
   - { schema: registry, target: Table, objectName: packages, privileges: [SELECT], roles: [registry_catalog_writer] }
   - { schema: registry, target: Table, objectName: organizations, privileges: [SELECT], roles: [registry_catalog_writer] }
 # Stored functions are the only data access [PACKAGE-OWNERSHIP-RLS]: SECURITY INVOKER, so RLS decides
@@ -1907,7 +2003,10 @@ functions:
       FROM (SELECT '@' || o.handle || '/' || p.name AS key, jsonb_build_object('key', '@' || o.handle || '/' || p.name,
       'summary', n.summary, 'keywords', n.keywords::jsonb, 'warnings', n.warnings::jsonb || COALESCE((SELECT jsonb_agg(format('e%s.r%s is withdrawn: its stored bundle fails verification (%s)', w.epoch, w.ordinal, c.reason)
       ORDER BY w.epoch DESC, w.ordinal DESC) FROM registry.releases w JOIN registry.release_checks c ON c.release_id = w.id AND c.verdict = 'refused'
-      WHERE w.package_id = p.id AND w.state = 'eligible'), '[]'::jsonb),
+      WHERE w.package_id = p.id AND w.state = 'eligible'), '[]'::jsonb)
+      || COALESCE((SELECT jsonb_agg(format('e%s.r%s was yanked by its publisher: %s', w.epoch, w.ordinal, left(y.reason, 200))
+      ORDER BY w.epoch DESC, w.ordinal DESC) FROM registry.releases w JOIN registry.release_yanks y ON y.release_id = w.id
+      WHERE w.package_id = p.id AND w.state = 'yanked'), '[]'::jsonb),
       'releases', (SELECT jsonb_agg(jsonb_build_object('digest', r.digest, 'epoch', r.epoch, 'ordinal', r.ordinal,
       'publisherId', r.organization_id::text, 'publisherName', r.publisher_name,
       'licenseExpression', r.license_expression, 'notices', r.notices::jsonb) || COALESCE((SELECT jsonb_build_object('docs',
@@ -3451,6 +3550,26 @@ functions:
         RETURN result;
       END
 
+  # [PACKAGE-HOSTED-PUBLISH-CI] What became of an intent this grant requested (#214): refused at collection with its
+  # reason, invalidated, or still on its way. NULL for any other grant's intent.
+  - schema: registry
+    name: workflow_release_status
+    arguments: [{name: intent, type: uuid}, {name: grant_id, type: uuid}]
+    returns: text
+    language: plpgsql
+    volatility: volatile
+    executeRoles: [registry_session_runtime]
+    body: >-
+      DECLARE result text;
+      BEGIN
+        PERFORM set_config('registry.workflow_grant',grant_id::text,true);
+        SELECT json_build_object('id',i.id,'reason',COALESCE(rejection.reason,''),'status',CASE
+        WHEN rejection.reason IS NOT NULL THEN 'source-refused' WHEN i.invalidated_at IS NOT NULL THEN 'invalidated' ELSE 'pending' END)::text INTO result
+        FROM registry.release_intents i LEFT JOIN registry.collection_rejections rejection ON rejection.intent_id=i.id
+        WHERE i.id=intent AND i.workflow_grant_id=grant_id;
+        RETURN result;
+      END
+
   # [PACKAGE-HOSTED-PUBLISH-CI-SIGNATURE] Record a verified Sigstore bundle as authorization evidence for one workflow intent.
   - schema: registry
     name: authorize_workflow_release
@@ -3515,6 +3634,78 @@ functions:
     body: >-
       SELECT EXISTS (SELECT 1 FROM registry.workflow_publishers w WHERE w.id<>grant_id AND (w.signature=sig OR w.client_data_json=client)
       AND (w.created_at<>created OR w.granted_by<>signer OR w.credential_id<>credential))
+
+  # [PACKAGE-HOSTED-YANK] (#149) The release the signed-in administrator of `pkg` may yank at this version, or no row:
+  # asked before a passkey challenge is issued, so nobody is prompted for a yank the registry would refuse.
+  - schema: registry
+    name: yankable_release
+    arguments: [{name: pkg, type: uuid}, {name: release_epoch, type: bigint}, {name: release_ordinal, type: bigint}]
+    returns: uuid
+    executeRoles: [registry_session_runtime]
+    body: >-
+      SELECT r.id FROM registry.releases r JOIN registry.packages p ON p.id=r.package_id AND p.state='active'
+      JOIN registry.memberships m ON m.id=p.admin_membership_id AND m.state='active' AND m.principal_id=registry.review_session_principal()
+      WHERE r.package_id=pkg AND r.epoch=release_epoch AND r.ordinal=release_ordinal AND r.state='eligible'
+
+  # [PACKAGE-HOSTED-YANK] Whether a yank record matches the package's active administrator, an active credential and a
+  # fresh, unexpired consumed challenge over the exact package, version and reason: checked for every role.
+  - schema: registry
+    name: release_yank_challenge_valid
+    arguments: [{name: rel, type: uuid}, {name: pkg, type: uuid}, {name: why, type: text}, {name: yanker, type: uuid}, {name: cred, type: uuid}, {name: chal, type: uuid}]
+    returns: boolean
+    executeRoles: [registry_session_runtime]
+    body: >-
+      SELECT EXISTS (SELECT 1 FROM registry.publisher_credentials c JOIN registry.webauthn_challenges w ON w.id=chal
+      JOIN registry.releases r ON r.id=rel AND r.package_id=pkg
+      WHERE c.id=cred AND c.principal_id=yanker AND c.revoked_at IS NULL
+      AND w.principal_id=yanker AND w.purpose='release-yank' AND w.consumed_at=statement_timestamp() AND w.expires_at>statement_timestamp() AND w.payload IS NOT NULL
+      AND EXISTS (SELECT 1 FROM registry.packages p JOIN registry.memberships m ON m.id=p.admin_membership_id
+        WHERE p.id=pkg AND p.state='active' AND m.state='active' AND m.principal_id=yanker)
+      AND w.payload::jsonb - 'nonce' IS NOT DISTINCT FROM jsonb_build_object('action','yank-release','epoch',r.epoch,'ordinal',r.ordinal,'packageId',pkg::text,'reason',btrim(why)))
+
+  # [PACKAGE-HOSTED-YANK] A yank's assertion must not reuse a signature or client data from another yank, a quarantine clear or a workflow grant.
+  - schema: registry
+    name: release_yank_assertion_reused
+    arguments: [{name: rel, type: uuid}, {name: sig, type: text}, {name: client, type: text}]
+    returns: boolean
+    executeRoles: [registry_session_runtime]
+    body: >-
+      SELECT EXISTS (SELECT 1 FROM registry.release_yanks y WHERE y.release_id<>rel AND (y.signature=sig OR y.client_data_json=client))
+      OR EXISTS (SELECT 1 FROM registry.quarantine_clear_events e WHERE e.signature=sig OR e.client_data_json=client)
+      OR EXISTS (SELECT 1 FROM registry.workflow_publishers w WHERE w.signature=sig OR w.client_data_json=client)
+
+  # [PACKAGE-HOSTED-YANK] (#149) The package's administrator yanks one eligible release with their passkey: the consumed
+  # challenge, the record, the state change and the catalog marker commit together or not at all. NULL for anyone else,
+  # an unknown or already yanked release, no reason, or a challenge that is not this exact yank's.
+  - schema: registry
+    name: yank_release
+    arguments: [{name: pkg, type: uuid}, {name: release_epoch, type: bigint}, {name: release_ordinal, type: bigint}, {name: why, type: text}, {name: value, type: text}, {name: credential, type: text}, {name: auth_data, type: text}, {name: client_data, type: text}, {name: sig, type: text}]
+    returns: uuid
+    language: plpgsql
+    volatility: volatile
+    executeRoles: [registry_session_runtime]
+    body: >-
+      DECLARE me uuid := registry.review_session_principal(); target uuid; used uuid; signed text; cred uuid; done uuid;
+      BEGIN
+        IF me IS NULL OR length(btrim(COALESCE(why,''))) NOT BETWEEN 1 AND 500 THEN RETURN NULL; END IF;
+        SELECT r.id INTO target FROM registry.releases r
+        WHERE r.package_id=pkg AND r.epoch=release_epoch AND r.ordinal=release_ordinal AND r.state='eligible' FOR UPDATE;
+        IF target IS NULL THEN RETURN NULL; END IF;
+        SELECT c.id INTO cred FROM registry.publisher_credentials c WHERE c.credential_id=credential AND c.principal_id=me AND c.revoked_at IS NULL;
+        IF cred IS NULL THEN RETURN NULL; END IF;
+        SELECT w.payload INTO signed FROM registry.webauthn_challenges w
+        WHERE w.challenge=value AND w.purpose='release-yank' AND w.principal_id=me AND w.consumed_at IS NULL AND w.expires_at>statement_timestamp();
+        IF signed IS NULL OR signed::jsonb - 'nonce' IS DISTINCT FROM jsonb_build_object('action','yank-release','epoch',release_epoch,'ordinal',release_ordinal,'packageId',pkg::text,'reason',btrim(why)) THEN RETURN NULL; END IF;
+        UPDATE registry.webauthn_challenges SET consumed_at=statement_timestamp()
+        WHERE challenge=value AND purpose='release-yank' AND principal_id=me AND consumed_at IS NULL AND expires_at>statement_timestamp() RETURNING id INTO used;
+        IF used IS NULL THEN RETURN NULL; END IF;
+        INSERT INTO registry.release_yanks(release_id,package_id,yanked_by,credential_id,challenge_id,authenticator_data,client_data_json,signature,reason,yanked_at)
+        VALUES (target,pkg,me,cred,used,auth_data,client_data,sig,btrim(why),statement_timestamp());
+        UPDATE registry.releases SET state='yanked' WHERE id=target AND state='eligible' RETURNING id INTO done;
+        IF done IS NULL THEN RAISE EXCEPTION 'the release was not yanked, so nothing is recorded'; END IF;
+        INSERT INTO registry.catalog_dirty(id) VALUES (1) ON CONFLICT (id) DO UPDATE SET id=excluded.id;
+        RETURN done;
+      END
 
   # [PACKAGE-HOSTED-PUBLISH-FLOW] Active quarantine details for a package administrator requesting an early clear (#109, #124).
   - schema: registry

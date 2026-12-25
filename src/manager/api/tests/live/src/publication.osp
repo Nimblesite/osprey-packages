@@ -87,7 +87,7 @@ module Publication {
     export fn scanner(call) = Ownership::selectAs("registry_scan_worker", call)
     /// The next approved version the scanner would publish, or "".
     fn queuedRelease() = scanner("registry.approved_release_job()")
-    let cleanup = "DELETE FROM registry.public_catalog; DELETE FROM registry.release_docs; DELETE FROM registry.release_checks; DELETE FROM registry.releases; DELETE FROM registry.release_approvals; DELETE FROM registry.release_reviewers; DELETE FROM registry.review_scans; DELETE FROM registry.scan_claims; DELETE FROM registry.review_submissions; DELETE FROM registry.publication_source_authorities; DELETE FROM registry.release_intents; DELETE FROM registry.repository_binding_events; DELETE FROM registry.package_repositories; DELETE FROM registry.repository_binding_checks; DELETE FROM registry.package_permissions; DELETE FROM registry.packages; DELETE FROM registry.invitations; DELETE FROM registry.memberships; DELETE FROM registry.organizations; DELETE FROM registry.browser_sessions; DELETE FROM registry.auth_bindings WHERE provider_subject IN ('7201','7202','7203'); DELETE FROM registry.principals p WHERE NOT EXISTS (SELECT FROM registry.auth_bindings b WHERE b.principal_id=p.id);"
+    let cleanup = "DELETE FROM registry.public_catalog; DELETE FROM registry.release_docs; DELETE FROM registry.release_checks; DELETE FROM registry.release_yanks; DELETE FROM registry.releases; DELETE FROM registry.release_approvals; DELETE FROM registry.release_reviewers; DELETE FROM registry.review_scans; DELETE FROM registry.scan_claims; DELETE FROM registry.review_submissions; DELETE FROM registry.publication_source_authorities; DELETE FROM registry.release_intents; DELETE FROM registry.repository_binding_events; DELETE FROM registry.package_repositories; DELETE FROM registry.repository_binding_checks; DELETE FROM registry.package_permissions; DELETE FROM registry.packages; DELETE FROM registry.invitations; DELETE FROM registry.memberships; DELETE FROM registry.organizations; DELETE FROM registry.browser_sessions; DELETE FROM registry.auth_bindings WHERE provider_subject IN ('7201','7202','7203'); DELETE FROM registry.principals p WHERE NOT EXISTS (SELECT FROM registry.auth_bindings b WHERE b.principal_id=p.id);"
 
     fn listedEntry(entry, digest, orgId, docs) = CatalogReleases::atlasNet(entry, "HTTP tools", "http,web") && match PublicCatalog::field(entry, "releases") {
         Json::Arr { items } => length(items) == 1 && match listGet(items, 0) {
@@ -210,8 +210,9 @@ module Publication {
         let documentedDependent = documentedApp(ada, rex, org)
         let twinQueue = twinApproved(ada, rex, org)
         let bindingDrain = refusedBindingClearsQueue(ada, org)
+        let yanked = eachStep("the package's administrator, and nobody else, yanks a release through the registry (#149)", Yank::steps(ada, [eve, rex], pkg, job, digest))
         let clean = cleaned()
-        checkAll("an approved version reaches the public catalog", [ada.digest != "", rex.digest != "", eve.digest != "", reviewer, unbound, strangerBinds, bound, noOpRebind, rebindInitial, rebound,
+        checkAll("an approved version reaches the public catalog", [yanked, ada.digest != "", rex.digest != "", eve.digest != "", reviewer, unbound, strangerBinds, bound, noOpRebind, rebindInitial, rebound,
                 strangerRequests, registry::Bytes::canonicalUuid(job), duplicate, notFlying, flying, landed, lostForgeAuthority, forgeOffline, stillPending, submitted, accounted, private, scanned,
                 early, strangerDenied, substituted, approved, waitsForForge, verified, forged, published, docsRetried, replayed, listed, withdrawn, downloaded, unchanged, rejected, secondRepository, documentedDependent, twinQueue, bindingDrain, clean])
     }
@@ -416,7 +417,7 @@ module Publication {
     fn unpublishable(job, digest, bytes, summary) = publishing(job, digest, bytes) == "idle"
     && scanner("registry.publish_approved_release('${job}','MIT','${summary}','[]','[]')") == ""
     /// The fixture's own rows, removed once `Passkeys` has dropped its keys and sessions.
-    fn cleaned() = Ownership::owner(Passkeys::cleanup + cleanup).status == 0
+    fn cleaned() = Ownership::owner("DELETE FROM registry.release_yanks; " + Passkeys::cleanup + cleanup).status == 0
     fn unknownDigest() = FixtureJobs::digestOf("0")
     fn approval(who, job, digest) = Ownership::asSession(who, "registry.approve_submission('${job}','${digest}')")
     fn scannedAs(job, digest, bytes) = (worker(job, digest, bytes, fn() => ScanWorkerTests::agent("accepted")(fn() => ScanJob::run(job))) ?: "") == job

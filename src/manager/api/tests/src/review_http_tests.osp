@@ -3,6 +3,7 @@ import registry_api::HostedLogin
 import registry_api::HostedReview
 import registry_api::HostedOwnership
 import registry_api::HostedRepositories
+import registry_api::WorkflowRoutes
 import registry::Bytes
 
 module ReviewHttpTests {
@@ -69,8 +70,39 @@ module ReviewHttpTests {
         approveAll: fn(cookie, list) => Success { value: HostedReview::outcomes(list, fn(id, hash) => decide(cookie, id, hash)) }, receipt: receipt, organize: organize, createPackage: createPackage, bind: bind, release: release,
         releaseRef: releaseRef, repositoryAdmin: repositoryAdmin, releaseSource: releaseSource,
         account: account, publisher: fn(_token, _path, _body) => HostedLogin::unavailable(), publishers: publisherAdmin,
-        workflowAdmin: fn(_token, _method, _path, _body) => HostedLogin::unavailable(),
+        workflowAdmin: yankAdmin,
         workflowCi: fn(_headers, _path, _body) => HostedLogin::unavailable() }
+
+    /// The package-administration call behind the yank route: e1.r5 is yanked, e1.r6 is not this person's, any other
+    /// version is a bad request and a failing database is neither; every other administration route is unavailable.
+    fn yankAdmin(cookie, _method, path, body) = if !WorkflowRoutes::yanks(path) { HostedLogin::unavailable() }
+    else if cookie != token { Error { message: HostedLogin::sessionRequired } }
+    else if contains(body, "\"ordinal\":5") { Success { value: "{\"id\":\"${submission}\"}" } }
+    else if contains(body, "\"ordinal\":6") { Error { message: WorkflowRoutes::yankDenied } }
+    else if contains(body, "\"ordinal\":7") { Error { message: "database.unavailable" } }
+    else { Error { message: WorkflowRoutes::badRequest } }
+
+    /// [PACKAGE-HOSTED-YANK] (#149) The yank routes over HTTP: browser session, origin and CSRF token, then 200 with the
+    /// release id, 403 `release.yank-denied`, 400 for a bad request and 503 when the database cannot answer. The
+    /// challenge route answers with the same statuses.
+    fn yanks(client, origin, cookie, auth) = {
+        let route = fn(package, suffix) => WorkflowRoutes::packagesPrefix + package + suffix
+        let yank = route(pkg, WorkflowRoutes::yanksSuffix)
+        let challenge = route(pkg, WorkflowRoutes::yankChallengesSuffix)
+        let body = fn(ordinal) => "{\"epoch\":1,\"ordinal\":${ordinal},\"reason\":\"bad build\"}"
+        let said = fn(path, ordinal) => answer(client, path, json(auth), body(ordinal))
+        // Without a session, then without the CSRF token.
+        let outside = fn(path) => mapList([json(origin), json(cookie)], fn(headers) => status(client, path, headers, body("5")))
+        let inside = fn(path) => mapList(["5", "6", "8", "7"], fn(ordinal) => status(client, path, json(auth), body(ordinal)))
+        checkAll("yank requires the browser, origin and CSRF token, and tells denied from malformed from unavailable", [
+                structuralEquals([outside(yank), outside(challenge)], [[401, 403], [401, 403]]),
+                structuralEquals([inside(yank), inside(challenge)], [[200, 403, 400, 503], [200, 403, 400, 503]]),
+                said(yank, "5") == "200|{\"id\":\"${submission}\"}",
+                contains(said(yank, "6"), WorkflowRoutes::yankDenied), contains(said(challenge, "6"), WorkflowRoutes::yankDenied),
+                !contains(said(yank, "7"), "database"),
+                !startsWith(said(route("net", WorkflowRoutes::yanksSuffix), "5"), "200|")
+        ])
+    }
 
     fn commitBody(sha) = "{\"commit\":\"${sha}\",\"epoch\":1,\"ordinal\":2}"
 
@@ -241,5 +273,6 @@ module ReviewHttpTests {
             ListenerTests::accountChecks(port, edge, cookie, edge + "\r\nCookie: __Host-registry=" + token)
             ownership(value, origin, cookie, auth)
             releases(value, cookie, auth)
+            yanks(value, origin, cookie, auth)
     })
 }

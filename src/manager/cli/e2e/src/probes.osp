@@ -63,6 +63,7 @@ module Probes {
         let selected = compiler(cwd)
         let mode = memory()
         handler Host::Process {
+            pause ms => perform Host::Process.pause(ms)
             run command => perform Host::Process.run(command)
             exec program args folder => {
                 let chosen = if program == "osprey" { selected } else { program }
@@ -180,6 +181,7 @@ module Probes {
     }
 
     fn consumerProcess(dir) = handler Host::Process {
+        pause ms => perform Host::Process.pause(ms)
         run command => perform Host::Process.run("cd ${Host::shellWord(dir)} && ${command}")
         exec program args _folder => perform Host::Process.exec(program, args, dir)
     }
@@ -384,6 +386,13 @@ module Probes {
         observation("doctor reports uv as a path or as guidance", if found.status == 0 { "uv: ${trim(found.stdout)}" } else { uvGuidance }, listGet(Dispatch::run(["doctor"]).lines, 3) ?: "")
     }
 
+    /// `doctor` in the consumer project: its probe file is written, read back and gone again.
+    fn doctorFiles(dir) = {
+        let report = consumerFiles(dir)(fn() => consumerTree(dir)(fn() => Dispatch::run(["doctor"])))
+        let scratch = sh("cd ${Host::shellWord(dir + "/.osprey/scratch")} && ls -A")
+        observation("doctor leaves no probe file in the project", "files: ok, left: 0 ''", "${listGet(report.lines, 1) ?: ""}, left: ${scratch.status} '${trim(scratch.stdout)}'")
+    }
+
     /// The newest release of each package: the ones `fetch @scope/name` installs.
     fn newest(catalog) = Release::Catalog { served: filterList(Release::servedOf(catalog), fn(s) =>
             !foldList(Release::servedOf(catalog), false, fn(newer, o) => newer || (keyOf(o) == keyOf(s) && ordinalOf(o) > ordinalOf(s)))), refused: [], yanked: [] }
@@ -415,7 +424,7 @@ module Probes {
         ]
     }
 
-    fn projects(cwd, catalog) = concatAll([consumer(cwd, catalog), relativeRoots(cwd), buildPaths(cwd), pythonBuildPaths(cwd), pythonConsumer(cwd), [doctorUv()]])
+    fn projects(cwd, catalog) = concatAll([consumer(cwd, catalog), relativeRoots(cwd), buildPaths(cwd), pythonBuildPaths(cwd), pythonConsumer(cwd), [doctorUv(), doctorFiles(consumerDir(cwd))]])
 
     fn running(cwd, catalog) = {
         let endpoints = mapList(paths(catalog), fn(p) => exchange(catalog, p))
@@ -425,20 +434,29 @@ module Probes {
         concatAll([endpoints, fetches, files, projects(cwd, catalog)])
     }
 
-    fn catalogOf(cwd) = match Loader::load("${cwd}/${managerDir}/cli/e2e/sample-registry") {
+    fn catalogOf(root) = match Loader::load(root) {
         Success { value } => value
-        Error { message } => Release::Catalog { served: [], refused: [Release::Refused { dir: cwd, code: message }], yanked: [] }
+        Error { message } => Release::Catalog { served: [], refused: [Release::Refused { dir: root, code: message }], yanked: [] }
+    }
+
+    /// A registry folder that is not there serves nothing and is refused with a reason that names it, never an empty catalog.
+    fn missingRegistry(root) = {
+        let catalog = catalogOf(root)
+        let reasons = join(mapList(Release::refusedOf(catalog), fn(r: Release::Refused) => r.code), "\n")
+        observation("a missing registry folder is refused by name", "served 0, refused 1, unreadable: true, named: true",
+            "served ${length(Release::servedOf(catalog))}, refused ${length(Release::refusedOf(catalog))}, unreadable: ${startsWith(reasons, "host.tree.unreadable: ")}, named: ${contains(reasons, root)}")
     }
 
     /// Every observation, in order; a server that never answers is one probe.
     export fn observe() = {
         let cwd = trim(sh("pwd").stdout)
-        let catalog = catalogOf(cwd)
+        let catalog = catalogOf("${cwd}/${managerDir}/cli/e2e/sample-registry")
         let built = made(cwd)
         let server = start()
         let up = awaitServer(base(), 0)
         let header = [observation("server binary builds", "0", "${built}"), observation("server answers on loopback", "true", "${up}"),
-            observation("a port that never answers is retried, then given up", "false", "${awaitServer(deadBase, 97)}")]
+            observation("a port that never answers is retried, then given up", "false", "${awaitServer(deadBase, 97)}"),
+            missingRegistry("${cwd}/${work()}/no-registry")]
         let observed = if up { listConcat(header, running(cwd, catalog)) } else { header }
         listAppend(observed, stop(server))
     }

@@ -234,6 +234,12 @@ function bindConsole(parts) {
   function showError(element, message) {
     const error = element.closest('form')?.querySelector('[data-console-error]') ?? targetOf(element);
     error.textContent = message;
+    // A refusal on a field's own error line marks that field invalid until the next submission.
+    const field = error.id?.endsWith('-error') ? document.getElementById(error.id.slice(0, -'-error'.length)) : null;
+    if (field?.matches('input, select, textarea')) {
+      field.setAttribute('aria-invalid', 'true');
+      field.dataset.consoleRefused = '';
+    }
   }
   async function send(path, body, method, action) {
     const mutation = method !== 'GET';
@@ -390,8 +396,11 @@ function bindConsole(parts) {
     const slot = fieldError(control);
     if (invalid) {
       control.setAttribute('aria-invalid', 'true');
+      delete control.dataset.consoleRefused;
       if (slot) slot.textContent = control.validationMessage;
-    } else if (control.hasAttribute('aria-invalid')) {
+    } else if (control.getAttribute('aria-invalid') === 'true' && !('consoleRefused' in control.dataset)) {
+      // Only the browser's own message is cleared: a refusal from the guest or the registry stays, with its field
+      // still marked invalid, until the next submission.
       control.setAttribute('aria-invalid', 'false');
       if (slot) slot.textContent = '';
     }
@@ -407,6 +416,10 @@ function bindConsole(parts) {
     event.preventDefault();
     // One answer on screen at a time: a new submission clears every form's earlier status.
     for (const stale of workspace.querySelectorAll('form [data-console-error]')) stale.textContent = '';
+    for (const field of workspace.querySelectorAll('[data-console-refused]')) {
+      delete field.dataset.consoleRefused;
+      field.setAttribute('aria-invalid', 'false');
+    }
     for (const field of form.querySelectorAll('[aria-invalid="true"]')) field.setAttribute('aria-invalid', 'false');
     const sent = form.dataset.consoleEach ? callEach(form) : call(form, form.dataset.consoleAction);
     sent.catch(error => showError(form, error.message));
