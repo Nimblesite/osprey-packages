@@ -47,8 +47,32 @@ module() {
   case "$name" in *.*) echo "«$name»" ;; *) echo "$name" ;; esac
 }
 
+# kani CRATES FILES: Kani finds harnesses in each of these files, and in no file of these crates that the manifest leaves out.
+kani() {
+  local crate file found failed=0
+  while IFS= read -r crate; do
+    [ -n "$crate" ] || continue
+    rm -f "$work/kani-list.json"
+    # It writes its list, with paths from the root of the cargo workspace, to the folder it runs in.
+    if ! (cd "$work" && cargo kani --manifest-path "$root/$crate" list --format json) > "$work/kani.log" 2>&1 || [ ! -f "$work/kani-list.json" ]; then
+      cat "$work/kani.log"; echo "proof-guard: Kani could not list the harnesses of $crate"; return 1
+    fi
+    while IFS= read -r found; do
+      for file in "$found" "$(dirname "$crate")/$found"; do [ ! -f "$root/$file" ] || echo "$file"; done | head -1
+    done < <(sed -nE 's/^ +"([^"]+\.rs)": \[$/\1/p' "$work/kani-list.json") >> "$work/harnesses"
+  done < <(printf '%s' "$1" | LC_ALL=C sort -u)
+  while IFS= read -r file; do
+    if grep -qxF -- "$file" "$work/harnesses"; then echo "proof-guard: $file holds Kani harnesses"
+    else echo "proof-guard: $file holds no Kani harness"; failed=1; fi
+  done < <(printf '%s' "$2")
+  while IFS= read -r file; do
+    [ "$(kind_of "$file")" = kani ] || { echo "proof-guard: $file holds Kani harnesses and has no 'kani' line in $lists/manifest.txt"; failed=1; }
+  done < <(LC_ALL=C sort -u "$work/harnesses")
+  return "$failed"
+}
+
 audit() {
-  local wanted=$1 jobs=() sources="" path kind evidence runner harnesses job failed=0
+  local wanted=$1 jobs=() sources="" crates="" harnessed="" path kind evidence runner job failed=0
   shift
   while IFS='|' read -r path kind evidence runner; do
     [ "${runner##* }" = "$wanted" ] || continue
@@ -57,13 +81,7 @@ audit() {
       proves-ir) jobs+=("proves:$(module "$path"):$(IFS=,; echo "$*")") ;;
       replays) jobs+=("replays:$(module "$path"):") ;;
       tool) lean --root="$(dirname "$root/$path")" -o "$work/$(basename "$path" .lean).olean" "$root/$path"; jobs+=("tool:$(module "$path"):") ;;
-      kani)
-        harnesses=$work/$(dirname "$evidence" | tr '/' '-').json
-        if [ ! -f "$harnesses" ]; then
-          mkdir -p "$work/kani" && (cd "$work/kani" && cargo kani list --format json --manifest-path "$root/$evidence" >&2) && mv "$work/kani/kani-list.json" "$harnesses"
-        fi
-        if grep -qF -- "\"${path#"$(dirname "$evidence")"/}\"" "$harnesses" || grep -qF -- "\"$path\"" "$harnesses"; then echo "proof-guard: $path holds Kani harnesses"
-        else echo "proof-guard: $path holds no Kani harness"; failed=1; fi ;;
+      kani) crates="$crates$evidence"$'\n'; harnessed="$harnessed$path"$'\n' ;;
     esac
   done < "$entries"
   while IFS= read -r evidence; do
@@ -72,8 +90,9 @@ audit() {
   done < <(printf '%s' "$sources" | LC_ALL=C sort -u)
   # One process each, because Lean keeps every library it has loaded in memory.
   for job in ${jobs[@]+"${jobs[@]}"}; do LEAN_PATH="${LEAN_PATH:-}${LEAN_PATH:+:}$work" lean --run "$config/Audit.lean" "$job" || failed=1; done
+  [ -z "$crates" ] || kani "$crates" "$harnessed" || failed=1
   if [ "${#jobs[@]}" -gt 0 ]; then :
-  elif [ -z "${harnesses:-}" ]; then echo "proof-guard: no line of $lists/manifest.txt has the runner $wanted"; failed=1; fi
+  elif [ -z "$crates" ]; then echo "proof-guard: no line of $lists/manifest.txt has the runner $wanted"; failed=1; fi
   return "$failed"
 }
 if [ "${1:-}" = --audit ]; then shift; audit "$@"; exit; fi
@@ -165,7 +184,7 @@ hits=$work/hits
 tracked '*.md' '*.mdx' '*.markdown' '*.html' '*.htm' '*.njk' '*.liquid' '*.astro' '*.rst' '*.adoc' 'llms*.txt' '**/llms*.txt' | LC_ALL=C sort -u | while IFS= read -r doc; do
   if [ -f "$doc" ]; then grep -nHiE -- "$claims" "$doc" || [ $? -eq 1 ]; fi
 done > "$hits"
-awk -v allow="$config/allow.txt" -v tied="$tied" -v fault='claims a proof and names no tied proof file: cite the file or fix the sentence' \
+awk -v claims="$claims" -v allow="$config/allow.txt" -v tied="$tied" -v fault='claims a proof and names no tied proof file: cite the file or fix the sentence' \
   -f "$here/proof-guard/explain.awk" "$hits" >> "$fail" || say "the scan of claims crashed"
 
 if [ -s "$fail" ]; then
