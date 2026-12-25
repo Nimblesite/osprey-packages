@@ -1,0 +1,39 @@
+namespace registry_live_tests;
+import registry_host::Host
+
+/// [PACKAGE-HOSTED-YANK] (#149): the package's administrator yanks an eligible release through `registry.yank_release`.
+/// Nobody else can, by the routine or by writing the tables as the session role; the yank records who and why, leaves
+/// the public catalog and the download at the next refresh, and no role makes the release eligible again or rewrites the record.
+module Yank {
+    fn standing(digest) = trim(Ownership::owner("SELECT r.state||'|'||(SELECT count(*) FROM registry.release_yanks y WHERE y.release_id=r.id) FROM registry.releases r WHERE r.digest='${digest}'").stdout)
+    fn dirty() = Ownership::answers("SELECT count(*) FROM registry.catalog_dirty", "1")
+    fn source(digest) = Consume::apiGet(fn() => Success { value: CatalogWriter::readerBody() }, "/v1/releases/${digest}/source")
+    fn listed(digest) = CatalogWriter::refreshed() && contains(CatalogWriter::readerBody(), digest)
+    fn refusedByOwner(statement) = Ownership::owner(statement).status != 0
+
+    /// `who` asks the routine to yank `version` (`<epoch>,<ordinal>`) of `pkg` for `reason`.
+    fn yank(who, pkg, version, reason) = Ownership::asSession(who, "registry.yank_release('${pkg}',${version},'${reason}')")
+
+    /// `who` writes `statement` directly as the session role, after a harmless read.
+    fn direct(who, statement) = Ownership::asSession(who, "1; ${statement}")
+
+    fn audit(job, pkg) = Ownership::answers("SELECT y.reason||'|'||(y.package_id='${pkg}')||'|'||(y.yanked_by=(SELECT m.principal_id FROM registry.packages p JOIN registry.memberships m ON m.id=p.admin_membership_id WHERE p.id=y.package_id))||'|'||(y.yanked_at <= now()) FROM registry.release_yanks y WHERE y.release_id='${job}'", "bad build|true|true|true")
+
+    /// Published `job` at `digest` in `pkg`, administered by `admin`; `others` are signed in but do not administer it.
+    export fn steps(admin, others, pkg, job, digest) = {
+        let version = trim(Ownership::owner("SELECT epoch||','||ordinal FROM registry.releases WHERE id='${job}'").stdout)
+        let mark = "UPDATE registry.releases SET state='yanked' WHERE id='${job}'"
+        let record = "INSERT INTO registry.release_yanks VALUES ('${job}','${pkg}',registry.review_session_principal(),'forged',statement_timestamp())"
+        [version != "", listed(digest), !dirty(), startsWith(source(digest), "200|"),
+            foldList(others, true, fn(all, who) => all && yank(who, pkg, version, "bad build") == "" && direct(who, mark) == "1" && direct(who, record) == "error"),
+            yank(admin, pkg, version, "   ") == "", yank(admin, pkg, version, "") == "", yank(admin, pkg, "1,999", "bad build") == "", yank(admin, pkg, "99,1", "bad build") == "",
+            direct(admin, mark) == "error",
+            standing(digest) == "eligible|0", !dirty(),
+            yank(admin, pkg, version, "  bad build ") == job, standing(digest) == "yanked|1", audit(job, pkg), dirty(),
+            yank(admin, pkg, version, "again") == "", direct(admin, "UPDATE registry.releases SET state='eligible' WHERE id='${job}'") == "1",
+            refusedByOwner("UPDATE registry.releases SET state='eligible' WHERE id='${job}'"), refusedByOwner("UPDATE registry.releases SET state='eligible'"),
+            refusedByOwner("UPDATE registry.release_yanks SET reason='rewritten' WHERE release_id='${job}'"),
+            standing(digest) == "yanked|1", audit(job, pkg),
+            !listed(digest), !dirty(), startsWith(source(digest), "404|") && contains(source(digest), "catalog.unknown-release")]
+    }
+}

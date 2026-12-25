@@ -1014,9 +1014,9 @@ tables:
       enabled: true
       forced: true
       policies:
-        - { name: catalog_dirty_read, permissive: true, operations: [Select], roles: [registry_catalog_reader, registry_catalog_writer, registry_scan_worker], using: "id = 1" }
-        - { name: catalog_dirty_create, permissive: true, operations: [Insert], roles: [registry_scan_worker], withCheck: "id = 1" }
-        - { name: catalog_dirty_keep, permissive: true, operations: [Update], roles: [registry_scan_worker], using: "id = 1", withCheck: "id = 1" }
+        - { name: catalog_dirty_read, permissive: true, operations: [Select], roles: [registry_catalog_reader, registry_catalog_writer, registry_scan_worker, registry_session_runtime], using: "id = 1" }
+        - { name: catalog_dirty_create, permissive: true, operations: [Insert], roles: [registry_scan_worker, registry_session_runtime], withCheck: "id = 1" }
+        - { name: catalog_dirty_keep, permissive: true, operations: [Update], roles: [registry_scan_worker, registry_session_runtime], using: "id = 1", withCheck: "id = 1" }
         - { name: catalog_dirty_clear, permissive: true, operations: [Delete], roles: [registry_catalog_writer], using: "id = 1" }
 
   # Materialized only by the trusted publication pipeline after evidence verification.
@@ -1486,10 +1486,30 @@ tables:
       - { columns: [id, publisher_principal_id], referencedSchema: registry, referencedTable: review_submissions, referencedColumns: [id, publisher_id], onDelete: Restrict, onUpdate: Restrict }
       - { columns: [organization_id, package_id], referencedSchema: registry, referencedTable: packages, referencedColumns: [organization_id, id], onDelete: Restrict, onUpdate: Restrict }
       - { columns: [publisher_principal_id], referencedSchema: registry, referencedTable: principals, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
+    triggers:
+      # [PACKAGE-HOSTED-YANK] (#149) A release's state only moves forward: Eligible to Yanked or Revoked, Yanked to
+      # Revoked. No role, the owner included, makes a yanked or revoked release eligible again.
+      - name: preserve_release_state
+        events: [Update]
+        raiseWhen: "old.state <> new.state and not ((old.state = 'eligible' and new.state in ('yanked', 'revoked')) or (old.state = 'yanked' and new.state = 'revoked'))"
+        errorMessage: a release's state only moves from eligible to yanked or revoked
     rowLevelSecurity:
       enabled: true
       forced: true
       policies:
+        # [PACKAGE-HOSTED-YANK] (#149) The package's administrator yanks an eligible release, and only together with
+        # the audit row that says who and why, written in the same statement.
+        - name: admin_yanks_release
+          permissive: true
+          operations: [Update]
+          roles: [registry_session_runtime]
+          using: >-
+            current_setting('session_authorization') = 'registry_session_runtime' AND state = 'eligible'
+            AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = releases.package_id AND p.state = 'active'
+            AND p.admin_membership_id IN (SELECT m.id FROM registry.memberships m WHERE m.state = 'active' AND m.principal_id = registry.review_session_principal()))
+          withCheck: >-
+            current_setting('session_authorization') = 'registry_session_runtime' AND state = 'yanked'
+            AND EXISTS (SELECT 1 FROM registry.release_yanks y WHERE y.release_id = releases.id AND y.yanked_by = registry.review_session_principal() AND y.yanked_at = statement_timestamp())
         - { name: catalog_writer_releases, permissive: true, operations: [Select], roles: [], using: "pg_catalog.\"current_user\"() = 'registry_catalog_writer' AND state = 'eligible'" }
         - { name: scanner_released, permissive: true, operations: [Select], roles: [registry_scan_worker], using: "current_setting('session_authorization') = 'registry_scan_worker'" }
         - { name: collector_sees_released, permissive: true, operations: [Select], roles: [registry_publication_collector], using: "current_setting('session_authorization') = 'registry_publication_collector'" }
@@ -1507,6 +1527,46 @@ tables:
             AND registry.final_publication_authority(id,publisher_principal_id,package_id,publisher_name)
             AND EXISTS (SELECT 1 FROM registry.release_approvals a WHERE a.submission_id = releases.id AND a.package_id = releases.package_id
             AND a.epoch = releases.epoch AND a.ordinal = releases.ordinal AND a.digest = releases.digest)
+
+  # [PACKAGE-HOSTED-YANK] (#149) Who yanked a release, when and why: one row per yanked release, written by the
+  # package's administrator in the statement that yanks it, and never changed or removed.
+  - name: release_yanks
+    schema: registry
+    columns:
+      - { name: release_id, type: Uuid, isNullable: false }
+      - { name: package_id, type: Uuid, isNullable: false }
+      - { name: yanked_by, type: Uuid, isNullable: false }
+      - { name: reason, type: Text, isNullable: false, checkConstraint: "length(btrim(reason)) BETWEEN 1 AND 500" }
+      - { name: yanked_at, type: DateTimeOffset, isNullable: false }
+    primaryKey: { columns: [release_id] }
+    foreignKeys:
+      - { columns: [release_id], referencedSchema: registry, referencedTable: releases, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
+      - { columns: [package_id], referencedSchema: registry, referencedTable: packages, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
+      - { columns: [yanked_by], referencedSchema: registry, referencedTable: principals, referencedColumns: [id], onDelete: Restrict, onUpdate: Restrict }
+    triggers:
+      - name: stamp_release_yank
+        events: [Insert]
+        raiseWhen: "new.yanked_at <> statement_timestamp()"
+        errorMessage: a yank is recorded at the moment it happens
+      - name: preserve_release_yanks
+        events: [Update]
+        raiseWhen: "true"
+        errorMessage: a recorded yank is immutable
+    rowLevelSecurity:
+      enabled: true
+      forced: true
+      policies:
+        - name: admin_records_yank
+          permissive: true
+          operations: [Insert]
+          roles: [registry_session_runtime]
+          withCheck: >-
+            current_setting('session_authorization') = 'registry_session_runtime'
+            AND yanked_by = registry.review_session_principal() AND yanked_at = statement_timestamp()
+            AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = release_yanks.package_id AND p.state = 'active'
+            AND p.admin_membership_id IN (SELECT m.id FROM registry.memberships m WHERE m.state = 'active' AND m.principal_id = release_yanks.yanked_by))
+            AND EXISTS (SELECT 1 FROM registry.releases r WHERE r.id = release_yanks.release_id AND r.package_id = release_yanks.package_id AND r.state = 'eligible')
+        - { name: member_reads_yanks, permissive: true, operations: [Select], roles: [registry_session_runtime], using: "current_setting('session_authorization') = 'registry_session_runtime' AND EXISTS (SELECT 1 FROM registry.packages p WHERE p.id = release_yanks.package_id)" }
 
   # [PACKAGE-HOSTED-API-DOCS] One docs outcome per published release: generated, or failed with the compiler's reason,
   # and the compiler that produced it. A release with no row is undocumented and the scanner backfills it.
@@ -1674,8 +1734,8 @@ grants:
   - { schema: registry, target: Schema, privileges: [USAGE], roles: [registry_catalog_reader, registry_login_runtime, registry_session_issuer, registry_session_runtime, registry_session_revoker, registry_publication_collector, registry_scan_worker, registry_catalog_writer] }
   - { schema: registry, target: Table, objectName: public_catalog, privileges: [SELECT], roles: [registry_catalog_reader] }
   - { schema: registry, target: Table, objectName: public_catalog, privileges: [SELECT, INSERT, UPDATE], roles: [registry_catalog_writer] }
-  - { schema: registry, target: Table, objectName: catalog_dirty, privileges: [SELECT], roles: [registry_catalog_reader, registry_catalog_writer, registry_scan_worker] }
-  - { schema: registry, target: Table, objectName: catalog_dirty, privileges: [INSERT, UPDATE], roles: [registry_scan_worker] }
+  - { schema: registry, target: Table, objectName: catalog_dirty, privileges: [SELECT], roles: [registry_catalog_reader, registry_catalog_writer, registry_scan_worker, registry_session_runtime] }
+  - { schema: registry, target: Table, objectName: catalog_dirty, privileges: [INSERT, UPDATE], roles: [registry_scan_worker, registry_session_runtime] }
   - { schema: registry, target: Table, objectName: catalog_dirty, privileges: [DELETE], roles: [registry_catalog_writer] }
   - { schema: registry, target: Table, objectName: pending_logins, privileges: [INSERT, SELECT, DELETE], roles: [registry_login_runtime] }
   - { schema: registry, target: Table, objectName: auth_bindings, privileges: [SELECT], roles: [registry_session_issuer, registry_session_runtime, registry_session_revoker] }
@@ -1743,7 +1803,8 @@ grants:
   - { schema: registry, target: Table, objectName: publication_source_authorities, privileges: [SELECT, INSERT, UPDATE], roles: [registry_publication_collector] }
   - { schema: registry, target: Table, objectName: publication_source_authorities, privileges: [SELECT], roles: [registry_scan_worker] }
   - { schema: registry, target: Table, objectName: publication_source_authorities, privileges: [SELECT], roles: [registry_session_runtime] }
-  - { schema: registry, target: Table, objectName: releases, privileges: [SELECT], roles: [registry_session_runtime] }
+  - { schema: registry, target: Table, objectName: releases, privileges: [SELECT, UPDATE], roles: [registry_session_runtime] }
+  - { schema: registry, target: Table, objectName: release_yanks, privileges: [SELECT, INSERT], roles: [registry_session_runtime] }
   - { schema: registry, target: Table, objectName: packages, privileges: [SELECT], roles: [registry_catalog_writer] }
   - { schema: registry, target: Table, objectName: organizations, privileges: [SELECT], roles: [registry_catalog_writer] }
 # Stored functions are the only data access [PACKAGE-OWNERSHIP-RLS]: SECURITY INVOKER, so RLS decides
@@ -3544,6 +3605,28 @@ functions:
     body: >-
       SELECT EXISTS (SELECT 1 FROM registry.workflow_publishers w WHERE w.id<>grant_id AND (w.signature=sig OR w.client_data_json=client)
       AND (w.created_at<>created OR w.granted_by<>signer OR w.credential_id<>credential))
+
+  # [PACKAGE-HOSTED-YANK] (#149) The package's administrator yanks one eligible release: the audit row, the state
+  # change and the catalog marker commit together. NULL for anyone else, an unknown or already yanked release, or no reason.
+  - schema: registry
+    name: yank_release
+    arguments: [{name: pkg, type: uuid}, {name: release_epoch, type: bigint}, {name: release_ordinal, type: bigint}, {name: why, type: text}]
+    returns: uuid
+    language: plpgsql
+    volatility: volatile
+    executeRoles: [registry_session_runtime]
+    body: >-
+      DECLARE me uuid := registry.review_session_principal(); target uuid; done uuid;
+      BEGIN
+        IF me IS NULL OR length(btrim(COALESCE(why,''))) NOT BETWEEN 1 AND 500 THEN RETURN NULL; END IF;
+        SELECT r.id INTO target FROM registry.releases r
+        WHERE r.package_id=pkg AND r.epoch=release_epoch AND r.ordinal=release_ordinal AND r.state='eligible' FOR UPDATE;
+        IF target IS NULL THEN RETURN NULL; END IF;
+        INSERT INTO registry.release_yanks(release_id,package_id,yanked_by,reason,yanked_at) VALUES (target,pkg,me,btrim(why),statement_timestamp());
+        UPDATE registry.releases SET state='yanked' WHERE id=target AND state='eligible' RETURNING id INTO done;
+        INSERT INTO registry.catalog_dirty(id) VALUES (1) ON CONFLICT (id) DO UPDATE SET id=excluded.id;
+        RETURN done;
+      END
 
   # [PACKAGE-HOSTED-PUBLISH-FLOW] Active quarantine details for a package administrator requesting an early clear (#109, #124).
   - schema: registry

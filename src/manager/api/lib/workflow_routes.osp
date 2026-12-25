@@ -20,6 +20,10 @@ module WorkflowRoutes {
     export let grantsSuffix = "/workflow-publishers"
     export let challengesSuffix = "/workflow-publishers/challenges"
     export let quarantineClearSuffix = "/quarantine-clear"
+    /// [PACKAGE-HOSTED-YANK] `POST /v1/packages/<package id>/yanks`.
+    export let yanksSuffix = "/yanks"
+    /// The release is unknown, already yanked or not this person's to yank.
+    export let yankDenied = "release.yank-denied"
     export let quarantineClearChallengesSuffix = "/quarantine-clear/challenges"
     export let ciPackagesPrefix = "/v1/ci/packages/"
     export let ciIntentsPrefix = "/v1/ci/intents/"
@@ -68,7 +72,7 @@ module WorkflowRoutes {
     /// True for package-admin workflow grant and quarantine-clear routes (cookie + CSRF protected).
     export fn ownsAdmin(path) = startsWith(path, packagesPrefix) && Bytes::canonicalUuid(pkgId(path))
     && (tail(path) == grantsSuffix || tail(path) == challengesSuffix
-        || tail(path) == quarantineClearSuffix || tail(path) == quarantineClearChallengesSuffix
+        || tail(path) == yanksSuffix || tail(path) == quarantineClearSuffix || tail(path) == quarantineClearChallengesSuffix
         || (startsWith(tail(path), grantsSuffix + "/") && endsWith(tail(path), "/revoke")))
 
     /// True for GitHub Actions CI routes (Bearer OIDC or Sigstore bundle, no browser cookie).
@@ -199,7 +203,17 @@ module WorkflowRoutes {
             andThen(s.call("clear_repository_quarantine", ["uuid", "", "", "", "", "", ""],
                     listConcat([pkg, reason], PublisherSigning::assertionValues(a))), idReply)))
 
+    /// [PACKAGE-HOSTED-YANK] (#149) `{"epoch","ordinal","reason"}`: the package's administrator yanks that version.
+    /// The database decides who may and records who did and why; it answers no row for anyone or anything else.
+    fn yankRelease(s: PublisherSigning::Signer, pkg, body) = withClearReason(body, fn(doc, reason) => {
+            let epoch = JsonRead::numberOf(doc, "epoch")
+            let ordinal = JsonRead::numberOf(doc, "ordinal")
+            if !Checked::succeeded(Json::objectOfSize(body, 3, badRequest)) || epoch < 1 || ordinal < 1 { Error { message: badRequest } }
+            else { andThen(s.call("yank_release", ["uuid", "bigint", "bigint", ""], [pkg, toString(epoch), toString(ordinal), reason]), fn(id) => identifiedReply(id, [], yankDenied)) }
+    })
+
     fn postAdmin(s: PublisherSigning::Signer, pkg, rest, body) = match rest {
+        "/yanks" => yankRelease(s, pkg, body)
         "/workflow-publishers/challenges" => grantChallenge(s, pkg, body)
         "/workflow-publishers" => createGrant(s, pkg, body)
         "/quarantine-clear/challenges" => quarantineClearChallenge(s, pkg, body)
@@ -329,6 +343,6 @@ module WorkflowRoutes {
     export fn errorStatus(code) = if code == badRequest { 400 }
     else if code == WorkflowOidc::invalid || code == WorkflowOidc::expired || code == WorkflowOidc::keyFailed || code == jtiReplayed { 401 }
     else if code == HostedRepositories::outsideBranch || code == intentRefused { 409 }
-    else if startsWith(code, "ci.") { 403 }
+    else if startsWith(code, "ci.") || code == yankDenied { 403 }
     else { 503 }
 }

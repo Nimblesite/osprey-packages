@@ -455,6 +455,15 @@ record the decision. Success returns 204 only after the insert commits.
 
 An accepted scan allows a registry release reviewer to approve the exact pending version under [PACKAGE-SECURITY-SCAN-APPROVAL]. The catalog and every digest-addressed read require that approval and signed eligibility.
 
+### Yanking a release `[PACKAGE-HOSTED-YANK]`
+
+A package's administrator withdraws one published version without the database owner (#149): `POST /v1/packages/<package id>/yanks` with exactly `{"epoch", "ordinal", "reason"}` (the reason 1 to 500 characters after trimming), as a signed-in browser session on the same cookie and CSRF rules as the other package-administration routes. It answers `{"id": <release id>}`, `400` for any other body, and `403 release.yank-denied` when the version is unknown, already yanked or not the caller's to yank; the three are not told apart.
+
+- **The database decides.** `registry.yank_release` runs as the session. Forced row-level security lets only the active administrator of the release's package move an `eligible` release to `yanked`, and only in the statement that also writes its `release_yanks` row: the release, the package, who yanked it, the reason and the time. Neither write is possible alone, as the routine or as direct SQL in the session role.
+- **A yank is permanent.** A release's state only moves from `eligible` to `yanked` or `revoked`, or from `yanked` to `revoked`; a trigger refuses any other move for every role, the owner included. A recorded yank cannot be updated.
+- **Effect.** The yank marks the catalog for a rebuild. From the next refresh the catalog no longer lists the version, new resolutions cannot choose it, and its `/source` answers `404 catalog.unknown-release`, the same as a release withdrawn because its stored bundle is refused. A project whose lock holds the version sees `audit.vanished`. The package stays listed with its other versions.
+- **Not yet.** Yanked versions are not marked `Yanked` in the listing, and the threshold-signed status record of `[PACKAGE-TRUST]` is not written; both wait for the signed catalog.
+
 ## Release and recovery gates `[PACKAGE-HOSTED-RELEASE]`
 
 Pin external actions referenced in repository workflows and composite actions to full upstream commit SHAs. Pin supplemental Osprey native host sources and the browser WASI shim to the release commit and verify their SHA-256 digests before accepting a fresh or cached installation. Verify the installed Osprey compiler, runtime archives and package source paths and bytes against a platform-specific digest before reusing a toolchain cache. Reject unexpected files and links. Verify downloaded WASI sysroot and Wasmtime archive bytes against reviewed SHA-256 pins before extraction.

@@ -77,7 +77,7 @@ module SigningTests {
     else if routine == purposeRoutine { Success { value: "release" } }
     else if routine == "publisher_credential_key" { Success { value: spki() } }
     else if listContains([issueRoutine, "enroll_publisher_credential", "authorize_release", "create_workflow_publisher",
-            "revoke_workflow_publisher", "clear_repository_quarantine"], routine) { Success { value: row } }
+            "revoke_workflow_publisher", "clear_repository_quarantine", "yank_release"], routine) { Success { value: row } }
     else if routine == "package_quarantine_details" { Success { value: "{\"bindingCheckId\":\"${intent}\",\"quarantineUntil\":\"2026-12-06T12:00:00Z\"}" } }
     else if routine == "list_workflow_publishers" { Success { value: "[{\"id\":\"${row}\"}]" } }
     else { Error { message: "fixture.unexpected-routine" } }
@@ -314,7 +314,30 @@ module SigningTests {
         ])
     }
 
+    /// [PACKAGE-HOSTED-YANK] (#149) The yank route passes the exact version and trimmed reason to the database as the
+    /// signed-in person, answers its row, and refuses every other body before the database is asked.
+    fn yanks() = {
+        let path = WorkflowRoutes::packagesPrefix + packageId + WorkflowRoutes::yanksSuffix
+        let badCode = "!" + WorkflowRoutes::badRequest
+        let seen = fn(body) => admin(signer(fn(routine) => if routine == "yank_release" { Error { message: "asked" } } else { session(routine) }, true), "POST", path, body)
+        let good = "{\"epoch\":1,\"ordinal\":5,\"reason\":\" bad build \"}"
+        checkAll("yank: the administrator's route to withdraw one version (#149)", [
+                WorkflowRoutes::ownsAdmin(path), !WorkflowRoutes::ownsAdmin(path + "/"), !WorkflowRoutes::ownsAdmin(WorkflowRoutes::packagesPrefix + "net" + WorkflowRoutes::yanksSuffix),
+                admin(standard(), "POST", path, good) == "{\"id\":\"${row}\"}",
+                admin(answering("yank_release", noRow), "POST", path, good) == "!" + WorkflowRoutes::yankDenied,
+                admin(answering("yank_release", ""), "POST", path, good) == "!" + WorkflowRoutes::yankDenied,
+                seen(good) == "!asked",
+                admin(standard(), "GET", path, good) == badCode,
+                structuralEquals(mapList(["", "[]", "{}", "{\"epoch\":1,\"ordinal\":5}", "{\"epoch\":1,\"ordinal\":5,\"reason\":\"   \"}", "{\"epoch\":0,\"ordinal\":5,\"reason\":\"x\"}",
+                            "{\"epoch\":1,\"ordinal\":0,\"reason\":\"x\"}", "{\"epoch\":\"1\",\"ordinal\":5,\"reason\":\"x\"}", "{\"epoch\":1,\"ordinal\":-5,\"reason\":\"x\"}",
+                            "{\"epoch\":1,\"ordinal\":5,\"reason\":\"x\",\"state\":\"revoked\"}", "{\"epoch\":1,\"ordinal\":5,\"reason\":7}"], seen),
+                    mapList(range(0, 11) |> toList, fn(_i) => badCode)),
+                structuralEquals([WorkflowRoutes::errorStatus(WorkflowRoutes::yankDenied), WorkflowRoutes::errorStatus(WorkflowRoutes::badRequest)], [403, 400])
+        ])
+    }
+
     export fn run() = {
+        test("publisher passkey: yank", yanks)
         test("publisher passkey: creation options", creation)
         test("publisher passkey: enrolment", enrolment)
         test("publisher passkey: release options", releaseOptions)
