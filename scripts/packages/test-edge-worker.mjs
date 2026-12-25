@@ -65,6 +65,18 @@ assert.equal(plainSite.headers.get('location'), env.WEBSITE_ORIGIN + '/docs/');
 for (const [url, tls] of [['http://packages-api.ospreylang.dev/v1/packages', 'TLSv1.3'], ['https://packages-api.ospreylang.dev/v1/packages', 'TLSv1.1']]) {
   assert.equal((await worker.fetch(req(url, {}, tls), env, ctx)).headers.get('Strict-Transport-Security'), HSTS);
 }
+// #245: every answer names the Worker's revision once Terraform binds it, and none before.
+const revised = { ...env, EDGE_REVISION: 'a'.repeat(64) };
+for (const [url, tls, status] of [['http://packages-api.ospreylang.dev/v1/packages', 'TLSv1.3', 308], ['https://packages-api.ospreylang.dev/v1/packages', 'TLSv1.1', 426], ['https://packages-api.ospreylang.dev/v1/health', 'TLSv1.3', 200], ['https://package.ospreylang.dev/docs/', 'TLSv1.3', 308]]) {
+  const unbound = await worker.fetch(req(url, {}, tls), env, ctx);
+  const bound = await worker.fetch(req(url, {}, tls), revised, ctx);
+  assert.equal(unbound.status, status);
+  assert.equal(unbound.headers.has('X-Edge-Revision'), false);
+  assert.equal(bound.status, status);
+  assert.equal(bound.headers.get('X-Edge-Revision'), revised.EDGE_REVISION);
+  assert.equal(bound.headers.get('Strict-Transport-Security'), HSTS);
+}
+originHits = 0;
 
 for (const path of ['/', '/release/?from=home', '//another.example/path']) {
   const res = await worker.fetch(req('https://' + env.WEBSITE_ALIAS + path), env, ctx);

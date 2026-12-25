@@ -302,9 +302,10 @@ _registry-browser-verify:
 _registry-infra-check: export TF_DATA_DIR = $(CURDIR)/target/registry-infra/data
 _registry-infra-check:
 	ruby scripts/packages/check-action-pins.rb
-	shellcheck -S warning src/manager/ops/deploy.sh src/manager/ops/deploy-supabase.sh scripts/packages/check-website-release.sh scripts/packages/check-registry-logins.sh scripts/packages/test-deploy-main-only.sh scripts/packages/run-with-budget.sh scripts/packages/issue-graph.sh scripts/packages/check-catalog-room.sh
+	shellcheck -S warning src/manager/ops/deploy.sh src/manager/ops/deploy-supabase.sh scripts/packages/check-website-release.sh scripts/packages/check-registry-logins.sh scripts/packages/test-deploy-main-only.sh scripts/packages/run-with-budget.sh scripts/packages/issue-graph.sh scripts/packages/check-catalog-room.sh scripts/packages/check-edge-revision.sh scripts/packages/test-edge-revision.sh
 	scripts/packages/test-deploy-main-only.sh
 	node scripts/packages/test-edge-worker.mjs
+	scripts/packages/test-edge-revision.sh
 	node scripts/packages/test-docs-and-diagrams.mjs
 	node scripts/packages/test-issue-graph-page.mjs
 	terraform -chdir=$(REGISTRY_TERRAFORM) fmt -recursive -check
