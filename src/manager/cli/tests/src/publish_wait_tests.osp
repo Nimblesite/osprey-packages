@@ -22,8 +22,9 @@ module PublishWaitTests {
 
     fn answered(reply: Host::Reply) = if reply.status == 0 { Error { message: "http.transport: GET" } } else { Success { value: reply } }
 
-    /// Follow `@demo/one` e2.r8 for `waitSeconds` against a registry that answers `replies` in order, then the last one again.
-    fn follow(waitSeconds, replies) = {
+    /// Follow `@demo/one` e2.r8 for `waitSeconds` against a registry that answers `replies` in order, then the last one
+    /// again, on a host whose pauses last `percent` percent of what was asked.
+    fn followOn(percent, waitSeconds, replies) = {
         mut reads = []
         mut pauses = []
         let web = handler Host::Web {
@@ -33,13 +34,15 @@ module PublishWaitTests {
                 answered(reply)
             }
         }
-        let process = handler Host::Process { run cmd => {
-                pauses = listAppend(pauses, cmd)
-                Host::Run { status: 0, stdout: "", stderr: "" }
+        let process = handler Host::Process { pause ms => {
+                pauses = listAppend(pauses, toString(ms))
+                intDiv(ms * percent, 100)
             } }
         let report = web(fn() => process(fn() => PublishWait::followed(waitSeconds, origin, Names::Key { scope: "demo", name: "one" }, 2, 8, ["authorized"])))
         Followed { report: report, reads: reads, pauses: pauses }
     }
+
+    fn follow(waitSeconds, replies) = followOn(100, waitSeconds, replies)
 
     fn shown(f: Followed) = "${toString(f.report.status)}|${join(f.report.lines, "|")}|reads ${toString(length(f.reads))}|pauses ${join(f.pauses, ",")}"
 
@@ -52,25 +55,42 @@ module PublishWaitTests {
         let before = [status(404), dropped(), status(503), Host::Reply { status: 200, etag: "", body: "<html>" }, listing([row(2, 7), row(1, 8)])]
         let f = follow(60, listAppend(before, listing([row(1, 8), row(2, 8)])))
         checkAll("the wait reads the package's own listing until the version is there", [
-                shown(f) == live(6, "sleep 10,sleep 10,sleep 10,sleep 10,sleep 10"),
+                shown(f) == live(6, "10000,10000,10000,10000,10000"),
                 structuralEquals(f.reads, mapList(range(0, 6) |> toList, fn(_i) => "${origin}/v1/packages/demo/one")),
                 shown(follow(1, [listing([row(2, 8)])])) == live(1, ""),
-                shown(follow(3600, [status(404), listing([row(2, 8)])])) == live(2, "sleep 10")
+                shown(follow(3600, [status(404), listing([row(2, 8)])])) == live(2, "10000")
         ])
     }
 
-    /// The wait is bounded: one read, then one more after each ten-second pause the seconds allow.
-    fn runsOut() = checkAll("the wait ends as publish.ci-not-live after its seconds", [
-            shown(follow(1, [status(404)])) == notLive(1, 2, "sleep 10"),
-            shown(follow(10, [listing([row(2, 7)])])) == notLive(10, 2, "sleep 10"),
-            shown(follow(11, [listing([])])) == notLive(11, 3, "sleep 10,sleep 10"),
-            shown(follow(30, [dropped()])) == notLive(30, 4, "sleep 10,sleep 10,sleep 10"),
+    /// The wait is bounded by the time its pauses took: a read, then one more after each pause, the last pause cut
+    /// to what is left; a slow pause counts for what it took.
+    fn runsOut() = checkAll("the wait ends as publish.ci-not-live once its seconds have passed", [
+            shown(follow(1, [status(404)])) == notLive(1, 2, "1000"),
+            shown(follow(10, [listing([row(2, 7)])])) == notLive(10, 2, "10000"),
+            shown(follow(11, [listing([])])) == notLive(11, 3, "10000,1000"),
+            shown(follow(30, [dropped()])) == notLive(30, 4, "10000,10000,10000"),
+            shown(followOn(300, 30, [status(404)])) == notLive(30, 2, "10000"),
+            shown(followOn(150, 30, [status(404)])) == notLive(30, 3, "10000,10000"),
             shown(follow(0, [status(404)])) == "0|authorized|reads 0|pauses ",
+            length(follow(3600, [status(404)]).reads) == 361,
             structuralEquals(mapList(["", "1", "3600", "0", "3601", "-5", "07", "1.5", "x"], fn(w) => PublishWait::seconds(w) ?: -1), [0, 1, 3600, -1, -1, -1, -1, -1, -1])
     ])
+
+    /// A host that cannot pause (the pause returns at once, or early) stops the wait at its first pause:
+    /// it never reads the registry back to back.
+    fn cannotPause() = {
+        let stopped = fn(pauses) => "1|authorized|publish.ci-wait-pause @demo/one e2.r8: this host could not pause between reads|reads 1|pauses ${pauses}"
+        checkAll("a pause that does not hold ends the wait as publish.ci-wait-pause", [
+                shown(followOn(0, 3600, [status(404)])) == stopped("10000"),
+                shown(followOn(99, 3600, [status(404)])) == stopped("10000"),
+                shown(followOn(0, 1, [status(404)])) == stopped("1000"),
+                shown(followOn(0, 3600, [listing([row(2, 8)])])) == live(1, "")
+        ])
+    }
 
     export fn run() = {
         test("publish wait: the version appears", appears)
         test("publish wait: the wait runs out", runsOut)
+        test("publish wait: a host that cannot pause", cannotPause)
     }
 }

@@ -12,8 +12,13 @@ module PublishWait {
     export let flag = "--wait"
     /// The authorized version is still not listed.
     export let notLiveCode = "publish.ci-not-live"
-    let pauseSeconds = 10
+    /// The pause could not be held, so the wait stopped instead of reading the registry without a break.
+    export let pauseCode = "publish.ci-wait-pause"
+    let pauseMs = 10000
     let maxSeconds = 3600
+    /// What the poll ended as, when it is not a digest.
+    let notListed = ""
+    let pauseFailed = "!"
 
     /// The seconds `text` asks for: 0 when the flag is absent, else a plain number from 1 to 3600.
     export fn seconds(text) = if text == "" { Success { value: 0 } } else { match parseInt(text) {
@@ -32,21 +37,26 @@ module PublishWait {
 
     fn version(key, epoch, ordinal) = "${Names::display(key)} e${toString(epoch)}.r${toString(ordinal)}"
 
-    fn paused() = perform Host::Process.run("sleep ${toString(pauseSeconds)}")
+    /// After a pause of `asked` ms that lasted `held` ms: read again with the time that is left, or stop when the
+    /// pause was cut short (a real pause lasts at least what was asked). A host that cannot pause would otherwise read the registry back to back.
+    fn resumed(origin, key, epoch, ordinal, leftMs, asked, held) = if held < asked { pauseFailed } else { polled(origin, key, epoch, ordinal, leftMs - held) }
 
-    /// One read of the listing, then a pause and another while `pauses` remain.
-    fn polled(origin, key, epoch, ordinal, pauses) = match listedDigest(origin, key, epoch, ordinal) {
-        "" => if pauses <= 0 { "" } else {
-            let _slept = paused()
-            polled(origin, key, epoch, ordinal, pauses - 1)
+    /// One read of the listing, then a pause and another while any of `leftMs` remains. Only pauses count against
+    /// it, on the host's monotonic clock, so the wait is never shorter than asked.
+    fn polled(origin, key, epoch, ordinal, leftMs) = match listedDigest(origin, key, epoch, ordinal) {
+        "" => if leftMs <= 0 { notListed } else {
+            let asked = if leftMs < pauseMs { leftMs } else { pauseMs }
+            resumed(origin, key, epoch, ordinal, leftMs, asked, perform Host::Process.pause(asked))
         }
         digest => digest
     }
 
     /// `lines` alone when no wait was asked for. Otherwise `lines` and `release live <package> <version> <digest>`
-    /// once the registry lists the version, or the failure `publish.ci-not-live` after `waitSeconds`.
+    /// once the registry lists the version, or the failure `publish.ci-not-live` after `waitSeconds`, or
+    /// `publish.ci-wait-pause` when a pause did not hold.
     export fn followed(waitSeconds, origin, key, epoch, ordinal, lines) = if waitSeconds <= 0 { Reports::success(lines) } else {
-        match polled(origin, key, epoch, ordinal, intDiv(waitSeconds + pauseSeconds - 1, pauseSeconds)) {
+        match polled(origin, key, epoch, ordinal, waitSeconds * 1000) {
+            "!" => Reports::failure(listAppend(lines, "${pauseCode} ${version(key, epoch, ordinal)}: this host could not pause between reads"))
             "" => Reports::failure(listAppend(lines, "${notLiveCode} ${version(key, epoch, ordinal)} is not listed after ${toString(waitSeconds)} s"))
             digest => Reports::success(listAppend(lines, "release live ${version(key, epoch, ordinal)} ${digest}"))
         }
