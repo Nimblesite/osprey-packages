@@ -47,6 +47,8 @@ done
 # One Lean file per theorem: the kernel checks one theorem on one core, so each gets its own process.
 proofs="$root/scripts/packages/proofs/ReleaseBytes.lean"
 theorems=$(sed -n 's/^theorem \([A-Za-z]*\) .*/\1/p' "$proofs" | grep -v 'Mutation$')
+required=17
+[[ $(wc -w <<< "$theorems") -eq $required ]] || { echo "Expected $required release theorems, found $(wc -w <<< "$theorems")" >&2; exit 1; }
 mutations=(commitHexMutation uriByteMutation)
 for theorem in $theorems "${mutations[@]}"; do mkdir -p "$out/parts/$theorem"; done
 awk -v parts="$out/parts" '
@@ -84,7 +86,7 @@ for theorem in $theorems; do checkProof release "$theorem"; done
 for theorem in "${mutations[@]}"; do
   checkProof mutant "$theorem"
 done
-echo 'Lean verified seventeen release, authentication and JSON byte predicates over all 256 bytes and proved both mutation counterexamples.'
+echo "Lean verified $required release, authentication and JSON byte predicates over all 256 bytes and proved both mutation counterexamples."
 [[ $# -gt 0 ]] || exit 0
 # Two at a time: checking one theorem again from nothing holds up to 7 GB.
 everyTheorem | nice xargs -P 2 -n 2 bash -c '
