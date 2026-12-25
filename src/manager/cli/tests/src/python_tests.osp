@@ -63,7 +63,9 @@ module PythonTests {
 
     fn expectedLock() = RegistryFixture::pythonLockText(rootText(), [pyPackage()], pins())
 
-    fn uvLockRead(text) = Fixture::readRoute("${pythonDir}/uv.lock", text)
+    fn uvLockPath() = "${pythonDir}/uv.lock"
+
+    fn uvLockRead(text) = Fixture::readRoute(uvLockPath(), text)
 
     /// `lock` over one served release whose `uv lock` leaves `uvLock` behind.
     fn lockOver(served, uvLock) = RegistryFixture::runWith(listAppend(RegistryFixture::reads(rootText(), [served]), uvLockRead(uvLock)), [], RegistryFixture::websOf([served]), ["lock", "--project", project])
@@ -208,6 +210,29 @@ module PythonTests {
         checkAll("a missing environment is python.environment-missing: ${observed(noEnv)}", [RegistryFixture::reported(noEnv, 1, "python.environment-missing")])
     }
 
+    /// The run failed with exactly `lines`, ran no uv and wrote neither the uv project nor the lock.
+    fn refusedWith(a, lines) = RegistryFixture::statusOf(a) == 1 && RegistryFixture::hasLines(a, lines) && isEmpty(RegistryFixture::ranOf(a))
+        && RegistryFixture::writtenTo(a, pyprojectPath()) == "" && RegistryFixture::writtenTo(a, uvLockPath()) == "" && RegistryFixture::writtenTo(a, RegistryFixture::lockPath) == ""
+
+    /// The uv project the lock pins is the generated input of the `python/interop` system capability: `verify`
+    /// and target-less `fetch` over a plane whose `pyproject.toml`, `uv.lock` or both are gone name the missing
+    /// file by its own code, the project first, and never run uv; `verify` names both, `fetch` stops at the
+    /// first after its unchanged-release line ([PACKAGE-PYTHON-UV]).
+    fn missingInputs() = {
+        let without = fn(command, gone) => RegistryFixture::runWith(filterList(verifyReads(uvLockText()), fn(r) => !listContains(gone, r.path)), [installedWalk(), venvWalk()], [], [command, "--project", project])
+        let noProject = "python.pyproject-missing"
+        let noUvLock = "python.uv-lock-missing"
+        let kept = "= ${RegistryFixture::compact(py())}"
+        checkAll("a missing pyproject.toml or uv.lock is its own code before any uv run", [
+                refusedWith(without("verify", [pyprojectPath()]), [noProject]),
+                refusedWith(without("verify", [uvLockPath()]), [noUvLock]),
+                refusedWith(without("verify", [pyprojectPath(), uvLockPath()]), [noProject, noUvLock]),
+                refusedWith(without("fetch", [pyprojectPath()]), [kept, noProject]),
+                refusedWith(without("fetch", [uvLockPath()]), [kept, noUvLock]),
+                refusedWith(without("fetch", [pyprojectPath(), uvLockPath()]), [kept, noProject])
+        ])
+    }
+
     /// Target-less `fetch` syncs the environment after installing.
     fn fetchSyncs() = {
         let a = RegistryFixture::runWith(verifyReads(uvLockText()), [installedWalk()], [], ["fetch", "--project", project])
@@ -219,5 +244,5 @@ module PythonTests {
     }
 
     /// Every Python-plane test.
-    export fn run() = testCases([{ name: "python: version floor components", work: floorComposition }, { name: "python: lock composes and pins the uv project", work: lockPins }, { name: "python: a member naming an index", work: indexedMember }, { name: "python: a member naming an outside source", work: sourcedMember }, { name: "python: unhashed uv.lock", work: unhashedLock }, { name: "python: no plane, no uv", work: noPlane }, { name: "python: verify a pinned plane", work: verifyClean }, { name: "python: a stale uv.lock", work: staleUvLock }, { name: "python: a missing environment", work: missingEnvironment }, { name: "python: fetch syncs", work: fetchSyncs }, { name: "python: fetch rejects tampered generated inputs", work: fetchTamperedInputs }, { name: "python: verify rejects tampered generated inputs", work: verifyTamperedInputs }])
+    export fn run() = testCases([{ name: "python: version floor components", work: floorComposition }, { name: "python: lock composes and pins the uv project", work: lockPins }, { name: "python: a member naming an index", work: indexedMember }, { name: "python: a member naming an outside source", work: sourcedMember }, { name: "python: unhashed uv.lock", work: unhashedLock }, { name: "python: no plane, no uv", work: noPlane }, { name: "python: verify a pinned plane", work: verifyClean }, { name: "python: a stale uv.lock", work: staleUvLock }, { name: "python: a missing environment", work: missingEnvironment }, { name: "python: missing generated inputs", work: missingInputs }, { name: "python: fetch syncs", work: fetchSyncs }, { name: "python: fetch rejects tampered generated inputs", work: fetchTamperedInputs }, { name: "python: verify rejects tampered generated inputs", work: verifyTamperedInputs }])
 }
