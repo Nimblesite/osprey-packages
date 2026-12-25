@@ -263,7 +263,10 @@ publish worms).
   reach at run time is bounded by `[PACKAGE-CAPABILITY-CONFINEMENT]`.
 - C7. Every line the frontend prints passes one sanitizer that replaces each
   byte below 0x20 and the byte 0x7F with `?`, so a registry- or lock-supplied
-  string cannot carry a terminal escape sequence. A server problem code is
+  string cannot carry a terminal escape sequence. It also replaces each code
+  point a reader never sees but a terminal obeys: the C1 controls U+0080 to
+  U+009F, U+061C, U+200E, U+200F, U+2028 to U+202E and U+2066 to U+2069, so
+  such a string cannot reorder or hide what is printed either. A server problem code is
   printed only when it is in the client's own table; any other status prints
   as `fetch.registry-status <n>`.
 - C8. The client sends only `GET`, only to the base URL it was given, only on
