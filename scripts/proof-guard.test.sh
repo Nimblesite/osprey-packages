@@ -220,6 +220,19 @@ passes "a claim that names its tied proof file"
 fresh; line README.md 'The approach is proven in production.'; line guard/allow.txt 'README.md | proven in production | about experience, not a proof'
 passes "a sentence the allow list explains"
 
+# An explanation covers its own words, once: not the rest of its line, nor the next line that uses them.
+manual='see the [formal verification](https://example.invalid/) guide'
+fresh; line README.md "For proofs $manual."; line guard/allow.txt "README.md | $manual | a link"
+passes "a link the allow list explains"
+fresh; line README.md "For proofs $manual, and the registry server is formally verified."; line guard/allow.txt "README.md | $manual | a link"
+fails "a claim added to an explained line" "README.md:3:For proofs"
+fresh; line README.md "Every endpoint is proven safe, $manual."; line guard/allow.txt "README.md | $manual | a link"
+fails "a claim in front of explained words" "README.md:3:Every endpoint"
+fresh; line README.md "For proofs $manual; for every endpoint too, $manual."; line guard/allow.txt "README.md | $manual | a link"
+fails "explained words used twice on a line" "README.md:3:For proofs"
+fresh; line README.md "For proofs $manual."; line README.md "For the safety of every endpoint $manual."; line guard/allow.txt "README.md | $manual | a link"
+fails "a second line with explained words" "this phrase explains 2 lines, not one"
+
 fresh; line README.md 'The parser is formally verified.'; line guard/allow.txt '* | * | anything'
 fails "an allow line for every file and every phrase" "a pattern would explain lines nobody has read"
 grep -qF "README.md:3:The parser" "$work/out" || bad "an allow line for every file still hid the claim"
@@ -232,7 +245,7 @@ fresh; line README.md 'The parser is formally verified.'; line guard/allow.txt '
 fails "an allow line for a folder" "a pattern would explain lines nobody has read"
 
 fresh; for part in parser lexer linter printer; do line README.md "The $part is formally verified."; done; line guard/allow.txt 'README.md | is formally verified | a feature'
-fails "an allow line whose phrase covers many lines" "this phrase explains 5 lines, too many for one reason"
+fails "an allow line whose phrase covers many lines" "this phrase explains 5 lines, not one"
 
 fresh; put docs/provers.md <<'EOF'
 The editor shows each theorem.
