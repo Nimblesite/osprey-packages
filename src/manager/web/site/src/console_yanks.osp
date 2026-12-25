@@ -1,0 +1,56 @@
+namespace registry_web;
+import registry::Canonical
+import registry::Json
+import registry::JsonRead
+
+/// "Yank a release" in package settings [PACKAGE-HOSTED-YANK] (#149): the package administrator names one published
+/// version and why it should no longer be installed. The registry decides who may yank and records who did.
+module ConsoleYanks {
+    export let yankAction = "release-yank"
+    export let actions = [yankAction]
+    let badYank = "Name the version as e<epoch>.r<release>, for example e1.r5, and give a short reason (1 to 500 characters)."
+    let denied = "Only the package administrator can yank a release, and only a published version that is not already yanked."
+
+    /// A whole number from 1 written with no sign, space or leading zero; 0 otherwise.
+    fn counted(text) = match parseInt(text) {
+        Success { value } => if value >= 1 && toString(value) == text { value } else { 0 }
+        Error { message: _ } => 0
+    }
+
+    /// `[epoch, ordinal]` of `e<epoch>.r<ordinal>`; a 0 marks a version that is not written that way.
+    fn versionOf(text) = match split(text, ".r") ?: [] {
+        [epoch, ordinal] => if startsWith(epoch, "e") { [counted(drop(epoch, 1)), counted(ordinal)] } else { [0, 0] }
+        _ => [0, 0]
+    }
+
+    fn body(epoch, ordinal, reason) = if epoch < 1 || ordinal < 1 || byteLength(reason) < 1 || byteLength(reason) > 500 { Error { message: badYank } }
+    else { Canonical::serialize(Json::obj([Json::numMember("epoch", epoch), Json::numMember("ordinal", ordinal), Json::strMember("reason", reason)])) }
+
+    fn yank(pkg, fields) = {
+        let version = versionOf(trim(ConsoleData::field(fields, 0)))
+        match body(listGet(version, 0) ?: 0, listGet(version, 1) ?: 0, trim(ConsoleData::field(fields, 1))) {
+            Success { value } => "POST\n/v1/packages/${JsonRead::textOf(pkg, "id")}/yanks\n${value}"
+            Error { message: _ } => ConsoleMessage::invalid(badYank)
+        }
+    }
+
+    /// `METHOD\npath\nbody` for the yank of one version of the page's package.
+    export fn request(path, account, fields) = {
+        let pkg = ConsoleData::packageAt(account, path)
+        if Json::isNull(pkg) { ConsoleMessage::invalid("You do not administer ${ConsoleData::packageKey(path)}.") } else { yank(pkg, fields) }
+    }
+
+    export fn section() = "<section id=\"release-yank\"><h2>Yank a release</h2><p>Withdraw a published version that should no longer be installed. " +
+    "It leaves the catalog and its download within a few minutes, and <code>osprey-pkg audit</code> reports it to projects that already locked it. " +
+    "A yank is permanent, and the registry records your account and your reason.</p>" +
+    ConsolePages::form(yankAction, ConsolePages::errorSlot +
+        ConsolePages::field("yank-version", "Version", "version", "", "For example e1.r5.", "required maxlength=\"24\" autocomplete=\"off\"") +
+        ConsolePages::field("yank-reason", "Reason", "reason", "", "Kept in the registry's record. 1 to 500 characters.", "required maxlength=\"500\" autocomplete=\"off\""),
+        "Yank this version") + "</section>"
+
+    export fn reply(code, path) = if code == 401 { ConsoleMessage::sessionEnded }
+    else if code == 200 { ConsoleMessage::ok("Yanked. The version leaves the catalog within a few minutes.", "/packages/${ConsoleData::packageKey(path)}/settings/", "") }
+    else if code == 400 { ConsoleMessage::error(badYank) }
+    else if code == 403 { ConsoleMessage::error(denied) }
+    else { ConsoleMessage::unavailable }
+}

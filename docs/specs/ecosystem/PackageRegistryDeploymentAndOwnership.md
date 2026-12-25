@@ -462,7 +462,8 @@ A package's administrator withdraws one published version without the database o
 - **The database decides.** `registry.yank_release` runs as the session. Forced row-level security lets only the active administrator of the release's package move an `eligible` release to `yanked`, and only in the statement that also writes its `release_yanks` row: the release, the package, who yanked it, the reason and the time. Neither write is possible alone, as the routine or as direct SQL in the session role.
 - **A yank is permanent.** A release's state only moves from `eligible` to `yanked` or `revoked`, or from `yanked` to `revoked`; a trigger refuses any other move for every role, the owner included. A recorded yank cannot be updated.
 - **Effect.** The yank marks the catalog for a rebuild. From the next refresh the catalog no longer lists the version, new resolutions cannot choose it, and its `/source` answers `404 catalog.unknown-release`, the same as a release withdrawn because its stored bundle is refused. A project whose lock holds the version sees `audit.vanished`. The package stays listed with its other versions.
-- **Not yet.** Yanked versions are not marked `Yanked` in the listing, and the threshold-signed status record of `[PACKAGE-TRUST]` is not written; both wait for the signed catalog.
+- **Console.** The package's settings page carries a "Yank a release" form for its administrator: a version written `e<epoch>.r<release>` and a reason. The page checks both before it asks the registry and says in words when the registry refuses.
+- **Not yet.** `osprey-pkg yank` against a hosted registry (it waits for hosted sign-in in the client). Yanked versions are not marked `Yanked` in the listing, and the threshold-signed status record of `[PACKAGE-TRUST]` is not written; both wait for the signed catalog.
 
 ## Release and recovery gates `[PACKAGE-HOSTED-RELEASE]`
 
