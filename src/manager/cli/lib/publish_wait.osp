@@ -1,0 +1,54 @@
+namespace registry_cli;
+import registry_host::Host
+import registry::Names
+
+/// `publish --ci --wait <seconds>` [PACKAGE-HOSTED-PUBLISH-CI] (#214): an authorized intent is only queued. The
+/// collector still fetches the commit, checks it and scans it, so a workflow that stops at "authorized" is green
+/// whether or not the release ever goes live. With `--wait`, the client reads the package's public listing until it
+/// names the authorized version and prints `release live`; when the time runs out it fails with
+/// `publish.ci-not-live`. It reads only what anyone can read: the reason for a refusal stays on the private receipt.
+module PublishWait {
+    /// The flag that asks for the wait, in whole seconds.
+    export let flag = "--wait"
+    /// The authorized version is still not listed.
+    export let notLiveCode = "publish.ci-not-live"
+    let pauseSeconds = 10
+    let maxSeconds = 3600
+
+    /// The seconds `text` asks for: 0 when the flag is absent, else a plain number from 1 to 3600.
+    export fn seconds(text) = if text == "" { Success { value: 0 } } else { match parseInt(text) {
+            Success { value } => if value >= 1 && value <= maxSeconds && toString(value) == text { Success { value: value } } else { Error { message: flag } }
+            Error { message: _ } => Error { message: flag }
+        } }
+
+    fn digestIn(rows, epoch, ordinal) = foldList(rows, "", fn(found, row: Fetch::Row) => if row.epoch == epoch && row.ordinal == ordinal { row.digest } else { found })
+
+    /// The digest the registry lists for the version, or "" while it lists none: an unknown package, a busy
+    /// registry and a listing that does not parse all mean "not yet".
+    fn listedDigest(origin, key, epoch, ordinal) = match andThen(Fetch::getBody(origin, Fetch::listingPath(key)), Fetch::parseListing) {
+        Success { value } => digestIn(value, epoch, ordinal)
+        Error { message: _ } => ""
+    }
+
+    fn version(key, epoch, ordinal) = "${Names::display(key)} e${toString(epoch)}.r${toString(ordinal)}"
+
+    fn paused() = perform Host::Process.run("sleep ${toString(pauseSeconds)}")
+
+    /// One read of the listing, then a pause and another while `pauses` remain.
+    fn polled(origin, key, epoch, ordinal, pauses) = match listedDigest(origin, key, epoch, ordinal) {
+        "" => if pauses <= 0 { "" } else {
+            let _slept = paused()
+            polled(origin, key, epoch, ordinal, pauses - 1)
+        }
+        digest => digest
+    }
+
+    /// `lines` alone when no wait was asked for. Otherwise `lines` and `release live <package> <version> <digest>`
+    /// once the registry lists the version, or the failure `publish.ci-not-live` after `waitSeconds`.
+    export fn followed(waitSeconds, origin, key, epoch, ordinal, lines) = if waitSeconds <= 0 { Reports::success(lines) } else {
+        match polled(origin, key, epoch, ordinal, intDiv(waitSeconds + pauseSeconds - 1, pauseSeconds)) {
+            "" => Reports::failure(listAppend(lines, "${notLiveCode} ${version(key, epoch, ordinal)} is not listed after ${toString(waitSeconds)} s"))
+            digest => Reports::success(listAppend(lines, "release live ${version(key, epoch, ordinal)} ${digest}"))
+        }
+    }
+}

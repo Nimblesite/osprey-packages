@@ -488,7 +488,7 @@ test('the release action emits links only for a successful, unambiguous intent [
   const lines = `release authorized @osprey/native e2.r8\nintent: ${intent}\nstatus: 0`
   const portal = 'https://packages.ospreylang.dev/packages/@osprey/native/release/'
   const origin = 'https://packages-api.ospreylang.dev'
-  function run({ out = lines, code = 0, breaking = 'false', registry = origin } = {}) {
+  function run({ out = lines, code = 0, breaking = 'false', registry = origin, wait } = {}) {
     const directory = mkdtempSync(join(root, 'client-'))
     const client = join(directory, 'osprey-pkg')
     const output = join(directory, '..', 'output')
@@ -499,7 +499,7 @@ test('the release action emits links only for a successful, unambiguous intent [
     const result = spawnSync('bash', ['-c', publish], {
       encoding: 'utf8',
       env: { ...process.env, OSPREY_PKG_DIR: directory, OSPREY_PKG_BIN: client,
-        REGISTRY_ORIGIN: registry, PROJECT_DIR: 'source directory', BREAKING_FLAG: breaking,
+        REGISTRY_ORIGIN: registry, PROJECT_DIR: 'source directory', BREAKING_FLAG: breaking, ...(wait === undefined ? {} : { WAIT_SECONDS: wait }),
         GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: summary, FIXTURE_ARGS: args,
         FIXTURE_STDOUT: out, FIXTURE_EXIT: String(code) }
     })
@@ -529,7 +529,22 @@ test('the release action emits links only for a successful, unambiguous intent [
     assert.equal(custom.outputs, `package=@osprey/native\nversion=e2.r8\nintent=${intent}\n`)
     assert.equal(custom.summary, '')
 
+    // #214: wait-seconds passes --wait, and a version seen live reports its digest in place of the pending notice.
+    const digest = `sha256:${'ab'.repeat(32)}`
+    const liveLines = lines.replace('status: 0', `release live @osprey/native e2.r8 ${digest}\nstatus: 0`)
+    const live = run({ out: liveLines, wait: '600' })
+    assert.equal(live.status, 0)
+    assert.deepEqual(live.args, ['publish', '--ci', '--registry', origin, '--project', 'source directory', '--wait', '600'])
+    assert.equal(live.outputs, `package=@osprey/native\nversion=e2.r8\nintent=${intent}\ndigest=${digest}\n`)
+    assert.equal(live.summary, `### @osprey/native e2.r8 is live\n\nThe registry lists it as \`${digest}\`.\n`)
+    assert.deepEqual(run({ wait: '0' }).args, ['publish', '--ci', '--registry', origin, '--project', 'source directory'])
+    assert.deepEqual(run({ wait: '3600', breaking: 'true' }).args.slice(-3), ['--breaking', '--wait', '3600'])
+
     for (const [reason, fixture] of [
+      ['a wait that ran out', { out: `release authorized @osprey/native e2.r8\nintent: ${intent}\npublish.ci-not-live @osprey/native e2.r8 is not listed after 600 s\nstatus: 1`, code: 1, wait: '600' }],
+      ['two live lines', { out: liveLines.replace('status: 0', `release live @osprey/native e2.r8 ${digest}\nstatus: 0`), wait: '600' }],
+      ['a malformed live digest', { out: liveLines.replace(digest, 'sha256:xyz'), wait: '600' }],
+      ['a negative wait', { wait: '-1' }], ['a wait past an hour', { wait: '36000' }], ['a padded wait', { wait: '060' }], ['a worded wait', { wait: 'ten' }],
       ['nonzero client exit with a success footer', { code: 1 }],
       ['failure footer with a zero client exit', { out: lines.replace('status: 0', 'status: 1') }],
       ['missing footer', { out: lines.split('\n').slice(0, 2).join('\n') }],

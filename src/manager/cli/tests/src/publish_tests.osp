@@ -381,6 +381,28 @@ module PublishTests {
         })
     }
 
+    /// `publish --ci --wait` reads the public listing until it names the authorized version (#214).
+    fn ciWait() = {
+        let ciArgs = ["--ci", "--registry", apiOrigin, "--project", project]
+        let run = fn(flags, routes) => hostedWith(listConcat(ciArgs, flags), ciCommands(true, true, commitHash), ciIntentReply(Dsse::base64(Dsse::workflowIntentPae(signedIntent)), "{\"id\":\"${intentId}\",\"status\":\"authorized\"}"), routes)
+        let digest = "sha256:edd3a863872a04239eb29ad4bc12fc892b3d4ae57cc7e786a3697816f8e141c2"
+        let listing = fn(ordinal) => "{\"key\":\"@demo/one\",\"releases\":[{\"digest\":\"${digest}\",\"epoch\":2,\"ordinal\":${ordinal}}]}"
+        let sleeps = fn(r) => length(filterList(r.commands, fn(c) => c == "sleep 10"))
+        let authorized = "release authorized @demo/one e2.r8|intent: ${intentId}"
+        let live = run(["--wait", "30"], [listing("8")])
+        let late = run(["--wait", "25"], [listing("7")])
+        let absent = run(["--wait", "1"], [])
+        let outside = hostedRun(hostedFlags(["--commit", commitHash, "--wait", "30"]), 0, "tok-1\n", [], createdIntentReply())
+        checkAll("publish --ci --wait ends live, or fails once the wait runs out", [
+                structuralEquals([live.report.status, sleeps(live)], [0, 0]), linesOf(live) == "${authorized}|release live @demo/one e2.r8 ${digest}",
+                structuralEquals([late.report.status, sleeps(late)], [1, 3]), linesOf(late) == "${authorized}|publish.ci-not-live @demo/one e2.r8 is not listed after 25 s",
+                structuralEquals([absent.report.status, sleeps(absent), length(absent.posted)], [1, 1, 2]),
+                linesOf(run(["--wait", ""], [])) == authorized,
+                foldList(["0", "-1", "3601", "1.5", "abc", "010", "1e2"], true, fn(all, w) => all && structuralEquals([run(["--wait", w], []).report.status, length(run(["--wait", w], []).posted)], [2, 0])),
+                outside.report.status == 2 && isEmpty(outside.posted)
+        ])
+    }
+
     /// `publish --ci` validates the checked-out release tree and declared assets before touching OIDC, cosign or intents (#137).
     fn ciPreflight() = {
         let pae = Dsse::base64(Dsse::workflowIntentPae(signedIntent))
@@ -468,6 +490,7 @@ module PublishTests {
             { name: "publish: hosted refusals", work: hostedRefusals },
             { name: "publish: --ci OIDC + cosign workflow release", work: ciPublish },
             { name: "publish: --ci refusals", work: ciRefusals },
-            { name: "publish: --ci preflight validates assets and source before OIDC", work: ciPreflight }
+            { name: "publish: --ci preflight validates assets and source before OIDC", work: ciPreflight },
+            { name: "publish: --ci --wait follows the version to the listing", work: ciWait }
     ])
 }

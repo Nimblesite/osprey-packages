@@ -14,6 +14,12 @@ inputs:
     description: Start a new compatibility epoch (--breaking)
     required: false
     default: 'false'
+  wait-seconds:
+    description: >-
+      Seconds to wait for the registry to list the authorized version (1 to 3600), failing the step if it does not.
+      0 stops once the intent is authorized. Needs an osprey-pkg release with publish --wait
+    required: false
+    default: '0'
   osprey-pkg-version:
     description: Release tag of Nimblesite/osprey-packages to download osprey-pkg from
     required: false
@@ -32,6 +38,9 @@ outputs:
   receipt:
     description: Review page URL for the public Osprey registry
     value: ${{ steps.publish.outputs.receipt }}
+  digest:
+    description: Digest the registry lists for the version; set only when wait-seconds saw it go live
+    value: ${{ steps.publish.outputs.digest }}
 
 runs:
   using: composite
@@ -85,6 +94,7 @@ runs:
         REGISTRY_ORIGIN: ${{ inputs.registry }}
         PROJECT_DIR: ${{ inputs.project }}
         BREAKING_FLAG: ${{ inputs.breaking }}
+        WAIT_SECONDS: ${{ inputs.wait-seconds }}
       run: |
         set -euo pipefail
         trap 'rm -rf -- "$OSPREY_PKG_DIR"' EXIT
@@ -94,19 +104,31 @@ runs:
           false) ;;
           *) echo 'breaking must be true or false' >&2; exit 1 ;;
         esac
+        case "${WAIT_SECONDS:-0}" in
+          0) ;;
+          [1-9] | [1-9][0-9] | [1-9][0-9][0-9] | [1-9][0-9][0-9][0-9]) args+=(--wait "$WAIT_SECONDS") ;;
+          *) echo 'wait-seconds must be a whole number from 0 to 3600' >&2; exit 1 ;;
+        esac
         status=0
         out=$("$OSPREY_PKG_BIN" "${args[@]}" </dev/null) || status=$?
         printf '%s\n' "$out"
         if [[ "$status" != 0 || "$(tail -n 1 <<< "$out")" != "status: 0" ]]; then
-          echo 'osprey-pkg did not successfully authorize an intent' >&2
+          echo 'osprey-pkg did not successfully authorize an intent, or the version did not go live in wait-seconds' >&2
           exit 1
         fi
+        digest=$(awk '$1 == "release" && $2 == "live" && NF == 5 { print $5; count++ } END { if (count > 1) exit 1 }' <<< "$out")
+        [[ -z "$digest" || "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
         release=$(awk '$1 == "release" && $2 == "authorized" && NF == 4 { print $3, $4; count++ } END { if (count != 1) exit 1 }' <<< "$out")
         read -r package version <<< "$release"
         intent=$(awk '$1 == "intent:" && NF == 2 { print $2; count++ } END { if (count != 1) exit 1 }' <<< "$out")
         [[ "$package" =~ ^@[a-z0-9-]{1,39}/[a-z0-9-]{1,63}$ && "$version" =~ ^e[1-9][0-9]*[.]r[1-9][0-9]*$ ]]
         [[ "$intent" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]
         printf 'package=%s\nversion=%s\nintent=%s\n' "$package" "$version" "$intent" >> "$GITHUB_OUTPUT"
+        if [[ -n "$digest" ]]; then
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+          printf '### %s %s is live\n\nThe registry lists it as `%s`.\n' "$package" "$version" "$digest" >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+        fi
         if [[ "${REGISTRY_ORIGIN%/}" == "https://packages-api.ospreylang.dev" ]]; then
           receipt="https://packages.ospreylang.dev/packages/$package/release/?release=$intent"
           approvals="https://packages.ospreylang.dev/approvals/"

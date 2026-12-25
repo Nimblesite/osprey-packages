@@ -39,10 +39,10 @@ module Publish {
     let usageText = [
         "usage: osprey-pkg publish --folder <registry-root> [--breaking] [--project <dir>]",
         "       osprey-pkg publish [--registry <api-origin>] (--commit <sha> | --tag <name> | --branch <name>) [--breaking] [--project <dir>]",
-        "       osprey-pkg publish --ci [--registry <api-origin>] [--breaking] [--project <dir>]"
+        "       osprey-pkg publish --ci [--registry <api-origin>] [--breaking] [--wait <seconds>] [--project <dir>]"
     ]
 
-    type CommandLine = { folder: string, registry: string, commit: string, tag: string, branch: string, project: string, breaking: bool, ci: bool }
+    type CommandLine = { folder: string, registry: string, commit: string, tag: string, branch: string, project: string, breaking: bool, ci: bool, wait: string }
 
     fn commandLine(parsed) = CommandLine {
         folder: Flags::given(parsed, folderFlag, ""),
@@ -52,7 +52,8 @@ module Publish {
         branch: Flags::given(parsed, branchFlag, ""),
         project: Flags::project(parsed),
         breaking: Flags::has(parsed, breakingFlag),
-        ci: Flags::has(parsed, ciFlag)
+        ci: Flags::has(parsed, ciFlag),
+        wait: Flags::given(parsed, PublishWait::flag, "")
     }
 
     /// The walk cut down to the files the release ships, kind by kind.
@@ -266,11 +267,11 @@ module Publish {
 
     fn ciAuthorizeBody(grantId, bundleDoc) = Canonical::objectText([Json::member("bundle", bundleDoc), Json::strMember("grantId", grantId)])
 
-    fn ciAuthorize(origin, key, epoch, ordinal, intentId, grantId, paeBase64) =
+    fn ciAuthorize(origin, key, epoch, ordinal, intentId, grantId, paeBase64, wait) =
     Reports::checked(signPae(paeBase64), fn(bundleDoc) =>
         Reports::checked(perform Host::Auth.post(origin, "/v1/ci/intents/${intentId}/authorize", ciAuthorizeBody(grantId, bundleDoc), jsonHeaders("")),
             fn(reply) => replied(reply, 200, fn(doc) =>
-                if JsonRead::textOf(doc, "id") == intentId && JsonRead::textOf(doc, "status") == "authorized" { Reports::success([
+                if JsonRead::textOf(doc, "id") == intentId && JsonRead::textOf(doc, "status") == "authorized" { PublishWait::followed(wait, origin, key, epoch, ordinal, [
                             "release authorized ${Names::display(key)} e${epoch}.r${ordinal}",
                             Reports::field("intent", intentId)
                     ]) } else { Reports::failure([ciAuthorizationCode]) })))
@@ -280,7 +281,7 @@ module Publish {
         Error { message: _ } => false
     }
 
-    fn ciIntentReply(origin, key, commit, reply) = replied(reply, 201, fn(value) => {
+    fn ciIntentReply(origin, key, commit, reply, wait) = replied(reply, 201, fn(value) => {
             let payload = JsonRead::field(value, "payload")
             let intentId = JsonRead::textOf(value, "intent")
             let grantId = JsonRead::textOf(value, "grantId")
@@ -291,14 +292,14 @@ module Publish {
             else if Bytes::canonicalUuid(intentId) && Bytes::canonicalUuid(grantId) && paeBase64 != ""
             && JsonRead::textOf(payload, "intent") == intentId && JsonRead::textOf(payload, "package") == Names::display(key)
             && epoch > 0 && ordinal > 0 && matchingPae(payload, paeBase64) {
-                ciAuthorize(origin, key, epoch, ordinal, intentId, grantId, paeBase64)
+                ciAuthorize(origin, key, epoch, ordinal, intentId, grantId, paeBase64, wait)
             } else { Reports::failure(["${replyCode} ${reply.status}"]) }
     })
 
     fn runCiKey(cmd: CommandLine, origin, key, commit) =
     Reports::checked(fetchOidcToken(origin), fn(jwt) =>
         Reports::checked(perform Host::Auth.post(origin, "/v1/ci/packages/${Names::display(key)}/intents",
-                "{\"breaking\":${toString(cmd.breaking)}}", jsonHeaders(jwt)), fn(reply) => ciIntentReply(origin, key, commit, reply)))
+                "{\"breaking\":${toString(cmd.breaking)}}", jsonHeaders(jwt)), fn(reply) => ciIntentReply(origin, key, commit, reply, PublishWait::seconds(cmd.wait) ?: 0)))
 
     fn preflightCi(cmd, mf, key, origin) = Reports::checked(treeFiles(cmd.project, mf), fn(files) =>
         Reports::checked(andThen(ReleaseFiles::assemble("${Names::display(key)}/1.1", files), FrozenListing::listable), fn(_assembled) =>
@@ -307,17 +308,18 @@ module Publish {
     fn checkedCi(cmd, mf, key) = Reports::checked(ciOrigin(if cmd.registry != "" { cmd.registry } else { Fetch::defaultRegistry }),
         fn(origin) => preflightCi(cmd, mf, key, origin))
 
-    fn runCi(cmd) = if cmd.folder != "" || namesSource(cmd) {
+    fn runCi(cmd) = if cmd.folder != "" || namesSource(cmd) || !Checked::succeeded(PublishWait::seconds(cmd.wait)) {
         Reports::usageFor(usageCode, usageText)
     } else {
         withManifest(cmd, checkedCi)
     }
 
     fn withCommand(cmd) = if cmd.ci { runCi(cmd) }
+    else if cmd.wait != "" { Reports::usageFor(usageCode, usageText) }
     else if cmd.folder != "" {
         if hasHostedFlag(cmd) { Reports::usageFor(usageCode, usageText) } else { withManifest(cmd, withKey) }
     } else if hasHostedFlag(cmd) { runHosted(cmd) } else { Reports::usageFor(usageCode, usageText) }
 
     /// The whole command.
-    export fn run(args) = Flags::dispatchWith(args, [folderFlag, Fetch::registryFlag, commitFlag, tagFlag, branchFlag, Flags::projectFlag], [breakingFlag, ciFlag], usageCode, usageText, commandLine, withCommand)
+    export fn run(args) = Flags::dispatchWith(args, [folderFlag, Fetch::registryFlag, commitFlag, tagFlag, branchFlag, PublishWait::flag, Flags::projectFlag], [breakingFlag, ciFlag], usageCode, usageText, commandLine, withCommand)
 }

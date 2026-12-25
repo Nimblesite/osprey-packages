@@ -1,0 +1,76 @@
+namespace registry_tests;
+import registry_host::Host
+import registry::Names
+import registry_cli::PublishWait
+import registry_cli::Reports
+
+/// `publish --ci --wait` against a registry whose listing changes between reads [PACKAGE-HOSTED-PUBLISH-CI] (#214).
+module PublishWaitTests {
+    let origin = "https://packages-api.example.test"
+    let digest = "sha256:edd3a863872a04239eb29ad4bc12fc892b3d4ae57cc7e786a3697816f8e141c2"
+
+    type Followed = { report: Reports::Report, reads: List<string>, pauses: List<string> }
+
+    fn row(epoch, ordinal) = "{\"digest\":\"${digest}\",\"epoch\":${toString(epoch)},\"ordinal\":${toString(ordinal)}}"
+
+    fn listing(rows) = Host::Reply { status: 200, etag: "", body: "{\"key\":\"@demo/one\",\"releases\":[${join(rows, ",")}]}" }
+
+    fn status(code) = Host::Reply { status: code, etag: "", body: "{}" }
+
+    /// The reply that stands for a request that never got an answer.
+    fn dropped() = status(0)
+
+    fn answered(reply: Host::Reply) = if reply.status == 0 { Error { message: "http.transport: GET" } } else { Success { value: reply } }
+
+    /// Follow `@demo/one` e2.r8 for `waitSeconds` against a registry that answers `replies` in order, then the last one again.
+    fn follow(waitSeconds, replies) = {
+        mut reads = []
+        mut pauses = []
+        let web = handler Host::Web {
+            get base path _deadline => {
+                let reply = listGet(replies, if length(reads) < length(replies) { length(reads) } else { length(replies) - 1 }) ?: dropped()
+                reads = listAppend(reads, base + path)
+                answered(reply)
+            }
+        }
+        let process = handler Host::Process { run cmd => {
+                pauses = listAppend(pauses, cmd)
+                Host::Run { status: 0, stdout: "", stderr: "" }
+            } }
+        let report = web(fn() => process(fn() => PublishWait::followed(waitSeconds, origin, Names::Key { scope: "demo", name: "one" }, 2, 8, ["authorized"])))
+        Followed { report: report, reads: reads, pauses: pauses }
+    }
+
+    fn shown(f: Followed) = "${toString(f.report.status)}|${join(f.report.lines, "|")}|reads ${toString(length(f.reads))}|pauses ${join(f.pauses, ",")}"
+
+    fn live(reads, pauses) = "0|authorized|release live @demo/one e2.r8 ${digest}|reads ${toString(reads)}|pauses ${pauses}"
+
+    fn notLive(seconds, reads, pauses) = "1|authorized|publish.ci-not-live @demo/one e2.r8 is not listed after ${toString(seconds)} s|reads ${toString(reads)}|pauses ${pauses}"
+
+    /// The version appears after a 404, a transport failure, a 503, a listing that is not JSON and one naming other versions.
+    fn appears() = {
+        let before = [status(404), dropped(), status(503), Host::Reply { status: 200, etag: "", body: "<html>" }, listing([row(2, 7), row(1, 8)])]
+        let f = follow(60, listAppend(before, listing([row(1, 8), row(2, 8)])))
+        checkAll("the wait reads the package's own listing until the version is there", [
+                shown(f) == live(6, "sleep 10,sleep 10,sleep 10,sleep 10,sleep 10"),
+                structuralEquals(f.reads, mapList(range(0, 6) |> toList, fn(_i) => "${origin}/v1/packages/demo/one")),
+                shown(follow(1, [listing([row(2, 8)])])) == live(1, ""),
+                shown(follow(3600, [status(404), listing([row(2, 8)])])) == live(2, "sleep 10")
+        ])
+    }
+
+    /// The wait is bounded: one read, then one more after each ten-second pause the seconds allow.
+    fn runsOut() = checkAll("the wait ends as publish.ci-not-live after its seconds", [
+            shown(follow(1, [status(404)])) == notLive(1, 2, "sleep 10"),
+            shown(follow(10, [listing([row(2, 7)])])) == notLive(10, 2, "sleep 10"),
+            shown(follow(11, [listing([])])) == notLive(11, 3, "sleep 10,sleep 10"),
+            shown(follow(30, [dropped()])) == notLive(30, 4, "sleep 10,sleep 10,sleep 10"),
+            shown(follow(0, [status(404)])) == "0|authorized|reads 0|pauses ",
+            structuralEquals(mapList(["", "1", "3600", "0", "3601", "-5", "07", "1.5", "x"], fn(w) => PublishWait::seconds(w) ?: -1), [0, 1, 3600, -1, -1, -1, -1, -1, -1])
+    ])
+
+    export fn run() = {
+        test("publish wait: the version appears", appears)
+        test("publish wait: the wait runs out", runsOut)
+    }
+}
