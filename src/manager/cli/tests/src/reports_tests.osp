@@ -3,7 +3,7 @@ import registry::Bytes
 import registry_cli::Reports
 
 /// The console sanitizer of [PACKAGE-HARDENING] C7: every byte below 0x20
-/// and the byte 0x7F becomes `?`, everything else passes byte for byte.
+/// and the byte 0x7F becomes `?`, as does each C1 or direction control; everything else passes byte for byte.
 module ReportsTests {
     fn cp(n) = fromCodePoint(n) ?: ""
 
@@ -18,6 +18,23 @@ module ReportsTests {
             passes("caf" + cp(233) + " " + cp(128512))
     ])
 
+    fn within(n, low, high) = n >= low && n <= high
+
+    /// The code points no byte test sees: the C1 controls (U+009B alone opens an escape sequence) and the line,
+    /// paragraph and direction controls that reorder what a reader sees.
+    fn hidden(n) = within(n, 128, 159) || n == 1564 || within(n, 8206, 8207) || within(n, 8232, 8238) || within(n, 8294, 8297)
+
+    /// Whether the sanitizer treats code point `n` as [PACKAGE-HARDENING] C7 says: hidden ones become `?`, twice in
+    /// one line too, and every other one passes.
+    fn treated(n) = Bytes::printable("a" + cp(n) + "b" + cp(n)) == (if hidden(n) { "a?b?" } else { "a" + cp(n) + "b" + cp(n) })
+
+    fn invisibles() = checkAll("reports: C1 and direction controls become ?", [
+            structuralEquals(filterList(range(128, 8400) |> toList, fn(n) => !treated(n)), []),
+            length(filterList(range(128, 8400) |> toList, hidden)) == 46,
+            treated(65533) && treated(128512),
+            Bytes::printable("x" + cp(8238) + "gpj.exe" + cp(27) + cp(155) + "2J") == "x?gpj.exe??2J"
+    ])
+
     fn successIsNotFinding() = {
         checkAll("reports: success output is not a finding", [
                 isEmpty(Reports::findings(Reports::success(["verified 3 packages"]))),
@@ -28,6 +45,7 @@ module ReportsTests {
     /// Control-byte sanitizing, and the rule that success output is not a finding.
     export fn run() = {
         test("reports: control bytes become ?", escapes)
+        test("reports: C1 and direction controls become ?", invisibles)
         test("reports: success output is not a finding", successIsNotFinding)
     }
 }
