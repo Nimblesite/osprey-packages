@@ -13,7 +13,7 @@ echo "The catalog uses $percent% of its publishing limit ($used of $limit bytes)
 if [ "$percent" -ge 80 ]; then
   echo "::warning title=The package catalog is nearly full::It uses $percent% of its publishing limit. At 100% the registry refuses new releases. Raise the limit in schema.yaml, public_catalog.osp and check-catalog-room.sh together."
 fi
-left_out=$(tr -d '\r' < "${1:-/dev/null}" | sed -n 's/^x-registry-catalog-left-out: \([0-9][0-9]*\)$/\1/Ip' | tail -1)
+left_out=$(tr -d '\r' < "${1:-/dev/null}" | tr '[:upper:]' '[:lower:]' | sed -n 's/^x-registry-catalog-left-out: \([0-9][0-9]*\)$/\1/p' | tail -1)
 if [ "${left_out:-0}" -gt 0 ]; then
   echo "::warning title=The package catalog is incomplete::The API left out $left_out entries it cannot read. Its log names each one after 'catalog: left out'."
 fi
