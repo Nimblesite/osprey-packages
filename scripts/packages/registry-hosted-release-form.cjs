@@ -49,13 +49,16 @@ async function checkSourceModal(dialog) {
 }
 
 // A refused source is said on the error line that Source value names, the modal form's only one, and stays there
-// when focus leaves a field the browser had flagged earlier.
+// when focus leaves a field the browser had flagged earlier; the field is marked invalid for as long as it shows.
 async function refusalOnField(dialog, words) {
   assert.equal(await dialog.locator('[data-console-error]').evaluateAll(nodes => nodes.map(node => node.id).join()), 'source-reference-error');
+  const field = dialog.getByLabel('Source value', {exact:true});
   assert.equal(await dialog.locator('#source-reference-error').innerText(), words);
-  await dialog.getByLabel('Source value', {exact:true}).focus();
+  assert.equal(await field.getAttribute('aria-invalid'), 'true', 'a refused field is marked invalid');
+  await field.focus();
   await dialog.page().keyboard.press('Tab');
   assert.equal(await dialog.locator('#source-reference-error').innerText(), words, 'the refusal outlives leaving its field');
+  assert.equal(await field.getAttribute('aria-invalid'), 'true', 'and the field stays marked invalid');
 }
 
 module.exports = { checkReleasePanel, checkSourceModal, refusalOnField };
