@@ -391,7 +391,8 @@ function bindConsole(parts) {
     if (invalid) {
       control.setAttribute('aria-invalid', 'true');
       if (slot) slot.textContent = control.validationMessage;
-    } else if (control.hasAttribute('aria-invalid')) {
+    } else if (control.getAttribute('aria-invalid') === 'true') {
+      // Only the browser's own message is cleared: a refusal from the guest or the registry stays until the next submission.
       control.setAttribute('aria-invalid', 'false');
       if (slot) slot.textContent = '';
     }
