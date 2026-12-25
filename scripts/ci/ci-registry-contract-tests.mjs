@@ -540,8 +540,16 @@ test('the release action emits links only for a successful, unambiguous intent [
     assert.deepEqual(run({ wait: '0' }).args, ['publish', '--ci', '--registry', origin, '--project', 'source directory'])
     assert.deepEqual(run({ wait: '3600', breaking: 'true' }).args.slice(-3), ['--breaking', '--wait', '3600'])
 
+    // A refused or late release fails the step and says why in the run summary, with no markup of the registry's.
+    const refusedLines = `release authorized @osprey/native e2.r8\nintent: ${intent}\npublish.ci-refused @osprey/native e2.r8: source.tree-\`mismatch\` <b>x</b>\nstatus: 1`
+    const refused = run({ out: refusedLines, code: 1, wait: '600' })
+    assert.notEqual(refused.status, 0)
+    assert.equal(refused.outputs, '')
+    assert.equal(refused.summary, '### The release did not go live\n\n`publish.ci-refused @osprey/native e2.r8: source.tree-mismatch bx/b`\n')
+    assert.equal(run({ out: refusedLines.replace('ci-refused', 'ci-not-live'), code: 1, wait: '600' }).summary.split('\n')[2].slice(0, 21), '`publish.ci-not-live ')
+    assert.equal(run({ out: 'publish.ci-oidc\nstatus: 1', code: 1 }).summary, '')
+
     for (const [reason, fixture] of [
-      ['a wait that ran out', { out: `release authorized @osprey/native e2.r8\nintent: ${intent}\npublish.ci-not-live @osprey/native e2.r8 is not listed after 600 s\nstatus: 1`, code: 1, wait: '600' }],
       ['two live lines', { out: liveLines.replace('status: 0', `release live @osprey/native e2.r8 ${digest}\nstatus: 0`), wait: '600' }],
       ['a malformed live digest', { out: liveLines.replace(digest, 'sha256:xyz'), wait: '600' }],
       ['a negative wait', { wait: '-1' }], ['a wait past an hour', { wait: '36000' }], ['a padded wait', { wait: '060' }], ['a worded wait', { wait: 'ten' }],
