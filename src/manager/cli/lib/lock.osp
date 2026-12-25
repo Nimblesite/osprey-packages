@@ -275,7 +275,16 @@ module Lock {
 
     fn removedLines(previous, next, locals) = mapList(filterList(previous, fn(p) => !stillLocked(next, p)), fn(p) => marked("-", p, locals))
 
-    fn deltaLines(next, previous, locals) = listConcat(mapList(next, fn(p) => deltaOf(previous, p, locals)), removedLines(previous, next, locals))
+    fn surfaceLines(mark, p, had, has) = mapList(filterList(has, fn(c) => !listContains(had, c)), fn(c) => "capability ${mark} ${Names::display(Lockfile::keyOf(p))} ${c}")
+
+    /// What a selected release can newly reach (`capability +`) and what it no longer can (`capability -`), against
+    /// the surface the previous lock pinned for its key; a newly locked key gains its whole surface.
+    fn surfaceDelta(previous, p: Lockfile::Package) = {
+        let had = Lockfile::pinnedSurface(Lockfile::packageFor(previous, Lockfile::keyOf(p)) ?: Lockfile::blankPackage())
+        listConcat(surfaceLines("+", p, had, p.surface), surfaceLines("-", p, p.surface, had))
+    }
+
+    fn deltaLines(next, previous, locals) = listConcat(listConcat(mapList(next, fn(p) => deltaOf(previous, p, locals)), removedLines(previous, next, locals)), Folds::flatMap(next, fn(p) => surfaceDelta(previous, p)))
 
     fn writeLock(cmd, lock) = andThen(Lockfile::encode(lock), fn(value) => perform Host::Files.write(Transaction::lockPath(cmd), value))
 

@@ -1039,7 +1039,11 @@ release build stamps its tag, without the `v`, and the release smoke refuses an
 archive that prints anything else; a local build prints `osprey-pkg dev` (#180).
 
 `add`, `remove`, `lock`, `update`, and `use` print the graph/source/security
-delta before one atomic update. Development output prominently lists local
+delta before one atomic update: one line per selected release (`+` added, `=`
+unchanged, `~` another release of a locked key, `-` dropped), then one
+`capability + <package> <capability>` or `capability - <package> <capability>`
+line for each capability a selected release gains or drops against the surface
+the previous lock pinned. Development output prominently lists local
 overrides; release output proves there are none. Conflict output identifies the
 smallest incompatible requirements and concrete remediations. Package pages
 expose exact source, commit, digest, epoch/ordinal, dependencies,

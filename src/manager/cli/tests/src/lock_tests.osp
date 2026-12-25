@@ -1,4 +1,5 @@
 namespace registry_tests;
+import registry::Bytes
 import registry::Identity
 import registry::Release
 import registry_cli::Fetch
@@ -184,11 +185,42 @@ module LockTests {
         checkAll("a granted surface is locked and pinned", [
                 RegistryFixture::accepted(a),
                 lockOf(a) == RegistryFixture::expectedLockOf(rootText, [RegistryFixture::pkgWith(source, [], ["io/files"])]),
-                structuralEquals(RegistryFixture::linesOf(a), ["+ ${RegistryFixture::compact(source)}"])
+                structuralEquals(RegistryFixture::linesOf(a), ["+ ${RegistryFixture::compact(source)}", "capability + @demo/io io/files"])
         ])
     }
 
     fn grantedSurface() = forEachList(sourceKinds(), fn(s) => grantedSource(s))
+
+    fn ioAt(ordinal, source) = Fixture::served("@demo/io/1.${toString(ordinal)}", [Fixture::file("osprey.toml", RegistryFixture::manifestText("io")), Fixture::file("src/io.osp", source)])
+
+    /// A relock from `before`, its floor raised to `after`: the lines after the `~` line.
+    fn relockLines(rootText, before, after) = {
+        let first = readsRun(rootText, [before])
+        let served = [before, after]
+        let again = lockOver(RegistryFixture::readsWithLock(replace(rootText, "min_release = 1", "min_release = 2") ?: "", lockOf(first), served), served)
+        if RegistryFixture::accepted(first) && RegistryFixture::accepted(again) && RegistryFixture::lineOf(again, 0) == "~ ${RegistryFixture::compact(after)}" { join(Bytes::tailStrings(RegistryFixture::linesOf(again)), "|") } else { "refused" }
+    }
+
+    /// What a locked package can newly reach, and what it no longer can, is printed with the lock's delta: a
+    /// release that starts reading files or calling the network says so on the run that selects it.
+    fn surfaceDelta() = {
+        let rootText = RegistryFixture::rootManifestGranting("io", ["io/files", "io/network"])
+        let plain = "fn load(p) = p\n"
+        let files = "fn load(p) = readFile(p)\n"
+        let both = "fn load(p) = httpGet(readFile(p) ?: p)\n"
+        let same = readsRun(rootText, [ioAt(1, files)])
+        let kept = lockOver(RegistryFixture::readsWithLock(rootText, lockOf(same), [ioAt(1, files)]), [ioAt(1, files)])
+        checkAll("lock prints each capability a selected release gains or drops", [
+                relockLines(rootText, ioAt(1, plain), ioAt(2, files)) == "capability + @demo/io io/files",
+                relockLines(rootText, ioAt(1, files), ioAt(2, plain)) == "capability - @demo/io io/files",
+                relockLines(rootText, ioAt(1, files), ioAt(2, both)) == "capability + @demo/io io/network",
+                relockLines(rootText, ioAt(1, both), ioAt(2, files)) == "capability - @demo/io io/network",
+                relockLines(rootText, ioAt(1, plain), ioAt(2, both)) == "capability + @demo/io io/files|capability + @demo/io io/network",
+                relockLines(rootText, ioAt(1, both), ioAt(2, plain)) == "capability - @demo/io io/files|capability - @demo/io io/network",
+                relockLines(rootText, ioAt(1, files), ioAt(2, files + "fn other() = 1\n")) == "",
+                structuralEquals(RegistryFixture::linesOf(kept), ["= ${RegistryFixture::compact(ioAt(1, files))}"])
+        ])
+    }
 
     /// An unknown word is the usage report.
     fn usage() = {
@@ -241,5 +273,5 @@ module LockTests {
     }
 
     /// Every lock test.
-    export fn run() = testCases([{ name: "lock: two-package registry resolves with exact bytes and + lines", work: firstRun }, { name: "lock: the registry's warnings are printed", work: registryWarnings }, { name: "lock: a second run prints = lines", work: secondRun }, { name: "lock: a raised floor prints ~", work: changedFloor }, { name: "lock: a re-served digest is refused", work: releaseReplaced }, { name: "lock: a vanished release is refused and names the flag", work: releaseVanished }, { name: "lock: --accept-removals warns and drops", work: releaseVanishedAccepted }, { name: "lock: a corrupt current lock is refused", work: corruptLock }, { name: "lock: an invalid candidate manifest is excluded", work: invalidManifest }, { name: "lock: a permanently refused 422 release is excluded while 503 and tamper fail closed", work: refusedReleaseSkipped }, { name: "lock: --local skips fetching published releases of overridden keys", work: overriddenSkipsPublishedFetch }, { name: "lock: an ungranted surface is refused", work: ungrantedSurface }, { name: "lock: the named grant comes from the refused epoch", work: ungrantedOtherEpochs }, { name: "lock: an FFI extern surface needs the io/native grant", work: nativeSurface }, { name: "lock: a granted surface is pinned", work: grantedSurface }, { name: "lock: usage", work: usage }])
+    export fn run() = testCases([{ name: "lock: two-package registry resolves with exact bytes and + lines", work: firstRun }, { name: "lock: the registry's warnings are printed", work: registryWarnings }, { name: "lock: a second run prints = lines", work: secondRun }, { name: "lock: a raised floor prints ~", work: changedFloor }, { name: "lock: a re-served digest is refused", work: releaseReplaced }, { name: "lock: a vanished release is refused and names the flag", work: releaseVanished }, { name: "lock: --accept-removals warns and drops", work: releaseVanishedAccepted }, { name: "lock: a corrupt current lock is refused", work: corruptLock }, { name: "lock: an invalid candidate manifest is excluded", work: invalidManifest }, { name: "lock: a permanently refused 422 release is excluded while 503 and tamper fail closed", work: refusedReleaseSkipped }, { name: "lock: --local skips fetching published releases of overridden keys", work: overriddenSkipsPublishedFetch }, { name: "lock: an ungranted surface is refused", work: ungrantedSurface }, { name: "lock: the named grant comes from the refused epoch", work: ungrantedOtherEpochs }, { name: "lock: an FFI extern surface needs the io/native grant", work: nativeSurface }, { name: "lock: a granted surface is pinned", work: grantedSurface }, { name: "lock: a changed surface is printed", work: surfaceDelta }, { name: "lock: usage", work: usage }])
 }
