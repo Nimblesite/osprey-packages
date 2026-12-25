@@ -19,11 +19,9 @@ module PublishWait {
     export let pauseCode = "publish.ci-wait-pause"
     let pauseMs = 10000
     let maxSeconds = 3600
-    /// What the poll ended as, when it is not a digest.
-    let notListed = ""
-    let pauseFailed = "!"
-    /// The release was refused: this mark, then the reason.
-    let refusedMark = "?"
+    /// How the poll ended: the registry lists the version at `digest`, the time ran out, a pause was cut short, or
+    /// the registry refused the release for `reason`.
+    type Outcome = Listed { digest: string } | NotListed | PauseFailed | Refused { reason: string }
     /// The registry refused the release, or the intent was withdrawn.
     export let refusedCode = "publish.ci-refused"
     let statusRefused = "source-refused"
@@ -59,10 +57,10 @@ module PublishWait {
 
     /// After a pause of `asked` ms that lasted `held` ms: read again with the time that is left, or stop when the
     /// pause was cut short (a real pause lasts at least what was asked). A host that cannot pause would otherwise read the registry back to back.
-    fn resumed(origin, key, epoch, ordinal, refusal, leftMs, asked, held) = if held < asked { pauseFailed } else { polled(origin, key, epoch, ordinal, refusal, leftMs - held) }
+    fn resumed(origin, key, epoch, ordinal, refusal, leftMs, asked, held) = if held < asked { PauseFailed } else { polled(origin, key, epoch, ordinal, refusal, leftMs - held) }
 
     /// The version is not listed: stop when `refusal` gives a reason or no time is left, else pause and read again.
-    fn unlisted(origin, key, epoch, ordinal, refusal, leftMs, reason) = if reason != "" { refusedMark + reason } else if leftMs <= 0 { notListed } else {
+    fn unlisted(origin, key, epoch, ordinal, refusal, leftMs, reason) = if reason != "" { Refused { reason: reason } } else if leftMs <= 0 { NotListed } else {
         let asked = if leftMs < pauseMs { leftMs } else { pauseMs }
         resumed(origin, key, epoch, ordinal, refusal, leftMs, asked, perform Host::Process.pause(asked))
     }
@@ -71,7 +69,7 @@ module PublishWait {
     /// it, on the host's monotonic clock, so the wait is never shorter than asked.
     fn polled(origin, key, epoch, ordinal, refusal, leftMs) = match listedDigest(origin, key, epoch, ordinal) {
         "" => unlisted(origin, key, epoch, ordinal, refusal, leftMs, refusal())
-        digest => digest
+        digest => Listed { digest: digest }
     }
 
     /// `lines` alone when no wait was asked for. Otherwise `lines` and `release live <package> <version> <digest>`
@@ -82,8 +80,10 @@ module PublishWait {
         ended(polled(origin, key, epoch, ordinal, refusal, waitSeconds * 1000), waitSeconds, version(key, epoch, ordinal), lines)
     }
 
-    fn ended(outcome, waitSeconds, named, lines) = if outcome == pauseFailed { Reports::failure(listAppend(lines, "${pauseCode} ${named}: this host could not pause between reads")) }
-    else if outcome == notListed { Reports::failure(listAppend(lines, "${notLiveCode} ${named} is not listed after ${toString(waitSeconds)} s")) }
-    else if startsWith(outcome, refusedMark) { Reports::failure(listAppend(lines, "${refusedCode} ${named}: ${drop(outcome, byteLength(refusedMark))}")) }
-    else { Reports::success(listAppend(lines, "release live ${named} ${outcome}")) }
+    fn ended(outcome: Outcome, waitSeconds, named, lines) = match outcome {
+        Listed { digest } => Reports::success(listAppend(lines, "release live ${named} ${digest}"))
+        NotListed => Reports::failure(listAppend(lines, "${notLiveCode} ${named} is not listed after ${toString(waitSeconds)} s"))
+        PauseFailed => Reports::failure(listAppend(lines, "${pauseCode} ${named}: this host could not pause between reads"))
+        Refused { reason } => Reports::failure(listAppend(lines, "${refusedCode} ${named}: ${reason}"))
+    }
 }
