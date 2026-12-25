@@ -9,7 +9,7 @@ config=${PROOF_GUARD_CONFIG:-$here/proof-guard}
 cd "${PROOF_GUARD_ROOT:-$(git -C "$here" rev-parse --show-toplevel)}"
 [ -f "$config/hollow-allow.txt" ] || { echo "hollow-assertions: $config/hollow-allow.txt is missing"; exit 1; }
 hollow='(assert(_true)?!?|assert\.(ok|isTrue|equal|strictEqual)|assertTrue|XCTAssert(True)?|Assert\.(True|IsTrue|That)|(debug_)?assert!|expectTrue)[[:space:]]*\([[:space:]]*(true|True|1 == 1)[[:space:]]*[,)]'
-hollow="$hollow|(assert_eq!|assertEquals?|assert\.(equal|strictEqual|deepEqual)|Assert\.(AreEqual|Equal)|expectEqual|expect)[[:space:]]*\([[:space:]]*(true, *true|false, *false|1, *1)[[:space:]]*[,)]"
+hollow="$hollow|(assert_eq!|assertEquals?|assert\.(equal|strictEqual|deepEqual)|Assert\.(AreEqual|Equal)|expectEqual|expect)[[:space:]]*\([[:space:]]*(true, *(true|isTrue)|false, *(false|isFalse)|1, *1)[[:space:]]*[,)]"
 hollow="$hollow|expect\((true|1)\)\.(toBe|toEqual|toStrictEqual)\((true|1)\)|expect\(true\)\.toBeTruthy\(|^[[:space:]]*assert True([^A-Za-z0-9_]|\$)"
 hits=$(git -c core.quotepath=off grep -anE --untracked -e "$hollow" -- '*.osp' '*.ospml' '*.py' '*.ts' '*.tsx' '*.js' '*.mjs' '*.rs' '*.cs' '*.fs' '*.swift' '*.kt' '*.java' '*.dart' '*.c' '*.cpp' | tr -d '\000' || [ $? -eq 1 ])
 faults=$(printf '%s' "$hits" | awk -v allow="$config/hollow-allow.txt" -v fault='hollow assertion: it passes whatever the code does, so assert the real value' -f "$here/proof-guard/explain.awk")
