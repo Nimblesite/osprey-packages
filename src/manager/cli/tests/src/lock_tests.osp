@@ -81,7 +81,7 @@ module LockTests {
 
     /// A raised floor selects the newer release of one and prints `~`.
     fn changedFloor() =
-    resolves("a raised floor prints ~ for the changed release", priorRun(2, [RegistryFixture::one(), RegistryFixture::one2(), RegistryFixture::two()]), 2, RegistryFixture::one2(), listConcat(RegistryFixture::deltaLines("~", [RegistryFixture::one2()]), RegistryFixture::deltaLines("=", [RegistryFixture::two()])))
+    resolves("a raised floor prints ~ for the changed release", priorRun(2, [RegistryFixture::one(), RegistryFixture::one2(), RegistryFixture::two()]), 2, RegistryFixture::one2(), listConcat(RegistryFixture::deltaLines("~", [RegistryFixture::one2()]), listAppend(RegistryFixture::deltaLines("=", [RegistryFixture::two()]), RegistryFixture::movedLine("ordinal", "one", "e1.r1", "e1.r2"))))
 
     fn reserved(s) = Release::Served { id: Identity::ReleaseId { key: Fixture::idOf(s).key, epoch: Fixture::idOf(s).epoch, ordinal: Fixture::idOf(s).ordinal, digest: RegistryFixture::otherDigest }, files: Fixture::filesOf(s) }
 
@@ -193,12 +193,12 @@ module LockTests {
 
     fn ioAt(ordinal, source) = Fixture::served("@demo/io/1.${toString(ordinal)}", [Fixture::file("osprey.toml", RegistryFixture::manifestText("io")), Fixture::file("src/io.osp", source)])
 
-    /// A relock from `before`, its floor raised to `after`: the lines after the `~` line.
+    /// A relock from `before`, its floor raised to `after`: the lines after the `~` line and its `ordinal ~` line.
     fn relockLines(rootText, before, after) = {
         let first = readsRun(rootText, [before])
         let served = [before, after]
         let again = lockOver(RegistryFixture::readsWithLock(replace(rootText, "min_release = 1", "min_release = 2") ?: "", lockOf(first), served), served)
-        if RegistryFixture::accepted(first) && RegistryFixture::accepted(again) && RegistryFixture::lineOf(again, 0) == "~ ${RegistryFixture::compact(after)}" { join(Bytes::tailStrings(RegistryFixture::linesOf(again)), "|") } else { "refused" }
+        if RegistryFixture::accepted(first) && RegistryFixture::accepted(again) && RegistryFixture::lineOf(again, 0) == "~ ${RegistryFixture::compact(after)}" && RegistryFixture::lineOf(again, 1) == RegistryFixture::movedLine("ordinal", "io", "e1.r1", "e1.r2") { join(Bytes::tailStrings(Bytes::tailStrings(RegistryFixture::linesOf(again))), "|") } else { "refused" }
     }
 
     /// What a locked package can newly reach, and what it no longer can, is printed with the lock's delta: a
@@ -219,6 +219,57 @@ module LockTests {
                 relockLines(rootText, ioAt(1, both), ioAt(2, plain)) == "capability - @demo/io io/files|capability - @demo/io io/network",
                 relockLines(rootText, ioAt(1, files), ioAt(2, files + "fn other() = 1\n")) == "",
                 structuralEquals(RegistryFixture::linesOf(kept), ["= ${RegistryFixture::compact(ioAt(1, files))}"])
+        ])
+    }
+
+    /// An accepted run's report lines joined by `|`, or `refused`.
+    fn said(a) = if RegistryFixture::accepted(a) { join(RegistryFixture::linesOf(a), "|") } else { "refused" }
+
+    /// What `lock` says over `served` beside `rootText` and the current lock `lockText`.
+    fn saidOver(rootText, lockText, served) = said(lockOver(RegistryFixture::readsWithLock(rootText, lockText, served), served))
+
+    /// `saidOver` a current lock holding `was` and `@demo/two`.
+    fn saidFrom(rootText, was, served) = saidOver(rootText, RegistryFixture::previousLock(was, RegistryFixture::two()), served)
+
+    /// A locked key whose release moved says where from and where to after the per-release lines: `ordinal ~`
+    /// inside its epoch, `epoch ~` across epochs (a breaking line), nothing on a first lock or for an unmoved key.
+    fn versionDelta() = {
+        let one = RegistryFixture::one()
+        let one2 = RegistryFixture::one2()
+        let one3 = RegistryFixture::one3()
+        let next = RegistryFixture::oneNextEpoch()
+        let two = RegistryFixture::two()
+        let changed = fn(now, line) => join([RegistryFixture::deltaLine("~", now), RegistryFixture::deltaLine("=", two), line], "|")
+        checkAll("lock prints where each moved key came from, an epoch move apart from an ordinal move", [
+                said(freshRun(pair())) == join(RegistryFixture::deltaLines("+", pair()), "|"),
+                said(lockedRun(pair())) == join(RegistryFixture::deltaLines("=", pair()), "|"),
+                saidFrom(RegistryFixture::rootManifest(2), one, [one, one2, two]) == changed(one2, RegistryFixture::movedLine("ordinal", "one", "e1.r1", "e1.r2")),
+                saidFrom(RegistryFixture::rootManifest(3), one, [one, one2, one3, two]) == changed(one3, RegistryFixture::movedLine("ordinal", "one", "e1.r1", "e1.r3")),
+                saidFrom(RegistryFixture::rootManifest(3), one2, [one2, one3, two]) == changed(one3, RegistryFixture::movedLine("ordinal", "one", "e1.r2", "e1.r3")),
+                saidFrom(RegistryFixture::rootManifestAt(2), one, [one, next, two]) == changed(next, RegistryFixture::movedLine("epoch", "one", "e1.r1", "e2.r1")),
+                saidFrom(RegistryFixture::rootManifestAt(2), one3, [one3, next, two]) == changed(next, RegistryFixture::movedLine("epoch", "one", "e1.r3", "e2.r1")),
+                saidFrom(RegistryFixture::rootManifest(1), next, [one, next, two]) == changed(one, RegistryFixture::movedLine("epoch", "one", "e2.r1", "e1.r1"))
+        ])
+    }
+
+    /// Added, dropped and moved keys in one run: every per-release line first, in the lock's key order, then one
+    /// moved line per moved key in that same order.
+    fn versionDeltaMany() = {
+        let one = RegistryFixture::one()
+        let one2 = RegistryFixture::one2()
+        let two = RegistryFixture::two()
+        let three = RegistryFixture::three()
+        let three2 = Fixture::served("@demo/three/1.2", RegistryFixture::projectFiles(RegistryFixture::manifestText("three")))
+        let line = RegistryFixture::deltaLine
+        let withThree = fn(rootText, served) => saidOver(rootText, RegistryFixture::previousLockWithThree(), served)
+        let oneMoved = RegistryFixture::movedLine("ordinal", "one", "e1.r1", "e1.r2")
+        checkAll("lock prints added, dropped and moved keys together, in one fixed order", [
+                withThree(RegistryFixture::rootManifest(1), [one, two, three]) == join([line("=", one), line("=", two), line("-", three)], "|"),
+                withThree(RegistryFixture::rootManifest(2), [one, one2, two, three]) == join([line("~", one2), line("=", two), line("-", three), oneMoved], "|"),
+                withThree(RegistryFixture::alsoThree(RegistryFixture::rootManifest(1), 1), [one, two, three]) == join(RegistryFixture::deltaLines("=", [one, three, two]), "|"),
+                saidFrom(RegistryFixture::alsoThree(RegistryFixture::rootManifest(2), 1), one, [one, one2, two, three]) == join([line("~", one2), line("+", three), line("=", two), oneMoved], "|"),
+                withThree(RegistryFixture::alsoThree(RegistryFixture::rootManifest(2), 2), [one, one2, two, three, three2]) == join([line("~", one2), line("~", three2), line("=", two), oneMoved, RegistryFixture::movedLine("ordinal", "three", "e1.r1", "e1.r2")], "|"),
+                withThree(RegistryFixture::alsoThree(RegistryFixture::rootManifestAt(2), 2), [one, RegistryFixture::oneNextEpoch(), two, three, three2]) == join([line("~", RegistryFixture::oneNextEpoch()), line("~", three2), line("=", two), RegistryFixture::movedLine("epoch", "one", "e1.r1", "e2.r1"), RegistryFixture::movedLine("ordinal", "three", "e1.r1", "e1.r2")], "|")
         ])
     }
 
@@ -273,5 +324,5 @@ module LockTests {
     }
 
     /// Every lock test.
-    export fn run() = testCases([{ name: "lock: two-package registry resolves with exact bytes and + lines", work: firstRun }, { name: "lock: the registry's warnings are printed", work: registryWarnings }, { name: "lock: a second run prints = lines", work: secondRun }, { name: "lock: a raised floor prints ~", work: changedFloor }, { name: "lock: a re-served digest is refused", work: releaseReplaced }, { name: "lock: a vanished release is refused and names the flag", work: releaseVanished }, { name: "lock: --accept-removals warns and drops", work: releaseVanishedAccepted }, { name: "lock: a corrupt current lock is refused", work: corruptLock }, { name: "lock: an invalid candidate manifest is excluded", work: invalidManifest }, { name: "lock: a permanently refused 422 release is excluded while 503 and tamper fail closed", work: refusedReleaseSkipped }, { name: "lock: --local skips fetching published releases of overridden keys", work: overriddenSkipsPublishedFetch }, { name: "lock: an ungranted surface is refused", work: ungrantedSurface }, { name: "lock: the named grant comes from the refused epoch", work: ungrantedOtherEpochs }, { name: "lock: an FFI extern surface needs the io/native grant", work: nativeSurface }, { name: "lock: a granted surface is pinned", work: grantedSurface }, { name: "lock: a changed surface is printed", work: surfaceDelta }, { name: "lock: usage", work: usage }])
+    export fn run() = testCases([{ name: "lock: two-package registry resolves with exact bytes and + lines", work: firstRun }, { name: "lock: the registry's warnings are printed", work: registryWarnings }, { name: "lock: a second run prints = lines", work: secondRun }, { name: "lock: a raised floor prints ~", work: changedFloor }, { name: "lock: a re-served digest is refused", work: releaseReplaced }, { name: "lock: a vanished release is refused and names the flag", work: releaseVanished }, { name: "lock: --accept-removals warns and drops", work: releaseVanishedAccepted }, { name: "lock: a corrupt current lock is refused", work: corruptLock }, { name: "lock: an invalid candidate manifest is excluded", work: invalidManifest }, { name: "lock: a permanently refused 422 release is excluded while 503 and tamper fail closed", work: refusedReleaseSkipped }, { name: "lock: --local skips fetching published releases of overridden keys", work: overriddenSkipsPublishedFetch }, { name: "lock: an ungranted surface is refused", work: ungrantedSurface }, { name: "lock: the named grant comes from the refused epoch", work: ungrantedOtherEpochs }, { name: "lock: an FFI extern surface needs the io/native grant", work: nativeSurface }, { name: "lock: a granted surface is pinned", work: grantedSurface }, { name: "lock: a changed surface is printed", work: surfaceDelta }, { name: "lock: a moved epoch or ordinal is printed", work: versionDelta }, { name: "lock: added, dropped and moved keys print together", work: versionDeltaMany }, { name: "lock: usage", work: usage }])
 }

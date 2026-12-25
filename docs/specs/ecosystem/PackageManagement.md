@@ -1040,7 +1040,12 @@ archive that prints anything else; a local build prints `osprey-pkg dev` (#180).
 
 `add`, `remove`, `lock`, `update`, and `use` print the graph/source/security
 delta before one atomic update: one line per selected release (`+` added, `=`
-unchanged, `~` another release of a locked key, `-` dropped), then one
+unchanged, `~` another release of a locked key, `-` dropped), then one line for
+each selected key the previous lock pinned at another epoch or ordinal, old
+version then new: `epoch ~ <package> e1.r4 -> e2.r5` when the epoch moved, which
+is a breaking change, and `ordinal ~ <package> e1.r4 -> e1.r5` when the release
+moved inside its epoch (a first lock, a newly locked key and a key still at its
+version print none), then one
 `capability + <package> <capability>` or `capability - <package> <capability>`
 line for each capability a selected release gains or drops against the surface
 the previous lock pinned. Development output prominently lists local

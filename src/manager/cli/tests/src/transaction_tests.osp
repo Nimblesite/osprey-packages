@@ -211,6 +211,26 @@ module TransactionTests {
         ])
     }
 
+    /// `add` and `remove` over a lock that pinned an older `@demo/one`: each prints its own head line, the
+    /// per-release lines, then where the moved key came from ([PACKAGE-API]).
+    fn editsMoveLocked() = {
+        let one2 = RegistryFixture::one2()
+        let served = [RegistryFixture::one(), one2, RegistryFixture::two(), RegistryFixture::three()]
+        let raised = RegistryFixture::rootManifest(2)
+        let tail = [RegistryFixture::deltaLine("~", one2), RegistryFixture::deltaLine("=", RegistryFixture::two())]
+        let movedOne = RegistryFixture::movedLine("ordinal", "one", "e1.r1", "e1.r2")
+        let added = runOver(RegistryFixture::readsWithLock(plain(), RegistryFixture::previousLock(RegistryFixture::one(), RegistryFixture::two()), served), served, addOne)
+        let removed = runOver(RegistryFixture::readsWithLock(RegistryFixture::alsoThree(raised, 1), RegistryFixture::previousLockWithThree(), served), served, ["remove", "@demo/three"])
+        checkAll("add and remove print where a moved key came from", [
+                acceptedWith(added, raised),
+                lockedTo(added, raised, one2),
+                RegistryFixture::hasLines(added, listConcat(listPrepend(tail, "added @demo/one e1.r2"), [movedOne])),
+                acceptedWith(removed, raised),
+                lockedTo(removed, raised, one2),
+                RegistryFixture::hasLines(removed, listConcat(listPrepend(tail, "removed @demo/three"), [RegistryFixture::deltaLine("-", RegistryFixture::three()), movedOne]))
+        ])
+    }
+
     // ---- update ----
 
     /// `update` moves to the newest ordinal inside the epoch.
@@ -221,7 +241,7 @@ module TransactionTests {
                 RegistryFixture::accepted(a),
                 wroteNothing(a),
                 lockedTo(a, RegistryFixture::rootManifest(1), RegistryFixture::one2()),
-                RegistryFixture::hasLines(a, ["~ ${RegistryFixture::compact(RegistryFixture::one2())}", RegistryFixture::deltaLine("=", RegistryFixture::two())])
+                RegistryFixture::hasLines(a, ["~ ${RegistryFixture::compact(RegistryFixture::one2())}", RegistryFixture::deltaLine("=", RegistryFixture::two()), RegistryFixture::movedLine("ordinal", "one", "e1.r1", "e1.r2")])
         ])
     }
 
@@ -233,7 +253,7 @@ module TransactionTests {
         checkAll("update --breaking moves the manifest to the newer epoch", [
                 acceptedWith(a, RegistryFixture::rootManifestAt(2)),
                 lockedTo(a, RegistryFixture::rootManifestAt(2), next),
-                RegistryFixture::hasLines(a, ["epoch @demo/one e1 -> e2", "~ ${RegistryFixture::compact(next)}", RegistryFixture::deltaLine("=", RegistryFixture::two())])
+                RegistryFixture::hasLines(a, ["epoch @demo/one e1 -> e2", "~ ${RegistryFixture::compact(next)}", RegistryFixture::deltaLine("=", RegistryFixture::two()), RegistryFixture::movedLine("epoch", "one", "e1.r1", "e2.r1")])
         ])
     }
 
@@ -250,6 +270,7 @@ module TransactionTests {
         test("add: a partial write over an earlier lock keeps it", partialExistingLockWrite)
         test("remove: a declared dependency", removeDeclared)
         test("remove: missing", removeMissing)
+        test("add and remove: a moved key is printed", editsMoveLocked)
         test("update: inside the epoch", updateInside)
         test("update --breaking: a newer epoch", updateBreaking)
     }
