@@ -4,6 +4,7 @@ import registry_api::CandidatesMemo
 import registry_api::ForgeGithub
 import registry_api::HostedLogin
 import registry_api::HostedRepositories
+import registry_api::Supabase
 
 /// Repository picking and exact source resolution [PACKAGE-HOSTED-ROUTES-CONSOLE-PACKAGES]
 /// [PACKAGE-HOSTED-ROUTES-CONSOLE-RELEASE], against GitHub's wire contract and a scoped gateway.
@@ -399,7 +400,33 @@ module RepositoryTests {
         denials()
     }
 
+    /// A clock so far ahead that the App token's expiry overflows.
+    fn lastSecond() = Success { value: 9223372036854775807 }
+
+    /// The hosted server installs the gateway around its worker fibers, where no handler outside can answer a fault.
+    /// The fault comes before any request, so nothing is on the wire.
+    fn onWorker(ask) = match CandidatesMemo::create() {
+        Success { value } => silent()(fn() => ForgeGithub::console(ForgeTests::app(), lastSecond, value)(fn() => await(spawn Fixture::code(ask()))))
+        Error { message } => message
+    }
+
+    fn silent() = handler Supabase::Provider {
+        request _method _base _path _headers _body => Error { message: "fixture.unexpected-request" }
+    }
+
+    fn workerFaults() = {
+        let fault = "budget.arithmetic: Overflow"
+        checkAll("an arithmetic fault on a worker fiber refuses the one request", [
+                onWorker(fn() => perform HostedRepositories::Gateway.candidates(ReviewHttpTests::github)) == fault,
+                onWorker(fn() => perform HostedRepositories::Gateway.branches("4242")) == fault,
+                onWorker(fn() => perform HostedRepositories::Gateway.resolve("4242", "main", "tag", "v1")) == fault,
+                onWorker(fn() => perform HostedRepositories::Gateway.manifest("4242", "main", "")) == fault,
+                onWorker(fn() => perform HostedRepositories::Gateway.name("4242")) == fault
+        ])
+    }
+
     export fn run() = {
+        test("repositories: a worker fiber answers an arithmetic fault as a refusal", workerFaults)
         test("repositories: release branch manifest reads and the editor preview", manifests)
         test("repositories: GitHub candidates, branches and resolutions", wireSources)
         test("repositories: pagination bounds and GitHub failures", pagination)
