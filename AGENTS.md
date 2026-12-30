@@ -24,6 +24,13 @@
 ## 🔒 Safety
 - 🔐 Supply-chain integrity always: hashes, locks, trust never fail open; ❌ backdooring packages, ❌ loosening ownership model. Memory safety + security first; attack first
 
+## 🧯 No fake proofs, no overfitting [PROOF-GUARD]
+- 📐 A proof covers shipped code or it is deleted. What is shown about a hand-written copy or model counts for nothing until a test replays the model's printed cases on the shipped function. ❌ relabel a fake ("a model", "a sketch"): delete it and every claim that rests on it
+- 🧪 ❌ a test that cannot fail: `assert(true)`, a swallowed error, an expected value computed by the code under test
+- 🥇 ❌ a golden recorded from our own output and presented as upstream truth: say where each expected value comes from
+- 🎯 ❌ behaviour keyed on a name, a literal or a test input to make a check pass: fix the rule, not the case
+- 🚦 CI fails on each: `scripts/proof-guard.sh` (a proof file nothing ties to shipped code, a document that claims a proof and names no proof file), `scripts/hollow-assertions.sh`, and `scripts/proof-guard/Audit.lean`, which asks Lean what each proof rests on and whether it would hold for any code at all. ❌ a line in `scripts/proof-guard/allow.txt` to keep a real claim. A fake got through → plant it in the guard's test first
+
 ## 📐 Scoped rules
 - `.agents/rules/*.md` (code, database, tests, CI, models): read the one whose `paths` match before editing. `.claude/rules` links there; 🪟 clone with `-c core.symlinks=true`
 

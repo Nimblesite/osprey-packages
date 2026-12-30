@@ -389,18 +389,27 @@ module ForgeGithub {
     || (kind == "commit" && !Forge::commitOk(name)) || (kind != "commit" && !HostedOwnership::branchOk(name)) { Error { message: refused } }
     else { andThen(cachedToken(app, repository, clock, tokens), fn(granted) => resolveWith(granted, repository, branch, kind, name)) }
 
-    /// Installation reads for the package and release editors, sharing an installation-token memo.
+    fn consoleBranches(app, clock, tokens, repository) = andThen(cachedToken(app, repository, clock, tokens), fn(granted) =>
+        arrayPages(granted, "/repositories/${repository}/branches", branchOf, pages(), []))
+
+    fn consoleManifest(app, clock, tokens, repository, branch, subdirectory) =
+    if !HostedOwnership::branchOk(branch) || !HostedOwnership::subdirectoryOk(subdirectory) { Error { message: refused } }
+    else { andThen(cachedToken(app, repository, clock, tokens), fn(granted) => manifestWith(granted, repository, branch, subdirectory)) }
+
+    /// A repository the App cannot read is unknown to it: the console says to give the App access.
+    fn consoleName(app, clock, tokens, repository) = Checked::mapError(andThen(cachedToken(app, repository, clock, tokens), fn(granted) => andThen(get(granted, "/repositories/${repository}"), fn(doc) =>
+                andThen(candidateOf(doc), fn(c) => if c.id == repository { Success { value: c.fullName } } else { Error { message: refused } }))),
+        fn(message) => if message == refused { HostedRepositories::unknownRepository } else { message })
+
+    /// Installation reads for the package and release editors, sharing an installation-token memo. The hosted server
+    /// installs this around its worker fibers, so each arm that computes contains its own arithmetic faults.
     export fn consoleTokens(app: App, clock, memo, tokens) = handler HostedRepositories::Gateway {
-        candidates github => CandidatesMemo::access(memo, github, fn() => consoleCandidates(app, clock, github), clock)
-        branches repository => andThen(cachedToken(app, repository, clock, tokens), fn(granted) => arrayPages(granted, "/repositories/${repository}/branches", branchOf, pages(), []))
-        resolve repository branch kind name => consoleResolve(app, clock, tokens, repository, branch, kind, name)
+        candidates github => Budget::contained(try CandidatesMemo::access(memo, github, fn() => consoleCandidates(app, clock, github), clock))
+        branches repository => Budget::contained(try consoleBranches(app, clock, tokens, repository))
+        resolve repository branch kind name => Budget::contained(try consoleResolve(app, clock, tokens, repository, branch, kind, name))
         install => installUrl(app)
-        manifest repository branch subdirectory => if !HostedOwnership::branchOk(branch) || !HostedOwnership::subdirectoryOk(subdirectory) { Error { message: refused } }
-        else { andThen(cachedToken(app, repository, clock, tokens), fn(granted) => manifestWith(granted, repository, branch, subdirectory)) }
-        // A repository the App cannot read is unknown to it: the console says to give the App access.
-        name repository => Checked::mapError(andThen(cachedToken(app, repository, clock, tokens), fn(granted) => andThen(get(granted, "/repositories/${repository}"), fn(doc) =>
-                    andThen(candidateOf(doc), fn(c) => if c.id == repository { Success { value: c.fullName } } else { Error { message: refused } }))),
-            fn(message) => if message == refused { HostedRepositories::unknownRepository } else { message })
+        manifest repository branch subdirectory => Budget::contained(try consoleManifest(app, clock, tokens, repository, branch, subdirectory))
+        name repository => Budget::contained(try consoleName(app, clock, tokens, repository))
     }
 
     /// Installation reads for the package and release editors. Tokens stay inside this handler.

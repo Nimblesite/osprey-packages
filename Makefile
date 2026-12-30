@@ -70,7 +70,12 @@ ci: build _lint
 # _release-proofs: Check release byte predicates from emitted LLVM IR with Osprey IR-to-Lean.
 .PHONY: _release-proofs
 _release-proofs: $(TOOLCHAIN)
-	nice scripts/packages/prove-release-bytes.sh
+	nice scripts/packages/prove-release-bytes.sh $(CURDIR)/scripts/proof-guard.sh --audit _release-proofs ReleaseIR
+
+# _proof-guard: Plant fake proofs and require the auditor behind _release-proofs to refuse each ([PROOF-GUARD]).
+.PHONY: _proof-guard
+_proof-guard: $(TOOLCHAIN)
+	cd $(dir $(OSPREY))proof-tools/lean-model && nice $(CURDIR)/scripts/proof-guard/audit.test.sh && $(CURDIR)/scripts/proof-guard.sh --audit _proof-guard
 
 # _hunt: KLEE symbolic execution from every shipped program entry, each under its app's memory
 #        strategy: the client (CLI_MEMORY), the folder registry and the hosted API (API_MEMORY). Each
@@ -96,6 +101,10 @@ LINT_PROJECTS = $(sort $(dir $(shell find src/manager -name osprey.toml -not -pa
 _lint: $(TOOLCHAIN) _registry-editor-inputs
 	printf '%s\n' $(LINT_PROJECTS) | xargs -P $(LINT_JOBS) -n 1 sh -c '$(LINT_PROJECT)' $(OSPREY)
 	$(OSPREY) fmt --check src/manager
+	scripts/proof-guard.sh
+	scripts/hollow-assertions.sh
+	scripts/proof-guard.test.sh
+	scripts/hollow-assertions.test.sh
 	scripts/packages/check-builtin-inventory.sh $(OSPREY)
 	nice scripts/deslop.sh
 	$(MAKE) --no-print-directory _registry-hosted-context-check
