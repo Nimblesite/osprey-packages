@@ -15,7 +15,7 @@ expect() {
   printf '%s\r\n' 'HTTP/2 200' "$@" '' > "$dir/headers"
   out=$("$check" "$dir/headers" "$dir/edge.js")
   case $out in *'::warning title=The live edge Worker is not the one on main::'*) got=warn ;; esac
-  [ "$(printf '%s\n' "$out" | wc -l)" = 1 ] || got="many lines"
+  [ "$(printf '%s\n' "$out" | wc -l)" -eq 1 ] || got="many lines"
   if [ "$got" = "$want" ]; then echo "ok - $name"; else echo "not ok - $name: $got: $out"; fails=$((fails + 1)); fi
 }
 expect 'the same revision' quiet "x-edge-revision: $digest"

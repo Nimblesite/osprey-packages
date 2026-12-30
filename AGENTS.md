@@ -29,7 +29,7 @@
 - 🧪 ❌ a test that cannot fail: `assert(true)`, a swallowed error, an expected value computed by the code under test
 - 🥇 ❌ a golden recorded from our own output and presented as upstream truth: say where each expected value comes from
 - 🎯 ❌ behaviour keyed on a name, a literal or a test input to make a check pass: fix the rule, not the case
-- 🚦 CI fails on each: `scripts/proof-guard.sh` (a proof file nothing ties to shipped code, a document that claims a proof and names no proof file), `scripts/hollow-assertions.sh`, and `scripts/proof-guard/Audit.lean`, which asks Lean what each proof rests on and whether it would hold for any code at all. ❌ a line in `scripts/proof-guard/allow.txt` to keep a real claim. A fake got through → plant it in the guard's test first
+- 🚦 CI fails on what a script can see: `scripts/proof-guard.sh` (a proof file nothing ties to shipped code, a document that claims a proof and names no proof file), `scripts/hollow-assertions.sh` (an assertion on a constant), and `scripts/proof-guard/Audit.lean`, which asks Lean what each proof rests on and whether it would hold for any code at all. A swallowed error, an expected value from the code under test, a self-recorded golden and a special-cased input need a reviewer. ❌ a line in `scripts/proof-guard/allow.txt` to keep a real claim. A fake got through → plant it in the guard's test first
 
 ## 📐 Scoped rules
 - `.agents/rules/*.md` (code, database, tests, CI, models): read the one whose `paths` match before editing. `.claude/rules` links there; 🪟 clone with `-c core.symlinks=true`
