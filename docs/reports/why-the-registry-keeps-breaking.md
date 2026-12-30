@@ -41,4 +41,4 @@ Written 16 December 2026, updated 30 December with the fixes that shipped. Times
 ## Still open
 
 - What dropped the database connection at 20:58 on 15 December.
-- Whether #263 fixed the cause of the later [19 December outage](https://github.com/Nimblesite/osprey-packages/issues/251). It fixed a proven cause of the same errors.
+- Whether #263 fixed the later [19 December outage](https://github.com/Nimblesite/osprey-packages/issues/251). #263 reproduced the same errors and fixed what caused them, but nobody reproduced the outage itself.
