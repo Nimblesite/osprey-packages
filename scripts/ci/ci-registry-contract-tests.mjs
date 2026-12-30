@@ -543,9 +543,11 @@ test('the release action emits links only for a successful, unambiguous intent [
     const live = run({ out: liveLines, wait: '600' })
     assert.equal(live.status, 0)
     assert.deepEqual(live.args, ['publish', '--ci', '--registry', origin, '--project', 'source directory', '--wait', '600'])
-    assert.equal(live.outputs, `package=@osprey/native\nversion=e2.r8\nintent=${intent}\ndigest=${digest}\n`)
+    assert.equal(live.outputs, `package=@osprey/native\nversion=e2.r8\nintent=${intent}\nreceipt=${portal}?release=${intent}\ndigest=${digest}\n`)
+    assert.equal(run({ out: liveLines, wait: '600', registry: 'http://127.0.0.1:8080' }).outputs, `package=@osprey/native\nversion=e2.r8\nintent=${intent}\ndigest=${digest}\n`)
     assert.equal(live.summary, `### @osprey/native e2.r8 is live\n\nThe registry lists it as \`${digest}\`.\n`)
     assert.deepEqual(run({ wait: '0' }).args, ['publish', '--ci', '--registry', origin, '--project', 'source directory'])
+    for (const wait of ['1', '99', '100', '2999', '3599']) assert.deepEqual(run({ wait }).args.slice(-2), ['--wait', wait])
     assert.deepEqual(run({ wait: '3600', breaking: 'true' }).args.slice(-3), ['--breaking', '--wait', '3600'])
 
     // A refused or late release fails the step and says why in the run summary, with no markup of the registry's.
@@ -560,7 +562,7 @@ test('the release action emits links only for a successful, unambiguous intent [
     for (const [reason, fixture] of [
       ['two live lines', { out: liveLines.replace('status: 0', `release live @osprey/native e2.r8 ${digest}\nstatus: 0`), wait: '600' }],
       ['a malformed live digest', { out: liveLines.replace(digest, 'sha256:xyz'), wait: '600' }],
-      ['a negative wait', { wait: '-1' }], ['a wait past an hour', { wait: '36000' }], ['a padded wait', { wait: '060' }], ['a worded wait', { wait: 'ten' }],
+      ['a negative wait', { wait: '-1' }], ['a wait a second past an hour', { wait: '3601' }], ['a four digit wait past an hour', { wait: '9999' }], ['a wait past an hour', { wait: '36000' }], ['a padded wait', { wait: '060' }], ['a worded wait', { wait: 'ten' }],
       ['nonzero client exit with a success footer', { code: 1 }],
       ['failure footer with a zero client exit', { out: lines.replace('status: 0', 'status: 1') }],
       ['missing footer', { out: lines.split('\n').slice(0, 2).join('\n') }],
