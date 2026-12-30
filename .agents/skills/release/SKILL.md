@@ -45,7 +45,7 @@ Hostile review of `main` HEAD against the last tag: every changed file read, eve
 ## 4. Loop or tag
 
 - **Regressions:** branch off `main`, fix each with a pinning test, back to step 1.
-- **Clean on the exact HEAD, with every sign-off ([RELEASE-SIGN-OFF]) on it:** bump from `gh release view --json tagName -q .tagName` (minor for features, patch for fixes), `git tag vX.Y.Z && git push origin vX.Y.Z`. Watch `release.yml`; fix reds at the root as in `/submit-pr`.
+- **Clean on the exact HEAD, with every sign-off ([RELEASE-SIGN-OFF]) on it:** bump from `gh release view --json tagName -q .tagName` (minor for features, patch for fixes), `git tag vX.Y.Z && git push origin vX.Y.Z`. Where tags can't be pushed, such as a cloud session, start the same workflow by hand: it refuses a tag that exists, tags `main`'s commit and releases it ([RELEASE-DISPATCH], `scripts/release/tag-release.sh`): `gh api -X POST repos/Nimblesite/osprey-packages/actions/workflows/release.yml/dispatches -f ref=main -f 'inputs[tag]=vX.Y.Z'`, while `main` is still the signed-off commit. Watch `release.yml`; fix reds at the root as in `/submit-pr`.
 
 ## 5. Unlock
 
