@@ -36,7 +36,7 @@ Written 16 December 2026, updated 30 December with the fixes that shipped. Times
 | Large packages are read in linear time, one large check at a time, and a crashed check no longer blocks later requests | [#228](https://github.com/Nimblesite/osprey-packages/pull/228), [#232](https://github.com/Nimblesite/osprey-packages/pull/232) |
 | Details, readme and licence are saved when a package is published, so viewing it no longer re-checks it. Up to three servers instead of two | [#229](https://github.com/Nimblesite/osprey-packages/pull/229) |
 | Each server takes 16 requests at once. An Osprey listener runs one at a time, which is why unrelated requests froze | [#230](https://github.com/Nimblesite/osprey-packages/pull/230) |
-| The catalog is prepared once per database read, and a dead database connection no longer makes readers wait | [#263](https://github.com/Nimblesite/osprey-packages/pull/263) |
+| The catalog is prepared once per database read, and a dead database connection now delays one reader for about 5 seconds instead of all of them | [#263](https://github.com/Nimblesite/osprey-packages/pull/263) |
 
 ## Still open
 
