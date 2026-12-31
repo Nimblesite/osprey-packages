@@ -81,7 +81,7 @@ module HostedService {
     else if path == logoutPath { logoutRequest(headers, session, cors) }
     else if path == passkeyOptionsPath { passkeyOptions(passkeys.options, cors) }
     else if path == passkeyVerifyPath { passkeyVerify(passkeys.verify, HostedLogin::passkeyChallenge(headers), body, cors) }
-    else if startsWith(path, enrollmentPrefix) { enrollmentRequest(headers, "POST " + drop(path, byteLength(enrollmentPrefix)), body, cors, passkeys) }
+    else if startsWith(path, enrollmentPrefix) { enrollmentRoute("POST", headers, path, body, cors, passkeys) }
     else if HostedOwnership::owns(path) { ownershipRequest(headers, path, body, cors, reviews) }
     else if PublisherSigning::owns(path) { publisherRequest(headers, path, body, cors, reviews.publisher) }
     else if WorkflowRoutes::ownsAdmin(path) { workflowAdminRequest(headers, "POST", path, body, cors, reviews.workflowAdmin) }
@@ -105,7 +105,7 @@ module HostedService {
         else if method == "GET" && path == accountPath { sessionRead(headers, cors, reviews.account) }
         else if method == "GET" && HostedRepositories::owns(path) { sessionRead(headers, cors, fn(token) => HostedRepositories::route(path, token, reviews)) }
         else if method == "GET" && path == "/v1/auth/session" { sessionRequest(headers, session, cors) }
-        else if method == "GET" && startsWith(path, enrollmentPrefix) { enrollmentRequest(headers, "GET " + drop(path, byteLength(enrollmentPrefix)), body, cors, passkeys) }
+        else if method == "GET" && startsWith(path, enrollmentPrefix) { enrollmentRoute("GET", headers, path, body, cors, passkeys) }
         else if method == "GET" && WorkflowRoutes::ownsAdmin(path) { workflowAdminRequest(headers, method, path, body, cors, reviews.workflowAdmin) }
         else if (method == "GET" || method == "PATCH") && HostedPublishers::owns(path) { publisherConsoleRequest(headers, method, path, body, cors, reviews.publishers) }
         else { problemWith(404, notFound, cors) }
@@ -150,11 +150,15 @@ module HostedService {
         Error { message } => refusal(message, cors, bad, refused, status)
     }
 
-    fn reviewRequest(headers, path, cors, approve) = signedIn(headers, cors, fn(token) =>
-        actionReply(HostedReview::route(path, token, approve), cors, HostedReview::badRequest, HostedReview::denied, 403, fn(_receipt) => replyWith(204, "text/plain", "", cors)))
+    fn enrollmentRoute(method, headers, path, body, cors, passkeys) = enrollmentRequest(headers, "${method} " + drop(path, byteLength(enrollmentPrefix)), body, cors, passkeys)
 
-    fn bulkReviewRequest(headers, body, cors, approveAll) = signedIn(headers, cors, fn(token) =>
-        actionReply(HostedReview::routeAll(body, token, approveAll), cors, HostedReview::badRequest, HostedReview::denied, 403, fn(summary) => replyWith(200, jsonType, summary, cors)))
+    fn reviewAction(headers, cors, call, reply) = signedIn(headers, cors, fn(token) =>
+        actionReply(call(token), cors, HostedReview::badRequest, HostedReview::denied, 403, reply))
+
+    fn reviewRequest(headers, path, cors, approve) = reviewAction(headers, cors, fn(token) => HostedReview::route(path, token, approve),
+        fn(_receipt) => replyWith(204, "text/plain", "", cors))
+
+    fn bulkReviewRequest(headers, body, cors, approveAll) = reviewAction(headers, cors, fn(token) => HostedReview::routeAll(body, token, approveAll), jsonOk(cors))
 
     fn ownershipRequest(headers, path, body, cors, reviews) = signedIn(headers, cors, fn(token) =>
         actionReply(HostedOwnership::route(path, token, body, reviews), cors, HostedOwnership::badRequest, HostedOwnership::refused, 409,
@@ -180,7 +184,10 @@ module HostedService {
         }
         let members = filterList([["id", id], ["handle", JsonRead::textOf(doc, "handle")], ["name", JsonRead::textOf(doc, "name")]],
             fn(m) => (listGet(m, 1) ?: "") != "")
-        Canonical::serialize(Json::obj(mapList(members, fn(m) => Json::strMember(listGet(m, 0) ?: "", listGet(m, 1) ?: "")))) ?: "{}"
+        Canonical::serialize(Json::obj(mapList(members, fn(m) => {
+                        let p = Bytes::two(m)
+                        Json::strMember(p.part0, p.part1)
+        }))) ?: "{}"
     }
 
     fn consoleStatus(method, path) = if method == "POST" && (endsWith(path, "/invitations") || endsWith(path, "/permissions")) { 201 } else { 200 }

@@ -64,8 +64,14 @@ module InstallTests {
     fn reportedPair(a, secondLine) = RegistryFixture::accepted(a) && length(RegistryFixture::linesOf(a)) == 2 &&
     startsWith(RegistryFixture::lineOf(a, 0), "= @demo/one") && startsWith(RegistryFixture::lineOf(a, 1), secondLine) && isEmpty(RegistryFixture::ranOf(a))
 
-    /// Exactly the second package's source was fetched.
-    fn fetchedOnlySecond(a) = structuralEquals(RegistryFixture::fetchedOf(a), [RegistryFixture::sourcePath(second())])
+    /// Exactly `served`'s source was fetched.
+    fn fetchedOnly(a, served) = structuralEquals(RegistryFixture::fetchedOf(a), [RegistryFixture::sourcePath(served)])
+
+    fn fetchedOnlySecond(a) = fetchedOnly(a, second())
+
+    fn runOneMissing() = runInstall(listConcat([lockRead(both())], readsOf(first())), [walkOf(first())], [sourceWeb(second())])
+
+    fn linesStarting(a, count, prefix) = length(RegistryFixture::linesOf(a)) == count && startsWith(RegistryFixture::lineOf(a, 0), prefix)
 
     /// Both trees installed and matching: two `=` lines, no fetch, nothing written.
     fn allPresent() = {
@@ -79,7 +85,7 @@ module InstallTests {
 
     /// One installed, one missing: the missing one is fetched through the web fixture.
     fn oneMissing() = {
-        let a = runInstall(listConcat([lockRead(both())], readsOf(first())), [walkOf(first())], [sourceWeb(second())])
+        let a = runOneMissing()
         checkAll("a missing tree is fetched with a + line", [
                 reportedPair(a, "+ @demo/two"),
                 fetchedOnlySecond(a)
@@ -126,7 +132,7 @@ module InstallTests {
 
     /// Live progress prints before each network fetch, default timeout is 1800 s, and an expired deadline stops with `fetch.deadline` (#227).
     fn progressAndDeadline() = {
-        let missing = runInstall(listConcat([lockRead(both())], readsOf(first())), [walkOf(first())], [sourceWeb(second())])
+        let missing = runOneMissing()
         let timed = timedRun(["fetch", "--timeout", "10"], [100000, 105000, 111000])
         let largeDefault = timedRun(["fetch"], [100000, 500000, 900000])
         let expiredDefault = timedRun(["fetch"], [100000, 200000, 1901000])
@@ -139,10 +145,9 @@ module InstallTests {
                 Install::maxTimeoutSeconds == 86400,
                 structuralEquals(RegistryFixture::printedOf(missing), ["fetching [2/2] ${Lockfile::compact(second().id)}"]),
                 RegistryFixture::statusOf(timed) == 1,
-                length(RegistryFixture::linesOf(timed)) == 2,
-                startsWith(RegistryFixture::lineOf(timed, 0), "+ @demo/one"),
+                linesStarting(timed, 2, "+ @demo/one"),
                 RegistryFixture::lineOf(timed, 1) == "fetch.deadline ${Lockfile::compact(second().id)}",
-                structuralEquals(RegistryFixture::fetchedOf(timed), [RegistryFixture::sourcePath(first())]),
+                fetchedOnly(timed, first()),
                 structuralEquals(RegistryFixture::printedOf(timed), ["fetching [1/2] ${Lockfile::compact(first().id)}"]),
                 structuralEquals(RegistryFixture::deadlinesOf(timed), [110000]),
                 structuralEquals(RegistryFixture::deadlinesOf(largeDefault), [1900000, 1900000]),
@@ -150,8 +155,7 @@ module InstallTests {
                 length(RegistryFixture::fetchedOf(largeDefault)) == 2,
                 RegistryFixture::statusOf(expiredDefault) == 1,
                 RegistryFixture::lineOf(expiredDefault, 1) == "fetch.deadline ${Lockfile::compact(second().id)}",
-                isEmpty(RegistryFixture::printedOf(json)), length(RegistryFixture::linesOf(json)) == 1,
-                startsWith(RegistryFixture::lineOf(json, 0), "{"), RegistryFixture::accepted(json),
+                isEmpty(RegistryFixture::printedOf(json)), linesStarting(json, 1, "{"), RegistryFixture::accepted(json),
                 RegistryFixture::accepted(maxOk),
                 badUsage
         ])

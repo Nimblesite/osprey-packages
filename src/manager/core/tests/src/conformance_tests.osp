@@ -1,6 +1,7 @@
 namespace registry_tests;
 import registry::Bytes
 import registry::Canonical
+import registry::Checked
 import registry::Conformance
 import registry::Capabilities
 import registry::Json
@@ -176,10 +177,7 @@ module ConformanceTests {
         throttleReply(429, retryNow, "")
     } else { throttleReply(200, "", method) }
 
-    fn replied(result, status, body) = match result {
-        Success { value } => value.status == status && value.body == body
-        Error { message: _ } => false
-    }
+    fn replied(result, status, body) = Checked::orElse(result, false, fn(value) => value.status == status && value.body == body)
 
     fn timedOut(hit, base, elapsed) = (failsWith(hit, "http.deadline: GET ${base}/slow") || failsWith(hit, "http.transport: GET ${base}/slow: ")) && elapsed < 1500
 
@@ -195,6 +193,7 @@ module ConformanceTests {
         let cappedHit = Native::web()(fn() => perform Host::Web.get(base, "/slow", cappedStart + 150))
         let cappedElapsed = nowUnixMillis() - cappedStart
         let spentHit = Native::web()(fn() => perform Host::Web.get(base, "/v1/health", cappedStart - 1))
+        let deadline = fn(hit, path) => failsWith(hit, "http.deadline: GET ${base}${path}")
         checkAll("429 is resent on GET/POST, transient 5xx on GET only (#213, #250), and bounded budgets stop at http.deadline (#227)", [
                 replied(get(base), 200, "GET"),
                 replied(post(base, "/v1/ci/intents/x/authorize"), 200, "POST"),
@@ -206,11 +205,11 @@ module ConformanceTests {
                 failsWith(fastGet(base, "/always-502"), "fetch.registry-status: 502 (GET ${base}/always-502, 5 attempts)"),
                 replied(post(base, "/busy-post"), 503, ""),
                 timedOut(slowHit, base, slowElapsed),
-                failsWith(retryHit, "http.deadline: GET ${base}/always-503"),
+                deadline(retryHit, "/always-503"),
                 retryElapsed < 800,
-                failsWith(zeroHit, "http.deadline: GET ${base}/v1/health"),
+                deadline(zeroHit, "/v1/health"),
                 timedOut(cappedHit, base, cappedElapsed),
-                failsWith(spentHit, "http.deadline: GET ${base}/v1/health"),
+                deadline(spentHit, "/v1/health"),
                 kind("${root}/_busy-post-1") == "file",
                 kind("${root}/_busy-post-2") != "file",
                 foldList(listConcat(listConcat(marksOf(root, "/v1/health"), marksOf(root, "/v1/ci/intents/x/authorize")), busyMarks(root, "/busy")), true, fn(ok, mark) => ok && kind(mark) == "file")
@@ -360,15 +359,16 @@ module ConformanceTests {
         let words = WindowsLinks::words("C:\\pkgs\\it's here")
         let script = listGet(words, 3) ?: ""
         let fragments = ["-LiteralPath 'C:\\pkgs\\it''s here'", "-ErrorAction Stop", "$_.LinkType -eq 'HardLink'", "ReparsePoint", "-Recurse -File -Force"]
+        let allStrings = fn(items, ok) => foldList(items, true, fn(good, x) => good && ok(x))
         checkAll("Windows walks mark every PowerShell-listed hard link special, fail closed", [
                 foldList(cases, true, fn(ok, c: MarkCase) => ok && renders(WindowsLinks::marked(walk, c.linked)) == c.walk),
                 renders(WindowsLinks::marked(walkOf([], []), ["x"])) == "||x",
                 join(WindowsLinks::listed("src\\b.osp\r\nsrc\\deep\\c.osp\r\n\r\n  \r\n"), ",") == "src/b.osp,src/deep/c.osp",
                 isEmpty(WindowsLinks::listed("")), isEmpty(WindowsLinks::listed("\r\n\n")), join(WindowsLinks::listed("LICENSE"), ",") == "LICENSE",
-                foldList(["C:\\Users\\me\\proj\\.osprey\\packages\\@demo\\one\\1.1", "rel/dir with space", "it's"], true, fn(ok, r) => ok && WindowsLinks::quotable(r)),
-                foldList(["", "C:\\%PATH%", "a\"b", "a\nb", "a\rb", "100%", "bang!dir", "back`tick", "smart’quote"], true, fn(ok, r) => ok && !WindowsLinks::quotable(r)),
+                allStrings(["C:\\Users\\me\\proj\\.osprey\\packages\\@demo\\one\\1.1", "rel/dir with space", "it's"], WindowsLinks::quotable),
+                allStrings(["", "C:\\%PATH%", "a\"b", "a\nb", "a\rb", "100%", "bang!dir", "back`tick", "smart’quote"], fn(r) => !WindowsLinks::quotable(r)),
                 length(words) == 4, (listGet(words, 2) ?: "") == "-Command", !contains(script, "\""),
-                foldList(fragments, true, fn(ok, f) => ok && contains(script, f))
+                allStrings(fragments, fn(f) => contains(script, f))
         ])
     }
 

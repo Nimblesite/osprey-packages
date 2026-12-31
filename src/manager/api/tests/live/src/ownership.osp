@@ -2,6 +2,7 @@ namespace registry_live_tests;
 import registry_host::BrowserSessions
 import registry_host::Host
 import registry::Bytes
+import registry::Checked
 import registry::Json
 import registry::JsonRead
 
@@ -20,21 +21,21 @@ module Ownership {
 
     export type Person = { digest: string, subject: string, github: string }
 
+    /// Run `script` via `CatalogWriter::piped` as `role`, returning trimmed stdout or `Error { message: failure }`.
+    export fn pipedResult(role, script, failure) = {
+        let res = CatalogWriter::piped(role, script)
+        if res.status == 0 { Success { value: trim(res.stdout) } } else { Error { message: failure } }
+    }
+
     /// Issue a browser session via the issuer role for `fill`/`subject`/`provider`, answering the trimmed id or "refused"/"failed".
     export fn issueSession(fill, subject, provider, sealed) = match BrowserSessions::issueScript(FixtureJobs::digestOf(fill), issuer, subject, provider, "github-${provider}", sealed) {
         Error { message: _ } => Error { message: "refused" }
-        Success { value } => {
-            let result = CatalogWriter::piped("registry_session_issuer", value)
-            if result.status == 0 { Success { value: trim(result.stdout) } } else { Error { message: "failed" } }
-        }
+        Success { value } => pipedResult("registry_session_issuer", value, "failed")
     }
 
     /// Register `github` through the issuer; the session scope the API sets for it, or an empty digest.
     export fn person(fill, subject, github) = {
-        let registered = match issueSession(fill, subject, github, "sealed-ownership") {
-            Success { value: _ } => true
-            Error { message: _ } => false
-        }
+        let registered = Checked::succeeded(issueSession(fill, subject, github, "sealed-ownership"))
         Person { digest: if registered { FixtureJobs::digestOf(fill) } else { "" }, subject: subject, github: github }
     }
 

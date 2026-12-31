@@ -112,12 +112,15 @@ module Publication {
     fn agedDocs(days) = CatalogWriter::sql("UPDATE registry.release_docs SET attempted_at = now() - interval '${toString(days)} days'").status == 0
 
     /// A failure recorded by an older compiler is due at once, whatever its age, and is recorded again under this one.
-    fn olderCompiler(job, backfill) = [
-        CatalogWriter::sql("UPDATE registry.release_docs SET compiler = 'osprey 0.40.0'").status == 0, backfill() == "failed",
-        Ownership::answers("SELECT compiler FROM registry.release_docs WHERE release_id='${job}'", ScanWorkerTests::fixtureCompiler),
-        backfill() == "idle",
-        CatalogWriter::sql("UPDATE registry.release_docs SET compiler = ''").status == 0, backfill() == "failed", backfill() == "idle"
-    ]
+    fn olderCompiler(job, backfill) = {
+        let reset = fn(compiler) => CatalogWriter::sql("UPDATE registry.release_docs SET compiler = '${compiler}'").status == 0 && backfill() == "failed"
+        [
+            reset("osprey 0.40.0"),
+            Ownership::answers("SELECT compiler FROM registry.release_docs WHERE release_id='${job}'", ScanWorkerTests::fixtureCompiler),
+            backfill() == "idle",
+            reset(""), backfill() == "idle"
+        ]
+    }
 
     /// Recording a docs outcome marks the catalog for rebuild, and the rebuilt catalog carries it, so a package page
     /// follows its docs from a failure to a generated reference without waiting for the hourly rebuild (#161).
@@ -256,10 +259,12 @@ module Publication {
         refusedRelease(ada, eve, rejected, signedJob(ada, rejected, "@atlas/${name}"), source, expected)
     }
 
+    fn requestRelease2(who, pkg) = Ownership::asSession(who, "registry.request_release('${pkg}','${PublicationFixtures::commit}',1,2)")
+
     /// A release of a PublicationFixtures::commit whose package source is byte-identical to published e1.r1 can never publish (the digest
     /// is unique), so it retires as `release.unchanged` before quarantine instead of jamming the approved queue (#132).
     fn unchangedRefused(ada, eve, pkg) = {
-        let job = Ownership::asSession(ada, "registry.request_release('${pkg}','${PublicationFixtures::commit}',1,2)")
+        let job = requestRelease2(ada, pkg)
         let signed = Passkeys::signAgain(ada, job, "@atlas/net")
         let refused = signed && refusedRelease(ada, eve, pkg, job, PublicationFixtures::files(), "release.unchanged")
         eachStep("an unchanged source retires as release.unchanged and nothing else is frozen (#132)", [signed, refused,
@@ -286,7 +291,7 @@ module Publication {
         let noAccess = Ownership::asSession(eve, status) == ""
         let notFlying = !contains(Ownership::asSession(ada, accountListing), "\"id\" : \"${job}\"")
         eachStep("a terminal source refusal clears the queue without taking review authority",
-            [bound, signed, transient, unexpected, stillPending, match refusal { Error { message } => message == expected Success { value: _ } => false },
+            [bound, signed, transient, unexpected, stillPending, registry::Checked::errorOf(refusal) == expected,
                 remembered, denied, Ownership::collector("registry.pending_release_intent()") == "", noAccess, notFlying,
                 Ownership::textAt(receipt, "status") == "source-refused", Ownership::textAt(receipt, "reason") == expected,
                 structuralEquals(Ownership::at(receipt, "canApprove"), Json::Bool { flag: false }), !contains(receipt, "\"digest\"")])
@@ -311,23 +316,22 @@ module Publication {
         refusedSource(ada, eve, org, "long-notice", PublicationFixtures::bundleFiles(named, repeat("n", 32769) ?: "", trivialMain()), "release.source-invalid")
     }
 
+    fn assetRefused(ada, eve, org, name, path, kind, size, digest, content, expected) = {
+        let declared = (replace(PublicationFixtures::manifest, "@atlas/net", "@atlas/${name}") ?: "") +
+        "\n[[assets]]\npath = \"${path}\"\nkind = \"${kind}\"\nrole = \"documentation\"\nbyte_length = ${size}\ndigest = \"${digest}\"\n"
+        let source = listAppend(PublicationFixtures::bundleFiles(declared, PublicationFixtures::attribution, trivialMain()), Release::File { relPath: path, content: content })
+        refusedSource(ada, eve, org, name, source, expected)
+    }
+
     /// A declared asset its kind's format gate refuses is as immutable as a bad manifest: the intent retires (#168).
     fn gatedAssetRefused(ada, eve, org) = {
         let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>"
-        let declared = (replace(PublicationFixtures::manifest, "@atlas/net", "@atlas/gated-asset") ?: "") +
-        "\n[[assets]]\npath = \"docs/mark.svg\"\nkind = \"svg\"\nrole = \"documentation\"\nbyte_length = ${byteLength(svg)}\ndigest = \"sha256:${registry::Sha256::hex(registry::Bytes::ofString(svg))}\"\n"
-        let source = listAppend(PublicationFixtures::bundleFiles(declared, PublicationFixtures::attribution, trivialMain()), Release::File { relPath: "docs/mark.svg", content: svg })
-        refusedSource(ada, eve, org, "gated-asset", source, "release.source-invalid")
+        assetRefused(ada, eve, org, "gated-asset", "docs/mark.svg", "svg", byteLength(svg), registry::Digests::ofText(svg), svg, "release.source-invalid")
     }
 
     fn trivialMain() = "fn main() = 0\n"
-    fn staleAssetRefused(ada, eve, org, expected) = {
-        let declared = (replace(PublicationFixtures::manifest, "@atlas/net", "@atlas/stale-asset") ?: "") +
-        "\n[[assets]]\npath = \"docs/summary.txt\"\nkind = \"text\"\nrole = \"documentation\"\nbyte_length = 1\ndigest = \"sha256:0000000000000000000000000000000000000000000000000000000000000000\"\n"
-        let source = listAppend(PublicationFixtures::bundleFiles(declared, PublicationFixtures::attribution, trivialMain()),
-            Release::File { relPath: "docs/summary.txt", content: "hi" })
-        refusedSource(ada, eve, org, "stale-asset", source, expected)
-    }
+    fn staleAssetRefused(ada, eve, org, expected) = assetRefused(ada, eve, org, "stale-asset", "docs/summary.txt", "text", 1,
+        "sha256:0000000000000000000000000000000000000000000000000000000000000000", "hi", expected)
 
     /// `@atlas/native`, bound to repository 5151's `main` at `src/osprey/packages/native`, goes from bind to an `osprey-pkg` download.
     fn nativeRelease(ada, rex, org) = FixtureJobs::frozenAs("@atlas/native/1.1", PublicationFixtures::nativeFiles(), fn(digest, bytes) =>
@@ -377,7 +381,7 @@ module Publication {
             let receiptStatus = fn(id) => Ownership::textAt(Ownership::asSession(ada, "registry.publication_receipt('${id}')"), "status")
             withBoundJob(ada, org, "twin", PublicationFixtures::twinRepository, "", PublicationFixtures::twinKey, fn(pkg, bound, job) => {
                     let frozenFirst = collect(digest, bytes) == job
-                    let twin = Ownership::asSession(ada, "registry.request_release('${pkg}','${PublicationFixtures::commit}',1,2)")
+                    let twin = requestRelease2(ada, pkg)
                     let steps = listConcat(
                         [bound, frozenFirst, Passkeys::signAgain(ada, twin, PublicationFixtures::twinKey), collect(digest, later) == twin],
                         listConcat(approvedCollection(rex, job, digest, bytes),

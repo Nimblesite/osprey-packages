@@ -113,7 +113,10 @@ module WorkflowTests {
         let refused = [[mainRef, "refs/heads/mainline"], [mainRef, "refs/heads/ma"], ["refs/heads/*", "refs/heads/dev"],
             [tagPattern, "refs/tags/v"], [tagPattern, "refs/heads/v1"], [tagPattern, "refs/tags/x1"], ["*", mainRef],
             ["refs/*", "refs/tags/v1"], ["", ""], [mainRef, ""], ["refs/tags/v1", "refs/tags/v1.0"]]
-        let admits = fn(pair) => WorkflowClaims::refAllowed(listGet(pair, 0) ?: "", listGet(pair, 1) ?: "")
+        let admits = fn(pair) => {
+            let p = Bytes::two(pair)
+            WorkflowClaims::refAllowed(p.part0, p.part1)
+        }
         checkAll("refs: exact refs and tag prefixes admit only what they name", [
                 length(filterList(allowed, admits)) == length(allowed), isEmpty(filterList(refused, admits))
         ])
@@ -363,19 +366,21 @@ module WorkflowTests {
         let started = fn(pkg, name) => take(createFor(pkg, name), byteLength(issued))
         let mute = refusedWith(WorkflowRoutes::intentRefused)
         let mismatched = fn(clauses) => refusedWith("ci.grant-mismatch " + clauses)
+        let createRefused = fn(pkg, name, code) => [createFor(pkg, name), refusedWith(code)]
+        let createMismatch = fn(pkg, name, msg) => [createFor(pkg, name), mismatched(msg)]
         Fixture::table("CI: missing, quarantined, mismatched, unreachable or unstated grants never issue an intent; ambiguity never refuses", [
                 [started("twin", "good"), issued], [started("half", "good"), issued], [started("mixed", "prod"), issued],
                 [createFor("mixed", "good"), mute], [started("env", "prod"), issued],
-                [createFor("none", "good"), refusedWith("ci.grant")], [createFor("broken", "good"), refusedWith("ci.grant")],
-                [createFor("held", "good"), refusedWith("ci.grant-quarantined 2026-12-19T09:00:00Z")],
-                [createFor("held", "workflow"), mismatched("workflow granted .github/workflows/release.yml presented .github/workflows/other.yml")],
-                [createFor("env", "good"), mismatched("environment granted prod presented (none)")],
-                [createFor("envs", "good"), mismatched("environment granted prod presented (none); environment granted staging presented (none)")],
-                [createFor("other-id", "good"), mismatched("repositoryId granted 9999 presented 4242")],
-                [createFor("empty-id", "good"), mismatched("repositoryId granted (none) presented 4242")],
+                createRefused("none", "good", "ci.grant"), createRefused("broken", "good", "ci.grant"),
+                createRefused("held", "good", "ci.grant-quarantined 2026-12-19T09:00:00Z"),
+                createMismatch("held", "workflow", "workflow granted .github/workflows/release.yml presented .github/workflows/other.yml"),
+                createMismatch("env", "good", "environment granted prod presented (none)"),
+                createMismatch("envs", "good", "environment granted prod presented (none); environment granted staging presented (none)"),
+                createMismatch("other-id", "good", "repositoryId granted 9999 presented 4242"),
+                createMismatch("empty-id", "good", "repositoryId granted (none) presented 4242"),
                 [started("id-mix", "good"), issued],
-                [createFor("stale", "good"), refusedWith(HostedRepositories::outsideBranch)],
-                [createFor("mute", "good"), mute], [createFor("down", "good"), refusedWith(dbDown)]
+                createRefused("stale", "good", HostedRepositories::outsideBranch),
+                [createFor("mute", "good"), mute], createRefused("down", "good", dbDown)
         ])
     }
 
