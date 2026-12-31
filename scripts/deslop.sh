@@ -3,10 +3,12 @@
 # above its duplication threshold. Usage: scripts/deslop.sh [extra deslop args]
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
-tag=v0.45.0
+tag=v0.54.0
 case "$(uname -s)-$(uname -m)" in
-    Darwin-arm64) platform=macos-arm64; sha=c1072668ab310cbe07ec1b743e6b407c7c6f57ad8ed8b0b36f5d0e1f871ab5af ;;
-    Linux-x86_64) platform=linux-x64; sha=74a6ad4b35ee33997622f7d35c13f17168f0bded96d83027265afc303d7547a3 ;;
+    Darwin-arm64) platform=macos-arm64; sha=1b792ec958e1f7795d33f69dfb0bc0cad9e387051e97af02f6f6d6cd44882050 ;;
+    Darwin-x86_64) platform=macos-x64; sha=e96064de2fda73e132b98776a4f7c19fbcde354e60cf7b714ba9749ed2d252b3 ;;
+    Linux-x86_64) platform=linux-x64; sha=c12425bcd9d694af846f93e13867ffe28fcf8af4d03f556a1da542fc86d2d22d ;;
+    Linux-aarch64) platform=linux-arm64; sha=9192139cb0a117f2b1a5d45cb1d9cec78f8426eebf41f4d7b8848e30ff6f48b2 ;;
     *) echo "deslop.sh: no pinned deslop for $(uname -s)-$(uname -m)" >&2; exit 1 ;;
 esac
 name="deslop-${tag#v}-$platform"
@@ -24,5 +26,7 @@ trap 'rm -rf -- "$unpacked"' EXIT
 tar -xzf "$archive" -C "$unpacked"
 bin="$unpacked/$name/deslop"
 cd "$here"
-"$bin" . --nohtml --nojson --output target/deslop/gate/report "$@"
-sed -n 2p target/deslop/gate/report.txt
+status=0
+"$bin" . --nohtml --nojson --output target/deslop/gate/report "$@" || status=$?
+sed -n '2,4p' target/deslop/gate/report.txt
+exit "$status"

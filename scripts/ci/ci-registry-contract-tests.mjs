@@ -168,6 +168,9 @@ function withRegistryFixture(body) {
     assert.ok(editor.includes('make -o target/osprey-pkg target/package-workspace.wasm'), 'CI builds the workspace editor')
     assert.doesNotMatch(editor + analysis, /::warning::|continue-on-error|\bif (!|test|\[)|\|\| true/, 'a project that cannot be analysed or built fails CI')
     assert.match(readFileSync('.deslop.toml', 'utf8'), /max_duplication_percent = 2\.0/)
+    const deslop = readFileSync('scripts/deslop.sh', 'utf8')
+    const deslopVer = deslop.match(/^tag=v(\d+)\.(\d+)\.(\d+)$/m)
+    assert.ok(deslopVer && (Number(deslopVer[1]) > 0 || Number(deslopVer[2]) >= 54), 'scripts/deslop.sh must pin deslop >= v0.54.0 so CI matches the real code-LOC denominator')
     assert.doesNotMatch(readFileSync('Makefile', 'utf8'), /--no-warnings/, 'no build silences warnings')
   })
 
