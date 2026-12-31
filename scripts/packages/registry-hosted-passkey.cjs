@@ -59,8 +59,9 @@ async function routeApi(page, website, api, state) {
     return route.fulfill({headers, json:{publicKey:{challenge:state.challenge, rpId:state.rpId,
       timeout:60000, userVerification:'required', allowCredentials:[]}}});
   });
+  const recordPasskey = (list, challenge, route) => list.push({challenge, credential:JSON.parse(route.request().postData())});
   await post('/v1/auth/passkey/verify', route => {
-    state.verified.push({challenge:state.challenge, credential:JSON.parse(route.request().postData())});
+    recordPasskey(state.verified, state.challenge, route);
     if (state.verifyStatus === 204) { state.signedIn = true; return route.fulfill({status:204, headers}); }
     return problem(route, 'auth.passkey-rejected', state.verifyStatus);
   });
@@ -73,7 +74,7 @@ async function routeApi(page, website, api, state) {
       authenticatorSelection:{residentKey:'required', userVerification:'required'}, excludeCredentials:[], timeout:60000}}});
   });
   await post('/v1/auth/passkey/enrollment/verify', route => {
-    state.enrolled.push({challenge:state.enrolChallenge, credential:JSON.parse(route.request().postData())});
+    recordPasskey(state.enrolled, state.enrolChallenge, route);
     return state.enrolStatus === 204 ? route.fulfill({status:204, headers}) : problem(route, 'auth.passkey-rejected', state.enrolStatus);
   });
 }

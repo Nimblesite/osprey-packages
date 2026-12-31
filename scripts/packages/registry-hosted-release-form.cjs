@@ -24,11 +24,13 @@ async function offButtonSaysWhy(page, name) {
   assert.deepEqual(await page.evaluate(offStates, name), {before:enabled, during:off, after:enabled, reason:untilRegistry(name), beside:true}, name);
 }
 
+const errorIds = locator => locator.evaluateAll(nodes => nodes.map(node => node.id).join());
+
 // The panel's commit group is named and described by the form's one error line; its button says why it is off.
 async function checkReleasePanel(page) {
   const group = page.getByRole('group', {name:'Commit to release', exact:true});
   assert.equal(await group.getAttribute('aria-describedby'), 'release-error');
-  assert.equal(await page.locator('form[data-console-action="release"] [data-console-error]').evaluateAll(nodes => nodes.map(node => node.id).join()), 'release-error');
+  assert.equal(await errorIds(page.locator('form[data-console-action="release"] [data-console-error]')), 'release-error');
   await offButtonSaysWhy(page, 'Request release');
 }
 
@@ -51,7 +53,7 @@ async function checkSourceModal(dialog) {
 // A refused source is said on the error line that Source value names, the modal form's only one, and stays there
 // when focus leaves a field the browser had flagged earlier; the field is marked invalid for as long as it shows.
 async function refusalOnField(dialog, words) {
-  assert.equal(await dialog.locator('[data-console-error]').evaluateAll(nodes => nodes.map(node => node.id).join()), 'source-reference-error');
+  assert.equal(await errorIds(dialog.locator('[data-console-error]')), 'source-reference-error');
   const field = dialog.getByLabel('Source value', {exact:true});
   assert.equal(await dialog.locator('#source-reference-error').innerText(), words);
   assert.equal(await field.getAttribute('aria-invalid'), 'true', 'a refused field is marked invalid');

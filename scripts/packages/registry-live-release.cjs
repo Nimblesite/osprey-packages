@@ -293,7 +293,12 @@ async function rebindPackage(page, website, seen) {
     submit(page, 'release', 'Request release'),
   ]);
   assert.equal(accepted.status(), 201);
-  assert.equal(statusOf(seen.slice(before), /^POST \/v1\/packages\/[^/]+\/releases 201$/).length, 1, seen.slice(before).join(', '));
+  assertSingleReleaseCreated(seen, before);
+}
+
+function assertSingleReleaseCreated(seen, before) {
+  const tail = seen.slice(before);
+  assert.equal(statusOf(tail, /^POST \/v1\/packages\/[^/]+\/releases 201$/).length, 1, tail.join(', '));
 }
 
 // A session refusal during signing returns to the same unsigned intent and obtains a fresh challenge.
@@ -323,7 +328,7 @@ async function laterOneTapRelease(page, website, seen) {
   await submit(page, 'sign', 'Sign with your passkey');
   await landsOnStatus(page, website, seen);
   assert.equal(new URL(page.url()).searchParams.get('release'), refusedIntent);
-  assert.equal(statusOf(seen.slice(before), /^POST \/v1\/packages\/[^/]+\/releases 201$/).length, 1, seen.slice(before).join(', '));
+  assertSingleReleaseCreated(seen, before);
   assert.deepEqual(statusOf(seen.slice(before), /\/(enrollment-challenges|enrollments|challenges|authorizations) \d+$/).map(line => line.replace(refusedIntent, 'I')), [
     'POST /v1/releases/I/challenges 200', 'POST /v1/releases/I/authorizations 401',
     'POST /v1/releases/I/challenges 200', 'POST /v1/releases/I/authorizations 200']);
