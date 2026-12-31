@@ -59,10 +59,14 @@ module CollectJob {
             if Database::truth(found) { rejectSource(id, unchanged) } else { quarantined(id, doc, release, digest) })
     }
 
-    fn authorizedFiles(repository, doc, commit) =
-    andThen(perform Forge::Repository.files(repository, JsonRead::textOf(doc, "bindingAccount"), JsonRead::textOf(doc, "branch"), commit, JsonRead::textOf(doc, subdirectoryKey)), fn(source) =>
-        andThen(recordAuthority("remember_publication_source", ["uuid", "bigint", "bigint"],
-                [JsonRead::textOf(doc, "id"), source.ownerId, source.installationId]), fn(_) => Success { value: source.files }))
+    fn repoTarget(doc) = JsonRead::textPair(doc, "bindingAccount", "branch")
+
+    fn authorizedFiles(repository, doc, commit) = {
+        let target = repoTarget(doc)
+        andThen(perform Forge::Repository.files(repository, target.p1, target.p2, commit, JsonRead::textOf(doc, subdirectoryKey)), fn(source) =>
+            andThen(recordAuthority("remember_publication_source", ["uuid", "bigint", "bigint"],
+                    [JsonRead::textOf(doc, "id"), source.ownerId, source.installationId]), fn(_) => Success { value: source.files }))
+    }
 
     fn recordAuthority(name, casts, values) = andThen(routine(name, casts, values),
         Database::confirmedRow(listGet(values, 0) ?: "", Forge::repositoryAuthority))
@@ -193,8 +197,9 @@ module CollectJob {
 
     fn verifiedPublication(doc) = withRepository(doc, fn(id, repository) => {
             let t = JsonRead::textTriple(doc, "ticket", "ownerId", "installationId")
+            let target = repoTarget(doc)
             if !Bytes::canonicalUuid(t.t1) { refused() }
-            else { andThen(perform Forge::Repository.recheck(repository, JsonRead::textOf(doc, "bindingAccount"), JsonRead::textOf(doc, "branch"), JsonRead::textOf(doc, "commit"), t.t2, t.t3), fn(current) =>
+            else { andThen(perform Forge::Repository.recheck(repository, target.p1, target.p2, JsonRead::textOf(doc, "commit"), t.t2, t.t3), fn(current) =>
                     if current { recordAuthority("verify_publication_source", ["uuid", "uuid", "bigint", "bigint"], [id, t.t1, t.t2, t.t3]) }
                     else { Error { message: Forge::repositoryAuthority } }) }
     })

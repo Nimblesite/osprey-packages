@@ -32,7 +32,9 @@ module Withdrawal {
     fn unexpected(_pinned: string) -> Result<string, string> = Error { message: "fixture.unexpected-read" }
     fn down(_pinned: string) -> Result<string, string> = Error { message: ScanWorkerTests::publishedOutage }
 
-    fn source(digest) = Consume::apiGet(fn() => Success { value: CatalogWriter::readerBody() }, "/v1/releases/${digest}/source")
+    export fn source(digest) = Consume::apiGet(fn() => Success { value: CatalogWriter::readerBody() }, "/v1/releases/${digest}/source")
+
+    fn refusedTampered(job, digest, bytes) = aged() && swept(job, digest, bytes, tampered) && verdict(job, "refused:${mismatch}")
 
     fn unlisted(digest) = CatalogWriter::refreshed() && Checked::succeeded(PublicCatalog::decode(CatalogWriter::readerBody()))
     && !contains(CatalogWriter::readerBody(), digest)
@@ -54,7 +56,7 @@ module Withdrawal {
     export fn warned(key, version, digest, newer) = {
         let job = trim(Ownership::owner("SELECT id FROM registry.releases WHERE digest='${digest}'").stdout)
         let bytes = ScanWorkerTests::readPublished(digest) ?: ""
-        [Bytes::canonicalUuid(job), aged(), swept(job, digest, bytes, tampered), verdict(job, "refused:${mismatch}"),
+        [Bytes::canonicalUuid(job), refusedTampered(job, digest, bytes),
             CatalogWriter::refreshed(), listing(key) == "${newer}|${warning(version, mismatch)}",
             startsWith(source(digest), "404|"), startsWith(source(newer), "200|"),
             aged(), swept(job, digest, bytes, ScanWorkerTests::readPublished), verdict(job, "served:"),
@@ -68,7 +70,7 @@ module Withdrawal {
     export fn steps(job, digest, bytes, listed) = {
         let good = ScanWorkerTests::readPublished
         [undetailed(digest), swept(job, digest, bytes, good), Consume::detailed(digest), verdict(job, "served:"), !dirty(), nothingDue(job, digest, bytes),
-            aged(), swept(job, digest, bytes, tampered), verdict(job, "refused:${mismatch}"), dirty(), unlisted(digest),
+            refusedTampered(job, digest, bytes), dirty(), unlisted(digest),
             startsWith(source(digest), "404|") && contains(source(digest), "catalog.unknown-release"),
             aged(), swept(job, digest, bytes, down), verdict(job, "refused:${mismatch}"), !dirty(), unlisted(digest),
             aged(), swept(job, digest, bytes, good), verdict(job, "served:"), dirty(), CatalogWriter::refreshed(), listed(), startsWith(source(digest), "200|")]
