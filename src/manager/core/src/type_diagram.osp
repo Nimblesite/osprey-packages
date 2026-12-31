@@ -99,15 +99,21 @@ module TypeDiagram {
 
     fn declStep(tokens, i, out, parse, make) = {
         let parsed = parse(tokens, i + 3, [])
-        parseDecls(tokens, parsed.next, listAppend(out, make(peek(tokens, i + 1), parsed.parsed)))
+        parseDecls(tokens, parsed.next, listAppend(out, make(peek(tokens, i + 1), parsed)))
     }
+
+    fn structStep(tokens, i, out) = declStep(tokens, i, out, parseFields,
+        fn(name, parsed) => Struct { name: name, fields: parsed.parsed })
+
+    fn unionStep(tokens, i, out) = declStep(tokens, i, out, parseVariants,
+        fn(name, parsed) => Union { name: name, variants: parsed.parsed })
 
     fn parseDecls(tokens, i, out) = {
         let tok = peek(tokens, i)
         if tok == "" { out }
         else if tok == "alias" { aliasStep(tokens, i, out) }
-        else if tok == "type" { declStep(tokens, i, out, parseFields, fn(name, fields) => Struct { name: name, fields: fields }) }
-        else if tok == "union" { declStep(tokens, i, out, parseVariants, fn(name, variants) => Union { name: name, variants: variants }) }
+        else if tok == "type" { structStep(tokens, i, out) }
+        else if tok == "union" { unionStep(tokens, i, out) }
         else { out }
     }
 
@@ -126,11 +132,8 @@ module TypeDiagram {
         ListOf { element } | OptionOf { element } => refKnown(names, element)
     }
 
-    /// True when every item satisfies `ok`.
-    fn allOf(items, ok) = foldList(items, true, fn(acc, item) => acc && ok(item))
-
-    fn fieldsKnown(names, fields) = allOf(fields, fn(field) => refKnown(names, field.typ))
-    fn variantsKnown(names, variants) = allOf(variants, fn(variant) => fieldsKnown(names, variant.payload))
+    fn fieldsKnown(names, fields) = Checked::every(fields, fn(field) => refKnown(names, field.typ))
+    fn variantsKnown(names, variants) = Checked::every(variants, fn(variant) => fieldsKnown(names, variant.payload))
 
     fn declKnown(names, decl) = match decl {
         Alias { target } => refKnown(names, target)
