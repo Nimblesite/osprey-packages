@@ -1,4 +1,5 @@
 namespace registry_api;
+import registry::Checked
 import registry::Bytes
 import registry::Canonical
 import registry::Digests
@@ -25,13 +26,11 @@ module HostedReview {
     export let badRequest = "publication.review-request"
     export fn route(path, token: string, approve) -> Result<string, string> = {
         let parts = split(drop(path, byteLength(prefix)), "/") ?: []
-        let id = listGet(parts, 0) ?: ""
-        let digest = listGet(parts, 1) ?: ""
-        if length(parts) != 3 || !Bytes::canonicalUuid(id) || (listGet(parts, 2) ?: "") != "approve" { Error { message: badRequest } }
-        else { match Digests::parse(digest) {
-                Success { value: _ } => approve(token, id, digest)
-                Error { message: _ } => Error { message: badRequest }
-            } }
+        let head = Bytes::two(parts)
+        let id = head.part0
+        let digest = head.part1
+        if length(parts) != 3 || !Bytes::canonicalUuid(id) || (listGet(parts, 2) ?: "") != "approve" || !Digests::isValid(digest) { Error { message: badRequest } }
+        else { approve(token, id, digest) }
     }
 
     /// `POST /v1/reviews/approve`: the approvals dashboard approves every version it shows at once (#154).
@@ -39,12 +38,14 @@ module HostedReview {
     export let bulkLimit = 50
 
     /// One `{"id","digest"}` the reviewer saw, or nothing when either is malformed.
-    fn pairOf(item) = exact(JsonRead::textOf(item, "id"), JsonRead::textOf(item, "digest"))
-    fn exact(id, digest) = if Bytes::canonicalUuid(id) && Digests::isValid(digest) { [[id, digest]] } else { [] }
+    fn pairOf(item) = {
+        let p = JsonRead::textPair(item, "id", "digest")
+        if Bytes::canonicalUuid(p.p1) && Digests::isValid(p.p2) { [[p.p1, p.p2]] } else { [] }
+    }
 
     fn pairs(body) = andThen(JsonRead::parsed(body, badRequest), fn(doc) => {
             let items = JsonRead::items(JsonRead::field(doc, "approvals"))
-            let valid = foldList(items, [], fn(found, item) => listConcat(found, pairOf(item)))
+            let valid = Checked::flatMap(items, pairOf)
             if isEmpty(items) || length(items) > bulkLimit || length(valid) != length(items) { Error { message: badRequest } } else { Success { value: valid } }
     })
 

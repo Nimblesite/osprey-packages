@@ -1,9 +1,10 @@
 namespace registry_api;
 import registry::Digests
+import registry::Dsse
 import registry::Bytes
 import registry::Checked
 import registry::Json
-import registry::Sha256
+import registry::JsonRead
 import registry_host::BrowserSessions
 import registry_host::Host
 import registry_host::LoginFlow
@@ -31,14 +32,13 @@ module HostedLogin {
         let doc = Json::parse(source) ?: Json::Null
         let oauth = OAuth::Config { supabaseOrigin: AuthText::field(doc, "supabaseOrigin"), callback: "https://${policy.allowedHost}" + OAuth::callbackPath,
             websiteOrigin: policy.allowedOrigin, publishableKey: AuthText::field(doc, "supabasePublishableKey") }
-        let key = AuthText::field(doc, "loginKmsKey")
-        let sessionKey = AuthText::field(doc, "sessionKmsKey")
-        let disabled = key == "" && sessionKey == "" && oauth.supabaseOrigin == "" && oauth.publishableKey == ""
-        let sessionReady = sessionKey == "" || (sessionKey != key && LoginKms::validKey(sessionKey))
+        let keys = JsonRead::textPair(doc, "loginKmsKey", "sessionKmsKey")
+        let disabled = keys.p1 == "" && keys.p2 == "" && oauth.supabaseOrigin == "" && oauth.publishableKey == ""
+        let sessionReady = keys.p2 == "" || (keys.p2 != keys.p1 && LoginKms::validKey(keys.p2))
         let forge = ForgeGithub::appOf(doc)
         let forgeReady = forge.id + forge.key == "" || ForgeGithub::configured(forge)
-        if forgeReady && (disabled || (sessionReady && LoginKms::validKey(key) && OAuth::configCode(oauth) == "")) {
-            Success { value: Settings { oauth: oauth, key: key, sessionKey: sessionKey, forge: forge } }
+        if forgeReady && (disabled || (sessionReady && LoginKms::validKey(keys.p1) && OAuth::configCode(oauth) == "")) {
+            Success { value: Settings { oauth: oauth, key: keys.p1, sessionKey: keys.p2, forge: forge } }
         }
         else { Error { message: configError } }
     }
@@ -52,7 +52,7 @@ module HostedLogin {
         use verifier <- andThen(OAuth::nonce())
         let stateDigest = stateHash(flowState)
         let browserDigest = browserHash(browser)
-        andThen(OAuth::authorizeUrl(oauth, OAuth::challenge(verifier)), fn(url) =>
+        andThen(OAuth::authorizeUrl(oauth, Dsse::pkceChallenge(verifier)), fn(url) =>
             saved(oauth.callback, stateDigest, browserDigest, verifier, url, cookie(flowState, browser), seal, store))
     }
 
@@ -218,7 +218,7 @@ module HostedLogin {
 
     /// Only a signed, expired access token may enter this path. Claim the sealed generation before contacting Supabase.
     export fn refreshSession(oauth, digest, envelope, stored: Supabase::Session, reserve, finish, seal, verify) = {
-        let previous = Digests::format(Sha256::digest(Bytes::ofString(envelope)))
+        let previous = Digests::ofText(envelope)
         andThen(reserve(digest, issuerOf(oauth), stored.identity.authSubject, stored.identity.githubId, previous), fn(claim) =>
             if Bytes::canonicalUuid(claim) { rotate(oauth, digest, previous, claim, stored, finish, seal, verify) }
             else { Error { message: sessionUnavailable } })
@@ -286,7 +286,7 @@ module HostedLogin {
         Success { value: id }
     }
 
-    fn ciAudience(oauth: OAuth::Config) = Bytes::before(drop(oauth.callback, byteLength("https://")), "/")
+    fn ciAudience(oauth: OAuth::Config) = Bytes::segmentAfter(oauth.callback, "https://")
 
     fn jwksFetcher(memo) = handler WorkflowOidc::Jwks {
         fetch origin path fresh => {

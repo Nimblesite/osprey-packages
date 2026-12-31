@@ -19,19 +19,9 @@ module DerivedProject {
 
     fn rootPath(root) = if root == "." { "../.." } else { "../../${root}" }
 
-    // Shared field names need typed receivers (issue #273).
-    fn dirOf(t: Tree) = t.dir
-    fn manifestOf(t: Tree) = t.manifest
-    fn sourceRootsOf(m: ManifestModel::Manifest) = m.sourceRoots
-    fn pythonOf(m: ManifestModel::Manifest) = m.pythonSources
-    fn typescriptOf(m: ManifestModel::Manifest) = m.typescriptSources
-    fn dartOf(m: ManifestModel::Manifest) = m.dartSources
-
-    fn treeSources(trees, listed) = foldList(trees, [], fn(acc, t) =>
-        listConcat(acc, mapList(listed(manifestOf(t)), fn(p) => rootPath("${dirOf(t)}/${p}"))))
-
     /// The root's own entries of `listed`, then each tree's.
-    fn sources(manifest, trees, listed) = listConcat(mapList(listed(manifest), rootPath), treeSources(trees, listed))
+    fn sources(manifest, trees, listed) = listConcat(mapList(listed(manifest), rootPath),
+        foldList(trees, [], fn(acc, t: Tree) => listConcat(acc, mapList(listed(t.manifest), fn(p) => rootPath("${t.dir}/${p}")))))
 
     fn sourcesLine(key, entries) = "${key} = [${join(mapList(entries, quote), ", ")}]"
 
@@ -48,9 +38,12 @@ module DerivedProject {
 
     /// The derived manifest text for `manifest` compiled with `trees`.
     export fn text(manifest: ManifestModel::Manifest, trees) = {
-        let header = ["[project]", "name = ${quote(manifest.projectName)}", sourcesLine("source_roots", sources(manifest, trees, sourceRootsOf)),
-            sourcesLine("python_sources", sources(manifest, trees, pythonOf)), sourcesLine("typescript_sources", sources(manifest, trees, typescriptOf)),
-            sourcesLine("dart_sources", sources(manifest, trees, dartOf))]
+        let rootLine = fn(key, pick) => sourcesLine(key, sources(manifest, trees, pick))
+        let header = ["[project]", "name = ${quote(manifest.projectName)}",
+            rootLine("source_roots", fn(m) => m.sourceRoots),
+            rootLine("python_sources", fn(m) => m.pythonSources),
+            rootLine("typescript_sources", fn(m) => m.typescriptSources),
+            rootLine("dart_sources", fn(m) => m.dartSources)]
         let modules = ["[modules]", "allow_wildcard_imports = ${boolText(manifest.allowWildcardImports)}"]
         join(listConcat(listConcat(header, optionLines(manifest)), modules), "\n")
     }

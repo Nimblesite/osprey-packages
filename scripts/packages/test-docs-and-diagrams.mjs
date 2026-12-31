@@ -417,13 +417,19 @@ const sidebarEl = buildDocsSidebar(miniDoc, {
   onNavigate: href => sideNav.push(href),
   state: { query: '', kind: '', moduleName: '', sort: 'module' },
 });
+const slugLinks = root => root.findAll(n => n.tagName === 'A' && n.hasAttribute('data-slug'));
+const triggerControl = (id, value, event) => {
+  const control = sidebarEl.findAll(n => n.id === id)[0];
+  control.value = value;
+  control.dispatch(event);
+};
 assert.equal(sidebarEl.findAll(n => n.hasAttribute('style')).length, 0, 'strict CSP: zero inline styles in sidebar (#241)');
-assert.equal(sidebarEl.findAll(n => n.tagName === 'A' && n.hasAttribute('data-slug')).length, 0, 'large package collapses groups so 0 hidden links are drawn initially (#241)');
+assert.equal(slugLinks(sidebarEl).length, 0, 'large package collapses groups so 0 hidden links are drawn initially (#241)');
 const ferroGroup = sidebarEl.findAll(n => n.tagName === 'DETAILS' && n.getAttribute('data-module') === 'ferroobjects')[0];
 assert.ok(ferroGroup, 'renders collapsible module group for ferroobjects (#241)');
 ferroGroup.open = true;
 ferroGroup.dispatch('toggle');
-const drawnOpen = ferroGroup.findAll(n => n.tagName === 'A' && n.hasAttribute('data-slug'));
+const drawnOpen = slugLinks(ferroGroup);
 assert.ok(drawnOpen.length > 0 && drawnOpen.length <= 50, `opening 6613-item module draws only visible window (${drawnOpen.length}) (#241)`);
 assert.ok(drawnOpen.every(a => !a.textContent.includes('ferroobjects::')), 'module group shows short symbol names without module prefix (#241)');
 const letterD = ferroGroup.findAll(n => n.tagName === 'BUTTON' && n.textContent === 'D')[0];
@@ -432,17 +438,13 @@ letterD.click();
 assert.ok(ferroGroup.findAll(n => n.tagName === 'A' && n.textContent.includes('dropShadowEffect')).length === 1, 'letter jump D brings dropShadowEffect into view (#241)');
 ferroGroup.open = false;
 ferroGroup.dispatch('toggle');
-assert.equal(ferroGroup.findAll(n => n.tagName === 'A' && n.hasAttribute('data-slug')).length, 0, 'collapsing module frees rendered DOM links (#241)');
+assert.equal(slugLinks(ferroGroup).length, 0, 'collapsing module frees rendered DOM links (#241)');
 
-const sortSelect = sidebarEl.findAll(n => n.id === 'prose-doc-sort')[0];
-sortSelect.value = 'name';
-sortSelect.dispatch('change');
-const byNameLinks = sidebarEl.findAll(n => n.tagName === 'A' && n.hasAttribute('data-slug'));
+triggerControl('prose-doc-sort', 'name', 'change');
+const byNameLinks = slugLinks(sidebarEl);
 assert.ok(byNameLinks.length > 0 && byNameLinks.length <= 50, 'sort by name draws only visible window (#241)');
 
-const searchInput = sidebarEl.findAll(n => n.id === 'prose-doc-q')[0];
-searchInput.value = 'box';
-searchInput.dispatch('input');
+triggerControl('prose-doc-q', 'box', 'input');
 const resultsBox = sidebarEl.querySelector('.prose-doc-results');
 assert.ok(resultsBox.textContent.includes('502'), 'search announces total match count (#241)');
 assert.equal(resultsBox.findAll(n => n.tagName === 'A')[0].getAttribute('title'), 'ui::box', 'first search result is exact match (#241)');

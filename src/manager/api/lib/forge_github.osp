@@ -185,11 +185,10 @@ module ForgeGithub {
 
     fn blob(token, repository, entry) = {
         let path = AuthText::field(entry, "path")
-        let size = JsonRead::numberOf(entry, "size")
         let url = "/repositories/${repository}/git/blobs/${AuthText::field(entry, "sha")}"
         andThen(if ManifestModel::binaryPath(path) { base64Blob(token, url) } else { rawBlob(token, url) }, fn(content) => {
                 let file = Release::File { relPath: path, content: content }
-                if Release::sizeOf(file) == size { Success { value: file } } else { Error { message: refused } }
+                if Release::sizeOf(file) == JsonRead::numberOf(entry, "size") { Success { value: file } } else { Error { message: refused } }
         })
     }
 
@@ -275,11 +274,10 @@ module ForgeGithub {
 
     fn candidateOf(doc) = {
         let repository = AuthText::number(doc, "id")
-        let name = AuthText::field(doc, "full_name")
-        let branch = AuthText::field(doc, "default_branch")
+        let p = JsonRead::textPair(doc, "full_name", "default_branch")
         match JsonRead::field(doc, "private") {
-            Json::Bool { flag } => if Forge::repositoryOk(repository) && printable(name, 512) && contains(name, "/") && HostedOwnership::branchOk(branch) {
-                Success { value: HostedRepositories::Candidate { id: repository, fullName: name, defaultBranch: branch, private: flag } }
+            Json::Bool { flag } => if Forge::repositoryOk(repository) && printable(p.p1, 512) && contains(p.p1, "/") && HostedOwnership::branchOk(p.p2) {
+                Success { value: HostedRepositories::Candidate { id: repository, fullName: p.p1, defaultBranch: p.p2, private: flag } }
             } else { Error { message: unavailable } }
             _ => Error { message: unavailable }
         }
@@ -333,13 +331,11 @@ module ForgeGithub {
     fn resolutionOf(doc, kind, name) = {
         let sha = AuthText::field(doc, "sha")
         let details = JsonRead::field(doc, "commit")
-        let author = JsonRead::field(details, "author")
         let message = AuthText::field(details, "message")
-        let person = AuthText::field(author, "name")
-        let date = AuthText::field(author, "date")
+        let who = JsonRead::textPair(JsonRead::field(details, "author"), "name", "date")
         if Forge::commitOk(sha) && (kind != "commit" || sha == name) && byteLength(message) <= 65536
-        && printable(person, 512) && printable(date, 64) && !contains(person, "\n") && !contains(date, "\n") {
-            Success { value: HostedRepositories::Resolution { commit: sha, message: message, author: person, date: date } }
+        && printable(who.p1, 512) && printable(who.p2, 64) && !contains(who.p1, "\n") && !contains(who.p2, "\n") {
+            Success { value: HostedRepositories::Resolution { commit: sha, message: message, author: who.p1, date: who.p2 } }
         } else { Error { message: unavailable } }
     }
 

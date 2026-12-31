@@ -336,7 +336,7 @@ async function checkFooter(page) {
   }
   const tops = async () => footer.locator('nav').evaluateAll(navs => navs.map(n => Math.round(n.getBoundingClientRect().top)));
   assert.equal(new Set(await tops()).size, 1);
-  assert.match(await footer.locator('p').last().textContent(), /^© 2026 Nimblesite$/);
+  assert.match(await footer.locator('p').last().textContent(), /^© 2026 Nimblesite · Privacy$/);
   const size = page.viewportSize();
   await page.setViewportSize({ width: 390, height: 844 });
   assert.equal(new Set(await tops()).size, 4);

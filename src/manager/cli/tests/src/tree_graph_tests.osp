@@ -1,6 +1,6 @@
 namespace registry_tests;
+import registry::Checked
 import registry_cli::Fetch
-import registry_cli::Folds
 import registry_cli::Lockfile
 import registry::Json
 import registry::JsonRead
@@ -62,7 +62,7 @@ module TreeGraphTests {
 
     fn installDir(s) = Fetch::installDir(Fixture::idOf(s))
     fn readsOf(s) = mapList(s.files, fn(f) => Fixture::readRoute("${installDir(s)}/${f.relPath}", f.content))
-    fn readsOfMany(served) = Folds::flatMap(served, readsOf)
+    fn readsOfMany(served) = Checked::flatMap(served, readsOf)
     fn walksOfMany(served) = mapList(served, fn(s) => Fixture::walkRoute(installDir(s), mapList(s.files, fn(f) => f.relPath)))
     fn baseReads() = TreeTests::lockReads(manifestText(), lockText())
     fn allReads(served) = listConcat(baseReads(), readsOfMany(served))
@@ -72,17 +72,9 @@ module TreeGraphTests {
     fn nodeFor(doc, keyText) = foldList(packagesOf(doc), Json::Null,
         fn(found, p) => if textField(p, "key") == keyText { p } else { found })
     /// Member `name` of `node`, read through `read`: the one shape of every field reader below.
-    fn fieldOf(node, name, read) = read(JsonRead::field(node, name))
-
-    fn textField(node, name) = fieldOf(node, name, JsonRead::text)
-    fn itemsField(node, name) = fieldOf(node, name, JsonRead::texts)
-    fn boolField(node, name) = fieldOf(node, name, flagOf)
-
-    /// The flag of a boolean value, else false.
-    fn flagOf(value) = match value {
-        Json::Bool { flag } => flag
-        _ => false
-    }
+    fn textField(node, name) = JsonRead::textOf(node, name)
+    fn itemsField(node, name) = JsonRead::textsOf(node, name)
+    fn boolField(node, name) = JsonRead::boolOf(node, name)
 
     fn checkPackage(doc, keyText, direct, deps, dependents, findings, present) = {
         let node = nodeFor(doc, keyText)
@@ -177,13 +169,13 @@ module TreeGraphTests {
         ])
     }
 
-    fn sourceRootsDirect() = {
-        let a = runGraph([Fixture::readRoute("osprey.toml", siblingManifest())], [], ["tree", "--direct"])
-        checkAll("tree --direct: accepts compiler-valid local source_roots (#248)", [
-                oneLine(a, 0),
-                Fixture::line(a, 0) == reportKey
-        ])
+    fn singleLine(reads, args, label, status, expected) = {
+        let a = runGraph(reads, [], args)
+        checkAll(label, [oneLine(a, status), Fixture::line(a, 0) == expected])
     }
+
+    fn sourceRootsDirect() = singleLine([Fixture::readRoute("osprey.toml", siblingManifest())], ["tree", "--direct"],
+        "tree --direct: accepts compiler-valid local source_roots (#248)", 0, reportKey)
 
     fn hinted(text, code, word) = {
         let a = runManifest(text)
@@ -206,13 +198,7 @@ module TreeGraphTests {
     }
 
     /// The graph command refuses `reads`: one line, status 1, the given code first.
-    fn refusedBy(reads, label, code) = {
-        let a = runGraph(reads, [], treeGraph)
-        checkAll(label, [
-                oneLine(a, 1),
-                Fixture::line(a, 0) == code
-        ])
-    }
+    fn refusedBy(reads, label, code) = singleLine(reads, treeGraph, label, 1, code)
 
     fn corruptLock() = refusedBy([Fixture::readRoute("osprey.toml", manifestText()), Fixture::readRoute("osprey.lock", "not json")],
         "tree graph: a corrupt lock is a nonzero lock.shape", "lock.shape")

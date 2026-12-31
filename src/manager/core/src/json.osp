@@ -17,14 +17,12 @@ module Json {
 
     /// A `key`/`value` member of an object value.
     export fn member(key, value) = Member { key: key, value: value }
-    /// A string value.
+    /// String and integer value constructors.
     export fn str(text) = Str { text: text }
-    /// A `key` member holding the string `text`.
-    export fn strMember(key, text) = member(key, str(text))
-    /// An integer value.
     export fn num(value) = Num { value: value }
-    /// A `key` member holding the integer `value`.
-    export fn numMember(key, value) = member(key, num(value))
+    /// `key` members holding a string or integer value.
+    export fn strMember(key, text) = member(key, Str { text: text })
+    export fn numMember(key, value) = member(key, Num { value: value })
     /// An object value from its members.
     export fn obj(members) = Obj { members: members }
     /// An array value from its items.
@@ -221,19 +219,23 @@ module Json {
 
     fn keywordStep(bytes, n, m: Machine, j, word, value) = stepped(m, expectWord(bytes, n, j, word, value))
 
+    fn keywordValue(bytes, n, m: Machine, j, b) = if b == letterT { keywordStep(bytes, n, m, j, "true", Bool { flag: true }) }
+    else if b == letterF { keywordStep(bytes, n, m, j, "false", Bool { flag: false }) }
+    else if b == letterN { keywordStep(bytes, n, m, j, "null", Null) }
+    else { problemAt(m, unexpectedToken, j) }
+
     /// Any value at `pos`, after whitespace.
     fn valueAt(bytes, n, m: Machine) = {
         let j = skipWs(bytes, n, m.pos)
-        let b = byteOf(bytes, j)
         if j >= n { atEnd(n, m) }
-        else if b == openObject { opened(bytes, n, m, j, ObjFrame { members: [], seen: Map(), key: "", keyAt: 0 }, expectFirstKey) }
-        else if b == openArray { opened(bytes, n, m, j, ArrFrame { items: [] }, expectFirstItem) }
-        else if b == quote { scanned(m, JsonScan::scan(bytes, j + 1)) }
-        else if b == minusByte || Bytes::isDigit(b) { stepped(m, scanNumber(bytes, n, j, m.provider)) }
-        else if b == letterT { keywordStep(bytes, n, m, j, "true", Bool { flag: true }) }
-        else if b == letterF { keywordStep(bytes, n, m, j, "false", Bool { flag: false }) }
-        else if b == letterN { keywordStep(bytes, n, m, j, "null", Null) }
-        else { problemAt(m, unexpectedToken, j) }
+        else {
+            let b = byteOf(bytes, j)
+            if b == openObject { opened(bytes, n, m, j, ObjFrame { members: [], seen: Map(), key: "", keyAt: 0 }, expectFirstKey) }
+            else if b == openArray { opened(bytes, n, m, j, ArrFrame { items: [] }, expectFirstItem) }
+            else if b == quote { scanned(m, JsonScan::scan(bytes, j + 1)) }
+            else if b == minusByte || Bytes::isDigit(b) { stepped(m, scanNumber(bytes, n, j, m.provider)) }
+            else { keywordValue(bytes, n, m, j, b) }
+        }
     }
 
     /// The first element of a container, or its immediate close.
@@ -338,39 +340,11 @@ module Json {
     /// The failure of every kind reader: a value of another kind.
     fn wrongType() = Error { message: "json.wrong-type" }
 
-    fn textOf(value) = match value {
-        Str { text } => Success { value: text }
-        _ => wrongType()
-    }
-
-    fn intOf(value) = match value {
-        Num { value } => Success { value: value }
-        _ => wrongType()
-    }
-
-    fn itemsOf(value) = match value {
-        Arr { items } => Success { value: items }
-        _ => wrongType()
-    }
-
-    fn objectOf(value) = match value {
-        Obj { members } => Success { value: Obj { members: members } }
-        _ => wrongType()
-    }
-
-    fn at(object, key, read) = andThen(get(object, key), read)
-
-    /// The string at `key`, or `json.missing-key` / `json.not-an-object` / `json.wrong-type`.
-    export fn textAt(object, key) = at(object, key, textOf)
-
-    /// The integer at `key`, with the same failure codes as `textAt`.
-    export fn intAt(object, key) = at(object, key, intOf)
-
-    /// The array items at `key`, with the same failure codes as `textAt`.
-    export fn itemsAt(object, key) = at(object, key, itemsOf)
-
-    /// The object at `key`, with the same failure codes as `textAt`.
-    export fn objectAt(object, key) = at(object, key, objectOf)
+    /// The string, integer, array items or object at `key`, or `json.missing-key` / `json.not-an-object` / `json.wrong-type`.
+    export fn textAt(object, key) = andThen(get(object, key), fn(v) => match v { Str { text } => Success { value: text } _ => wrongType() })
+    export fn intAt(object, key) = andThen(get(object, key), fn(v) => match v { Num { value } => Success { value: value } _ => wrongType() })
+    export fn itemsAt(object, key) = andThen(get(object, key), fn(v) => match v { Arr { items } => Success { value: items } _ => wrongType() })
+    export fn objectAt(object, key) = andThen(get(object, key), fn(v) => match v { Obj { members } => Success { value: Obj { members: members } } _ => wrongType() })
 
     /// `"${code} at byte ${offset}"` — the one human-facing rendering of a
     /// parse problem. Implements [PACKAGE-PUBLISH].

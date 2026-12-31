@@ -92,11 +92,12 @@ _hunt: $(TOOLCHAIN)
 # One project's analysis, run once: --warnings-as-errors runs the redundant-annotation analyser too, so
 # any diagnostic it prints, or any warning it fails on, fails.
 LINT_PROJECT = out=$$(nice "$$0" "$$1" --check --warnings-as-errors --quiet 2>&1) && [ -z "$$out" ] || { printf "%s\n%s\n" "$$1" "$$out"; exit 1; }
-# _lint: The analysis gate, phase 1: every project (none skipped) is free of any diagnostic, every source is
+# _lint: The analysis gate, phase 1: every project is free of any diagnostic (@demo/report and the e2e consumer
+#        only resolve against a running registry, so the e2e suite builds them), every source is
 #        osprey-fmt clean, duplication stays under .deslop.toml's threshold (scripts/deslop.sh), and the API
 #        image context holds every file its Dockerfile copies.
 LINT_JOBS ?= $(shell getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)
-LINT_PROJECTS = $(sort $(dir $(shell find src/manager -name osprey.toml -not -path '*/fixtures/*' -not -path '*/.osprey/*' -not -path '*/sample-registry/*' -not -path '*/e2e/consumer*')))
+LINT_PROJECTS = $(sort $(dir $(shell find src/manager -name osprey.toml -not -path '*/.osprey/*' -not -path '*/@demo/report/*' -not -path '*/e2e/consumer/*')))
 .PHONY: _lint
 _lint: $(TOOLCHAIN) _registry-editor-inputs
 	printf '%s\n' $(LINT_PROJECTS) | xargs -P $(LINT_JOBS) -n 1 sh -c '$(LINT_PROJECT)' $(OSPREY)
@@ -389,6 +390,8 @@ _registry-website-fixture: export REGISTRY_CONTENT_ORIGIN = https://content.exam
 #                   serves 404.html for every path it has no file for, so the client-rendered package
 #                   and console pages are the fallback for dynamic routes. Pages sets no headers:
 #                   each page carries its Content-Security-Policy and referrer policy as <meta>.
+# FILMS: the one other origin a page may show media from, and only the package guide does (#277).
+FILMS = https://www.ospreylang.dev
 WEBSITE_CSP = default-src 'none'; style-src 'self'; img-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' $$origin$${content:+ $$content}; base-uri 'none'; form-action 'self'
 _registry-website _registry-website-fixture _registry-website-release: $(TOOLCHAIN)
 	@test -f target/osprey/wasi-shim.mjs || { echo 'The pinned Osprey release is missing the WASI shim (Nimblesite/osprey#481).' >&2; exit 1; }
@@ -405,7 +408,7 @@ _registry-website _registry-website-fixture _registry-website-release: $(TOOLCHA
 	    test -f target/issue-graph/graph.svg || { echo "Run make _issue-graph first: the production site needs the issue graph." >&2; exit 1; }; \
 	    node scripts/packages/issue-graph-page.mjs "$$out/docs/issue-graph/index.html" target/issue-graph "$$out"; \
 	  fi; \
-	  render llms-txt > "$$out/llms.txt"; \
+	  render llms-txt > "$$out/llms.txt"; mkdir "$$out/privacy"; render privacy > "$$out/privacy/index.html"; \
 	  mkdir "$$out/release"; origin="$${REGISTRY_API_ORIGIN:-}"; content="$${REGISTRY_CONTENT_ORIGIN:-}"; \
 	  if [ "$@" = _registry-website-release ] && { [ -z "$$origin" ] || [ -z "$$content" ]; }; then echo "Set REGISTRY_API_ORIGIN and REGISTRY_CONTENT_ORIGIN." >&2; exit 1; fi; \
 	  node -e 'const [api, content] = process.argv.slice(1); if (content && (!api || api === content)) process.exit(1); for (const origin of [api, content].filter(Boolean)) { const u = new URL(origin); if (u.protocol !== "https:" || u.origin !== origin || !/^[a-z0-9.-]+$$/.test(u.hostname)) process.exit(1); }' "$$origin" "$$content"; \
@@ -427,6 +430,7 @@ _registry-website _registry-website-fixture _registry-website-release: $(TOOLCHA
 	  cp $(REGISTRY_WEB)/assets/registry.css "$$out/$$asset"; \
 	  cp $(REGISTRY_WEB)/assets/registry-mark.svg $(REGISTRY_WEB)/assets/osprey-mark.svg $(REGISTRY_WEB)/assets/favicon.ico "$$out/"; \
 	  csp="$(WEBSITE_CSP)"; find "$$out" -name '*.html' -exec sed -i.orig "s@<meta charset=\"utf-8\">@<meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"$$csp\"><meta name=\"referrer\" content=\"no-referrer\">@" {} +; \
+	  sed -i.orig "s@img-src 'self';@img-src 'self' $(FILMS); media-src $(FILMS);@" "$$out/docs/packages/index.html"; \
 	  find "$$out" -name '*.orig' -delete; \
 	  if grep -rL --include='*.html' 'http-equiv="Content-Security-Policy"' "$$out" | grep .; then echo "These pages carry no Content-Security-Policy." >&2; exit 1; fi; \
 	  rsync -a --delete "$$out/" $(if $(filter _registry-website-fixture,$@),target/registry-site-build/hosted-fixture,target/registry-site)/

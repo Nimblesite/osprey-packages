@@ -18,6 +18,13 @@ const recipes = 'Makefile'
 // One job's block of the workflow, and one make target's commands, read as text.
 const job = (name) => readFileSync(workflow, 'utf8').replaceAll('\r\n', '\n').split(/(?=^  [\w-]+:\s*$)/m)
   .find((block) => block.startsWith(`  ${name}:`)) ?? ''
+// A checked-in workflow's text and the one step script `pattern` captures in it.
+function stepScript(path, pattern) {
+  const text = readFileSync(path, 'utf8')
+  const script = text.match(pattern)?.[1]
+  assert.ok(script, `${path} holds the step ${pattern}`)
+  return [text, script]
+}
 function makeRecipe(name) {
   const commands = []
   let active = false
@@ -153,7 +160,7 @@ function withRegistryFixture(body) {
     assert.match(job('ci'), /if: always\(\)/)
   })
 
-  test('phase 1 gates analysis: warnings are errors, sources are formatted, duplication stays under 2.0%', () => {
+  test('phase 1 gates analysis: warnings are errors, sources are formatted, duplication stays under 1.9%', () => {
     const analysis = job('analysis')
     assert.ok(analysis.includes('run: make _lint'), 'phase 1 analysis gates lint')
     assert.doesNotMatch(analysis, /needs:/, 'analysis runs beside the build in phase 1')
@@ -164,10 +171,24 @@ function withRegistryFixture(body) {
     for (const mode of ['--check --warnings-as-errors', '[ -z "$$out" ]']) assert.ok(project.includes(mode), `every project fails on any diagnostic: ${mode}`)
     assert.doesNotMatch(lint + project, /-d "?\$\$1\/src/, 'no project is skipped')
     assert.ok(lint.includes("printf '%s\\n' $(LINT_PROJECTS) | xargs "), 'every project reaches the linter unfiltered')
+    // Only fetched packages, and the two projects whose imports need a running registry (the e2e suite builds them), are left out.
+    const projects = readFileSync(recipes, 'utf8').match(/^LINT_PROJECTS = (.*)$/m)?.[1] ?? ''
+    assert.ok(projects.includes('find src/manager -name osprey.toml'))
+    assert.deepEqual([...projects.matchAll(/-not -path '([^']+)'/g)].map((found) => found[1]), ['*/.osprey/*', '*/@demo/report/*', '*/e2e/consumer/*'])
+    const manifests = readdirSync('src', { recursive: true }).filter((path) => /(^|[\\/])osprey\.toml$/.test(path) && !/\.osprey[\\/]|sample-registry|consumer/.test(path))
+    assert.ok(manifests.length >= 17, `${manifests.length} projects`)
+    for (const manifest of manifests) {
+      const levels = readFileSync(join('src', manifest), 'utf8')
+      for (const unused of ['import', 'private', 'variable', 'parameter', 'pattern-binding', 'handler-parameter', 'result'])
+        assert.match(levels, new RegExp(`^unused-${unused} = "deny"$`, 'm'), `${manifest}: unused-${unused} is an error`)
+    }
     const editor = job('build-editor')
     assert.ok(editor.includes('make -o target/osprey-pkg target/package-workspace.wasm'), 'CI builds the workspace editor')
     assert.doesNotMatch(editor + analysis, /::warning::|continue-on-error|\bif (!|test|\[)|\|\| true/, 'a project that cannot be analysed or built fails CI')
-    assert.match(readFileSync('.deslop.toml', 'utf8'), /max_duplication_percent = 2\.0/)
+    assert.match(readFileSync('.deslop.toml', 'utf8'), /max_duplication_percent = 1\.9$/m)
+    const deslop = readFileSync('scripts/deslop.sh', 'utf8')
+    const deslopVer = deslop.match(/^tag=v(\d+)\.(\d+)\.(\d+)$/m)
+    assert.ok(deslopVer && (Number(deslopVer[1]) > 0 || Number(deslopVer[2]) >= 54), 'scripts/deslop.sh must pin deslop >= v0.54.0 so CI matches the real code-LOC denominator')
     assert.doesNotMatch(readFileSync('Makefile', 'utf8'), /--no-warnings/, 'no build silences warnings')
   })
 
@@ -298,9 +319,7 @@ function withRegistryFixture(body) {
 }
 
 test('deploy verifies the live catalog after Cloud Run rolls [PACKAGE-HOSTED-RELEASE]', () => {
-  const deploy = readFileSync('.github/workflows/pages.yml', 'utf8')
-  const probe = deploy.match(/id: catalog-smoke\n        run: \|\n((?: {10}[^\n]+\n)+)/)?.[1]
-  assert.ok(probe, 'the deploy workflow must probe the public catalog')
+  const [deploy, probe] = stepScript('.github/workflows/pages.yml', /id: catalog-smoke\n        run: \|\n((?: {10}[^\n]+\n)+)/)
   assert.ok(deploy.indexOf('id: catalog-smoke') > deploy.indexOf('run: scripts/packages/roll-registry-image.sh'))
   const temp = mkdtempSync(join(tmpdir(), 'rollout-'))
   const curl = `curl() {
@@ -488,9 +507,7 @@ test('the release action defaults to a client that can release a 24 MB package (
 })
 
 test('the release action emits links only for a successful, unambiguous intent [PACKAGE-HOSTED-PUBLISH-CI]', () => {
-  const action = readFileSync('.github/actions/release/action.yml', 'utf8')
-  const publish = action.match(/    - name: Request and sign release intent\n[\s\S]*?      run: \|\n([\s\S]*)/)?.[1]
-  assert.ok(publish, 'run the checked-in publish step')
+  const [, publish] = stepScript('.github/actions/release/action.yml', /    - name: Request and sign release intent\n[\s\S]*?      run: \|\n([\s\S]*)/)
   const root = mkdtempSync(join(tmpdir(), 'osprey-release-action-'))
   const intent = '55555555-5555-4555-8555-555555555555'
   const lines = `release authorized @osprey/native e2.r8\nintent: ${intent}\nstatus: 0`

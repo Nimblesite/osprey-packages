@@ -34,10 +34,11 @@ const pagesStatuses = [['/', 200, 'Osprey Packages'], ['/publishers/', 200, 'Pub
   ['/packages/@demo/one/', 404, 'Package · Osprey Packages'], ['/no-such-page/', 404, 'Package · Osprey Packages'],
   ['/docs/', 200, 'Docs · Osprey Packages'], ['/docs/packages/', 200, 'Package guide · Osprey Packages'], ['/docs/publishing/', 200, 'Publishing guide · Osprey Packages'],
   ['/docs/package-manager/', 200, 'Package manager reference · Osprey Packages'], ['/docs/for-ai/', 200, 'For AI agents · Osprey Packages'], ['/guide/', 404, 'Package · Osprey Packages'],
+  ['/privacy/', 200, 'Privacy · Osprey Packages'],
   ['/packages/mine/', 200, 'Your packages · Osprey Packages'], ['/publishers/mine/', 200, 'Your publishers · Osprey Packages'], ['/publishers/new/', 200, 'Create a publisher · Osprey Packages'],
   ['/signin/', 200, 'Sign in · Osprey Packages'], ['/register/', 200, 'Create your account · Osprey Packages'], ['/recover/', 200, 'Lost your passkey? · Osprey Packages']];
 const site = 'https://packages.ospreylang.dev';
-const canonical = Object.fromEntries(['/', '/publishers/', '/tags/', '/docs/', '/docs/packages/', '/docs/publishing/', '/docs/package-manager/', '/docs/for-ai/', '/packages/mine/', '/publishers/mine/', '/publishers/new/', '/signin/', '/register/', '/recover/'].map(path => [path, site + path]));
+const canonical = Object.fromEntries(['/', '/publishers/', '/tags/', '/docs/', '/docs/packages/', '/docs/publishing/', '/docs/package-manager/', '/docs/for-ai/', '/privacy/', '/packages/mine/', '/publishers/mine/', '/publishers/new/', '/signin/', '/register/', '/recover/'].map(path => [path, site + path]));
 
 // The guides are for hosted-registry visitors: the installed client against this registry, releases through the console.
 // Guides live in the footer only: `nav` links to neither.
@@ -57,7 +58,30 @@ async function mainTextAt(page, url, label, phrases) {
   return text;
 }
 
+// The site's own policy lets the package guide, and no other page, load its video, poster and captions (#277).
+async function checkGuideFilm(page, website) {
+  const films = 'https://www.ospreylang.dev/assets/videos/osprey-package-manager';
+  const asked = [];
+  const answer = route => { asked.push(route.request().url()); return route.fulfill({status:200, headers:{'Access-Control-Allow-Origin':'*'}, body:''}); };
+  await page.route(films + '**', answer);
+  await page.addInitScript(() => { window.refused = []; document.addEventListener('securitypolicyviolation', event => window.refused.push(event.blockedURI)); });
+  await page.goto(website + '/docs/packages/');
+  // The source is set directly, so a browser without the codec still asks for the file.
+  await page.locator('video').evaluate(video => { video.src = video.querySelector('source').src; video.textTracks[0].mode = 'showing'; video.load(); video.play().catch(() => {}); });
+  for (const suffix of ['-poster.jpg', '.mp4', '.en.vtt']) await assert.doesNotReject(async () => {
+    for (let tries = 0; !asked.includes(films + suffix); tries++) { if (tries === 50) throw new Error(`the guide never loads ${films + suffix}`); await page.waitForTimeout(100); }
+  });
+  assert.deepEqual(await page.evaluate(() => window.refused), [], 'the policy refuses nothing on the guide');
+  await page.unroute(films + '**', answer);
+  for (const path of ['/', '/docs/', '/signin/', '/privacy/']) {
+    await page.goto(website + path);
+    assert.doesNotMatch(await page.locator('meta[http-equiv=Content-Security-Policy]').getAttribute('content'), /ospreylang\.dev\/?;|media-src/, `${path} loads media from nowhere else`);
+  }
+}
+
 async function checkGuides(page, website) {
+  await checkGuideFilm(page, website);
+  await mainTextAt(page, website + '/privacy/', 'privacy page', ['We don\'t count downloads yet', 'no account, name or IP address', 'Cloudflare, Google Cloud and GitHub Pages', 'email address', 'Contact Nimblesite']);
   const guide = await mainTextAt(page, website + '/docs/packages/', 'guide', ['Install Osprey', 'osprey-pkg', 'osprey-pkg add @osprey/json', 'osprey-pkg fetch', 'osprey-pkg verify --offline', 'https://packages-api.ospreylang.dev']);
   const publishing = await mainTextAt(page, website + '/docs/publishing/', 'publishing guide', ['Request release', 'Another commit, tag or branch', 'license = "MIT"', 'summary =', 'keywords =', 'up to twelve tags']);
   // Each publishing step links to the page it happens on.

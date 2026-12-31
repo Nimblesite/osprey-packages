@@ -4,11 +4,12 @@
 // usage: node scripts/packages/check-registry-hosted-context.mjs <Dockerfile> <context path...>
 import { readFileSync } from 'node:fs'
 
-const [dockerfile, ...context] = process.argv.slice(2)
-if (!dockerfile || context.length === 0) {
+const args = process.argv.slice(2)
+if (args.length < 2) {
   console.error('usage: node scripts/packages/check-registry-hosted-context.mjs <Dockerfile> <context path...>')
   process.exit(2)
 }
+const [dockerfile, ...context] = args
 const copied = [...readFileSync(dockerfile, 'utf8').matchAll(/\/workspace\/(\S+)/g)].map(([, path]) => path)
   .filter(path => !path.startsWith('target/'))
 const archived = path => context.some(root => path === root || path.startsWith(`${root}/`))

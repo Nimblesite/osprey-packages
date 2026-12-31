@@ -117,11 +117,16 @@ function packageReply(state, call) {
   return null;
 }
 
+async function expectFieldValue(page, labelText, expected, note) {
+  const field = page.getByLabel(labelText, {exact:true});
+  await field.waitFor();
+  assert.equal(await field.inputValue(), expected, note);
+}
+
 // Choose acme/net: its default branch, main, is preselected.
 async function chooseRepository(page) {
   await page.getByLabel('Repository', {exact:true}).selectOption({label:'acme/net'});
-  await page.getByLabel('Release branch', {exact:true}).waitFor();
-  assert.equal(await page.getByLabel('Release branch', {exact:true}).inputValue(), 'main', 'default branch preselected');
+  await expectFieldValue(page, 'Release branch', 'main', 'default branch preselected');
 }
 
 async function routeApi(page, api, website, state, session) {
@@ -357,10 +362,9 @@ async function manifestPreview(page, state, website) {
   lastCall(state, 'GET', `/v1/packages/${pkg}/workflow-publishers`);
   assert.equal(await preview.locator('tools').count(), 0);
   // The editor keeps what is saved: the linked repository, its branch and subdirectory stay chosen.
-  await page.getByLabel('Release branch', {exact:true}).waitFor();
-  assert.equal(await page.getByLabel('Repository', {exact:true}).inputValue(), '4242', 'saved repository preselected');
-  assert.equal(await page.getByLabel('Release branch', {exact:true}).inputValue(), 'main', 'saved branch preselected');
-  assert.equal(await page.getByLabel('Subdirectory', {exact:true}).inputValue(), 'packages/net', 'saved subdirectory kept');
+  await expectFieldValue(page, 'Release branch', 'main', 'saved branch preselected');
+  await expectFieldValue(page, 'Repository', '4242', 'saved repository preselected');
+  await expectFieldValue(page, 'Subdirectory', 'packages/net', 'saved subdirectory kept');
   assert.equal(await page.getByText('Choose a repository from the list.').count(), 0);
   await page.getByRole('button', {name:'Change source repository', exact:true}).waitFor();
   await staleBranchesIgnored(page, website);
