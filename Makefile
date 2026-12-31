@@ -106,6 +106,7 @@ _lint: $(TOOLCHAIN) _registry-editor-inputs
 	scripts/hollow-assertions.sh
 	scripts/proof-guard.test.sh
 	scripts/hollow-assertions.test.sh
+	bash scripts/release/tag-release.test.sh
 	scripts/packages/check-builtin-inventory.sh $(OSPREY)
 	nice scripts/deslop.sh
 	$(MAKE) --no-print-directory _registry-hosted-context-check
