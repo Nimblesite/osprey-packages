@@ -39,10 +39,13 @@ JsonMember "releases" (JsonArray (listPrepend [] (JsonObject [Doc::num ("epoch",
 JsonMember "findings" (Doc::strings findings),
 ]
 
+// One listed release: its epoch, then its place in it.
+release (epoch, ordinal) = JsonObject [Doc::num ("epoch", epoch), Doc::num ("ordinal", ordinal)]
+
 // A package with two epochs, oldest first, as the registry lists its releases.
 lineageItem key = JsonObject [
 Doc::str ("key", key),
-JsonMember "releases" (JsonArray ([JsonObject [Doc::num ("epoch", 1), Doc::num ("ordinal", 3)], JsonObject [Doc::num ("epoch", 1), Doc::num ("ordinal", 4)], JsonObject [Doc::num ("epoch", 2), Doc::num ("ordinal", 1)]])),
+JsonMember "releases" (JsonArray ([release (1, 3), release (1, 4), release (2, 1)])),
 JsonMember "findings" (Doc::strings []),
 ]
 
@@ -241,8 +244,19 @@ toneOf (d, key, label) = (regionControl (d, key, label)).controlTone
 // Whether some control drawn in the region carries the tone `name`.
 hasTone (d, key, name) = Lists::any ((styled (regionWalk (d, key))).renderedControls, \one => one.controlTone == name)
 
+// The line under the root screen's title.
+rootSubtitle (d) = titledText (d, "root", "screen", ospreyPackages, "subtitle")
+
 // The root screen keeps naming the selected workspace and the registry in use.
-expectWorkspace (d) = expect (startsWith (titledText (d, "root", "screen", ospreyPackages, "subtitle")) "${workspace} · ", true)
+expectWorkspace (d) = expect (startsWith (rootSubtitle d) "${workspace} · ", true)
+
+// The root names the workspace and doesn't show `part`.
+workspaceWithout (d, part) =
+    hidesIn (d, "root", part)
+    expectWorkspace (d)
+
+// What the alert titled `title` in the details asks.
+alertText (d, title) = titledText (d, "details", "alert", title, "message")
 
 // The detail the root's package-data-unavailable state tells.
 unavailableDetail (d) = titledText (d, "root", "empty", unavailableTitle, "detail")
@@ -294,9 +308,8 @@ installedCounts () =
     tabsShown (after, "Installed (2)", "Installed (3)")
     hidesEach (after, "packages", ["@demo/ghost", "Direct", "Transitive"])
     showsEach (after, "root", ["@demo/ghost · missing from disk", "Missing from disk"])
-    expect (contains (titledText (after, "root", "screen", ospreyPackages, "subtitle")) loopback, true)
-    hidesIn (after, "root", "Workspace refreshed")
-    expectWorkspace (after)
+    expect (contains (rootSubtitle after) loopback, true)
+    workspaceWithout (after, "Workspace refreshed")
 
 emptyFindings () =
     chosen = catalogDetail (loopback, "@demo/new")
@@ -347,7 +360,7 @@ addFrom registry =
     asked = awaitingConfirmation (chosen, addLabel, "add")
     expectNoRequest asked
     expect (faultOf asked, false)
-    message = titledText (asked, "details", "alert", "Confirm add @demo/new", "message")
+    message = alertText (asked, "Confirm add @demo/new")
     expectContains (message, registry, true)
     expectContains (message, "Audit status unverified", true)
     confirmed = press (asked, confirmAddLabel)
@@ -369,7 +382,7 @@ epochAdd () =
     older = choose (chosen, "1")
     expect ((storeOf older).packageEpoch, "1")
     asked = awaitingConfirmation (older, addLabel, "add")
-    message = titledText (asked, "details", "alert", confirmLineage, "message")
+    message = alertText (asked, confirmLineage)
     expectContains (message, "epoch 1", true)
     oneRequest (press (asked, confirmLineage), "add ${lineageKey} --epoch 1 --registry ${loopback}")
     other = pick (older, "@demo/new")
@@ -387,7 +400,7 @@ removeDirect () =
     hidesEach (chosen, "details", ["Required by", "None"])
     showsEach (chosen, "details", ["Dependencies", "@demo/base"])
     asked = awaitingConfirmation (chosen, removeLabel, "remove")
-    message = titledText (asked, "details", "alert", "Confirm remove @demo/report", "message")
+    message = alertText (asked, "Confirm remove @demo/report")
     expectContains (message, "Removing @demo/report", true)
     expectContains (message, workspace, true)
     confirmRemove (asked, reportKey)
@@ -401,8 +414,7 @@ securityFindings () =
 
 unavailableData () =
     first = started loopback
-    hidesIn (first, "root", "installed ·")
-    expectWorkspace (first)
+    workspaceWithout (first, "installed ·")
     failed = settle (first, 1, false, "Package executable is missing")
     hidesIn (failed, "root", "installed ·")
     showsIn (failed, "root", unavailableTitle)

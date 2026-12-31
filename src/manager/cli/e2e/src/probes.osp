@@ -265,6 +265,15 @@ module Probes {
     /// The consumer flow of [PACKAGE-FOLDER-REGISTRY]: `lock` writes the
     /// folder lock, `fetch` installs it, `verify --offline` audits it and
     /// `build --run` compiles and runs the consumer against the locked trees.
+    type Built = { verified: string, ran: string }
+
+    /// The first line `verify --offline` prints for the project at `dir`, then the first its built program prints.
+    fn verifiedBuild(cwd, dir) = {
+        let verified = verifyOffline(dir)
+        let built = buildProcess(cwd)(fn() => Dispatch::run(["build", "--compiler", compiler(cwd), "--run", "--project", dir]))
+        Built { verified: firstLine(verified), ran: firstLine(built) }
+    }
+
     /// The consumer fixture file `rel`, copied into the project at `dir`.
     fn copyConsumerFile(dir, rel) = perform Host::Files.write("${dir}/${rel}", readFile("${managerDir}/cli/e2e/consumer/${rel}") ?: "")
 
@@ -275,15 +284,14 @@ module Probes {
         let locked = against(dir, ["lock"])
         let lockedTrees = installedPackages(dir)
         let _fetched = against(dir, ["fetch"])
-        let verified = verifyOffline(dir)
-        let built = buildProcess(cwd)(fn() => Dispatch::run(["build", "--compiler", compiler(cwd), "--run", "--project", dir]))
+        let built = verifiedBuild(cwd, dir)
         [
             observation("consumer lock bytes match the fixture", fixtureLockText(), readFile("${dir}/osprey.lock") ?: ""),
             observation("consumer lock prints + lines", expectedPlus(newest(catalog)), joinedPlus(locked)),
             observation("consumer lock downloads only its closure, never the whole registry", join(consumerClosure, "\n"), lockedTrees),
             observation("consumer fetch installs only its closure", join(consumerClosure, "\n"), installedPackages(dir)),
-            observation("consumer verify reports the package count", "verified 3 packages", firstLine(verified)),
-            observation("consumer project builds and runs", consumerLine, firstLine(built))
+            observation("consumer verify reports the package count", "verified 3 packages", built.verified),
+            observation("consumer project builds and runs", consumerLine, built.ran)
         ]
     }
 
@@ -319,10 +327,8 @@ module Probes {
 
     fn pythonPinned(dir) = contains(readFile("${dir}/osprey.lock") ?: "", "\"python\":{\"pyprojectDigest\":\"sha256:")
 
-    fn rootPythonFiles(dir) = andThen(perform Host::Tree.walk(dir), fn(value) => {
-            let kept = fn(paths) => filterList(paths, fn(path) => !Paths::excluded(path))
-            Install::filesOfWalked(Host::Walk { regular: kept(value.regular), executable: kept(value.executable), special: kept(value.special) }, dir)
-    })
+    fn rootPythonFiles(dir) = andThen(perform Host::Tree.walk(dir), fn(value) =>
+        Install::filesOfWalked(Install::keptWalk(value, fn(path) => !Paths::excluded(path)), dir))
 
     fn pythonFiles(dir) = andThen(perform Host::Tree.walk("${dir}/.osprey/packages"), fn(value) =>
         Install::filesOfWalked(value, "${dir}/.osprey/packages"))
@@ -415,12 +421,11 @@ module Probes {
         let _manifest = perform Host::Files.write("${app}/osprey.toml", "[project]\nname = \"relapp\"\nentry = \"main.osp\"\nsource_roots = [\"../base\", \".\"]\n\n[dependencies]\n\"@demo/greeting\" = { epoch = 1, min_release = 1 }\n")
         let _main = perform Host::Files.write("${app}/main.osp", "import demo_greeting::Greeting\nprint(Greeting::hello(\"Ada\") + \" \" + baseAnswer())\n")
         let locked = against(app, ["lock"])
-        let verified = verifyOffline(app)
-        let built = buildProcess(cwd)(fn() => Dispatch::run(["build", "--compiler", compiler(cwd), "--run", "--project", app]))
+        let built = verifiedBuild(cwd, app)
         [
             observation("relative source_roots lock succeeds", "0", "${locked.status}"),
-            observation("relative source_roots verify succeeds", "verified 1 packages", firstLine(verified)),
-            observation("relative source_roots build runs with sibling and dot roots", "Hello, Ada! 42", firstLine(built))
+            observation("relative source_roots verify succeeds", "verified 1 packages", built.verified),
+            observation("relative source_roots build runs with sibling and dot roots", "Hello, Ada! 42", built.ran)
         ]
     }
 

@@ -18,6 +18,13 @@ const recipes = 'Makefile'
 // One job's block of the workflow, and one make target's commands, read as text.
 const job = (name) => readFileSync(workflow, 'utf8').replaceAll('\r\n', '\n').split(/(?=^  [\w-]+:\s*$)/m)
   .find((block) => block.startsWith(`  ${name}:`)) ?? ''
+// A checked-in workflow's text and the one step script `pattern` captures in it.
+function stepScript(path, pattern) {
+  const text = readFileSync(path, 'utf8')
+  const script = text.match(pattern)?.[1]
+  assert.ok(script, `${path} holds the step ${pattern}`)
+  return [text, script]
+}
 function makeRecipe(name) {
   const commands = []
   let active = false
@@ -312,9 +319,7 @@ function withRegistryFixture(body) {
 }
 
 test('deploy verifies the live catalog after Cloud Run rolls [PACKAGE-HOSTED-RELEASE]', () => {
-  const deploy = readFileSync('.github/workflows/pages.yml', 'utf8')
-  const probe = deploy.match(/id: catalog-smoke\n        run: \|\n((?: {10}[^\n]+\n)+)/)?.[1]
-  assert.ok(probe, 'the deploy workflow must probe the public catalog')
+  const [deploy, probe] = stepScript('.github/workflows/pages.yml', /id: catalog-smoke\n        run: \|\n((?: {10}[^\n]+\n)+)/)
   assert.ok(deploy.indexOf('id: catalog-smoke') > deploy.indexOf('run: scripts/packages/roll-registry-image.sh'))
   const temp = mkdtempSync(join(tmpdir(), 'rollout-'))
   const curl = `curl() {
@@ -502,9 +507,7 @@ test('the release action defaults to a client that can release a 24 MB package (
 })
 
 test('the release action emits links only for a successful, unambiguous intent [PACKAGE-HOSTED-PUBLISH-CI]', () => {
-  const action = readFileSync('.github/actions/release/action.yml', 'utf8')
-  const publish = action.match(/    - name: Request and sign release intent\n[\s\S]*?      run: \|\n([\s\S]*)/)?.[1]
-  assert.ok(publish, 'run the checked-in publish step')
+  const [, publish] = stepScript('.github/actions/release/action.yml', /    - name: Request and sign release intent\n[\s\S]*?      run: \|\n([\s\S]*)/)
   const root = mkdtempSync(join(tmpdir(), 'osprey-release-action-'))
   const intent = '55555555-5555-4555-8555-555555555555'
   const lines = `release authorized @osprey/native e2.r8\nintent: ${intent}\nstatus: 0`
