@@ -153,7 +153,7 @@ function withRegistryFixture(body) {
     assert.match(job('ci'), /if: always\(\)/)
   })
 
-  test('phase 1 gates analysis: warnings are errors, sources are formatted, duplication stays under 2.0%', () => {
+  test('phase 1 gates analysis: warnings are errors, sources are formatted, duplication stays under 1.9%', () => {
     const analysis = job('analysis')
     assert.ok(analysis.includes('run: make _lint'), 'phase 1 analysis gates lint')
     assert.doesNotMatch(analysis, /needs:/, 'analysis runs beside the build in phase 1')
@@ -164,10 +164,21 @@ function withRegistryFixture(body) {
     for (const mode of ['--check --warnings-as-errors', '[ -z "$$out" ]']) assert.ok(project.includes(mode), `every project fails on any diagnostic: ${mode}`)
     assert.doesNotMatch(lint + project, /-d "?\$\$1\/src/, 'no project is skipped')
     assert.ok(lint.includes("printf '%s\\n' $(LINT_PROJECTS) | xargs "), 'every project reaches the linter unfiltered')
+    // Only fetched packages, and the two projects whose imports need a running registry (the e2e suite builds them), are left out.
+    const projects = readFileSync(recipes, 'utf8').match(/^LINT_PROJECTS = (.*)$/m)?.[1] ?? ''
+    assert.ok(projects.includes('find src/manager -name osprey.toml'))
+    assert.deepEqual([...projects.matchAll(/-not -path '([^']+)'/g)].map((found) => found[1]), ['*/.osprey/*', '*/@demo/report/*', '*/e2e/consumer/*'])
+    const manifests = readdirSync('src', { recursive: true }).filter((path) => /(^|[\\/])osprey\.toml$/.test(path) && !/\.osprey[\\/]|sample-registry|consumer/.test(path))
+    assert.ok(manifests.length >= 17, `${manifests.length} projects`)
+    for (const manifest of manifests) {
+      const levels = readFileSync(join('src', manifest), 'utf8')
+      for (const unused of ['import', 'private', 'variable', 'parameter', 'pattern-binding', 'handler-parameter', 'result'])
+        assert.match(levels, new RegExp(`^unused-${unused} = "deny"$`, 'm'), `${manifest}: unused-${unused} is an error`)
+    }
     const editor = job('build-editor')
     assert.ok(editor.includes('make -o target/osprey-pkg target/package-workspace.wasm'), 'CI builds the workspace editor')
     assert.doesNotMatch(editor + analysis, /::warning::|continue-on-error|\bif (!|test|\[)|\|\| true/, 'a project that cannot be analysed or built fails CI')
-    assert.match(readFileSync('.deslop.toml', 'utf8'), /max_duplication_percent = 2\.0/)
+    assert.match(readFileSync('.deslop.toml', 'utf8'), /max_duplication_percent = 1\.9$/m)
     const deslop = readFileSync('scripts/deslop.sh', 'utf8')
     const deslopVer = deslop.match(/^tag=v(\d+)\.(\d+)\.(\d+)$/m)
     assert.ok(deslopVer && (Number(deslopVer[1]) > 0 || Number(deslopVer[2]) >= 54), 'scripts/deslop.sh must pin deslop >= v0.54.0 so CI matches the real code-LOC denominator')

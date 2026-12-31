@@ -92,11 +92,12 @@ _hunt: $(TOOLCHAIN)
 # One project's analysis, run once: --warnings-as-errors runs the redundant-annotation analyser too, so
 # any diagnostic it prints, or any warning it fails on, fails.
 LINT_PROJECT = out=$$(nice "$$0" "$$1" --check --warnings-as-errors --quiet 2>&1) && [ -z "$$out" ] || { printf "%s\n%s\n" "$$1" "$$out"; exit 1; }
-# _lint: The analysis gate, phase 1: every project (none skipped) is free of any diagnostic, every source is
+# _lint: The analysis gate, phase 1: every project is free of any diagnostic (@demo/report and the e2e consumer
+#        only resolve against a running registry, so the e2e suite builds them), every source is
 #        osprey-fmt clean, duplication stays under .deslop.toml's threshold (scripts/deslop.sh), and the API
 #        image context holds every file its Dockerfile copies.
 LINT_JOBS ?= $(shell getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)
-LINT_PROJECTS = $(sort $(dir $(shell find src/manager -name osprey.toml -not -path '*/.osprey/*' -not -path '*/sample-registry/*' -not -path '*/e2e/consumer*')))
+LINT_PROJECTS = $(sort $(dir $(shell find src/manager -name osprey.toml -not -path '*/.osprey/*' -not -path '*/@demo/report/*' -not -path '*/e2e/consumer/*')))
 .PHONY: _lint
 _lint: $(TOOLCHAIN) _registry-editor-inputs
 	printf '%s\n' $(LINT_PROJECTS) | xargs -P $(LINT_JOBS) -n 1 sh -c '$(LINT_PROJECT)' $(OSPREY)
