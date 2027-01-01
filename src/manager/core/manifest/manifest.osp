@@ -91,12 +91,12 @@ module Manifest {
     fn projectLine(root) = projectSpan(root).line
 
     /// With `[package]`, `[project]` is read again by the strict rule: no path leaves the package, and each source is rooted.
-    fn publishable(project, publication, root) = if !Maybe::isPresent(publication) { withDependencies(project, publication, root) }
+    fn publishable(project, publication, root, readEdges) = if !Maybe::isPresent(publication) { withDependencies(project, publication, root, readEdges) }
     else { andThen(ManifestSections::project(root), fn(strict) =>
             if unrootedCode(strict) != "" { Error { message: "${unrootedCode(strict)} at ${projectLine(root)}:1" } }
-            else { withDependencies(strict, publication, root) }) }
+            else { withDependencies(strict, publication, root, ManifestDeps::dependencies) }) }
 
-    fn withDependencies(project, publication, root) = andThen(ManifestDeps::dependencies(root), fn(value) => withGrants(project, publication, root, value))
+    fn withDependencies(project, publication, root, readEdges) = andThen(readEdges(root), fn(value) => withGrants(project, publication, root, value))
 
     fn withGrants(project, publication, root, edges) = andThen(ManifestDeps::grants(root), fn(value) => withSystems(project, publication, root, Edges { edges: edges, grants: value }))
 
@@ -106,27 +106,27 @@ module Manifest {
 
     fn withModules(project, publication, root, dependencies, systems, assets) = andThen(ManifestSections::modules(root), fn(value) => Success { value: assemble(project, value, publication, dependencies, systems, assets) })
 
-    fn withPublication(project, root) = andThen(ManifestSections::publication(root), fn(value) => publishable(project, value, root))
+    fn withPublication(project, root, readEdges) = andThen(ManifestSections::publication(root), fn(value) => publishable(project, value, root, readEdges))
 
     fn checkedProject(root, readProject) = andThen(ManifestSections::unknownKeys(ManifestSections::pairsOf(root), topLevelKeys, "manifest.unknown-table"), fn(_) =>
         andThen(ManifestSections::discipline(root), fn(_) => andThen(ManifestSections::lints(root), fn(_) => andThen(ManifestSections::analysis(root), fn(_) => readProject(root)))))
 
-    fn fromTable(root, readProject) = match andThen(checkedProject(root, readProject), fn(project) => withPublication(project, root)) {
+    fn fromTable(root, readProject, readEdges) = match andThen(checkedProject(root, readProject), fn(project) => withPublication(project, root, readEdges)) {
         Error { message } => rejected(message)
         Success { value } => Accepted { manifest: value }
     }
 
-    fn parseWith(text, readProject) = match Toml::parse(text) {
+    fn parseWith(text, readProject, readEdges) = match Toml::parse(text) {
         Error { message } => rejected(message)
-        Success { value } => fromTable(value, readProject)
+        Success { value } => fromTable(value, readProject, readEdges)
     }
 
     /// The strict verdict for one package/bundle manifest text (every `source_roots` stays inside the package directory).
-    export fn parse(text) = parseWith(text, ManifestSections::project)
+    export fn parse(text) = parseWith(text, ManifestSections::project, ManifestDeps::dependencies)
 
     /// The verdict for a local consumer project manifest text: accepts `.` and `../` in every `[project]` path
-    /// unless `[package]` is declared (#248, #1051).
-    export fn parseProject(text) = parseWith(text, ManifestSections::localProject)
+    /// and a dependency from a folder, unless `[package]` is declared (#248, #1051).
+    export fn parseProject(text) = parseWith(text, ManifestSections::localProject, ManifestDeps::localDependencies)
 
     /// The manifest of an accepted verdict, for callers that already checked.
     export fn accepted(verdict) = match verdict {

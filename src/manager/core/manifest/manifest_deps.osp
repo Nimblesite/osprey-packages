@@ -87,7 +87,18 @@ module ManifestDeps {
         Success { value } => ManifestSections::pairsOf(Toml::valueOf(value))
     }
 
-    fn tableEdges(root, kind, sofar) = concatenated(sofar, edgesOf(kind, tablePairs(root, kind)))
+    /// True for `{ path = "../http" }`: a dependency that the compiler reads from a folder, so the registry has no say in it.
+    fn isFolder(pair: Toml::Pair) = {
+        let keys = ManifestSections::pairsOf(pair.value)
+        Checked::succeeded(Names::parse(pair.key)) && length(keys) == 1 && Checked::every(keys, isFolderPath)
+    }
+
+    fn isFolderPath(pair: Toml::Pair) = pair.key == "path" && match pair.value {
+        Toml::Str { text } => Checked::succeeded(Paths::validateProjectRoot(text))
+        _ => false
+    }
+
+    fn tableEdges(root, kind, skips, sofar) = concatenated(sofar, edgesOf(kind, filterList(tablePairs(root, kind), fn(pair) => !skips(pair))))
 
     /// Every edge for one key names the same epoch ([PACKAGE-TYPE-INVARIANTS]).
     fn epochsAgree(edges) = foldList(edges, true, fn(ok, e) => ok && foldList(edges, true, fn(inner, f) => inner && sameKeySameEpoch(e, f)))
@@ -97,6 +108,9 @@ module ManifestDeps {
         let b = ManifestModel::requirementOf(f)
         Names::compare(a.package, b.package) != 0 || a.epoch == b.epoch
     }
+
+    /// What `step` collects over the three dependency tables, in order, or its first refusal.
+    fn overTables(step) = foldList([dependenciesText, "build-dependencies", "test-dependencies"], Success { value: [] }, fn(acc, kind) => andThen(acc, fn(value) => step(kind, value)))
 
     fn missingEdge() = ManifestModel::Runtime { requirement: missingRequirement() }
 
@@ -161,19 +175,15 @@ module ManifestDeps {
     /// The root's grants from all three dependency tables, one per key,
     /// sorted by key with canonical capability sets; a bad capability is
     /// `manifest.dependency.capability`.
-    export fn grants(root) = {
-        use runtime <- andThen(tableGrants(root, dependenciesText, []))
-        use build <- andThen(tableGrants(root, "build-dependencies", runtime))
-        use all <- andThen(tableGrants(root, "test-dependencies", build))
-        Success { value: nonEmpty(mergedGrants(all)) }
-    }
+    export fn grants(root) = andThen(overTables(fn(kind, sofar) => tableGrants(root, kind, sofar)), fn(value) => Success { value: nonEmpty(mergedGrants(value)) })
 
     /// All three dependency tables as canonical, sorted edges.
-    export fn dependencies(root) = andThen(tableEdges(root, dependenciesText, []), fn(value) => withBuild(root, value))
+    export fn dependencies(root) = edgesBeside(root, fn(_pair) => false)
 
-    fn withBuild(root, sofar) = andThen(tableEdges(root, "build-dependencies", sofar), fn(value) => withTest(root, value))
+    /// The registry edges of a local project, which may also take a dependency from a folder (#1051).
+    export fn localDependencies(root) = edgesBeside(root, isFolder)
 
-    fn withTest(root, sofar) = andThen(tableEdges(root, "test-dependencies", sofar), fn(value) => checkedEdges(value, root))
+    fn edgesBeside(root, skips) = andThen(overTables(fn(kind, sofar) => tableEdges(root, kind, skips, sofar)), fn(value) => checkedEdges(value, root))
 
     fn segmentByte(b) = Bytes::isLowerDigitIn(b, [Bytes::dot, Bytes::hyphen])
     fn segmentOk(s) = byteLength(s) >= 1 && byteLength(s) <= segmentMax && !startsWith(s, ".") && !startsWith(s, "-")
