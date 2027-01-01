@@ -81,6 +81,27 @@ module ManifestTests {
         packageTableRefused("name = \"${name}\"\n${line}" + packageTail, code)
     }
 
+    // Every path of `[project]` beside `source_roots`: its key, a value outside the project, and its refusal.
+    let outsideFields = [
+        ["entry", "\"../ui/host/entry.ospml\"", "manifest.project.entry"],
+        ["test_roots", "[\"../tests\"]", "manifest.project.test-roots"],
+        ["python_sources", "[\"../src/hex.py\", \"main.py\"]", "manifest.project.python-sources"],
+        ["typescript_sources", "[\"../../src/encode.ts\", \"index.ts\"]", "manifest.project.typescript-sources"],
+        ["dart_sources", "[\"../src/link.dart\"]", "manifest.project.dart-sources"]
+    ]
+
+    /// A local project may name a file beside it; a package read strictly or with `[package]` may not,
+    /// not even behind a source root, and an absolute path is refused everywhere (#1051).
+    fn outsideField(key, value, code) = {
+        let line = "${key} = ${value}\n"
+        let hidden = replace(line, "../", "src/../../") ?: line
+        let absolute = replace(line, "../", "/abs/") ?: line
+        let published = fn(body) => projectVerdict(project(body) + "[package]\nname = \"${ledgerName}\"\nlicense = \"MIT\"\n" + packageTail)
+        projectVerdict(project(line)) == "accepted" && rejected(line, "${code} at 3:1")
+        && published(line) == "${code} at 3:1" && published(hidden) == "${code} at 3:1"
+        && projectVerdict(project(absolute)) == "${code} at 3:1"
+    }
+
     /// `refused` for one `[dependencies]` entry on the canonical key.
     fn httpRefused(value, code) = rejected(httpDependency + value, code)
 
@@ -223,6 +244,7 @@ module ManifestTests {
                     "source_roots = [\".\"]\n[package]\nname = \"${ledgerName}\"\nlicense = \"MIT\"\nsummary = \"s\"\nkeywords = [\"a\"]\n"
                 ], true, fn(ok, body) => ok && projectVerdict(project(body)) == sourceRootsRefusal),
             rejected("entry = \"/abs/main.osp\"\n", "manifest.project.entry at 3:1"),
+            foldList(outsideFields, true, fn(ok, field) => ok && outsideField(listGet(field, 0) ?: "", listGet(field, 1) ?: "", listGet(field, 2) ?: "")),
             rejected("flavor = \"python\"\n", "manifest.project.flavor at 3:1"),
             rejected("test_roots = [\"test\", \"TEST\"]\n", "manifest.project.test-roots at 3:1"),
             rejected("[modules]\nallow_wildcard_imports = \"yes\"\n", "manifest.modules.allow-wildcard-imports at 4:1"),
