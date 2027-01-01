@@ -88,17 +88,13 @@ module Manifest {
 
     fn projectSpan(root) = ManifestSections::spanOf(ManifestSections::pairsOf(root), "project", ManifestSections::rootSpan())
 
-    fn projectPairs(root) = ManifestSections::foldResult(ManifestSections::find(ManifestSections::pairsOf(root), "project"), [], fn(p) => ManifestSections::pairsOf(Toml::valueOf(p)))
-
-    fn sourceRootsSpan(root) = ManifestSections::spanOf(projectPairs(root), "source_roots", projectSpan(root))
-
     fn projectLine(root) = projectSpan(root).line
 
-    fn publishable(project, publication, root) = if Maybe::isPresent(publication) && !ManifestSections::containedPaths(project.sourceRoots) {
-        ManifestSections::fail("manifest.project.source-roots", sourceRootsSpan(root))
-    } else if Maybe::isPresent(publication) && unrootedCode(project) != "" {
-        Error { message: "${unrootedCode(project)} at ${projectLine(root)}:1" }
-    } else { withDependencies(project, publication, root) }
+    /// With `[package]`, `[project]` is read again by the strict rule: no path leaves the package, and each source is rooted.
+    fn publishable(project, publication, root) = if !Maybe::isPresent(publication) { withDependencies(project, publication, root) }
+    else { andThen(ManifestSections::project(root), fn(strict) =>
+            if unrootedCode(strict) != "" { Error { message: "${unrootedCode(strict)} at ${projectLine(root)}:1" } }
+            else { withDependencies(strict, publication, root) }) }
 
     fn withDependencies(project, publication, root) = andThen(ManifestDeps::dependencies(root), fn(value) => withGrants(project, publication, root, value))
 
@@ -128,8 +124,8 @@ module Manifest {
     /// The strict verdict for one package/bundle manifest text (every `source_roots` stays inside the package directory).
     export fn parse(text) = parseWith(text, ManifestSections::project)
 
-    /// The verdict for a local consumer project manifest text: accepts `.` and `../` in `source_roots`
-    /// unless `[package]` is declared (#248).
+    /// The verdict for a local consumer project manifest text: accepts `.` and `../` in every `[project]` path
+    /// unless `[package]` is declared (#248, #1051).
     export fn parseProject(text) = parseWith(text, ManifestSections::localProject)
 
     /// The manifest of an accepted verdict, for callers that already checked.
