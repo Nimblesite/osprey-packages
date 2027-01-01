@@ -105,6 +105,29 @@ module ManifestTests {
     /// `refused` for one `[dependencies]` entry on the canonical key.
     fn httpRefused(value, code) = rejected(httpDependency + value, code)
 
+    /// A local project may take a dependency from a folder, as the compiler does, and it's no registry edge.
+    /// A strict read, `[package]`, a path from the root of the disk and a path beside a registry key refuse it (#1051).
+    fn folderDependencies() = {
+        let folder = httpDependency + "{ path = \"../http\" }\n"
+        let registry = "\"@osprey/json\" = { epoch = 2 }\n"
+        let published = "[package]\nname = \"${ledgerName}\"\nlicense = \"MIT\"\n" + packageTail
+        let code = "manifest.dependency.path at 4:1"
+        let edges = fn(text) => orMessage(Manifest::accepted(Manifest::parseProject(text)), fn(m) => join(mapList(ManifestModel::edgesOf(m), edgeText), " "))
+        checkAll("dependencies: a folder in a local project", [
+                edges(project(folder)) == "",
+                edges(project(httpDependency + "{ path = \"..\" }\n" + registry)) == "0:@osprey/json@e2.r0",
+                edges(project("[test-dependencies]\n\"@osprey/http\" = { path = \"./http\" }\n")) == "",
+                projectVerdict(project(folder + published)) == code,
+                rejected(folder, code),
+                projectVerdict(project(httpDependency + "{ path = \"/abs/http\" }\n")) == code,
+                projectVerdict(project(httpDependency + "{ path = \"\" }\n")) == code,
+                projectVerdict(project(httpDependency + "{ path = 2 }\n")) == code,
+                projectVerdict(project(httpDependency + "{ path = \"../http\", epoch = 2 }\n")) == code,
+                projectVerdict(project(httpDependency + "{ directory = \"../http\" }\n")) == code,
+                projectVerdict(project("[dependencies]\nhttp = { path = \"../http\" }\n")) == "name.missing-at at 4:1"
+        ])
+    }
+
     /// Project a parse result through `show`, or report the parse message.
     fn orMessage(parsed, show) = match parsed {
         Success { value } => show(value)
@@ -400,6 +423,7 @@ module ManifestTests {
         test("manifest: rejects structure", rejectsStructure)
         test("manifest: rejects package metadata", rejectsPackage)
         test("manifest: rejects dependency selectors", rejectsDependencies)
+        test("manifest: folder dependencies of a local project", folderDependencies)
         test("manifest: rejects systems and assets", rejectsSystemsAndAssets)
     }
 }

@@ -715,7 +715,7 @@ It defaults to `true` and only the editor reads it. The client refuses any other
 (`manifest.analysis.unknown-key`) and a value that is not a boolean
 (`manifest.analysis.diagnostics`).
 
-Every path of `[project]` (`source_roots`, `entry`, `test_roots`, `python_sources`, `typescript_sources` and `dart_sources`) accepts the compiler's relative POSIX paths, including `.` and `../`, for unpublished application projects. A published `[package]` manifest and any locked dependency tree keep each of them inside the package directory with no `.` or `..` segments (`manifest.project.source-roots`, `manifest.project.entry` and so on).
+Every path of `[project]` (`source_roots`, `entry`, `test_roots`, `python_sources`, `typescript_sources` and `dart_sources`) accepts the compiler's relative POSIX paths, including `.` and `../`, for unpublished application projects. A published `[package]` manifest and any locked dependency tree keep each of them inside the package directory with no `.` or `..` segments (`manifest.project.source-roots`, `manifest.project.entry` and so on). An unpublished project may also name a dependency by folder alone, `{ path = "../http" }`: the compiler reads that folder, and the client neither resolves nor locks it. Everywhere else, and beside any other key, `path` is `manifest.dependency.path`.
 
 `[project].python_sources` names the project's Osprey Python-flavor files
 (the Osprey Python-flavor spec: extension `.py`, first line `# osprey: flavor=python`) as

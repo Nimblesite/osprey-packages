@@ -87,7 +87,18 @@ module ManifestDeps {
         Success { value } => ManifestSections::pairsOf(Toml::valueOf(value))
     }
 
-    fn tableEdges(root, kind, sofar) = concatenated(sofar, edgesOf(kind, tablePairs(root, kind)))
+    /// True for `{ path = "../http" }`: a dependency that the compiler reads from a folder, so the registry has no say in it.
+    fn isFolder(pair: Toml::Pair) = {
+        let keys = ManifestSections::pairsOf(pair.value)
+        Checked::succeeded(Names::parse(pair.key)) && length(keys) == 1 && Checked::every(keys, isFolderPath)
+    }
+
+    fn isFolderPath(pair: Toml::Pair) = pair.key == "path" && match pair.value {
+        Toml::Str { text } => Checked::succeeded(Paths::validateProjectRoot(text))
+        _ => false
+    }
+
+    fn tableEdges(root, kind, skips, sofar) = concatenated(sofar, edgesOf(kind, filterList(tablePairs(root, kind), fn(pair) => !skips(pair))))
 
     /// Every edge for one key names the same epoch ([PACKAGE-TYPE-INVARIANTS]).
     fn epochsAgree(edges) = foldList(edges, true, fn(ok, e) => ok && foldList(edges, true, fn(inner, f) => inner && sameKeySameEpoch(e, f)))
@@ -169,11 +180,17 @@ module ManifestDeps {
     }
 
     /// All three dependency tables as canonical, sorted edges.
-    export fn dependencies(root) = andThen(tableEdges(root, dependenciesText, []), fn(value) => withBuild(root, value))
+    export fn dependencies(root) = edgesBeside(root, fn(_pair) => false)
 
-    fn withBuild(root, sofar) = andThen(tableEdges(root, "build-dependencies", sofar), fn(value) => withTest(root, value))
+    /// The registry edges of a local project, which may also take a dependency from a folder (#1051).
+    export fn localDependencies(root) = edgesBeside(root, isFolder)
 
-    fn withTest(root, sofar) = andThen(tableEdges(root, "test-dependencies", sofar), fn(value) => checkedEdges(value, root))
+    fn edgesBeside(root, skips) = {
+        use runtime <- andThen(tableEdges(root, dependenciesText, skips, []))
+        use build <- andThen(tableEdges(root, "build-dependencies", skips, runtime))
+        use all <- andThen(tableEdges(root, "test-dependencies", skips, build))
+        checkedEdges(all, root)
+    }
 
     fn segmentByte(b) = Bytes::isLowerDigitIn(b, [Bytes::dot, Bytes::hyphen])
     fn segmentOk(s) = byteLength(s) >= 1 && byteLength(s) <= segmentMax && !startsWith(s, ".") && !startsWith(s, "-")
